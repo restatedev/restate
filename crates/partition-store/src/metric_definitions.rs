@@ -36,6 +36,8 @@ pub(crate) const SNAPSHOT_FAST_FORWARD_FAILED: &str =
     "restate.partition_store.snapshots.fast_forward.failed.total";
 pub(crate) const QUERY_SNAPSHOTS: &str = "restate.query.snapshots";
 pub(crate) const QUERY_SNAPSHOT_MAX_AGE: &str = "restate.query.snapshot_max_age.seconds";
+pub(crate) const SNAPSHOT_UPLOAD_BYTES_DEDUPLICATED: &str =
+    "restate.partition_store.snapshots.upload.bytes.deduplicated.total";
 
 pub(crate) fn describe_metrics() {
     describe_counter!(
@@ -48,6 +50,12 @@ pub(crate) fn describe_metrics() {
         SNAPSHOT_UPLOAD_FAILED,
         Unit::Count,
         "Number of failed partition snapshot uploads"
+    );
+
+    describe_counter!(
+        SNAPSHOT_UPLOAD_BYTES_DEDUPLICATED,
+        Unit::Bytes,
+        "Total bytes deduplicated (not uploaded) for partition snapshots"
     );
 
     describe_histogram!(
