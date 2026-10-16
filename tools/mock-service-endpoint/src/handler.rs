@@ -25,8 +25,9 @@ use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_service_protocol_v4::message_codec::Message;
 use restate_service_protocol_v4::message_codec::proto::start_message::StateEntry;
 use restate_service_protocol_v4::message_codec::proto::{
-    EndMessage, ErrorMessage, GetEagerStateCommandMessage, OutputCommandMessage,
-    SetStateCommandMessage, StartMessage, get_eager_state_command_message, output_command_message,
+    EndMessage, ErrorMessage, GetEagerStateCommandMessage, OneWayCallCommandMessage,
+    OutputCommandMessage, SetStateCommandMessage, StartMessage, get_eager_state_command_message,
+    output_command_message,
 };
 use restate_service_protocol_v4::message_codec::{Decoder, Encoder, EncodingError, proto};
 use restate_types::errors::codes;
@@ -141,6 +142,7 @@ pub async fn serve(
 pub enum Handler {
     Get,
     Add,
+    SendAdd,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -154,6 +156,7 @@ impl FromStr for Handler {
         match s {
             "get" => Ok(Self::Get),
             "add" => Ok(Self::Add),
+            "sendAdd" => Ok(Self::SendAdd),
             _ => Err(InvalidHandler),
         }
     }
@@ -164,6 +167,7 @@ impl Display for Handler {
         match self {
             Self::Get => write!(f, "get"),
             Self::Add => write!(f, "add"),
+            Self::SendAdd => write!(f, "sendAdd"),
         }
     }
 }
@@ -195,6 +199,11 @@ impl Handler {
                         },
                         Handler::Add => {
                             for await message in Self::handle_add(start_message, input, replayed) {
+                                yield message?
+                            }
+                        },
+                        Handler::SendAdd => {
+                            for await message in Self::handle_send_add(input, replayed) {
                                 yield message?
                             }
                         },
@@ -296,6 +305,36 @@ impl Handler {
                 }
         }
     }
+
+    fn handle_send_add(
+        input: InputCommand,
+        replayed: Vec<Message>,
+    ) -> impl Stream<Item = Result<Message, FrameError>> {
+        try_stream! {
+            #[derive(serde::Deserialize)]
+            struct SendAddRequest {
+                target: String,
+                amount: i32,
+            }
+            let req: SendAddRequest = serde_json::from_slice(input.payload.as_ref())?;
+            let amount_bytes: Bytes = serde_json::to_vec(&req.amount)?.into();
+            match replayed.len() {
+                0 => {
+                    yield one_way_call("Counter", "add", req.target, amount_bytes.clone());
+                    yield output(amount_bytes);
+                    yield end();
+                }
+                1 => {
+                    yield output(amount_bytes);
+                    yield end();
+                }
+                2 => {
+                    yield end();
+                }
+                _ => {Err(FrameError::InvalidJournal)?; return},
+            }
+        }
+    }
 }
 
 fn read_counter(state_map: &[StateEntry]) -> Option<Bytes> {
@@ -354,6 +393,20 @@ fn output(value: Bytes) -> Message {
             result: Some(output_command_message::Result::Value(proto::Value {
                 content: value,
             })),
+        })
+        .into(),
+    )
+}
+
+fn one_way_call(service_name: &str, handler_name: &str, key: String, parameter: Bytes) -> Message {
+    Message::OneWayCallCommand(
+        prost::Message::encode_to_vec(&OneWayCallCommandMessage {
+            service_name: service_name.to_owned(),
+            handler_name: handler_name.to_owned(),
+            key,
+            parameter,
+            invocation_id_notification_idx: 1,
+            ..OneWayCallCommandMessage::default()
         })
         .into(),
     )
