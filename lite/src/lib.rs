@@ -357,7 +357,13 @@ async fn run_restate(
         debug!("Restate stopped");
     }));
 
-    let node = Node::create(Live::from_value(config), Default::default(), address_book).await?;
+    let node = Node::create(
+        Live::from_value(config),
+        Default::default(),
+        address_book,
+        None,
+    )
+    .await?;
     // We ignore errors since we will wait for shutdown below anyway.
     // This starts node roles and the rest of the system async under tasks managed by
     // the TaskCenter.

@@ -123,7 +123,7 @@ pub fn spawn_restate(config: Configuration) -> task_center::Handle {
         }
 
         TaskCenter::spawn(TaskKind::SystemBoot, "restate", async move {
-            let node = Node::create(live_config, prometheus, address_book)
+            let node = Node::create(live_config, prometheus, address_book, None)
                 .await
                 .expect("Restate node must build");
             node.start().await
