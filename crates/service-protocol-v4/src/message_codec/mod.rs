@@ -342,6 +342,9 @@ gen_message!(
     ProposeRunCompletionAck Control = 0x0007,
     GetStateEphemeralCommand Control = 0x0200,
     GetStateEphemeralNotification Control = 0x0300,
+    // Only legal as the first frame of a preflight-mode stream.
+    PreflightRequest Control = 0x00F0,
+    PreflightResponse Control = 0x00F1,
 
     Input Command noparse allows_ack = 0x0400,
     Output Command noparse allows_ack = 0x0401,
