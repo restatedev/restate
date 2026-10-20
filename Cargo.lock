@@ -8278,6 +8278,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itertools 0.15.0",
  "metrics",
  "opentelemetry",
