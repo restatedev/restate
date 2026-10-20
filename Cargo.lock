@@ -8183,6 +8183,7 @@ dependencies = [
  "bytes",
  "bytestring",
  "chrono",
+ "ciborium",
  "codederror",
  "enumset",
  "futures",
