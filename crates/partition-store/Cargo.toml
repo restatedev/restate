@@ -49,7 +49,6 @@ gardal = { workspace = true, features = ["tokio"] }
 futures-util = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
-chrono = { workspace = true }
 metrics = { workspace = true }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
