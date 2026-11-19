@@ -1230,6 +1230,33 @@ pub struct StorageOptions {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub disable_journal_entry_blobs: bool,
 
+    /// # Enable RocksDB blob files for partition stores
+    ///
+    /// [Experimental]
+    /// Stores values at or above `experimental-rocksdb-blob-min-size` in dedicated blob files
+    /// instead of inline in the partition's SST files. Requires `worker.use-multi-db-layout`,
+    /// because a partition with blob files can only be snapshotted and restored as a whole
+    /// database.
+    ///
+    /// Since v1.8.2
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub experimental_rocksdb_enable_blob_files: bool,
+
+    /// # Minimum value size for partition-store blob files
+    ///
+    /// Values at or above this threshold are stored in blob files when
+    /// `experimental-rocksdb-enable-blob-files` is on. Smaller values stay inline in SST files.
+    ///
+    /// Only takes effect when `experimental-rocksdb-enable-blob-files` is true.
+    ///
+    /// [default] is 512 KiB
+    ///
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub experimental_rocksdb_blob_min_size: Option<NonZeroByteCount>,
+
     /// # Disable background migrations
     ///
     /// Stops partitions from running background migrations while they process commands,
@@ -1300,6 +1327,14 @@ pub struct StorageOptions {
 }
 
 impl StorageOptions {
+    /// Minimum value size for partition-store blob files. Defaults to 512 KiB.
+    pub fn experimental_rocksdb_blob_min_size(&self) -> NonZeroByteCount {
+        self.experimental_rocksdb_blob_min_size
+            .unwrap_or(NonZeroByteCount::new(
+                NonZeroUsize::new(512 * 1024).unwrap(),
+            ))
+    }
+
     pub fn apply_common(&mut self, common: &CommonOptions) {
         self.rocksdb.apply_common(&common.rocksdb);
         if self.rocksdb_memory_budget.is_none() {
@@ -1405,6 +1440,8 @@ impl Default for StorageOptions {
             vqueue_meta_full_write_probability:
                 serde_helpers::default_vqueue_meta_full_write_probability(),
             disable_journal_entry_blobs: false,
+            experimental_rocksdb_enable_blob_files: false,
+            experimental_rocksdb_blob_min_size: None,
             disable_background_migrations: false,
             background_migrations_throttling: None,
             background_migrations_max_slice_entries:
