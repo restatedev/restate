@@ -30,7 +30,9 @@ use std::collections::BTreeSet;
 use rocksdb::ReadOptions;
 
 use restate_storage_api::StorageError;
-use restate_storage_api::protobuf_types::v1::invocation_status_v2::Status as InvocationState;
+use restate_storage_api::protobuf_types::v1::invocation_status_v2::{
+    CompletionStatus, Status as InvocationState,
+};
 use restate_storage_api::protobuf_types::v1::response_result::ResponseResult;
 use restate_storage_api::vqueue_table::{RawStatusHeaderRef, Stage, Status};
 use restate_storage_query_api::selection::{Selection, ValuePredicate};
@@ -104,9 +106,18 @@ impl PartitionStore {
                 InvocationState::UnknownStatus => return Err(StorageError::DataIntegrityError),
             };
             let completion_result = match status {
-                "completed" => Some(match invocation.response_result()? {
-                    ResponseResult::ResponseSuccess(_) => "success",
-                    ResponseResult::ResponseFailure(_) => "failure",
+                "completed" => Some(match invocation.output_blob()? {
+                    // The result is in the output blob, the status keeps only how it ended
+                    Some(blob) => match CompletionStatus::try_from(blob.completion_status)
+                        .map_err(|_| StorageError::DataIntegrityError)?
+                    {
+                        CompletionStatus::Success => "success",
+                        CompletionStatus::Failure => "failure",
+                    },
+                    None => match invocation.response_result()? {
+                        ResponseResult::ResponseSuccess(_) => "success",
+                        ResponseResult::ResponseFailure(_) => "failure",
+                    },
                 }),
                 _ => None,
             };
