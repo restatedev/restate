@@ -107,6 +107,7 @@ impl PartitionStore {
             };
             let completion_result = match status {
                 "completed" => Some(match invocation.output_blob()? {
+                    // The result is in the output blob, the status keeps only how it ended
                     Some(blob) => match CompletionStatus::try_from(blob.completion_status)
                         .map_err(|_| StorageError::DataIntegrityError)?
                     {
