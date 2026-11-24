@@ -28,5 +28,7 @@ enum ServiceDiscoveryProtocolVersion {
   // add alwaysEagerStateKeys (eager-preload whitelist when lazy state is enabled)
   V5 = 5;
   // add preemptable (opt out of eager suspension when concurrency capacity runs out)
+  // add the explicit recovery protocol family (protocolFamily, explicitRecoveryProtocol)
+  // and the invocation state preload policy
   V6 = 6;
 }
