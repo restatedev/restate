@@ -23,9 +23,9 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::fsm_table::WriteFsmTable;
 use restate_storage_api::invocation_status_table::{
-    CompletedInvocation, CompletedResult, CompletionStatus, InFlightInvocationMetadata,
-    InboxedInvocation, InvocationStatus, PreFlightInvocationMetadata, ResponseResultRef,
-    ScheduledInvocation, StatusTimestamps, WriteInvocationStatusTable,
+    CompletedInvocation, CompletedResult, CompletionStatus, ExplicitRecoveryStatus,
+    InFlightInvocationMetadata, InboxedInvocation, InvocationStatus, PreFlightInvocationMetadata,
+    ResponseResultRef, ScheduledInvocation, StatusTimestamps, WriteInvocationStatusTable,
 };
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
@@ -38,7 +38,8 @@ use restate_types::blob::BlobId;
 use restate_types::config::{Configuration, QueryEngineOptions};
 use restate_types::errors::{KILLED_INVOCATION_ERROR, codes};
 use restate_types::identifiers::{
-    BaseEntryId, InvocationId, InvocationUuid, PartitionId, ServiceId, WithPartitionKey,
+    BaseEntryId, DeploymentId, InvocationId, InvocationUuid, PartitionId, ServiceId,
+    WithPartitionKey,
 };
 use restate_types::invocation::{
     InvocationTarget, Source, VirtualObjectHandlerType, WorkflowHandlerType,
@@ -82,6 +83,7 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
         metadata.execution_time = Some(due);
         metadata
     };
+    let er_deployment = DeploymentId::new();
     for (index, id) in ids.iter().enumerate() {
         // Completed with the result stored in the output blob, or a kill
         let completed = |response_result| {
@@ -97,7 +99,7 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
             MillisSinceEpoch::new(0),
             Lsn::new(2),
         );
-        let status = match index % 9 {
+        let mut status = match index % 9 {
             0 => InvocationStatus::Invoked(in_flight()),
             1 => {
                 let mut completed = CompletedInvocation::mock_neo();
@@ -132,6 +134,18 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
                 metadata: pre_flight(),
             }),
         };
+        // The explicit recovery family keeps its pin in its own part of the status.
+        if index < 2 {
+            let er = Some(ExplicitRecoveryStatus {
+                pinned_deployment_id: Some(er_deployment),
+                ..Default::default()
+            });
+            match &mut status {
+                InvocationStatus::Invoked(metadata) => metadata.explicit_recovery = er,
+                InvocationStatus::Completed(completed) => completed.explicit_recovery = er,
+                _ => unreachable!(),
+            }
+        }
         tx.put_invocation_status(id, &status).unwrap();
     }
     tx.commit().await.unwrap();
@@ -181,6 +195,21 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
             )
             .await,
             [["", "", "false", "19"], ["", "", "true", "13"]]
+        );
+    }
+    // Both show the pin of the explicit recovery invocations (running and completed), with no
+    // protocol version: the family negotiates it at every attempt.
+    for engine in [new.as_ref(), old.as_ref()] {
+        assert_eq!(
+            rows(
+                engine,
+                &format!(
+                    "SELECT id FROM sys_invocation WHERE pinned_deployment_id = \
+                     '{er_deployment}' AND pinned_service_protocol_version IS NULL ORDER BY id"
+                )
+            )
+            .await,
+            [[ids[0].to_string()], [ids[1].to_string()]]
         );
     }
     // `sys_invocation` shows each invocation's `canonical_id` as its status does.
