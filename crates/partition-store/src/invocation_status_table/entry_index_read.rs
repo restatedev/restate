@@ -42,13 +42,13 @@
 //! lane (Finished, Cancelled): t5       ─┘
 //! ```
 //!
-//! A query names the invocations' `stage`, `effective_status`, public `status`
-//! or `completion_result`, which select the lanes their entries can be in
-//! ([`EntryByStatusCreatedKey::lanes`]). One probe of the index finds which of
-//! them have keys, and only those are read. The probe and the lanes' discovery
-//! share the limits of one read; past them the read scans instead, before it
-//! returns anything. Later, each step advances one lane, and every lane has its
-//! next key at hand before the read hands out the earliest.
+//! A query names the invocations' `stage`, `effective_status`, `completed`,
+//! public `status` or `completion_result`, which select the lanes their entries
+//! can be in ([`EntryByStatusCreatedKey::lanes`]). One probe of the index finds
+//! which of them have keys, and only those are read. The probe and the lanes'
+//! discovery share the limits of one read; past them the read scans instead,
+//! before it returns anything. Later, each step advances one lane, and every
+//! lane has its next key at hand before the read hands out the earliest.
 //!
 //! An index finds every invocation only once the partition has fully migrated
 //! to vqueues and the index is Complete ([`EntryIndexRead::unusable`]). Both are

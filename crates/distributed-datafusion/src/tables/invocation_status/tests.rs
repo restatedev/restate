@@ -710,8 +710,8 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         "v1 scan"
     );
     // The entry's stage and effective status narrow the status index's lanes
-    // as the public status does. Promises has no failed or scheduled
-    // invocations: those pages are empty.
+    // as the public status does, and `completed` either way. Promises has no
+    // failed or scheduled invocations: those pages are empty.
     for (condition, index, found) in [
         ("", "entry_by_created/1", true),
         (
@@ -719,6 +719,8 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             "entry_by_status_created/1",
             true,
         ),
+        ("AND completed", "entry_by_status_created/1", true),
+        ("AND NOT completed", "entry_by_status_created/1", true),
         (
             "AND effective_status = 'killed'",
             "entry_by_status_created/1",
@@ -1165,7 +1167,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
 /// makes no effective status, the stored ones show, `inboxed` as `pending`
 /// and `invoked` as `ready` in the view's status. V1 shows the same. Reads of
 /// the status index return exactly the invocations a scan finds with that
-/// status or result.
+/// status, result or `completed`.
 #[restate_core::test]
 async fn status_follows_the_entry() {
     RocksDbManager::init();
@@ -1400,8 +1402,9 @@ async fn status_follows_the_entry() {
     assert_eq!(rows(new.as_ref(), sql).await, statuses, "{sql}");
     assert_eq!(rows(old.as_ref(), sql).await, statuses, "V1: {sql}");
 
-    // Each status and result through the status index: the invocations a scan
-    // finds with it, but the orphans, which the index can't find.
+    // Each status, result and `completed` through the status index: the
+    // invocations a scan finds with it, but the orphans, which the index can't
+    // find.
     let conditions = [
         "inboxed",
         "scheduled",
@@ -1416,6 +1419,8 @@ async fn status_follows_the_entry() {
         "completion_result = 'success'".to_owned(),
         "completion_result = 'failure'".to_owned(),
         "completion_result IS NULL AND status = 'invoked'".to_owned(),
+        "completed".to_owned(),
+        "NOT completed".to_owned(),
     ]);
     for condition in conditions {
         let page = format!(
