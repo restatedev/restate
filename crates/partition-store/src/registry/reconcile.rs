@@ -2536,6 +2536,18 @@ mod backfill_tests {
             assert_eq!(count(&store, index.id), SEEDED - 2, "{}", definition.name);
         }
         assert!(self::walks(&store).entries().is_empty());
+        // ADOPTED's walk, the last, filled every entry left once COUNT and
+        // RESUMED were Complete: it dropped their tokens, so each entry lists
+        // ADOPTED's alone, not the three.
+        let adopted = registry_after(&store, ADOPTED.name).id;
+        let entries = read_chunk(&store, None, usize::MAX).unwrap();
+        assert_eq!(entries.len() as u64, SEEDED - 2);
+        assert!(
+            entries
+                .iter()
+                .all(|(_, _, header)| header.touched_by().ids().unwrap().eq([adopted])),
+            "finished_tokens_drop_out_when_filled"
+        );
     }
 
     #[restate_core::test]

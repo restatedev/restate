@@ -31,9 +31,9 @@
 /// jobs and only adds the new one for unlisted jobs.
 ///
 /// Tokens are needed only while a job runs. A finished job reflects every row by
-/// definition, so its token is dropped the next time the row is written; a row
-/// that is never written again keeps the stale token, which is harmless because
-/// job IDs are never reused.
+/// definition, so its token is dropped the next time the row is written, or
+/// filled by another job; a row that is neither keeps the stale token, which is
+/// harmless because job IDs are never reused.
 ///
 /// A job building an index has the same ID as the index. Only the partition
 /// store writes tokens; readers treat the bytes as opaque except through this
@@ -87,15 +87,22 @@ impl<'a> MigrationJobIds<'a> {
         (rest.is_empty() && ids.clone().is_sorted_by(|a, b| a < b)).then_some(ids)
     }
 
-    /// The stored bytes of this list with the `added` IDs listed too, keeping
-    /// every ID already listed; `added` may be in any order and repeat IDs. For
-    /// example, `[64, 70]` with `[70, 65, 65]` added is `[64, 65, 70]`. Expects
+    /// The stored bytes of this list with the `added` IDs listed too, and of the
+    /// IDs already listed only those `unfinished` lists: a job it doesn't list
+    /// has finished, and a row needs no token of a finished job. `added` may be
+    /// in any order and repeat IDs. For example, `[64, 70]` with `[70, 65, 65]`
+    /// added, while jobs 65 and 70 are unfinished, is `[65, 70]`. Expects
     /// validated bytes (see [`Self::ids`]).
-    pub fn with(&self, added: impl IntoIterator<Item = u32>) -> Vec<u8> {
+    pub fn with(
+        &self,
+        added: impl IntoIterator<Item = u32>,
+        unfinished: MigrationJobIds<'_>,
+    ) -> Vec<u8> {
         let (listed, _) = self.0.as_chunks::<4>();
         let mut listed = listed
             .iter()
             .map(|chunk| u32::from_be_bytes(*chunk))
+            .filter(|id| unfinished.contains(*id))
             .peekable();
         let mut added: Vec<u32> = added.into_iter().collect();
         added.sort_unstable();
@@ -133,16 +140,22 @@ mod tests {
         assert!(ids.contains(64) && ids.contains(65_606) && !ids.contains(65));
         assert_eq!(MigrationJobIds::EMPTY.ids().unwrap().count(), 0);
         // Adding keeps the list sorted and distinct, in whatever order and with
-        // whatever repeats the added IDs come.
-        let added = ids.with([65, 64, 65]);
-        assert_eq!(
+        // whatever repeats the added IDs come, and drops the listed IDs of
+        // finished jobs: here 65_606, unless it is unfinished.
+        let with = |unfinished: &[u32]| {
+            let unfinished: Vec<u8> = unfinished.iter().flat_map(|id| id.to_be_bytes()).collect();
+            let added = ids.with([65, 64, 65], MigrationJobIds::from_bytes(&unfinished));
             MigrationJobIds::from_bytes(&added)
                 .ids()
                 .unwrap()
-                .collect::<Vec<_>>(),
-            [64, 65, 65_606]
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(with(&[65_606]), [64, 65, 65_606]);
+        assert_eq!(with(&[]), [64, 65]);
+        assert_eq!(
+            MigrationJobIds::EMPTY.with([], MigrationJobIds::EMPTY),
+            Vec::<u8>::new()
         );
-        assert_eq!(MigrationJobIds::EMPTY.with([]), Vec::<u8>::new());
         for malformed in [
             &[0, 0, 0, 64, 0][..],
             &[0, 0, 0, 70, 0, 0, 0, 64],
