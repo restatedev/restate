@@ -44,6 +44,12 @@ pub fn all() -> impl Iterator<Item = Lane> {
         .flat_map(|stage| Status::VARIANTS.iter().map(move |status| (stage, *status)))
 }
 
+/// Whether a lane's stored pair makes an effective status: every lane but the
+/// `unknown` sentinel's.
+pub fn makes_value((stage, status): Lane) -> bool {
+    EffectiveStatus::new(stage, status).name().is_some()
+}
+
 /// What a row in one lane shows in one column.
 #[derive(Debug, Clone, Copy)]
 pub enum Shows<T: 'static> {

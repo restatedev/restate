@@ -226,9 +226,19 @@ crate::define_schema! {
             created_hour        => bucket(created_at),
             target_service_name => asc,
             created_at          => desc,
-            canonical_id        => ref, // a locator only: a state mutation names no invocation
+            // A state mutation names no invocation.
+            //
+            // TODO(canonical_id): the reference doesn't give `canonical_id`,
+            // so no read writes it from the keys alone. An invocation created
+            // on a vqueue before statuses recorded `creation_seq` shows a
+            // NULL `canonical_id` in `sys_invocation_status` and
+            // `sys_invocation`, while its key holds one. Give it here and in
+            // `entry_by_status_created` once `canonical_id` is guaranteed for
+            // every invocation: a future migration that enforces the backfill
+            // and proves it. Entries always show theirs.
+            canonical_id        => ref gives { id, partition_key },
         }
-        stored { handler => target_handler_name }
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 
@@ -278,9 +288,11 @@ crate::define_schema! {
             created_hour        => bucket(created_at),
             target_service_name => asc,
             created_at          => desc,
-            canonical_id        => ref, // a locator only: a state mutation names no invocation
+            // A state mutation names no invocation. Not `canonical_id`: see
+            // TODO(canonical_id) at `entry_by_created`'s reference.
+            canonical_id        => ref gives { id, partition_key },
         }
-        stored { handler => target_handler_name }
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 

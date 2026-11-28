@@ -74,7 +74,8 @@
 //! column a lane shows one value of, in every lane, is one a read can rebuild
 //! from the lane alone, such as an entry's `stage`; one a lane shows any of
 //! several values of, such as an invocation's deprecated `status` in the lanes
-//! of the `unknown` sentinel, is not.
+//! of the `unknown` sentinel, is not, unless the read shows NULL in those lanes
+//! ([`LaneColumn::one_per_known_lane`]).
 //!
 //! # Binding the key's fields
 //!
@@ -347,6 +348,15 @@ impl<C> LaneColumn<C> {
     /// read rebuilds the column from the lane alone.
     pub fn one_per_lane(&self) -> bool {
         lane::all().all(self.one)
+    }
+
+    /// Whether every lane but the `unknown` sentinel's shows one value of the
+    /// column ([`lane::makes_value`]): then a read that shows NULL in the
+    /// sentinel's lanes rebuilds the column from the lane alone too.
+    pub fn one_per_known_lane(&self) -> bool {
+        lane::all()
+            .filter(|&lane| lane::makes_value(lane))
+            .all(self.one)
     }
 }
 

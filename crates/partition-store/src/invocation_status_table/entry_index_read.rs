@@ -71,6 +71,16 @@
 //! its invocation's status, of the same incarnation (created by the same
 //! record) and created at the same millisecond: anything else fails the read
 //! instead of returning a wrong row.
+//!
+//! A **keys-only** read ([`EntryIndexCursor::open_keys`]) hands out each
+//! invocation as its key holds it ([`InvocationKeyRow`]): its ID, service,
+//! handler, scope and creation time, and in a status lane its entry's stage and
+//! stored status. It fetches no status, so it doesn't check the entry against
+//! one either. That relies on the invariant the check guards: an invocation
+//! and its entry are created and deleted by the same command, with the same
+//! creation time, record and target, and a Complete index has exactly one key
+//! per entry, maintained with it. A keys-only read, like any other, reads only
+//! a Complete index of a fully migrated partition.
 
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
@@ -88,6 +98,7 @@ use restate_storage_query_api::tables::index::{
     EntryByStatusCreatedClause as StatusIndexClause,
     EntryByStatusCreatedColumn as StatusIndexColumn,
 };
+use restate_types::ServiceName;
 use restate_types::identifiers::{InvocationId, WithPartitionKey};
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{CanonicalEntryId, Seq};
@@ -106,7 +117,7 @@ use crate::vqueue_table::{
 };
 use crate::{ReadSnapshot, Result};
 
-use super::read_cursor::{InvocationEntry, decode_entry};
+use super::read_cursor::{InvocationEntry, InvocationKeyRow, decode_entry};
 use super::{
     INVOCATION_STATUS_MULTI_GET_BATCH_SIZE, InvocationStatusKey, create_invocation_status_key,
 };
@@ -431,6 +442,39 @@ impl EntryConditions {
     }
 }
 
+/// What one key of an entry index holds of its entry: its canonical ID, when
+/// it was created, its service, the key's value (its handler and scope) and,
+/// for a status lane, its stage and stored status, which the lane's keys lead
+/// with.
+struct IndexKey<'a> {
+    canonical_id: CanonicalEntryId,
+    created_at: MillisSinceEpoch,
+    service: ServiceName,
+    value: &'a [u8],
+    entry: Option<InvocationEntry>,
+}
+
+/// What a keys-only read keeps of the key it is on, besides the key's value,
+/// which the merge still holds.
+struct KeptKey {
+    id: InvocationId,
+    created_at: MillisSinceEpoch,
+    service: ServiceName,
+    entry: Option<InvocationEntry>,
+}
+
+/// What a read hands out for each invocation it finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hands {
+    /// Its status, fetched with its window's.
+    Status,
+    /// Its status and its entry: a status lane's from its keys, any other's
+    /// fetched with the statuses.
+    StatusAndEntry,
+    /// Its key alone, fetching nothing ([`EntryIndexCursor::current_key`]).
+    Key,
+}
+
 /// The index read the cursor merges.
 enum Source {
     Created(OrderedRuns<EntryByCreated>),
@@ -445,42 +489,42 @@ impl Source {
         }
     }
 
-    /// The entry of the key the last step produced: its canonical ID, when it
-    /// was created, the key's value and, for a status lane, the entry's stage
-    /// and stored status, which the lane's keys lead with.
-    fn current(
-        &self,
-    ) -> Result<(
-        CanonicalEntryId,
-        MillisSinceEpoch,
-        &[u8],
-        Option<InvocationEntry>,
-    )> {
+    /// The entry of the key the last step produced.
+    fn current(&self) -> Result<IndexKey<'_>> {
         Ok(match self {
             Self::Created(runs) => {
                 let (key, value) = runs.current()?;
                 let key = key.decode_all()?;
-                (
-                    key.canonical_id,
-                    key.created_at.0.to_unix_millis(),
+                IndexKey {
+                    canonical_id: key.canonical_id,
+                    created_at: key.created_at.0.to_unix_millis(),
+                    service: key.target_service_name,
                     value,
-                    None,
-                )
+                    entry: None,
+                }
             }
             Self::Lanes(lanes) => {
                 let (key, value) = lanes.current()?;
                 let key = key.decode_all()?;
-                let entry = InvocationEntry {
-                    stage: key.stage,
-                    status: key.status,
-                };
-                (
-                    key.canonical_id,
-                    key.created_at.0.to_unix_millis(),
+                IndexKey {
+                    canonical_id: key.canonical_id,
+                    created_at: key.created_at.0.to_unix_millis(),
+                    service: key.target_service_name,
                     value,
-                    Some(entry),
-                )
+                    entry: Some(InvocationEntry {
+                        stage: key.stage,
+                        status: key.status,
+                    }),
+                }
             }
+        })
+    }
+
+    /// The value of the key the last step produced.
+    fn value(&self) -> Result<&[u8]> {
+        Ok(match self {
+            Self::Created(runs) => runs.current()?.1,
+            Self::Lanes(lanes) => lanes.current()?.1,
         })
     }
 
@@ -531,6 +575,10 @@ pub(super) struct EntryIndexCursor {
     results_bytes: usize,
     /// Window position the cursor is on.
     current: Option<usize>,
+    /// Whether the read hands out its keys alone, fetching no status.
+    keys_only: bool,
+    /// The key a keys-only read is on.
+    key: Option<KeptKey>,
     held: Held,
     /// Learns how many statuses each multi-get requests, and how many index
     /// keys the read examined.
@@ -588,6 +636,30 @@ impl EntryIndexCursor {
         execution: &EntryIndexExecution,
         entries: bool,
     ) -> Result<Option<Self>> {
+        let hands = if entries {
+            Hands::StatusAndEntry
+        } else {
+            Hands::Status
+        };
+        Self::open_as(snapshot, read, execution, hands)
+    }
+
+    /// [`Self::open`] for a keys-only read: it hands out each invocation's key
+    /// alone ([`Self::current_key`]) and fetches nothing.
+    pub(super) fn open_keys(
+        snapshot: &ReadSnapshot,
+        read: &EntryIndexRead,
+        execution: &EntryIndexExecution,
+    ) -> Result<Option<Self>> {
+        Self::open_as(snapshot, read, execution, Hands::Key)
+    }
+
+    fn open_as(
+        snapshot: &ReadSnapshot,
+        read: &EntryIndexRead,
+        execution: &EntryIndexExecution,
+        hands: Hands,
+    ) -> Result<Option<Self>> {
         let Execution {
             memory,
             chosen,
@@ -597,7 +669,7 @@ impl EntryIndexCursor {
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened = Self::try_open(snapshot, read, memory, entries, &mut discovered);
+        let opened = Self::try_open(snapshot, read, memory, hands, &mut discovered);
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -614,7 +686,7 @@ impl EntryIndexCursor {
                 Arc::clone(&read.conditions),
                 held,
                 fetched,
-                entries,
+                hands,
             )),
             Opened::Scan(reason, examined) => {
                 // What discovery examined before it gave up is work done too.
@@ -637,26 +709,29 @@ impl EntryIndexCursor {
         snapshot: &ReadSnapshot,
         read: &EntryIndexRead,
         memory: SharedMemory,
-        entries: bool,
+        hands: Hands,
         discovered: &mut u64,
     ) -> Result<Opened> {
         if let Some(reason) = read.unusable(snapshot)? {
             return Ok(Opened::Scan(reason, 0));
         }
         // The caller's selections, their handler conditions included, and the
-        // window with its keys, before the window is allocated.
+        // window with its keys, before the window is allocated. A keys-only
+        // read has no window.
         let mut held = Held {
             memory: memory.clone(),
             bytes: 0,
         };
+        let window = WINDOW * std::mem::size_of::<(InvocationId, Seq, MillisSinceEpoch)>()
+            + WINDOW * KEY_LEN;
         held.grow(
             read.retained_bytes()
-                + WINDOW * std::mem::size_of::<(InvocationId, Seq, MillisSinceEpoch)>()
-                + WINDOW * KEY_LEN
-                + if entries {
-                    WINDOW * std::mem::size_of::<Option<InvocationEntry>>()
-                } else {
-                    0
+                + match hands {
+                    Hands::Status => window,
+                    Hands::StatusAndEntry => {
+                        window + WINDOW * std::mem::size_of::<Option<InvocationEntry>>()
+                    }
+                    Hands::Key => 0,
                 },
         )?;
         let lanes = match &read.index {
@@ -699,19 +774,22 @@ impl EntryIndexCursor {
         conditions: Arc<EntryConditions>,
         held: Held,
         fetched: Box<dyn Fn(usize, u64) + Send>,
-        entries: bool,
+        hands: Hands,
     ) -> Self {
+        let window = if hands == Hands::Key { 0 } else { WINDOW };
         Self {
             source: Some(source),
             runs_done: false,
             conditions,
-            window: Vec::with_capacity(WINDOW),
+            window: Vec::with_capacity(window),
             next: None,
-            entries: entries.then(|| Vec::with_capacity(WINDOW)),
-            key_buf: Vec::with_capacity(WINDOW * KEY_LEN),
+            entries: (hands == Hands::StatusAndEntry).then(|| Vec::with_capacity(WINDOW)),
+            key_buf: Vec::with_capacity(window * KEY_LEN),
             results: None,
             results_bytes: 0,
             current: None,
+            keys_only: hands == Hands::Key,
+            key: None,
             held,
             fetched,
             reported: 0,
@@ -755,6 +833,7 @@ impl EntryIndexCursor {
         self.key_buf = Vec::new();
         self.next = None;
         self.current = None;
+        self.key = None;
         let held = self.held.bytes;
         self.held.shrink(held);
         self.snapshot = None;
@@ -776,6 +855,35 @@ impl EntryIndexCursor {
         };
         snapshot.check_active()?;
         self.current = None;
+        if self.keys_only {
+            // Each admitted key is a row: there is no status to fetch.
+            self.key = None;
+            if self.runs_done {
+                return Ok(CursorStep::Done);
+            }
+            return Ok(match source.advance()? {
+                CursorStep::Done => {
+                    self.runs_done = true;
+                    CursorStep::Done
+                }
+                CursorStep::Skipped => CursorStep::Skipped,
+                CursorStep::Record => {
+                    let key = source.current()?;
+                    match key.canonical_id.to_base_entry_id().to_invocation_id() {
+                        Some(id) if self.conditions.admit(&id, key.value)? => {
+                            self.key = Some(KeptKey {
+                                id,
+                                created_at: key.created_at,
+                                service: key.service,
+                                entry: key.entry,
+                            });
+                            CursorStep::Record
+                        }
+                        _ => CursorStep::Skipped,
+                    }
+                }
+            });
+        }
         if let Some(next) = self.next {
             if next < self.window.len() {
                 self.next = Some(next + 1);
@@ -801,13 +909,14 @@ impl EntryIndexCursor {
             CursorStep::Done => self.runs_done = true,
             CursorStep::Skipped => {}
             CursorStep::Record => {
-                let (canonical_id, created_at, value, entry) = source.current()?;
-                if let Some(id) = canonical_id.to_base_entry_id().to_invocation_id()
-                    && self.conditions.admit(&id, value)?
+                let key = source.current()?;
+                if let Some(id) = key.canonical_id.to_base_entry_id().to_invocation_id()
+                    && self.conditions.admit(&id, key.value)?
                 {
-                    self.window.push((id, canonical_id.seq(), created_at));
+                    self.window
+                        .push((id, key.canonical_id.seq(), key.created_at));
                     if let Some(entries) = &mut self.entries {
-                        entries.push(entry);
+                        entries.push(key.entry);
                     }
                 }
             }
@@ -951,6 +1060,27 @@ impl EntryIndexCursor {
         let (id, ..) = self.window[slot];
         let value = self.value(slot)?.ok_or(StorageError::DataIntegrityError)?;
         Ok((id, value))
+    }
+
+    /// The invocation a keys-only read's step positioned on, as its key holds
+    /// it: an invocation's key always holds its handler.
+    pub(super) fn current_key(&self) -> Result<InvocationKeyRow<'_>> {
+        self.snapshot
+            .as_ref()
+            .ok_or(StorageError::DataIntegrityError)?
+            .check_active()?;
+        let (Some(key), Some(source)) = (&self.key, &self.source) else {
+            return Err(StorageError::DataIntegrityError);
+        };
+        let value = EntryTargetValueRef::decode(source.value()?)?;
+        Ok(InvocationKeyRow {
+            id: key.id,
+            created_at: key.created_at,
+            target_service_name: key.service.as_str(),
+            target_handler_name: value.handler.ok_or(StorageError::DataIntegrityError)?,
+            scope: value.scope,
+            entry: key.entry,
+        })
     }
 
     /// The entry of the invocation the step positioned on, if the read asked
