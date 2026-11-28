@@ -226,9 +226,19 @@ crate::define_schema! {
             created_hour        => bucket(created_at),
             target_service_name => asc,
             created_at          => desc,
-            canonical_id        => ref, // a locator only: a state mutation names no invocation
+            // A state mutation names no invocation.
+            //
+            // TODO(canonical_id): the reference doesn't give `canonical_id`,
+            // so no read writes it from the keys alone. An invocation created
+            // on a vqueue before statuses recorded `creation_seq` shows a
+            // NULL `canonical_id` in `sys_invocation_status` and
+            // `sys_invocation`, while its key holds one. Give it here and in
+            // `entry_by_status_created` once `canonical_id` is guaranteed for
+            // every invocation: a future migration that enforces the backfill
+            // and proves it. Entries always show theirs.
+            canonical_id        => ref gives { id, partition_key },
         }
-        stored { handler => target_handler_name }
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 
@@ -237,7 +247,7 @@ crate::define_schema! {
     /// newest created first: the entry index `entry_by_status_created/1`, read
     /// instead of scanning `sys_invocation_status` for the invocations of some
     /// stages, statuses or outcomes. Its columns are the invocation columns
-    /// that restrict it: `stage`, `effective_status`, `status` and
+    /// that restrict it: `stage`, `effective_status`, `completed`, `status` and
     /// `completion_result` select the stored stages and statuses their
     /// invocations' entries can have. The stage and status lead the key, so no
     /// column orders it as a whole; each stage and status is newest created
@@ -251,6 +261,8 @@ crate::define_schema! {
             stage => DataType::LargeUtf8,
             /// What the invocation is doing now, its entry's effective status.
             effective_status => DataType::LargeUtf8,
+            /// Whether the invocation has finished.
+            completed => DataType::Boolean,
             /// The invocation's status.
             status => DataType::LargeUtf8,
             /// Whether a completed invocation succeeded or failed.
@@ -269,15 +281,18 @@ crate::define_schema! {
             stage, status => lanes {
                 stage             => lane::stage,
                 effective_status  => lane::effective_status,
+                completed         => lane::completed,
                 status            => lane::invocation_status, // deprecated since v1.8.2
                 completion_result => lane::completion_result, // deprecated since v1.8.2
             },
             created_hour        => bucket(created_at),
             target_service_name => asc,
             created_at          => desc,
-            canonical_id        => ref, // a locator only: a state mutation names no invocation
+            // A state mutation names no invocation. Not `canonical_id`: see
+            // TODO(canonical_id) at `entry_by_created`'s reference.
+            canonical_id        => ref gives { id, partition_key },
         }
-        stored { handler => target_handler_name }
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 
@@ -435,6 +450,24 @@ mod tests {
         let failures = invocations(Invocations::CompletionResult(failure));
         assert_eq!(failures.len(), 9);
         assert!(!failures.contains(&(Stage::Finished, Status::Succeeded)));
+        // `completed` is Finished: true reads its 10 lanes, those of the status
+        // `completed` and of entries in Finished; false the other stages' 40.
+        let completed = |value| invocations(Invocations::Completed(ValuePredicate::Equal(value)));
+        let in_finished = entries(Entries::Stage(ValuePredicate::Equal(Stage::Finished)));
+        assert_eq!(completed(true).len(), 10);
+        assert_eq!(completed(true), in_finished);
+        assert_eq!(
+            completed(true),
+            invocations(Invocations::Status(named("completed")))
+        );
+        let unfinished = ValuePredicate::In(vec![
+            Stage::Inbox,
+            Stage::Paused,
+            Stage::Running,
+            Stage::Suspended,
+        ]);
+        assert_eq!(completed(false).len(), 40);
+        assert_eq!(completed(false), entries(Entries::Stage(unfinished)));
 
         assert_eq!(read(Selection::<EntryByStatusCreated>::All).len(), 50);
         assert!(read(Selection::<EntryStatusByStatusCreated>::Empty).is_empty());
@@ -462,10 +495,10 @@ mod tests {
     }
 
     /// Each view keeps what its lanes show, for a read to rebuild a column from
-    /// the lane alone: one value of the stage and the effective status in every
-    /// lane, any of several of an invocation's deprecated `status` and
-    /// `completion_result` in the sentinel's lanes. The stage tables' lane is
-    /// their key kind, the stage, which no field holds.
+    /// the lane alone: one value of the stage, the effective status and an
+    /// invocation's `completed` in every lane, any of several of its deprecated
+    /// `status` and `completion_result` in the sentinel's lanes. The stage
+    /// tables' lane is their key kind, the stage, which no field holds.
     #[test]
     fn views_keep_what_their_lanes_show() {
         fn one_per_lane<V: LaneView>() -> Vec<(&'static str, bool)> {
@@ -479,6 +512,7 @@ mod tests {
             [
                 ("stage", true),
                 ("effective_status", true),
+                ("completed", true),
                 ("status", false),
                 ("completion_result", false),
             ]

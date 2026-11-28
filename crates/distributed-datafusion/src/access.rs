@@ -80,9 +80,8 @@
 //!
 //! A table's preferences, each next to its list with its reason, adjust these
 //! rules for one entry ([`CompleteIndex`]): no keys-only read without an
-//! ordered demand (G3), no read for a LIMIT without an ORDER BY (G2), and, for
-//! the stage tables listed twice, what narrows each entry and which lanes are
-//! bulk (G4).
+//! ordered demand (G3), and, for the stage tables listed twice, what narrows
+//! each entry and which lanes are bulk (G4).
 //!
 //! **Examples.**
 //!
@@ -159,10 +158,6 @@ pub trait CompleteIndex: 'static {
     /// (rule G3). Yes, unless the entry says otherwise.
     const COVERED_WITHOUT_DEMAND: bool = true;
 
-    /// Whether to read the index for a LIMIT without an ORDER BY (rule G2).
-    /// Yes, unless the entry says otherwise.
-    const LIMIT_WITHOUT_ORDER: bool = true;
-
     /// What narrows a read of an index without an order (rule G4). Either,
     /// unless the entry says otherwise, as where a table lists an index twice.
     const NARROWED_BY: Narrowing = Narrowing::Either;
@@ -219,6 +214,18 @@ pub trait ViewReader<V: ViewBinding> {
     /// state mutations, which an index of entries holds but invocations don't
     /// show.
     const DROPS_ROWS: bool;
+    /// Whether its keys-only path shows NULL, in the lanes of the `unknown`
+    /// sentinel, in a lane column whose value there is the row's own record's
+    /// ([`Shows::AnyOf`](restate_storage_query_api::schema::index::lane::Shows)),
+    /// such as an invocation's deprecated `status`. It then also rebuilds such
+    /// a column from the lanes alone ([`LaneColumn::one_per_known_lane`]),
+    /// where a read that fetches the record shows the stored value. Only a pair
+    /// no code path writes, or a stage or status this binary doesn't know,
+    /// makes the sentinel: outside supported operation, where a NULL is
+    /// accepted, as in the effective status. No, unless the reader says so.
+    ///
+    /// [`LaneColumn::one_per_known_lane`]: restate_storage_query_api::schema::index::LaneColumn::one_per_known_lane
+    const SENTINEL_AS_NULL: bool = false;
 }
 
 /// Fails the build where reader `R` merges into an order view `V`'s binding
@@ -249,8 +256,9 @@ pub const fn check_reader<V: ViewBinding, R: ViewReader<V>>() {
 /// drops rows  no
 /// ```
 ///
-/// Read for `sys_invocation_status`, the same index covers nothing: that reader
-/// always fetches the invocation's status, and skips state mutations.
+/// Read for `sys_invocation_status`, the same index covers the invocation's
+/// `id`, `partition_key`, service, handler, `scope` and lane columns, not its
+/// `canonical_id`, and the reader skips state mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Description<C> {
     /// The definition read, such as `"entry_by_status_created/1"`: what
@@ -317,12 +325,14 @@ pub struct Delivered<C> {
 ///   in that field, only if `R` merges into it.
 /// - **Coverage**: the columns the view rebuilds exactly, only if `R` writes
 ///   them from the index alone. They are each key field's column, each lane
-///   column a lane shows one value of, each stored value field's columns, and
-///   the columns the reference gives.
+///   column a lane shows one value of (but in the `unknown` sentinel's lanes,
+///   where `R` shows NULL there, [`ViewReader::SENTINEL_AS_NULL`]), each stored
+///   value field's columns, and the columns the reference gives.
 ///
-/// So `entry_by_created/1`'s description for entries covers
-/// `created_at` and what its reference gives, and its description for
-/// invocations covers nothing.
+/// So `entry_by_created/1`'s description for entries covers `created_at` and
+/// what its reference gives, and its description for invocations covers
+/// `created_at`, the service, the handler and the scope, and what its
+/// reference gives.
 pub fn describe<V, R>(restriction: &IndexRestriction<V>) -> Description<PrimaryColumnOf<V>>
 where
     V: ViewBinding,
@@ -400,7 +410,13 @@ fn rebuilt<V: ViewBinding, R: ViewReader<V>>() -> Vec<PrimaryColumnOf<V>> {
             });
         let lanes = V::LANE_COLUMNS
             .iter()
-            .filter(|lane| lane.one_per_lane())
+            .filter(|lane| {
+                if R::SENTINEL_AS_NULL {
+                    lane.one_per_known_lane()
+                } else {
+                    lane.one_per_lane()
+                }
+            })
             .map(|lane| lane.column);
         let stored = <V as IndexView>::STORED
             .iter()
@@ -624,7 +640,6 @@ impl LaneChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub(crate) covered_without_demand: bool,
-    pub(crate) limit_without_order: bool,
     pub(crate) narrowed_by: Narrowing,
 }
 
@@ -654,7 +669,6 @@ impl Candidate {
             drops_rows: description.drops_rows,
             prefer: Preferences {
                 covered_without_demand: B::COVERED_WITHOUT_DEMAND,
-                limit_without_order: B::LIMIT_WITHOUT_ORDER,
                 narrowed_by: B::NARROWED_BY,
             },
         }
@@ -718,7 +732,7 @@ impl AccessPolicy for RuleBased {
                         .iter()
                         .any(|field| field.restriction.is_some()),
                 };
-                (candidate.prefer.limit_without_order && narrowed).then_some(IndexUse::Unordered)
+                narrowed.then_some(IndexUse::Unordered)
             } else {
                 // G1: the demand's order.
                 order.direction_for(demand).map(|_| IndexUse::Demand)

@@ -305,35 +305,47 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_status_created/1 (created_at ASC NULLS FIRST), entry_by_created/1 (created_at ASC NULLS FIRST); bound 5"),
         ("SELECT id WHERE effective_status = 'failed' ORDER BY created_at ASC NULLS LAST LIMIT 5",
             "entry_by_status_created/1 (created_at ASC NULLS LAST), entry_by_created/1 (created_at ASC NULLS LAST); bound 5"),
-        // The deprecated `status` narrows the lanes too; `completed` doesn't.
+        // The deprecated `status` narrows the lanes too, and so does
+        // `completed`, either way.
         ("SELECT id WHERE status = 'completed' ORDER BY created_at DESC NULLS LAST LIMIT 5",
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
         ("SELECT id WHERE completed ORDER BY created_at DESC NULLS LAST LIMIT 5",
-            "entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
+        ("SELECT id WHERE NOT completed ORDER BY created_at DESC NULLS LAST LIMIT 5",
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
         // Another order, or a longer one, isn't an index's: scan.
         ("SELECT id WHERE stage = 'finished' ORDER BY modified_at DESC NULLS LAST LIMIT 5",
             "scan"),
         ("SELECT id ORDER BY created_at DESC NULLS LAST, id ASC NULLS LAST LIMIT 5",
             "scan"),
         // Any rows: an index whose read the conditions narrow, in no order,
-        // without a bound. The creation index narrows by service or time.
+        // without a bound. The creation index narrows by service or time; since
+        // a time, the status index's keys alone come first, as they hold the
+        // IDs, but not `canonical_id`.
         ("SELECT id LIMIT 5",
             "scan"),
         ("SELECT id WHERE target_service_name = 'Utils' LIMIT 5",
             "entry_by_created/1"),
         ("SELECT id WHERE created_at >= T1 LIMIT 5",
+            "entry_by_status_created/1, entry_by_created/1"),
+        ("SELECT id, canonical_id WHERE created_at >= T1 LIMIT 5",
             "entry_by_created/1"),
         ("SELECT id WHERE effective_status = 'failed' LIMIT 5",
             "entry_by_status_created/1"),
         ("SELECT id WHERE stage = 'inbox' AND target_service_name = 'Utils' LIMIT 5",
             "entry_by_status_created/1, entry_by_created/1"),
-        // No rows asked for, an ORDER BY without a LIMIT included: scan. The
-        // invocations' indexes are never read for their keys alone.
+        // No rows asked for, an ORDER BY without a LIMIT included: scan, but
+        // the status index's keys alone where they hold every column read and
+        // the time is bounded from below ("since T"). Not for `canonical_id`.
         ("SELECT id WHERE effective_status = 'failed'",
             "scan"),
         ("SELECT id WHERE effective_status = 'failed' ORDER BY created_at DESC NULLS LAST",
             "scan"),
         ("SELECT count(*) WHERE stage = 'finished' AND created_at >= T1",
+            "entry_by_status_created/1"),
+        ("SELECT count(*) WHERE effective_status = 'failed' AND created_at >= T1",
+            "entry_by_status_created/1"),
+        ("SELECT canonical_id WHERE stage = 'finished' AND created_at >= T1",
             "scan"),
     ];
     #[rustfmt::skip]
@@ -379,17 +391,17 @@ async fn each_table_chooses_its_index_reads_as_today() {
         // row is checked against.
         ("SELECT entry_id, status, created_at WHERE (stage = 'inbox' AND created_at >= T1) OR (stage = 'finished' AND created_at >= T2) ORDER BY created_at DESC NULLS LAST LIMIT 5",
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
-        // Any rows: the creation index narrows by time only; an active stage
-        // reads the stage tables too; the transition index isn't read for
-        // any rows.
+        // Any rows: the creation index narrows by time only; a stage reads
+        // both status indexes, the transition index after its sibling, and an
+        // active stage the stage tables too.
         ("SELECT entry_id, deployment LIMIT 5",
             "scan"),
         ("SELECT entry_id, deployment WHERE created_at >= T1 LIMIT 5",
             "entry_by_created/1"),
         ("SELECT entry_id, deployment WHERE stage = 'inbox' LIMIT 5",
-            "entry_by_status_created/1, vqueue_stages"),
+            "entry_by_status_created/1, entry_by_status_transitioned/1, vqueue_stages"),
         ("SELECT entry_id, deployment WHERE stage = 'finished' LIMIT 5",
-            "entry_by_status_created/1"),
+            "entry_by_status_created/1, entry_by_status_transitioned/1"),
         // No rows asked for: the stage tables for a queue, or for active
         // stages; any stages where the query reads only what they hold.
         ("SELECT entry_id, deployment WHERE vqueue_id = '{queue}'",
@@ -440,9 +452,9 @@ enum Entries {
     Differ(&'static str),
 }
 
-/// The same conditions choose alike on both tables: invocations' `stage`, and
-/// their `effective_status` as the entries' `status`, and windows of creation
-/// time. Where they don't today, the row says why and pins both sides, so a
+/// The same conditions choose alike on both tables: invocations' `stage`, their
+/// `effective_status` as the entries' `status`, their `completed` as the
+/// entries' Finished stage, and windows of creation time. Where they don't today, the row says why and pins both sides, so a
 /// later change that removes a difference flips its own row.
 ///
 /// A row selects the IDs, `id` of invocations, `entry_id` and `deployment`,
@@ -477,28 +489,32 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5", Alike),
         (ids, "stage = 'inbox' AND created_at < T1", "stage = 'inbox' AND created_at < T1", "ORDER BY created_at DESC NULLS FIRST LIMIT 5",
             "entry_by_status_created/1 (created_at DESC NULLS FIRST), entry_by_created/1 (created_at DESC NULLS FIRST); bound 5", Alike),
+        // Since a time, invocations' IDs and creation times are in the status
+        // index's keys, which come first (G3), in no order; entries' query
+        // reads `deployment`, which no key holds.
         (ids, "created_at >= T1", "created_at >= T1", page,
-            "entry_by_created/1 (created_at DESC NULLS LAST); bound 5", Alike),
+            "entry_by_status_created/1, entry_by_created/1",
+            Differ("entry_by_created/1 (created_at DESC NULLS LAST); bound 5")),
         (ids, "created_at >= T2 AND created_at < T1", "created_at >= T2 AND created_at < T1", "LIMIT 5",
-            "entry_by_created/1", Alike),
-        // Invocations' `completed` doesn't narrow the status index's lanes,
-        // though it follows the effective status; the finished stage does.
+            "entry_by_status_created/1, entry_by_created/1", Differ("entry_by_created/1")),
+        // Invocations' `completed` narrows the status index's lanes to
+        // Finished's, as the finished stage does.
         (ids, "completed", "stage = 'finished'", page,
-            "entry_by_created/1 (created_at DESC NULLS LAST); bound 5",
-            Differ("entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5")),
-        // Entries count since a time through the status index's keys alone,
-        // all of its lanes, never through the creation index's. Invocations
-        // scan: they read no index for its keys alone.
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5", Alike),
+        // Both count since a time through the status index's keys alone, all
+        // of its lanes; invocations through the creation index's after it,
+        // entries never.
         (count, "created_at >= T1", "created_at >= T1", "",
-            "scan", Differ("entry_by_status_created/1")),
-        // Entries' transition index, which invocations lack, isn't read for
-        // any rows, as its creation sibling is: alike while it isn't.
+            "entry_by_status_created/1, entry_by_created/1", Differ("entry_by_status_created/1")),
+        // Entries' transition index, which invocations lack, is read for any
+        // rows too, after its creation sibling.
         (ids, "stage = 'finished'", "stage = 'finished'", "LIMIT 5",
-            "entry_by_status_created/1", Alike),
-        // Invocations read no index for its keys alone; entries read a status
-        // index's, and the stage tables'.
+            "entry_by_status_created/1",
+            Differ("entry_by_status_created/1, entry_by_status_transitioned/1")),
+        // Both read a status index's keys alone; entries the stage tables'
+        // records too.
         (count, "stage = 'finished' AND created_at >= T1", "stage = 'finished' AND created_at >= T1", "",
-            "scan", Differ("entry_by_status_created/1, vqueue_stages")),
+            "entry_by_status_created/1", Differ("entry_by_status_created/1, vqueue_stages")),
         // Each alternative of the active entries keeps its own lanes, below,
         // which narrow the status index as their union did.
         (("id", "entry_id"), active_invocations.as_str(), active_entries.as_str(), "ORDER BY created_at DESC NULLS LAST LIMIT 250",
