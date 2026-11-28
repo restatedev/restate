@@ -712,6 +712,9 @@ impl IndexRead {
 }
 
 #[cfg(test)]
+mod pinned_choices;
+
+#[cfg(test)]
 mod tests {
     use restate_partition_store::vqueue_table::VQueueMetaTable;
     use restate_types::vqueues::VQueueId;

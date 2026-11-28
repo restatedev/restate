@@ -1414,6 +1414,16 @@ async fn active_entries_read_through_the_status_index_match_the_scan() {
         // A status alone: the only entries the index doesn't hold, those in a
         // stage this binary doesn't know, show no status and match none.
         format!("{select} WHERE status = 'new' {newest} LIMIT 5"),
+        // Alternatives that tie each stage to its own time: the read keeps
+        // both stages from the earlier time, wider than the condition, and
+        // checks each row. Oldest first, it visits the inbox entries before
+        // the later time, and drops them.
+        format!(
+            "{select} WHERE (stage = 'inbox' AND created_at >= to_timestamp_millis({})) \
+             OR (stage = 'finished' AND created_at >= to_timestamp_millis({})) {newest} LIMIT 10",
+            BASE + 50,
+            BASE + 20
+        ),
     ];
     let scans = [
         // Alternatives that together restrict neither column.
