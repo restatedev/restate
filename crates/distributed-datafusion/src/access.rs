@@ -74,7 +74,7 @@
 //! |---|---|
 //! | **G1** order wanted | … in its order, forward or backward, when that is the demand's order, if it narrows the lanes (keeps fewer than all) or has none |
 //! | **G2** LIMIT without ORDER BY | … in no order, if it narrows the lanes; without lanes, if the query restricts a column of its key (the hour through the column it buckets) |
-//! | **G3** keys alone | … an index with an order, in no order, when it covers the query and the query restricts its order column to points or from below ("since T") |
+//! | **G3** keys alone | … an index with an order, in no order, when it covers the query, the query restricts its order column to points or from below ("since T"), and it doesn't ask for its first rows in this index's order (an ORDER BY of its order column with a LIMIT, which only G1 serves) |
 //! | **G4** index without an order | … in no order when the first key field after the lanes is a list of points, or it narrows the lanes and avoids the bulk lanes; when it covers the query, any narrower lanes |
 //! | **G5** preference | … in list order: the first rule that fits, for each entry in turn, and the order contract above |
 //!
@@ -103,6 +103,16 @@
 //!    read for the demand's order (G1), but after an unordered first it ships
 //!    none: `[vqueue_stages, entry_by_created/1]`, without a bound, and the plan
 //!    sorts above the source.
+//! 4. `SELECT id FROM sys_invocation_status WHERE created_at >= T ORDER BY
+//!    created_at DESC LIMIT 5`: `entry_by_status_created/1` keeps all of its
+//!    lanes, so G1 declines it; it covers the query since T, but the query asks
+//!    for its first rows in an order, so G3 doesn't read it either: in no
+//!    order, it would read every lane since T for the plan to sort.
+//!    `entry_by_created/1` delivers the order (G1): `[entry_by_created/1]`,
+//!    with the bound 5. Without the ORDER BY, for any 5 rows or a count since
+//!    T, G3 reads the status index's keys alone first, and so it does for
+//!    `ORDER BY id`, an order no index delivers: the plan sorts the keys
+//!    since T, fewer than a scan's rows.
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -214,6 +224,18 @@ pub trait ViewReader<V: ViewBinding> {
     /// state mutations, which an index of entries holds but invocations don't
     /// show.
     const DROPS_ROWS: bool;
+    /// Whether its keys-only path shows NULL, in the lanes of the `unknown`
+    /// sentinel, in a lane column whose value there is the row's own record's
+    /// ([`Shows::AnyOf`](restate_storage_query_api::schema::index::lane::Shows)),
+    /// such as an invocation's deprecated `status`. It then also rebuilds such
+    /// a column from the lanes alone ([`LaneColumn::one_per_known_lane`]),
+    /// where a read that fetches the record shows the stored value. Only a pair
+    /// no code path writes, or a stage or status this binary doesn't know,
+    /// makes the sentinel: outside supported operation, where a NULL is
+    /// accepted, as in the effective status. No, unless the reader says so.
+    ///
+    /// [`LaneColumn::one_per_known_lane`]: restate_storage_query_api::schema::index::LaneColumn::one_per_known_lane
+    const SENTINEL_AS_NULL: bool = false;
 }
 
 /// Fails the build where reader `R` merges into an order view `V`'s binding
@@ -244,8 +266,9 @@ pub const fn check_reader<V: ViewBinding, R: ViewReader<V>>() {
 /// drops rows  no
 /// ```
 ///
-/// Read for `sys_invocation_status`, the same index covers nothing: that reader
-/// always fetches the invocation's status, and skips state mutations.
+/// Read for `sys_invocation_status`, the same index covers the invocation's
+/// `id`, `partition_key`, service, handler, `scope` and lane columns, not its
+/// `canonical_id`, and the reader skips state mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Description<C> {
     /// The definition read, such as `"entry_by_status_created/1"`: what
@@ -312,12 +335,14 @@ pub struct Delivered<C> {
 ///   in that field, only if `R` merges into it.
 /// - **Coverage**: the columns the view rebuilds exactly, only if `R` writes
 ///   them from the index alone. They are each key field's column, each lane
-///   column a lane shows one value of, each stored value field's columns, and
-///   the columns the reference gives.
+///   column a lane shows one value of (but in the `unknown` sentinel's lanes,
+///   where `R` shows NULL there, [`ViewReader::SENTINEL_AS_NULL`]), each stored
+///   value field's columns, and the columns the reference gives.
 ///
-/// So `entry_by_created/1`'s description for entries covers
-/// `created_at` and what its reference gives, and its description for
-/// invocations covers nothing.
+/// So `entry_by_created/1`'s description for entries covers `created_at` and
+/// what its reference gives, and its description for invocations covers
+/// `created_at`, the service, the handler and the scope, and what its
+/// reference gives.
 pub fn describe<V, R>(restriction: &IndexRestriction<V>) -> Description<PrimaryColumnOf<V>>
 where
     V: ViewBinding,
@@ -395,7 +420,13 @@ fn rebuilt<V: ViewBinding, R: ViewReader<V>>() -> Vec<PrimaryColumnOf<V>> {
             });
         let lanes = V::LANE_COLUMNS
             .iter()
-            .filter(|lane| lane.one_per_lane())
+            .filter(|lane| {
+                if R::SENTINEL_AS_NULL {
+                    lane.one_per_known_lane()
+                } else {
+                    lane.one_per_lane()
+                }
+            })
             .map(|lane| lane.column);
         let stored = <V as IndexView>::STORED
             .iter()
@@ -717,9 +748,19 @@ impl AccessPolicy for RuleBased {
                 order.direction_for(demand).map(|_| IndexUse::Demand)
             }
         });
-        // G3: the keys alone, since a time.
+        // G3: the keys alone, since a time, unless the query asks for its first
+        // rows in this index's order: those are G1's alone, as reading them in
+        // no order reads every key since the time for the plan to sort. In an
+        // order no index delivers, such as by ID, the keys since the time are
+        // still fewer than a scan's rows. An index that covers a query holds
+        // no other index's order column today; one that does would need this
+        // to decline for the other index's order too.
+        let in_its_order = demand.is_some_and(|demand| {
+            !demand.ordering.is_empty() && order.direction_for(demand).is_some()
+        });
         served.or_else(|| {
-            (candidate.covered
+            (!in_its_order
+                && candidate.covered
                 && candidate.prefer.covered_without_demand
                 && candidate
                     .restriction_of(order.column)

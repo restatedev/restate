@@ -8,10 +8,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use restate_partition_store::invocation_status_table::InvocationEntry;
+use restate_partition_store::invocation_status_table::{InvocationEntry, InvocationKeyRow};
 use restate_storage_api::protobuf_types::v1::invocation_status_v2::{CompletionStatus, Status};
 use restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
 use restate_storage_api::protobuf_types::v1::source::Source;
+use restate_storage_query_api::schema::index::lane::{self, Shows};
 use restate_storage_query_api::tables::invocation_status::{
     InvocationStatusBatchBuilder, InvocationStatusRowWriter,
 };
@@ -285,6 +286,57 @@ pub(super) fn append_row(
         }
     }
     Ok(())
+}
+
+/// Appends the row of an invocation as an entry index's key holds it: only the
+/// columns the index covers, written as [`append_row`] writes them from the
+/// invocation's status and entry. The caller projects no other column.
+///
+/// A status lane's key tells the lane columns, each the value its lane image
+/// shows ([`lane`]), which for every pair that makes an effective status is the
+/// one the entry tells [`append_row`]. In the lanes of the `unknown` sentinel,
+/// a pair no code path writes, the deprecated `status` and `completion_result`
+/// show NULL where [`append_row`] shows the stored ones, as `effective_status`
+/// shows NULL in both: the convention for a stage or status outside supported
+/// operation, which no condition on a value selects either.
+pub(super) fn append_key_row(
+    builder: &mut InvocationStatusBatchBuilder,
+    key: &InvocationKeyRow<'_>,
+) {
+    let mut row = builder.row();
+    row.partition_key(key.id.partition_key());
+    if row.is_id_defined() {
+        row.fmt_id(key.id);
+    }
+    row.target_service_name(key.target_service_name);
+    row.target_handler_name(key.target_handler_name);
+    if let Some(scope) = key.scope {
+        row.scope(scope);
+    }
+    row.created_at(key.created_at.as_u64() as i64);
+    let Some(entry) = key.entry else {
+        return;
+    };
+    let lane = (entry.stage, entry.status);
+    if let Shows::One(stage) = lane::stage(lane)
+        && let Some(name) = stage.name()
+    {
+        row.stage(name);
+    }
+    if let Shows::One(effective) = lane::effective_status(lane)
+        && let Some(name) = effective.name()
+    {
+        row.effective_status(name);
+    }
+    if let Shows::One(completed) = lane::completed(lane) {
+        row.completed(completed);
+    }
+    if let Shows::One(status) = lane::invocation_status(lane) {
+        row.status(status);
+    }
+    if let Shows::One(Some(result)) = lane::completion_result(lane) {
+        row.completion_result(result);
+    }
 }
 
 /// Whether a read with `projection` needs each invocation's entry: it shows,

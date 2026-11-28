@@ -33,6 +33,10 @@
 //! skips state mutations and invocations without a status. An ID set fetches the
 //! entries of its next IDs with one multi-get, as it does their statuses, and an
 //! entry-index read with its window.
+//!
+//! A query of only what an entry index's keys hold reads them alone
+//! ([`InvocationKeyRecords`]): each invocation as its key holds it, or, where
+//! the index can't stand in for a scan, the fallback's statuses.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -51,6 +55,7 @@ use restate_storage_query_api::tables::invocation_status::{
     InvocationStatus, InvocationStatusClause,
 };
 use restate_types::identifiers::{InvocationId, PartitionKey, WithPartitionKey};
+use restate_types::time::MillisSinceEpoch;
 
 use crate::keys::codecs::InvocationUuidCodec;
 use crate::keys::header::{KeyHeader, KeySchema, PartitionKeyHeader, restrict_partition_keys};
@@ -191,6 +196,63 @@ pub struct InvocationEntry {
     pub stage: Stage,
     pub status: Status,
 }
+
+/// An invocation as an entry index's key holds it, for a query of no other
+/// column ([`InvocationKeyRecords`]): what its status shows of it, read from
+/// the key and its value alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvocationKeyRow<'a> {
+    pub id: InvocationId,
+    /// When it was created, to the millisecond, as its status records it.
+    pub created_at: MillisSinceEpoch,
+    pub target_service_name: &'a str,
+    pub target_handler_name: &'a str,
+    pub scope: Option<&'a str>,
+    /// Its entry's stage and stored status, a status lane's. `None` through
+    /// `entry_by_created/1`, whose keys don't hold them.
+    pub entry: Option<InvocationEntry>,
+}
+
+/// A keys-only read of an entry index: the invocations `index` finds, each as
+/// its key holds it, or the `fallback` iteration of their statuses if the
+/// index can't stand in for it on the snapshot, each with its entry if
+/// `entries`. `execution` is charged for the index read and learns which path
+/// it took; it serves one cursor, as for [`InvocationStatusScan::EntryIndex`].
+#[derive(Clone)]
+pub struct InvocationKeyScan {
+    pub index: Arc<EntryIndexRead>,
+    pub fallback: Arc<KeySelection<InvocationStatusKey>>,
+    pub execution: Arc<EntryIndexExecution>,
+    /// Whether the fallback reads each invocation's entry too, for a query of
+    /// a column read from it.
+    pub entries: bool,
+}
+
+/// An invocation a keys-only read found ([`InvocationKeyRecords`]). A cursor
+/// lends one at a time, as a value: boxing the status would allocate per row.
+#[allow(clippy::large_enum_variant)]
+pub enum InvocationKeyRecord<'a> {
+    /// Through the index: its key alone.
+    Key(InvocationKeyRow<'a>),
+    /// Through the fallback: its status, with its entry if the read asked for
+    /// entries.
+    Status(
+        InvocationId,
+        InvocationStatusV2Lazy<'a>,
+        Option<InvocationEntry>,
+    ),
+}
+
+/// Invocations read through an entry index's keys alone ([`InvocationKeyScan`]).
+pub enum InvocationKeyRecords {}
+
+impl Table for InvocationKeyRecords {
+    type Record<'a> = InvocationKeyRecord<'a>;
+    type Scan = InvocationKeyScan;
+}
+
+/// A keys-only read's cursor: the index's keys, or the fallback's statuses.
+pub struct InvocationKeyCursor(InvocationStatusCursor);
 
 /// [`InvocationStatusRecords`] with each invocation's vqueue entry, `None` for
 /// an invocation without one. The same requests read the same statuses in the
@@ -463,6 +525,31 @@ impl CursorScan<InvocationStatusEntryRecords> for ReadSnapshot {
     }
 }
 
+impl CursorScan<InvocationKeyRecords> for ReadSnapshot {
+    type Cursor = InvocationKeyCursor;
+
+    fn scan_cursor(&self, request: Arc<InvocationKeyScan>) -> Result<Self::Cursor> {
+        self.check_active()?;
+        let InvocationKeyScan {
+            index,
+            fallback,
+            execution,
+            entries,
+        } = Arc::unwrap_or_clone(request);
+        Ok(InvocationKeyCursor(
+            match EntryIndexCursor::open_keys(self, &index, &execution)? {
+                Some(cursor) => InvocationStatusCursor {
+                    mode: Mode::EntryIndex(Box::new(cursor)),
+                    entries: None,
+                    entry: None,
+                },
+                None => self
+                    .open_invocation_status_cursor(InvocationStatusScan::Keys(fallback), entries)?,
+            },
+        ))
+    }
+}
+
 impl InvocationStatusCursor {
     /// A step, which also finds the entry of the record it produces when the
     /// read asked for entries.
@@ -533,6 +620,24 @@ impl ReadCursor<InvocationStatusEntryRecords> for InvocationStatusEntryCursor {
     )> {
         let (id, value) = self.0.status()?;
         Ok((
+            id,
+            super::decode_invocation_status_lazy(value)?,
+            self.0.entry,
+        ))
+    }
+}
+
+impl ReadCursor<InvocationKeyRecords> for InvocationKeyCursor {
+    fn advance(&mut self) -> Result<CursorStep> {
+        self.0.step()
+    }
+
+    fn current(&self) -> Result<InvocationKeyRecord<'_>> {
+        if let Mode::EntryIndex(cursor) = &self.0.mode {
+            return cursor.current_key().map(InvocationKeyRecord::Key);
+        }
+        let (id, value) = self.0.status()?;
+        Ok(InvocationKeyRecord::Status(
             id,
             super::decode_invocation_status_lazy(value)?,
             self.0.entry,
