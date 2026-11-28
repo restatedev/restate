@@ -307,18 +307,24 @@
 ///   same stored status means different things to different tables. Each
 ///   `column => image` names a [`lane`](crate::schema::index::lane) function that
 ///   says what a row in a lane shows in the column. **The lane rule** picks the
-///   lanes a query reads: a lane is read if, for each lane column the query
+///   lanes a query reads: a lane is read if one of the query's Boolean
+///   alternatives admits it, where, for each lane column the alternative
 ///   restricts, some value the lane shows satisfies all of that column's
 ///   conditions; a condition every value of the column satisfies restricts nothing,
 ///   so the lanes of the `unknown` sentinel stay and the residual decides. For
 ///   example, `effective_status = 'failed'` reads the one lane (finished, failed)
-///   ([`LaneView`](crate::schema::index::LaneView)).
+///   ([`LaneView`](crate::schema::index::LaneView)). The view keeps each column
+///   with whether a lane shows one value of it or any of several
+///   ([`LaneColumn`](crate::schema::index::LaneColumn)).
 /// - `field => ref`, last: the reference, the row's identity: the primary column
 ///   of the field's name. `gives { column, … }` lists the primary columns it
 ///   gives exactly. A view whose reference no field holds, which storage
 ///   assembles from other fields, states it after the key instead:
 ///   `reference: column gives { … },`. Either way, a view states one reference,
 ///   a column of its primary, and storage checks that it serves that one.
+/// - `key kind => lanes { column => image, … },` after the key: lanes that no
+///   field holds, a table per value told apart by the key's kind, such as the
+///   scheduler's table per stage. The lane rule applies as for lane fields.
 /// - `stored { field => column, field => [column, …] }`: the stored value fields
 ///   that hold exactly what the primary record holds, whenever it changes, each
 ///   with the primary columns it gives. A field a change of the record doesn't
@@ -347,6 +353,7 @@ macro_rules! define_schema {
                   $column:ident $(: $native:ty)? => $arrow:ident $(:: $variant:ident)?),+ $(,)?
             }
             key { $($key:tt)* }
+            $(key kind => lanes { $($kind_column:ident => $kind_image:path),* $(,)? },)?
             $(reference: $assembled:ident gives { $($assembled_gives:ident),* $(,)? },)?
             stored { $($stored:tt)* }
         }
@@ -391,7 +398,7 @@ macro_rules! define_schema {
 
         $crate::define_schema!(@view_key
             [$schema $module $primary $($assembled)?] { $($stored)* }
-            [] [$($($assembled_gives,)*)?] [] [];
+            [] [$($($assembled_gives,)*)?] [$($(($kind_column $kind_image))*)?] [];
             $($key)*
         );
     };
@@ -513,7 +520,7 @@ macro_rules! define_schema {
             }
         }
 
-        $crate::define_schema!(@lane_view $schema [$(($lane_column $image))*]);
+        $crate::define_schema!(@lane_view [$schema $module $primary] [$(($lane_column $image))*]);
     };
     (@view_key $context:tt $stored:tt $fields:tt $gives:tt $lanes:tt $kinds:tt;) => {
         ::core::compile_error!(
@@ -576,10 +583,17 @@ macro_rules! define_schema {
     };
     (@bucket_arm $schema:ident $selection:ident $tag:ident $literals:ident $kind:tt) => {};
     // A view with lane fields says what each lane shows; one without, nothing.
-    (@lane_view $schema:ident []) => {};
-    (@lane_view $schema:ident [$(($lane_column:ident $image:path))+]) => {
+    (@lane_view $context:tt []) => {};
+    (@lane_view [$schema:ident $module:ident $primary:ident] [$(($lane_column:ident $image:path))+]) => {
         $crate::schema::__private::paste! {
             impl $crate::schema::index::LaneView for [<$schema:camel>] {
+                const LANE_COLUMNS: &'static [$crate::schema::index::LaneColumn<$crate::schema::index::PrimaryColumnOf<Self>>] = &[$(
+                    $crate::schema::index::LaneColumn {
+                        column: $module::[<$primary Column>]::[<$lane_column:camel>],
+                        one: |lane| $image(lane).is_one(),
+                    },
+                )+];
+
                 fn admitted(
                     selection: &$crate::selection::Selection<Self>,
                 ) -> impl Fn($crate::schema::index::lane::Lane) -> bool {
@@ -922,6 +936,17 @@ macro_rules! define_schema {
                     match clause { $($prefix_views)* }
                 }
 
+                fn restriction(clause: &Self::Clause) -> $crate::selection::Restriction {
+                    #[allow(unreachable_patterns)] // A schema may have no prefix clauses.
+                    match clause {
+                        $([<$target Clause>]::[<$tags:camel>](predicate) => predicate.restriction(),)+
+                        prefix => $crate::selection::Restriction::Range {
+                            lower: true,
+                            upper: !Self::starts_with_prefix(prefix).unwrap_or_default().is_empty(),
+                        },
+                    }
+                }
+
                 fn analyze_branch(
                     filters: &[::std::sync::Arc<dyn $crate::schema::__private::PhysicalExpr>],
                 ) -> $crate::schema::__private::anyhow::Result<$crate::selection::BranchOutcome<Self::Domains>> {
@@ -946,6 +971,10 @@ macro_rules! define_schema {
 
                 fn union_domains(left: Self::Domains, right: Self::Domains) -> Self::Domains {
                     [<$target Domains>] { $($tags: left.$tags.union(right.$tags),)+ }
+                }
+
+                fn selection(domains: &Self::Domains) -> $crate::selection::Selection<Self> {
+                    domains.to_selection()
                 }
             }
         }

@@ -63,8 +63,8 @@ mod maintenance;
 mod partition_keys;
 
 pub use binding::{
-    BucketTime, PrepareLaneSelection, ReadsColumn, Role, TimeBucket, ViewBinding, bucket_source,
-    check_view, reads_column,
+    BucketTime, Lanes, PrepareLaneSelection, ReadsColumn, Role, TimeBucket, ViewBinding,
+    bucket_source, check_view, reads_column,
 };
 pub use partition_keys::PartitionKeyFilter;
 

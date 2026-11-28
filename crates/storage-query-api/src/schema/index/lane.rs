@@ -25,6 +25,8 @@
 //! | (finished, new)         | finished | the sentinel, shown as NULL             | any of: completed        | any of: success, failure |
 //! | (inbox, succeeded)      | inbox    | the sentinel, shown as NULL             | any of: inboxed, scheduled, invoked, suspended, paused | NULL |
 
+use strum::VariantArray;
+
 use restate_storage_api::vqueue_table::{Stage, Status};
 use restate_types::vqueues::EffectiveStatus;
 use restate_util_string::ReString;
@@ -34,6 +36,14 @@ use crate::selection::{SelectionValue, ValuePredicate};
 /// A lane of the status indexes: a stored stage and status.
 pub type Lane = (Stage, Status);
 
+/// Every lane a key can hold: each stage a query can name ([`Stage::VALUES`])
+/// with each stored status, the `unknown` sentinel's included.
+pub fn all() -> impl Iterator<Item = Lane> {
+    Stage::VALUES
+        .into_iter()
+        .flat_map(|stage| Status::VARIANTS.iter().map(move |status| (stage, *status)))
+}
+
 /// What a row in one lane shows in one column.
 #[derive(Debug, Clone, Copy)]
 pub enum Shows<T: 'static> {
@@ -42,6 +52,13 @@ pub enum Shows<T: 'static> {
     /// Any of these values, depending on the row's own record: the lanes of the
     /// `unknown` sentinel, whose rows show what their records store.
     AnyOf(&'static [T]),
+}
+
+impl<T> Shows<T> {
+    /// Whether every row in the lane shows the same value.
+    pub const fn is_one(&self) -> bool {
+        matches!(self, Self::One(_))
+    }
 }
 
 /// The stage: a lane shows its own.

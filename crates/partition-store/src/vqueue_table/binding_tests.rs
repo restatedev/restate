@@ -11,10 +11,13 @@
 //! The checks of the index contract that the build can't make
 //! (`crate::index::binding`), run on the bindings this binary declares, and on a
 //! wrong declaration each of them must reject: a binding older than its
-//! definition, an hour bucket read by the minute, a reference assembled from
-//! another partition key than its queue's, the metadata declared stored, the
-//! statistics declared to hold the deployment, and a reference declared to give
-//! it.
+//! definition, an hour bucket read by the minute, and a reference assembled from
+//! another partition key than its queue's.
+//!
+//! The columns a view declares stored or given are checked where the rows are
+//! written, in distributed-datafusion, with its row writers: there the
+//! metadata declared stored, the statistics declared to hold the deployment,
+//! and a reference declared to give it, fail.
 
 use std::cmp::Reverse;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -29,30 +32,22 @@ use zerocopy::IntoBytes;
 use restate_clock::time::MillisSinceEpoch;
 use restate_clock::{RoughTimestamp, UniqueTimestamp};
 use restate_rocksdb::RocksDbManager;
-use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryStatusHeader, EntryValue,
-    ReadVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
+    ReadVQueueTable, Stage, Status,
 };
-use restate_storage_query_api::schema::index::{IndexView, Stored};
+use restate_storage_query_api::SchemaBinding;
 use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_storage_query_api::tables::index::{
     EntryByQueue, EntryByQueueClause, EntryStatusByCreated,
 };
-use restate_storage_query_api::tables::vqueue_entry_status::{
-    VqueueEntryStatus, VqueueEntryStatusColumn,
-};
-use restate_storage_query_api::{SchemaBinding, SelectionSchema};
 use restate_types::SemanticRestateVersion;
 use restate_types::config::Configuration;
-use restate_types::identifiers::{BaseEntryId, CanonicalEntryId, PartitionId, PartitionKey};
+use restate_types::identifiers::{CanonicalEntryId, PartitionId, PartitionKey};
 use restate_types::partitions::Partition;
 use restate_types::sharding::KeyRange;
-use restate_types::vqueues::{
-    EffectiveStatus, EntryId, EntryKind, EntryTargetRef, HandlerRef, Seq, VQueueId,
-};
-use restate_util_string::ReString;
+use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, Seq, VQueueId};
 
 use crate::index::{RegisteredIndex, Role, TimeBucket, ViewBinding, complete_index_scope};
 use crate::keys::codecs::{
@@ -68,6 +63,7 @@ use crate::{PartitionStore, PartitionStoreManager};
 
 use super::inbox::{encode_stage_key, stage_key_kind};
 use super::stage_index::decode_stage_key;
+use super::test_changes::Change;
 use super::{
     AssembledReference, EntryByCreated, EntryByCreatedKey, HOUR, InboxIndexBinding, STAGE_TABLES,
     StageReference, hour_bucket,
@@ -140,30 +136,12 @@ fn bindings_pass_their_checks_and_wrong_ones_fail() {
     assert!(error.contains("its entry status has"), "{error}");
 }
 
-/// After each kind of change, every column the two views declare stored or
-/// given equals the same column of the fetched entry status: for
-/// `entry_by_created/1` what its reference gives, for the stage tables also
-/// their value's status and statistics. Each column is compared as the
-/// primary's row shows it ([`Held::column`]), not by the value field's name.
-///
-/// Three wrong declarations fail: the deployment declared stored, in the
-/// metadata or in the statistics, at the change of the metadata alone, which
-/// leaves the stage record as it was; and the deployment declared given by the
-/// reference, at every change, since no reference holds it.
+/// After each kind of change, each record of the two indexes names an entry
+/// status: a stage record one in its stage, with its queue, lock, run time and
+/// sequence number; an `entry_by_created/1` key the status's incarnation, with
+/// its creation time and that time's hour. One record per status.
 #[restate_core::test]
-async fn stored_and_given_columns_equal_the_entry_status() {
-    use VqueueEntryStatusColumn::Deployment;
-    // The stage tables' view, wrongly declaring the deployment stored: in the
-    // metadata, which a change of the metadata alone leaves behind; or in the
-    // statistics, a field that holds no deployment at all.
-    const METADATA_STORED: &[Stored<VqueueEntryStatusColumn>] =
-        &[Stored::new("metadata", &[Deployment])];
-    const STATS_SHOW_DEPLOYMENT: &[Stored<VqueueEntryStatusColumn>] =
-        &[Stored::new("stats", &[Deployment])];
-    // `entry_by_created/1`'s view, wrongly declaring the deployment given by
-    // its reference.
-    const REFERENCE_GIVES_DEPLOYMENT: &[VqueueEntryStatusColumn] = &[Deployment];
-
+async fn index_records_name_their_entry_statuses() {
     RocksDbManager::init();
     let manager = PartitionStoreManager::create(true).await.unwrap();
     let mut store = manager
@@ -179,66 +157,12 @@ async fn stored_and_given_columns_equal_the_entry_status() {
         .unwrap();
     engine::run_all(&mut store, 3).await.unwrap();
 
-    let mut results = Vec::new();
-    for step in [
-        "create",
-        "stage and status change",
-        "metadata-only change",
-        "finish",
-        "delete",
-    ] {
-        change(&mut store, step).await;
-        let created = check_created_keys(
-            &mut store,
-            <EntryStatusByCreated as IndexView>::STORED,
-            <EntryStatusByCreated as IndexView>::GIVES,
-        )
-        .await;
-        let stages = check_stage_records(
-            &mut store,
-            <EntryByQueue as IndexView>::STORED,
-            <EntryByQueue as IndexView>::GIVES,
-        )
-        .await;
-        let wrong = [
-            check_stage_records(&mut store, METADATA_STORED, &[]).await,
-            check_stage_records(&mut store, STATS_SHOW_DEPLOYMENT, &[]).await,
-            check_created_keys(&mut store, &[], REFERENCE_GIVES_DEPLOYMENT).await,
-        ];
-        let [metadata, stats, given] = &wrong;
-        if step == "metadata-only change" {
-            for (error, field) in [(metadata, "metadata"), (stats, "stats")] {
-                let error = error.as_ref().unwrap_err();
-                assert!(
-                    error.contains(&format!(
-                        "deployment, declared stored in {field}, is None in the record \
-                         and Some(\"dp_pinned\") in its entry status"
-                    )),
-                    "{error}"
-                );
-            }
-        }
-        let error = given.as_ref().unwrap_err();
-        assert!(
-            error.ends_with(
-                "deployment is declared given by the reference, but the reference doesn't hold it"
-            ),
-            "{error}"
-        );
-        assert_eq!((created, stages), (Ok(()), Ok(())), "{step}");
-        // Which wrong declarations pass.
-        results.push((step, wrong.map(|check| check.is_ok())));
+    for change in Change::ALL {
+        change.apply(&mut store).await;
+        let created = check_created_keys(&mut store).await;
+        let stages = check_stage_records(&mut store).await;
+        assert_eq!((created, stages), (Ok(()), Ok(())), "{change:?}");
     }
-    assert_eq!(
-        results,
-        [
-            ("create", [true, true, false]),
-            ("stage and status change", [true, true, false]),
-            ("metadata-only change", [false, false, false]),
-            ("finish", [true, true, false]),
-            ("delete", [true, true, false]),
-        ]
-    );
 }
 
 // The checks, as a binding's declaration would generate them.
@@ -369,14 +293,8 @@ fn check_reference<R: AssembledReference>() -> Result<(), String> {
 }
 
 /// Each stage record names an entry status in its stage, with its queue, lock,
-/// run time and sequence number; the columns `stored` names, as the record
-/// holds them, and those `gives` names, as its reference gives them, equal the
-/// status's ([`check_columns`]); one record per status.
-async fn check_stage_records(
-    store: &mut PartitionStore,
-    stored: &[Stored<VqueueEntryStatusColumn>],
-    gives: &[VqueueEntryStatusColumn],
-) -> Result<(), String> {
+/// run time and sequence number; one record per status.
+async fn check_stage_records(store: &mut PartitionStore) -> Result<(), String> {
     let mut records = 0;
     for stage in [
         Stage::Inbox,
@@ -390,7 +308,9 @@ async fn check_stage_records(
             records += 1;
             let (queue, has_lock, run_at, seq, entry_id) =
                 decode_stage_key(&key, kind).map_err(|error| error.to_string())?;
-            let value = EntryValue::decode(value.as_slice()).map_err(|error| error.to_string())?;
+            // The value decodes; distributed-datafusion checks the columns it
+            // holds against the status's, as its rows show them.
+            EntryValue::decode(value.as_slice()).map_err(|error| error.to_string())?;
             let reference = StageReference::assemble(&queue, seq, entry_id);
             let status = store
                 .transaction()
@@ -403,17 +323,6 @@ async fn check_stage_records(
             {
                 return Err(format!("{reference}: the stage key isn't its status's"));
             }
-            let record = Held {
-                id: Some(reference),
-                queue: Some(&queue),
-                stage: Some(stage),
-                has_lock: Some(has_lock),
-                run_at: Some(run_at),
-                status: Some(value.status),
-                metadata: Some(&value.metadata),
-                stats: Some(&value.stats),
-            };
-            check_columns(reference, &record, &status, stored, gives)?;
         }
     }
     let statuses = records_of(store, KeyKind::VQueueEntryStatus.as_bytes()).len();
@@ -426,14 +335,8 @@ async fn check_stage_records(
 }
 
 /// Each `entry_by_created/1` key names an entry status of its incarnation,
-/// holds its creation time and buckets it as [`HOUR`] does; the columns
-/// `stored` and `gives` name, as its value and its reference hold them, equal
-/// the status's ([`check_columns`]); one key per status.
-async fn check_created_keys(
-    store: &mut PartitionStore,
-    stored: &[Stored<VqueueEntryStatusColumn>],
-    gives: &[VqueueEntryStatusColumn],
-) -> Result<(), String> {
+/// holds its creation time and buckets it as [`HOUR`] does; one key per status.
+async fn check_created_keys(store: &mut PartitionStore) -> Result<(), String> {
     let scope = complete_index_scope::<EntryByCreated>(store);
     let prefix = IndexKeyPrefix::new(scope.partition, scope.index);
     let keys = records_of(store, prefix.as_bytes());
@@ -462,165 +365,12 @@ async fn check_created_keys(
                 "{reference}: the key's hour isn't its creation time's"
             ));
         }
-        // The value holds a handler and a scope, which no entry status column shows.
-        let record = Held {
-            id: Some(reference),
-            ..Held::default()
-        };
-        check_columns(reference, &record, &status, stored, gives)?;
     }
     let statuses = records_of(store, KeyKind::VQueueEntryStatus.as_bytes()).len();
     if keys.len() != statuses {
         return Err(format!("{} keys for {statuses} entry statuses", keys.len()));
     }
     Ok(())
-}
-
-/// Each column `stored` names, as the index `record` holds it, and each column
-/// `gives` names, as the record's `reference` alone gives it, equals the same
-/// column of `status`, the entry status the reference names. A view may claim
-/// a column only where both hold it and agree.
-fn check_columns(
-    reference: CanonicalEntryId,
-    record: &Held<'_>,
-    status: &impl EntryStatusHeader,
-    stored: &[Stored<VqueueEntryStatusColumn>],
-    gives: &[VqueueEntryStatusColumn],
-) -> Result<(), String> {
-    let primary = Held::of_status(reference.to_base_entry_id(), status);
-    let alone = Held {
-        id: Some(reference),
-        ..Held::default()
-    };
-    let declared_stored = stored.iter().flat_map(|&Stored { field, shows }| {
-        let declared = format!("stored in {field}");
-        shows
-            .iter()
-            .map(move |&column| (column, record, declared.clone(), "the record"))
-    });
-    let declared_given = gives.iter().map(|&column| {
-        let declared = "given by the reference".to_owned();
-        (column, &alone, declared, "the reference")
-    });
-    for (column, held, declared, source) in declared_stored.chain(declared_given) {
-        let tag = VqueueEntryStatus::tag(column);
-        let Some(shown) = held.column(column) else {
-            return Err(format!(
-                "{reference}: {tag} is declared {declared}, but {source} doesn't hold it"
-            ));
-        };
-        let expected = primary
-            .column(column)
-            .expect("an entry status holds every part of its row");
-        if shown != expected {
-            return Err(format!(
-                "{reference}: {tag}, declared {declared}, is {shown} in {source} and \
-                 {expected} in its entry status"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The parts of an entry a record holds, those the primary's row writer reads
-/// (`append_entry_row` in distributed-datafusion): the incarnation, the place
-/// in its queue, the status, the metadata and the statistics. `None`: a part
-/// the record doesn't hold.
-#[derive(Default)]
-struct Held<'a> {
-    id: Option<CanonicalEntryId>,
-    queue: Option<&'a VQueueId>,
-    stage: Option<Stage>,
-    has_lock: Option<bool>,
-    run_at: Option<RoughTimestamp>,
-    status: Option<Status>,
-    metadata: Option<&'a EntryMetadata>,
-    stats: Option<&'a EntryStatistics>,
-}
-
-impl<'a> Held<'a> {
-    /// An entry status, stored under `id`, holds every part, as the primary's
-    /// row writer reads them.
-    fn of_status(id: BaseEntryId, status: &'a impl EntryStatusHeader) -> Self {
-        Self {
-            id: Some(id.canonicalize(status.seq())),
-            queue: Some(status.vqueue_id()),
-            stage: Some(status.stage()),
-            has_lock: Some(status.has_lock()),
-            run_at: Some(status.next_run_at()),
-            status: Some(status.status()),
-            metadata: Some(status.metadata()),
-            stats: Some(status.stats()),
-        }
-    }
-
-    /// The value of `column` in the entry's row, derived from these parts as the
-    /// primary's row writer derives it; `None` if it needs a part that isn't
-    /// held. Every column is listed, so a new one must say where it comes from.
-    fn column(&self, column: VqueueEntryStatusColumn) -> Option<String> {
-        use VqueueEntryStatusColumn as C;
-
-        let show = |value: &dyn std::fmt::Debug| format!("{value:?}");
-        let (id, stats, metadata) = (self.id, self.stats, self.metadata);
-        let latest = || Some(stats?.latest_attempt_wait_stats);
-        let total = || Some(stats?.total_wait_stats);
-        Some(match column {
-            C::PartitionKey => show(&id?.partition_key()),
-            C::EntryId => show(&id?.to_base_entry_id()),
-            C::VqueueId => show(self.queue?),
-            C::Stage => show(&self.stage?),
-            C::Status => show(&EffectiveStatus::new(self.stage?, self.status?)),
-            C::HasLock => show(&self.has_lock?),
-            C::NextAt => show(&self.run_at?.as_unix_millis()),
-            C::SequenceNumber => show(&id?.seq()),
-            C::EntryKind => show(&id?.kind()),
-            C::CreatedAt => show(&stats?.created_at.to_unix_millis()),
-            C::TransitionedAt => show(&stats?.transitioned_at.to_unix_millis()),
-            C::NumAttempts => show(&stats?.num_attempts),
-            C::NumErrors => show(&stats?.num_errors),
-            C::NumPauses => show(&stats?.num_paused),
-            C::NumSuspensions => show(&stats?.num_suspensions),
-            C::NumYields => show(&stats?.num_yields),
-            C::FirstAttemptAt => show(&stats?.first_attempt_at.map(|at| at.to_unix_millis())),
-            C::LatestAttemptAt => show(&stats?.latest_attempt_at.map(|at| at.to_unix_millis())),
-            C::FirstRunnableAt => show(&stats?.first_runnable_at),
-            C::Deployment => show(&metadata?.deployment),
-            C::NeededMemory => show(&metadata?.needed_memory),
-            C::RetryAttempts => show(&metadata?.retry_attempts),
-            C::RetryCountSinceLastStoredCommand => {
-                show(&metadata?.retry_count_since_last_stored_command)
-            }
-            C::LatestAttemptBlockedOnInvokerConcurrency => {
-                show(&latest()?.blocked_on_invoker_concurrency_ms)
-            }
-            C::LatestAttemptBlockedOnThrottlingRules => {
-                show(&latest()?.blocked_on_throttling_rules_ms)
-            }
-            C::LatestAttemptBlockedOnInvokerThrottling => {
-                show(&latest()?.blocked_on_invoker_throttling_ms)
-            }
-            C::LatestAttemptBlockedOnInvokerMemory => show(&latest()?.blocked_on_invoker_memory_ms),
-            C::LatestAttemptBlockedOnConcurrencyRules => {
-                show(&latest()?.blocked_on_concurrency_rules_ms)
-            }
-            C::LatestAttemptBlockedOnLock => show(&latest()?.blocked_on_lock_ms),
-            C::LatestAttemptBlockedOnDeploymentConcurrency => {
-                show(&latest()?.blocked_on_deployment_concurrency_ms)
-            }
-            C::TotalBlockedOnInvokerConcurrency => {
-                show(&total()?.blocked_on_invoker_concurrency_ms)
-            }
-            C::TotalBlockedOnThrottlingRules => show(&total()?.blocked_on_throttling_rules_ms),
-            C::TotalBlockedOnInvokerThrottling => show(&total()?.blocked_on_invoker_throttling_ms),
-            C::TotalBlockedOnInvokerMemory => show(&total()?.blocked_on_invoker_memory_ms),
-            C::TotalBlockedOnConcurrencyRules => show(&total()?.blocked_on_concurrency_rules_ms),
-            C::TotalBlockedOnLock => show(&total()?.blocked_on_lock_ms),
-            C::TotalBlockedOnDeploymentConcurrency => {
-                show(&total()?.blocked_on_deployment_concurrency_ms)
-            }
-            C::CanonicalId => show(&id?),
-        })
-    }
 }
 
 // The wrong declarations.
@@ -738,143 +488,6 @@ fn stage_samples() -> Vec<StageSample> {
         }
     }
     samples
-}
-
-/// The scheduler's changes to two entries, one step at a time: both enter the
-/// inbox; the invocation runs, holding its queue's lock; its metadata changes
-/// alone, which writes only its entry status; it finishes; the state mutation
-/// is deleted.
-async fn change(store: &mut PartitionStore, step: &str) {
-    let qid = VQueueId::custom(7, "q");
-    let at = |millis: u64| {
-        UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(1_744_010_000_000 + millis))
-            .unwrap()
-    };
-    let invocation = EntryTargetRef::Service {
-        scope: None,
-        service: "Utils",
-        handler: "run",
-    };
-    let mutation = EntryTargetRef::VirtualObject {
-        scope: None,
-        service: "Counter",
-        key: "k",
-        handler: HandlerRef::StateMutation,
-    };
-    let inbox_key = |kind, byte: u8| {
-        EntryKey::new(
-            false,
-            at(0).to_unix_millis(),
-            u64::from(byte),
-            EntryId::new(kind, [byte; 16]),
-        )
-    };
-    let (invoked, mutated) = (
-        inbox_key(EntryKind::Invocation, 0x11),
-        inbox_key(EntryKind::StateMutation, 0x22),
-    );
-    let running = invoked.acquire_lock();
-    let finished = running.release_lock();
-    let deployed = EntryMetadata {
-        deployment: Some(ReString::from_static("dp_pinned")),
-        ..EntryMetadata::default()
-    };
-    let value = |status, transitioned: u64, metadata: &EntryMetadata| {
-        let mut stats = EntryStatistics::new(at(0), invoked.run_at());
-        stats.transitioned_at = at(transitioned);
-        EntryValue {
-            status,
-            metadata: metadata.clone(),
-            stats,
-        }
-    };
-    let none = EntryMetadata::default();
-
-    let mut tx = store.transaction();
-    let header = |key: &EntryKey| key.entry_id().to_base_id(qid.partition_key());
-    match step {
-        "create" => {
-            for (target, key) in [(&invocation, &invoked), (&mutation, &mutated)] {
-                let new = value(Status::New, 0, &none);
-                tx.put_vqueue_inbox(&qid, Stage::Inbox, key, &new);
-                tx.create_vqueue_entry_status(
-                    &EntryContext { qid: &qid, target },
-                    EntryStateRef::from_value(Stage::Inbox, key, &new),
-                );
-            }
-        }
-        "stage and status change" => {
-            let before = tx
-                .get_vqueue_entry_status(&header(&invoked))
-                .await
-                .unwrap()
-                .unwrap();
-            let started = value(Status::Started, 1_000, &none);
-            tx.delete_vqueue_inbox(&qid, Stage::Inbox, &invoked);
-            tx.put_vqueue_inbox(&qid, Stage::Running, &running, &started);
-            tx.update_vqueue_entry_status(
-                &EntryContext {
-                    qid: &qid,
-                    target: &invocation,
-                },
-                StoredEntryRef::from_header(&before),
-                EntryStateRef::from_value(Stage::Running, &running, &started),
-            );
-        }
-        "metadata-only change" => {
-            let before = tx
-                .get_vqueue_entry_status(&header(&invoked))
-                .await
-                .unwrap()
-                .unwrap();
-            tx.update_vqueue_entry_status(
-                &EntryContext {
-                    qid: &qid,
-                    target: &invocation,
-                },
-                StoredEntryRef::from_header(&before),
-                EntryStateRef {
-                    metadata: &deployed,
-                    ..EntryStateRef::from_header(&before)
-                },
-            );
-        }
-        "finish" => {
-            let before = tx
-                .get_vqueue_entry_status(&header(&invoked))
-                .await
-                .unwrap()
-                .unwrap();
-            let succeeded = value(Status::Succeeded, 2_000, &deployed);
-            tx.delete_vqueue_inbox(&qid, Stage::Running, &running);
-            tx.put_vqueue_inbox(&qid, Stage::Finished, &finished, &succeeded);
-            tx.update_vqueue_entry_status(
-                &EntryContext {
-                    qid: &qid,
-                    target: &invocation,
-                },
-                StoredEntryRef::from_header(&before),
-                EntryStateRef::from_value(Stage::Finished, &finished, &succeeded),
-            );
-        }
-        "delete" => {
-            let before = tx
-                .get_vqueue_entry_status(&header(&mutated))
-                .await
-                .unwrap()
-                .unwrap();
-            tx.delete_vqueue_inbox(&qid, Stage::Inbox, &mutated);
-            tx.delete_vqueue_entry_status(
-                &EntryContext {
-                    qid: &qid,
-                    target: &mutation,
-                },
-                StoredEntryRef::from_header(&before),
-            );
-        }
-        _ => unreachable!("{step}"),
-    }
-    tx.commit().await.unwrap();
 }
 
 /// The keys and values under `prefix` in this partition's store, in storage

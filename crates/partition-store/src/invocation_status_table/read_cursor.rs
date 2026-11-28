@@ -886,7 +886,8 @@ mod tests {
             ValuePredicate::Equal("S".into()),
         ));
         let lanes =
-            EntryIndexRead::prepare_by_status(&by_service_lanes, ReadDirection::Forward).unwrap();
+            EntryIndexRead::prepare_by_status(&by_service_lanes.into(), ReadDirection::Forward)
+                .unwrap();
         for (name, index) in [("created", created), ("lanes", lanes)] {
             let found = read(InvocationStatusScan::EntryIndex {
                 index: Arc::new(index),

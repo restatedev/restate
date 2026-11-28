@@ -80,6 +80,7 @@ use restate_rocksdb::reads::{OwnedPinnedBatch, ReadSnapshot as RocksReadSnapshot
 use restate_storage_api::StorageError;
 use restate_storage_query_api::SelectionSchema;
 use restate_storage_query_api::scan::{CursorStep, ReadDirection};
+use restate_storage_query_api::schema::index::IndexRestriction;
 use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_storage_query_api::tables::index::{
     EntryByCreated as EntryIndex, EntryByCreatedClause as EntryIndexClause,
@@ -277,14 +278,16 @@ impl EntryIndexRead {
         })
     }
 
-    /// A read of `entry_by_status_created/1`, of the lanes `selection`'s
-    /// invocations can be in.
+    /// A read of `entry_by_status_created/1`, of the lanes the invocations of
+    /// one of `restriction`'s alternatives can be in, each restricted by their
+    /// union.
     pub fn prepare_by_status(
-        selection: &Selection<StatusIndex>,
+        restriction: &IndexRestriction<StatusIndex>,
         direction: ReadDirection,
     ) -> Result<Self> {
+        let selection = restriction.union();
         let lanes = StatusLanes::new(
-            EntryByStatusCreatedKey::lanes(selection),
+            EntryByStatusCreatedKey::lanes(restriction.alternatives()),
             |stages, statuses| EntryByStatusCreatedKey::prepare_lanes(selection, stages, statuses),
         )?;
         Ok(Self {
@@ -1550,7 +1553,7 @@ mod tests {
         drop(tx);
         let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
         let read = |selection: Selection<StatusIndex>, direction| {
-            EntryIndexRead::prepare_by_status(&selection, direction).unwrap()
+            EntryIndexRead::prepare_by_status(&selection.into(), direction).unwrap()
         };
         let failure = || {
             Selection::All.and(EntryByStatusCreatedClause::CompletionResult(

@@ -27,6 +27,8 @@ mod stage_index;
 mod stage_reads;
 mod stage_rows;
 mod stats;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_changes;
 #[cfg(test)]
 mod touched_by_tests;
 

@@ -65,7 +65,16 @@
 //! restricts a lane field by name, since the same stored status means different
 //! things to different tables. Instead it says, for each of its columns a lane
 //! restricts, what a row in a lane shows there ([`lane::Shows`]), and a query
-//! reads the lanes the **lane rule** keeps ([`LaneView`]).
+//! reads the lanes the **lane rule** keeps for one of its Boolean alternatives
+//! ([`LaneView`], [`IndexRestriction`]). The stage tables keep
+//! one table per stage, told apart by the key's kind: their lane is the stage,
+//! though no field holds it.
+//!
+//! The view keeps what each lane column shows ([`LaneView::LANE_COLUMNS`]): a
+//! column a lane shows one value of, in every lane, is one a read can rebuild
+//! from the lane alone, such as an entry's `stage`; one a lane shows any of
+//! several values of, such as an invocation's deprecated `status` in the lanes
+//! of the `unknown` sentinel, is not.
 //!
 //! # Binding the key's fields
 //!
@@ -278,27 +287,67 @@ impl<C> Stored<C> {
     }
 }
 
-/// A view of an index whose key leads with lanes ([`lane::Lane`]): what a row
-/// in each lane shows in the view's columns, and so which lanes a query reads.
-/// The view's `lanes { … }` block generates it, naming a [`lane`] image per
-/// column.
+/// A view of an index whose key leads with lanes ([`lane::Lane`]), or that
+/// keeps a table per stage: what a row in each lane shows in the view's
+/// columns, and so which lanes a query reads. The view's `lanes { … }` block
+/// generates it, naming a [`lane`] image per column.
 ///
-/// **The lane rule.** A lane is read if, for each lane column the query
-/// restricts, some value the lane shows satisfies all of that column's
-/// conditions. A condition that every value of the column satisfies restricts
-/// nothing, so the lanes of the `unknown` sentinel, which is no value, stay, and
-/// the caller's predicate decides.
+/// **The lane rule.** A lane is read if one of the query's Boolean alternatives
+/// admits it: for each lane column the alternative restricts, some value the
+/// lane shows satisfies all of that column's conditions. A condition that every
+/// value of the column satisfies restricts nothing, so the lanes of the
+/// `unknown` sentinel, which is no value, stay, and the caller's predicate
+/// decides.
 ///
 /// For example, on invocations `effective_status = 'failed'` reads one lane,
 /// (finished, failed), the only pair whose effective status is `failed`;
 /// `stage = 'running'` reads the 10 lanes of Running; `status = 'invoked'` reads
 /// 18: the inbox's backing-off, started and yielded, every lane of Running, and
 /// the 5 inbox pairs no code path writes, whose rows may show their stored
-/// status.
+/// status. `(stage = 'inbox' AND effective_status = 'new') OR stage =
+/// 'running'` reads 11: (inbox, new), which the first alternative admits, and
+/// the 10 the second does; not the inbox's others, as the alternatives'
+/// union, which doesn't restrict the status, would ([`IndexRestriction`]).
 pub trait LaneView: IndexView {
-    /// Whether a lane may hold a row `selection` matches, by the lane rule. No
-    /// lane holds a row of [`Selection::Empty`].
+    /// Each column the `lanes { … }` block names, in its order: the primary
+    /// column and whether a lane shows one value of it ([`LaneColumn`]).
+    const LANE_COLUMNS: &'static [LaneColumn<PrimaryColumnOf<Self>>];
+
+    /// Whether a lane may hold a row `selection`, one Boolean alternative,
+    /// matches, by the lane rule. No lane holds a row of [`Selection::Empty`].
     fn admitted(selection: &Selection<Self>) -> impl Fn(lane::Lane) -> bool;
+
+    /// Whether a lane may hold a row of a query of `alternatives`, each a
+    /// conjunction ([`IndexRestriction::alternatives`]): whether one of them
+    /// admits it ([`Self::admitted`]). No lane holds a row of none.
+    fn admitted_by_any(alternatives: &[Selection<Self>]) -> impl Fn(lane::Lane) -> bool {
+        let each: Vec<_> = alternatives.iter().map(Self::admitted).collect();
+        move |lane| each.iter().any(|admitted| admitted(lane))
+    }
+}
+
+/// One column a lane shows, as a view's `lanes { … }` block names it.
+///
+/// For example, on invocations `stage => lane::stage` is the primary column
+/// `stage`, one value in every lane; `status => lane::invocation_status` is
+/// `status`, one value in most lanes but any of several in the lanes of the
+/// `unknown` sentinel.
+#[derive(Debug, Clone, Copy)]
+pub struct LaneColumn<C: 'static> {
+    /// The primary column.
+    pub column: C,
+    /// Whether every row in a lane shows the same value of the column
+    /// ([`lane::Shows::One`]), rather than any of several, each its own
+    /// record's ([`lane::Shows::AnyOf`]).
+    pub one: fn(lane::Lane) -> bool,
+}
+
+impl<C> LaneColumn<C> {
+    /// Whether every lane a key can hold shows one value of the column: then a
+    /// read rebuilds the column from the lane alone.
+    pub fn one_per_lane(&self) -> bool {
+        lane::all().all(self.one)
+    }
 }
 
 /// A stored key field that holds a column of native type `T`, as storage binds
@@ -352,24 +401,95 @@ pub fn column_clauses<T: SelectionSchema>(
     }
 }
 
-/// Necessary restrictions on index rows whose primary records can satisfy
-/// `filters`, a conjunction over the primary schema.
+/// Each Boolean alternative of `filters`, a conjunction over the primary
+/// schema, that can be true, carried over to index `I`'s columns: the
+/// necessary restrictions on the index rows whose records can satisfy it.
 ///
 /// The primary predicate is analyzed per Boolean alternative (dynamic filters
-/// excluded, at most 16 alternatives) and each surviving alternative is mapped to
-/// the index's columns before the alternatives are unioned. The union may admit
-/// crossed combinations of the alternatives' domains, never fewer rows, so it is
-/// sound for navigation but callers retain the original predicate as a residual.
-/// `None` means no alternative can be true: the read is empty.
+/// excluded, at most 16 alternatives), and each surviving alternative is mapped
+/// to the index's columns. None survives if the read is empty. Callers retain
+/// the original predicate as a residual.
+pub fn index_alternatives<I: IndexSchema>(
+    filters: &[Arc<dyn PhysicalExpr>],
+) -> anyhow::Result<Vec<<I as SelectionSchema>::Domains>> {
+    let branches = I::Primary::analyze(&static_conjuncts(filters), NonZeroUsize::new(16).unwrap())?;
+    Ok(branches.iter().map(I::from_primary_domains).collect())
+}
+
+/// The restriction `filters`, a conjunction over the primary schema, places on
+/// index `I` ([`index_alternatives`]): each alternative, for the lanes, and
+/// their union, for the key's other fields. `None` means no alternative can be
+/// true: the read is empty.
 ///
 /// The function is deterministic in the predicate, so a coordinator choosing an
 /// index and the worker navigating it derive the same restriction.
 pub fn index_restriction<I: IndexSchema>(
     filters: &[Arc<dyn PhysicalExpr>],
-) -> anyhow::Result<Option<<I as SelectionSchema>::Domains>> {
-    let branches = I::Primary::analyze(&static_conjuncts(filters), NonZeroUsize::new(16).unwrap())?;
-    Ok(branches
-        .iter()
-        .map(I::from_primary_domains)
-        .reduce(I::union_domains))
+) -> anyhow::Result<Option<IndexRestriction<I>>> {
+    Ok(IndexRestriction::new(index_alternatives::<I>(filters)?))
+}
+
+/// A query's restriction on index view `I`, from its predicate on the primary
+/// ([`index_restriction`]): each Boolean alternative that can be true, and
+/// their union, column by column.
+///
+/// A read opens the lanes one of the alternatives admits, by the lane rule
+/// ([`LaneView::admitted_by_any`]), and restricts the key's other fields, such
+/// as the hour, by the union. The union may admit crossed combinations of the
+/// alternatives' conditions, never fewer rows, so it is sound for navigation;
+/// for the lanes, it would lose what each alternative ties together. For
+/// example, on entries,
+///
+/// ```sql
+/// WHERE (stage = 'inbox' AND status IN ('new', 'ready')) OR stage = 'running'
+/// ```
+///
+/// is, column by column, `stage` in inbox or running and `status` anything,
+/// since the second alternative doesn't restrict it: every lane of both stages,
+/// 20. Alternative by alternative, it is the inbox's lanes of `new` and `ready`
+/// and Running's 10: 12, without (inbox, scheduled), which may hold most
+/// entries. Either way, the caller keeps its predicate to check on each row.
+pub struct IndexRestriction<I: SelectionSchema> {
+    union: Selection<I>,
+    /// Each alternative where there are several; `None` for one: the union.
+    alternatives: Option<Vec<Selection<I>>>,
+}
+
+impl<I: SelectionSchema> IndexRestriction<I> {
+    /// The restriction of `alternatives`, each on the index's columns; `None`
+    /// without any.
+    fn new(alternatives: Vec<I::Domains>) -> Option<Self> {
+        let union = I::selection(&I::guarantees(&alternatives)?);
+        let alternatives =
+            (alternatives.len() > 1).then(|| alternatives.iter().map(I::selection).collect());
+        Some(Self {
+            union,
+            alternatives,
+        })
+    }
+
+    /// What every row of the query satisfies: the union of its alternatives,
+    /// column by column, which restricts the key's fields after the lanes.
+    pub fn union(&self) -> &Selection<I> {
+        &self.union
+    }
+
+    /// Each alternative that can be true, which the lane rule takes one at a
+    /// time.
+    pub fn alternatives(&self) -> &[Selection<I>] {
+        self.alternatives
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&self.union))
+    }
+}
+
+/// The restriction of a query of one alternative, `selection`, such as one
+/// without OR: both its union and its only alternative.
+impl<I: SelectionSchema> From<Selection<I>> for IndexRestriction<I> {
+    fn from(selection: Selection<I>) -> Self {
+        Self {
+            union: selection,
+            alternatives: None,
+        }
+    }
 }

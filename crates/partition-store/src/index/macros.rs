@@ -295,10 +295,30 @@ macro_rules! define_secondary_index {
             const VALUE: &'static [&'static str] = &[$(stringify!($value_field)),*];
             const DELIVERS: Option<(&'static str, restate_storage_query_api::schema::index::Direction)> =
                 crate::index::macros::define_secondary_index!(@delivers $delivers);
+            crate::index::macros::define_secondary_index!(@lanes $view $key $lanes_const);
         }
         const _: () = crate::index::check_view::<$view>();
 
         crate::index::macros::define_secondary_index!(@select $view $key $fields $lanes $lanes_const);
+    };
+
+    // A key with lanes states what each lane shows, as its view says, and how
+    // many a read opens, by the view's lane rule.
+    (@lanes $view:ident $key:ident []) => {};
+    (@lanes $view:ident $key:ident [$lanes:ident]) => {
+        const LANE_COLUMNS: &'static [restate_storage_query_api::schema::index::LaneColumn<
+            restate_storage_query_api::schema::index::PrimaryColumnOf<Self>,
+        >] = <$view as restate_storage_query_api::schema::index::LaneView>::LANE_COLUMNS;
+
+        fn lanes(
+            alternatives: &[restate_storage_query_api::selection::Selection<Self>],
+        ) -> Option<crate::index::Lanes> {
+            Some(crate::index::Lanes::new(
+                <$key as crate::index::PrepareLaneSelection<$view>>::LANES.len(),
+                <$key as crate::index::PrepareLaneSelection<$view>>::candidate_lanes(alternatives)
+                    .map(|(stage, _)| stage),
+            ))
+        }
     };
 
     // A key without lanes binds a view's columns to its fields.

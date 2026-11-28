@@ -248,6 +248,63 @@ impl<V: PartialOrd> ValuePredicate<V> {
     }
 }
 
+impl<V> ValuePredicate<V> {
+    /// Its shape, whatever the value type: a list of values, or a range.
+    pub fn restriction(&self) -> Restriction {
+        match self {
+            Self::Equal(_) => Restriction::Points(1),
+            Self::In(values) => Restriction::Points(values.len()),
+            Self::Range { lower, upper } => Restriction::Range {
+                lower: !matches!(lower, Bound::Unbounded),
+                upper: !matches!(upper, Bound::Unbounded),
+            },
+        }
+    }
+}
+
+/// The shape of the conditions on one column, whatever its type, as a planner
+/// asks of it: `created_at >= T` is a range bounded below, `vqueue_id IN (…)`
+/// a list of points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restriction {
+    /// Values in a list of this many.
+    Points(usize),
+    /// Values between two ends, each bounded or not. `IS NOT NULL` is bounded
+    /// below: NULL is the least value.
+    Range { lower: bool, upper: bool },
+}
+
+impl Restriction {
+    /// The shape of two conditions on the same column, both true: a list if
+    /// either is one, at most as long; otherwise a range bounded where either
+    /// is.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Points(left), Self::Points(right)) => Self::Points(left.min(right)),
+            (points @ Self::Points(_), _) | (_, points @ Self::Points(_)) => points,
+            (
+                Self::Range { lower, upper },
+                Self::Range {
+                    lower: other_lower,
+                    upper: other_upper,
+                },
+            ) => Self::Range {
+                lower: lower || other_lower,
+                upper: upper || other_upper,
+            },
+        }
+    }
+
+    /// Whether the values are bounded from below: points, or a range with a
+    /// lower end, such as "since T".
+    pub fn bounded_below(self) -> bool {
+        match self {
+            Self::Points(_) => true,
+            Self::Range { lower, .. } => lower,
+        }
+    }
+}
+
 /// Clauses grouped by their logical column, usually built with [`Selection::and`].
 ///
 /// All clauses are conjunctive. A column with no clauses is unconstrained.

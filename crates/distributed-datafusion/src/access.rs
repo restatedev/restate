@@ -10,6 +10,100 @@
 
 //! Source-owned primary access. The engine groups complete keys by partition;
 //! their representation and validation belong to the selected physical source.
+//!
+//! # Reading an index instead of a table
+//!
+//! A table lists the complete indexes that can replace a scan of it, each a
+//! [`CompleteIndex`], in order of preference. For each query the planner
+//! decides which of them a partition may read. Four things go into that
+//! decision, each stated once, and only the last is a judgement:
+//!
+//! 1. **The declaration: what storage holds.** The partition store declares
+//!    each index once, with the views tables read it through
+//!    (`define_secondary_index!`; [`ViewBinding`], [`IndexView`]): which column
+//!    each key field shows, which order a read that merges its lanes, hours and
+//!    runs delivers, and which columns a read rebuilds exactly.
+//! 2. **The description: what reading it would do for this query.**
+//!    [`describe`] applies the query's restriction to a view: how many lanes it
+//!    keeps, how it restricts each key field, which order a read returns and
+//!    which columns it writes from the index alone.
+//! 3. **The capabilities: what this binary's reader can do.** [`ViewReader`]
+//!    limits the description before anyone judges it: an order only where the
+//!    reader merges into it, covered columns only where it writes them from the
+//!    index alone. No policy can make a read ordered, or answered from the keys
+//!    alone, when its reader can't do that.
+//! 4. **The policy: whether to read it.** An `AccessPolicy` is handed the
+//!    finished `Candidate`, with the table's preferences for it, and what the
+//!    query asks of its rows (a `Demand`), and says whether to read it: in the
+//!    demand's order, or in none. `RuleBased` states today's rules, below. Like
+//!    the rule-based and cost-based optimizers of Oracle, a later `CostBased`
+//!    policy, ranking candidates by statistics, is another implementation of
+//!    the same trait.
+//!
+//! Whatever a policy says, `select_access` keeps every read correct, and keeps
+//! the operator's switch:
+//!
+//! - complete primary keys come first, before any index;
+//! - **the index-reads switch**: an index that waits for it is read only where
+//!   this coordinator reads indexes (`experimental-enable-indexes`, and not
+//!   `admin.query-engine.disable-index-reads`). It is checked before any policy
+//!   sees a candidate, so no policy, a cost-based one included, can read past
+//!   it. The stage tables don't wait for it;
+//! - an index is read only where it holds every row the query can return, which
+//!   a partial one may not ([`CompleteIndex::admits`]), and only where every
+//!   worker knows the read (`workers_know`);
+//! - **the order contract**: candidates are kept in list order, and the first
+//!   one sets the order shipped to partitions. After an ordered first, a later
+//!   candidate is kept only in that same order; after an unordered first, every
+//!   later one is kept and ships no order either, since the plan above sorts. A
+//!   read chosen for the demand's order is one that delivers it;
+//! - **the fallback bound**, how many rows a partition that scans instead keeps,
+//!   sorted, is the first candidate's, and only where it ships the demand's
+//!   order and the source's predicate is every condition between the sort and
+//!   the source.
+//!
+//! A partition then reads the first candidate usable on its snapshot, and if
+//! none is, the first one's own scan, which the engine sorts where the plan
+//! relies on the order.
+//!
+//! # The rule-based policy
+//!
+//! `RuleBased` reads a candidate where one of these rules says so:
+//!
+//! | Rule | Reads the candidate … |
+//! |---|---|
+//! | **G1** order wanted | … in its order, forward or backward, when that is the demand's order, if it narrows the lanes (keeps fewer than all) or has none |
+//! | **G2** LIMIT without ORDER BY | … in no order, if it narrows the lanes; without lanes, if the query restricts a column of its key (the hour through the column it buckets) |
+//! | **G3** keys alone | … an index with an order, in no order, when it covers the query and the query restricts its order column to points or from below ("since T") |
+//! | **G4** index without an order | … in no order when the first key field after the lanes is a list of points, or it narrows the lanes and avoids the bulk lanes; when it covers the query, any narrower lanes |
+//! | **G5** preference | … in list order: the first rule that fits, for each entry in turn, and the order contract above |
+//!
+//! A table's preferences, each next to its list with its reason, adjust these
+//! rules for one entry ([`CompleteIndex`]): no keys-only read without an
+//! ordered demand (G3), no read for a LIMIT without an ORDER BY (G2), and, for
+//! the stage tables listed twice, what narrows each entry and which lanes are
+//! bulk (G4).
+//!
+//! **Examples.**
+//!
+//! 1. `SELECT id FROM sys_invocation_status WHERE effective_status = 'failed'
+//!    ORDER BY created_at DESC LIMIT 50`: `entry_by_status_created/1` keeps 1
+//!    of its 50 lanes, (finished, failed); `entry_by_created/1` has none. Both
+//!    deliver `created_at DESC`, the demand's order: G1 reads both, in list
+//!    order, `[entry_by_status_created/1, entry_by_created/1]`, with the
+//!    bound 50.
+//! 2. `SELECT count(*) FROM sys_vqueue_entry_status WHERE stage = 'finished'
+//!    AND transitioned_at >= T`: `entry_by_status_transitioned/1` keeps 10 of
+//!    its 50 lanes, covers the query, and the time is "since T": G3. The stage
+//!    tables keep 1 of 5 stages, and cover the query: G4. The list is
+//!    `[entry_by_status_transitioned/1, vqueue_stages]`, in no order, without
+//!    a bound.
+//! 3. `SELECT entry_id, status, created_at FROM sys_vqueue_entry_status WHERE
+//!    vqueue_id = 'q' ORDER BY created_at DESC LIMIT 5`: the stage tables come
+//!    first, for a list of queues (G4), in no order. `entry_by_created/1` is
+//!    read for the demand's order (G1), but after an unordered first it ships
+//!    none: `[vqueue_stages, entry_by_created/1]`, without a bound, and the plan
+//!    sorts above the source.
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -22,14 +116,22 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{physical_exprs_bag_equal, split_conjunction};
 use datafusion::physical_plan::PhysicalExpr;
 
-use restate_partition_store::index::ViewBinding;
+use restate_partition_store::index::{Lanes, ViewBinding};
 use restate_partition_store::lookup::{LookupBinding, LookupCandidates, LookupTable};
+use restate_storage_api::vqueue_table::Stage;
 use restate_storage_query_api::scan::ReadDirection;
-use restate_storage_query_api::schema::index::{IndexSchema, PrimarySchema, index_restriction};
+use restate_storage_query_api::schema::index::{
+    IndexRestriction, IndexSchema, IndexView, PrimaryColumnOf, PrimarySchema, Shown,
+    index_restriction,
+};
 use restate_storage_query_api::selection::domain::Domain;
-use restate_storage_query_api::selection::static_conjuncts;
+use restate_storage_query_api::selection::{
+    Restriction, Selection, SelectionLiteral, SelectionValue, ValuePredicate,
+    ValuePredicateBuilder, static_conjuncts,
+};
 use restate_storage_query_api::{LogicalSchema, SelectionSchema};
 use restate_types::SemanticRestateVersion;
+use restate_types::config::Configuration;
 use restate_types::nodes_config::NodesConfiguration;
 use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
@@ -40,45 +142,34 @@ use crate::source_registry::PartitionSourceDescriptor;
 pub(crate) type SelectPrimary =
     fn(&[Arc<dyn PhysicalExpr>]) -> anyhow::Result<Option<Box<dyn PrimarySelection>>>;
 
-/// An index holding a complete reference for every row of its primary, so that
-/// reading it can replace a scan of the primary, together with the planner's
-/// policy for when to do so.
+/// One entry of a table's list of indexes: a view of an index that holds a
+/// complete reference for every row of the table, so that reading it can
+/// replace a scan, the reader that reads it, and the table's preferences for
+/// it. What the index holds and what the reader can do are the view's and the
+/// reader's ([`describe`]); an entry states only where it differs from the
+/// policy's defaults, each with its reason.
 pub trait CompleteIndex: 'static {
-    type Index: IndexSchema;
+    /// The view read: storage's binding of it states what the index holds.
+    type Index: ViewBinding;
 
-    /// The Restate version that introduced reading this index for its primary.
-    /// A worker of an older version can't serve the index work, so the
-    /// coordinator chooses the index only where every worker runs at least this
-    /// version ([`workers_know`]). For an index of
-    /// the partition store's registry, its definition's version.
-    const INTRODUCED: SemanticRestateVersion;
+    /// This binary's reader of the view: what it can deliver.
+    type Reader: ViewReader<Self::Index>;
 
-    /// The order in which every read of the index returns a partition's rows,
-    /// by columns of the primary's SQL view, whatever the restriction. The
-    /// planner can then merge partitions instead of sorting them, and stop early
-    /// under a LIMIT.
-    const ORDERING: &'static [IndexOrder<PrimaryColumn<Self>>] = &[];
+    /// Whether to read the index for its keys alone without an ordered demand
+    /// (rule G3). Yes, unless the entry says otherwise.
+    const COVERED_WITHOUT_DEMAND: bool = true;
 
-    /// Whether the restriction a query places on the index (see
-    /// [`index_restriction`]) makes reading the index worthwhile. Proven-empty
-    /// restrictions never reach this policy: the primary scan reads nothing too.
-    fn useful(restriction: &<Self::Index as SelectionSchema>::Domains) -> bool;
+    /// Whether to read the index for a LIMIT without an ORDER BY (rule G2).
+    /// Yes, unless the entry says otherwise.
+    const LIMIT_WITHOUT_ORDER: bool = true;
 
-    /// The primary columns a read of the index produces from what the index
-    /// itself holds, its keys and the values stored with them, which always
-    /// equal the primary record's. A query that needs no other column, its
-    /// conditions' included, reads the index alone without fetching a primary
-    /// record: a covered read ([`covers`]).
-    const COVERS: &'static [PrimaryColumn<Self>] = &[];
+    /// What narrows a read of an index without an order (rule G4). Either,
+    /// unless the entry says otherwise, as where a table lists an index twice.
+    const NARROWED_BY: Narrowing = Narrowing::Either;
 
-    /// Whether a covered read pays off for `restriction`. One that does is
-    /// chosen without a demand, in no order ([`IndexUse::Unordered`]), even for
-    /// an index that otherwise needs one ([`Self::NEEDS_ORDERED_DEMAND`]); such
-    /// an index opts in by overriding this, and by default doesn't. Any other
-    /// index, by default, as [`Self::useful`] says.
-    fn useful_covered(restriction: &<Self::Index as SelectionSchema>::Domains) -> bool {
-        !Self::NEEDS_ORDERED_DEMAND && Self::useful(restriction)
-    }
+    /// The stages whose lanes hold most rows, which a read that fetches each
+    /// row's record avoids (rule G4). None, unless the entry says otherwise.
+    const BULK_LANES: &'static [Stage] = &[];
 
     /// Whether the index holds every row the query can return. An index of
     /// every row of its primary does. A partial index, which holds only some,
@@ -88,55 +179,36 @@ pub trait CompleteIndex: 'static {
     fn admits(_alternatives: &[<PrimaryOf<Self> as SelectionSchema>::Domains]) -> bool {
         true
     }
-
-    /// Whether the index pays off only for a query that wants the first rows in
-    /// exactly its declared [`Self::ORDERING`] or its exact reverse: a bounded
-    /// sort above the source whose whole order is one of them, null placement
-    /// included where a column can be NULL ([`IndexOrder::never_null`]). The
-    /// read, forward or backward, then stops early. Without such a demand,
-    /// reading every candidate and its primary record can cost more than the
-    /// scan it replaces. Two reads are chosen without one, in no order, where
-    /// the index says so: a LIMIT without an ORDER BY that the index narrows
-    /// ([`Self::useful_unordered`]), and a covered read
-    /// ([`Self::useful_covered`]).
-    ///
-    /// The query's other conditions, whatever they are, are checked on every
-    /// row the read returns, as on a scan's. Whether they reject most
-    /// candidates is not judged: a read that visits many in vain is still
-    /// chosen. A condition fails the query where it fails on a row the read
-    /// evaluates; a row outside the index's restriction is never evaluated,
-    /// so nothing is promised about errors another plan, such as a scan,
-    /// might meet there.
-    const NEEDS_ORDERED_DEMAND: bool = false;
-
-    /// Whether the index also pays off for a query that wants any first rows in
-    /// no order, a LIMIT without an ORDER BY: only where `restriction` narrows
-    /// what the read visits, since a scan stops after the LIMIT's rows too.
-    /// Consulted only with [`Self::NEEDS_ORDERED_DEMAND`]. Such a read ships no
-    /// order ([`ordering`]), so a partition that can't read the index scans
-    /// without sorting and stops at the LIMIT as before.
-    fn useful_unordered(_restriction: &<Self::Index as SelectionSchema>::Domains) -> bool {
-        false
-    }
 }
 
-/// What this binary's reader of an index view can do: facts about the code
+/// What narrows a read of an index without an order, such as the stage tables
+/// (rule G4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Narrowing {
+    /// A list of points on the first key field after the lanes, such as a few
+    /// queues.
+    Points,
+    /// Fewer lanes than all, such as a few stages.
+    Lanes,
+    /// Either of them.
+    Either,
+}
+
+/// What this binary's reader of index view `V` can do: facts about the code
 /// that reads it, not preferences. Storage's binding says which order a merging
 /// read delivers and which columns the index rebuilds; a reader that doesn't
 /// merge delivers no order, and one without a keys-only path fetches every
-/// record whatever the index holds. A later step applies these facts to each
-/// candidate before any policy runs, so that no policy can choose a read its
-/// reader can't serve. Nothing reads them yet; each reader's are written next
-/// to its table's `prepare_read`.
+/// record whatever the index holds. [`describe`] applies these facts to each
+/// description before any policy sees it. Each reader's are written next to its
+/// table's `prepare_read`; one reader may read several views, such as the
+/// invocations' reader of both entry indexes.
 ///
-/// For example, `entry_by_created/1`'s reader merges each hour's runs into
-/// `created_at DESC` and answers a query of the columns the index rebuilds from
-/// its keys alone. The stage tables' reader merges nothing, since they deliver
-/// no order, and answers from the stage records alone, which copy exactly what
-/// the entry statuses hold, except the metadata.
-pub trait ViewReader {
-    /// The view it reads, and through it how storage serves that view.
-    type View: ViewBinding;
+/// For example, `entry_by_created/1`'s reader for entries merges each hour's
+/// runs into `created_at DESC` and answers a query of the columns the index
+/// rebuilds from its keys alone. The stage tables' reader merges nothing, since
+/// they deliver no order, and answers from the stage records alone, which copy
+/// exactly what the entry statuses hold, except the metadata.
+pub trait ViewReader<V: ViewBinding> {
     /// Whether it merges lanes, buckets and runs into the order the binding
     /// delivers ([`ViewBinding::DELIVERS`]).
     const MERGES: bool;
@@ -149,30 +221,319 @@ pub trait ViewReader {
     const DROPS_ROWS: bool;
 }
 
-/// Fails the build where reader `R` merges into an order its binding doesn't
-/// deliver: call it in a `const _: () = check_reader::<R>();` next to the reader.
-pub const fn check_reader<R: ViewReader>() {
+/// Fails the build where reader `R` merges into an order view `V`'s binding
+/// doesn't deliver: call it in a `const _: () = check_reader::<V, R>();` next
+/// to the reader.
+pub const fn check_reader<V: ViewBinding, R: ViewReader<V>>() {
     assert!(
-        !R::MERGES || <R::View as ViewBinding>::DELIVERS.is_some(),
+        !R::MERGES || V::DELIVERS.is_some(),
         "check_reader: a reader merges into the order its binding delivers"
     );
 }
 
-type PrimaryOf<B> = <<B as CompleteIndex>::Index as IndexSchema>::Primary;
-type PrimaryColumn<B> = <PrimaryOf<B> as SelectionSchema>::Column;
+/// What reading one index view would do for a query, before any preference:
+/// facts only, as [`describe`] derives them from the view, storage's binding
+/// and this binary's reader.
+///
+/// For example, `entry_by_status_created/1` read for `sys_vqueue_entry_status`
+/// where `status = 'failed'`:
+///
+/// ```text
+/// index       entry_by_status_created/1, read since v1.8.2, with index reads on
+/// lanes       1 of 50: (finished, failed)
+/// fields      created_hour: created_at, unrestricted; target_service_name: hidden;
+///             created_at: unrestricted
+/// order       created_at DESC, never NULL: the reader merges the lanes and their runs
+/// covers      partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+///             stage, status, created_at
+/// drops rows  no
+/// ```
+///
+/// Read for `sys_invocation_status`, the same index covers nothing: that reader
+/// always fetches the invocation's status, and skips state mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Description<C> {
+    /// The definition read, such as `"entry_by_status_created/1"`: what
+    /// `EXPLAIN` shows and index work carries.
+    pub index: &'static str,
+    /// The first release that reads this view: a coordinator reads it only where
+    /// every worker runs at least this one (`workers_know`).
+    pub introduced: SemanticRestateVersion,
+    /// Whether the view is read only with index reads switched on.
+    pub gated: bool,
+    /// How many of the key's lanes the query keeps, of all the key holds, and
+    /// in which stages; `None` for a key without lanes.
+    pub lanes: Option<Lanes>,
+    /// How the query restricts each key field after the lanes, in key order, up
+    /// to the reference.
+    pub fields: Vec<FieldRestriction<C>>,
+    /// The order in which a read returns a partition's rows; `None` if the key
+    /// delivers none, or the reader doesn't merge into it.
+    pub order: Option<Delivered<C>>,
+    /// The primary columns a read writes from the index alone, as the table's
+    /// own rows show them; empty if the reader always fetches the record.
+    pub covers: Vec<C>,
+    /// Whether the reader skips rows of its own besides the query's conditions:
+    /// then not every key it reads becomes a row.
+    pub drops_rows: bool,
+}
 
-/// One column of an index read's declared order.
-#[derive(Debug, Clone, Copy)]
-pub struct IndexOrder<C> {
+/// How a query restricts one key field: through the column the field shows, or
+/// the column it derives a bucket from, such as the hour of `created_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldRestriction<C> {
+    /// That column; `None` for a field the table doesn't show.
+    pub column: Option<C>,
+    /// The query's conditions on the column; `None` if it has none.
+    pub restriction: Option<Restriction>,
+}
+
+/// The order a read delivers: by one column, in one direction. NULL, the least
+/// value, comes first ascending and last descending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delivered<C> {
     pub column: C,
-    pub options: SortOptions,
-    /// Whether the source sets this column on every row it returns, through
-    /// the index and when its partition scans instead. Then where a query puts
-    /// NULLs changes nothing: `created_at DESC`, which is `NULLS FIRST`, and
-    /// `created_at DESC NULLS LAST` read the index alike, and the read's rows
-    /// are in the order the query asked for. Proven by the source's row
-    /// writer, not by its schema: every generated column is nullable.
+    pub descending: bool,
+    /// Whether the column is never NULL: its native type isn't an `Option`, so
+    /// where a query puts NULLs changes nothing. `created_at DESC`, which is
+    /// `NULLS FIRST`, and `created_at DESC NULLS LAST` read the index alike.
     pub never_null: bool,
+}
+
+/// Describes reading view `V` with reader `R` for a query whose restriction on
+/// the view is `restriction` ([`index_restriction`]): storage's facts, with the
+/// reader's capabilities applied, and no preference.
+///
+/// - **Identity, version and gate** are the binding's: its definition, the
+///   first release that reads the view, and whether reads wait for index reads
+///   to be switched on.
+/// - **Lanes**: how many of the key's lanes the restriction keeps, by the
+///   view's lane rule, which takes each alternative in turn: the lanes the
+///   worker opens.
+/// - **Fields**: the conditions of the alternatives' union on the column each
+///   key field after the lanes shows or buckets, by their shape
+///   ([`Restriction`]).
+/// - **Order**: the order the binding delivers, by the column the view shows
+///   in that field, only if `R` merges into it.
+/// - **Coverage**: the columns the view rebuilds exactly, only if `R` writes
+///   them from the index alone. They are each key field's column, each lane
+///   column a lane shows one value of, each stored value field's columns, and
+///   the columns the reference gives.
+///
+/// So `entry_by_created/1`'s description for entries covers
+/// `created_at` and what its reference gives, and its description for
+/// invocations covers nothing.
+pub fn describe<V, R>(restriction: &IndexRestriction<V>) -> Description<PrimaryColumnOf<V>>
+where
+    V: ViewBinding,
+    R: ViewReader<V>,
+{
+    let clauses = |column| match restriction.union() {
+        Selection::Predicates(predicates) => predicates.for_column(column),
+        Selection::All | Selection::Empty => &[],
+    };
+    let fields = <V as IndexView>::KEY
+        .iter()
+        .skip_while(|field| matches!(field.shows, Shown::Lane))
+        .take_while(|field| !matches!(field.shows, Shown::Reference))
+        .map(|field| {
+            let column = match field.shows {
+                Shown::Column(column, _) | Shown::Bucket(column, _) => Some(column),
+                Shown::Lane | Shown::Hidden | Shown::Reference => None,
+            };
+            FieldRestriction {
+                column: column.and_then(primary::<V>),
+                restriction: column.and_then(|column| {
+                    clauses(column)
+                        .iter()
+                        .map(<V as SelectionSchema>::restriction)
+                        .reduce(Restriction::and)
+                }),
+            }
+        })
+        .collect();
+    Description {
+        index: V::DEFINITION,
+        introduced: V::INTRODUCED,
+        gated: V::GATED,
+        lanes: V::lanes(restriction.alternatives()),
+        fields,
+        order: delivered::<V, R>(),
+        covers: rebuilt::<V, R>(),
+        drops_rows: R::DROPS_ROWS,
+    }
+}
+
+/// The primary column a column of view `V` is: the one of its name.
+fn primary<V: IndexSchema>(column: <V as SelectionSchema>::Column) -> Option<PrimaryColumnOf<V>> {
+    <V::Primary as SelectionSchema>::column_from_tag(<V as SelectionSchema>::tag(column))
+}
+
+/// The order a read of view `V` by reader `R` delivers: the binding's, by the
+/// column the view shows in the delivered field, if `R` merges into it.
+fn delivered<V: ViewBinding, R: ViewReader<V>>() -> Option<Delivered<PrimaryColumnOf<V>>> {
+    let (tag, direction) = V::DELIVERS.filter(|_| R::MERGES)?;
+    let field = <V as IndexView>::KEY
+        .iter()
+        .find(|field| field.tag == tag)?;
+    let Shown::Column(column, _) = field.shows else {
+        return None;
+    };
+    let column = primary::<V>(column)?;
+    Some(Delivered {
+        column,
+        descending: direction.is_descending(),
+        never_null: !takes_null::<V::Primary>(column),
+    })
+}
+
+/// The primary columns a read of view `V` by reader `R` writes from the index
+/// alone: the ones the view rebuilds exactly, if `R` has a keys-only path.
+fn rebuilt<V: ViewBinding, R: ViewReader<V>>() -> Vec<PrimaryColumnOf<V>> {
+    let mut covers = Vec::new();
+    if R::KEYS_ONLY {
+        let key = <V as IndexView>::KEY
+            .iter()
+            .filter_map(|field| match field.shows {
+                Shown::Column(column, _) => primary::<V>(column),
+                _ => None,
+            });
+        let lanes = V::LANE_COLUMNS
+            .iter()
+            .filter(|lane| lane.one_per_lane())
+            .map(|lane| lane.column);
+        let stored = <V as IndexView>::STORED
+            .iter()
+            .flat_map(|stored| stored.shows.iter().copied());
+        let given = <V as IndexView>::GIVES.iter().copied();
+        for column in key.chain(lanes).chain(stored).chain(given) {
+            if !covers.contains(&column) {
+                covers.push(column);
+            }
+        }
+    }
+    covers
+}
+
+/// Whether `column` can hold NULL: its native type takes a NULL literal, which
+/// only an `Option` does ([`SelectionValue`]).
+fn takes_null<S: SelectionSchema>(column: S::Column) -> bool {
+    struct Null;
+    impl ValuePredicateBuilder for Null {
+        fn build<V: SelectionValue>(self) -> Option<ValuePredicate<V>> {
+            V::from_literal(SelectionLiteral::Null)
+                .ok()
+                .map(ValuePredicate::Equal)
+        }
+    }
+    S::value_clause(column, Null).is_some()
+}
+
+type PrimaryOf<B> = <<B as CompleteIndex>::Index as IndexSchema>::Primary;
+
+/// The SQL name of a primary column of `B`, if SQL shows it.
+fn sql_name<B: CompleteIndex>(column: PrimaryColumnOf<B::Index>) -> Option<&'static str> {
+    <PrimaryOf<B> as SelectionSchema>::sql_name(column)
+}
+
+/// The order a read of `B` delivers, by its column's SQL name.
+fn order<B: CompleteIndex>() -> Option<Delivered<&'static str>> {
+    delivered::<B::Index, B::Reader>().and_then(named::<B>)
+}
+
+/// `order`, by its column's SQL name: none if SQL can't name it.
+fn named<B: CompleteIndex>(
+    order: Delivered<PrimaryColumnOf<B::Index>>,
+) -> Option<Delivered<&'static str>> {
+    Some(Delivered {
+        column: sql_name::<B>(order.column)?,
+        descending: order.descending,
+        never_null: order.never_null,
+    })
+}
+
+/// Whether `projection`, a scan's columns, its conditions' included, lies in
+/// the columns a read of `B` writes from the index alone ([`describe`]): the
+/// coordinator and the worker read the same projection, so they agree on a
+/// covered read.
+pub(crate) fn covers<B: CompleteIndex>(projection: &Schema) -> bool {
+    covered::<B>(&rebuilt::<B::Index, B::Reader>(), projection)
+}
+
+/// Whether `projection` lies in `covers`, columns of `B`'s primary.
+fn covered<B: CompleteIndex>(covers: &[PrimaryColumnOf<B::Index>], projection: &Schema) -> bool {
+    !covers.is_empty()
+        && projection.fields().iter().all(|field| {
+            covers
+                .iter()
+                .any(|&column| sql_name::<B>(column) == Some(field.name()))
+        })
+}
+
+/// The columns a read of `B` writes from the index alone, by SQL name, such as
+/// the stage tables' from their records.
+pub(crate) fn covered_columns<B: CompleteIndex>() -> Vec<&'static str> {
+    rebuilt::<B::Index, B::Reader>()
+        .into_iter()
+        .filter_map(sql_name::<B>)
+        .collect()
+}
+
+impl Delivered<&'static str> {
+    /// Which way a read returns rows in `demand`'s order, if one does: forward
+    /// for exactly this order, backward for its exact reverse, where NULLs go
+    /// included unless the column is never NULL. A demand that asks for no
+    /// order takes any: forward.
+    pub(crate) fn direction_for(&self, demand: &Demand) -> Option<ReadDirection> {
+        if demand.ordering.is_empty() {
+            return Some(ReadDirection::Forward);
+        }
+        let mut columns = Vec::with_capacity(demand.ordering.len());
+        for sort in demand.ordering.iter() {
+            columns.push((sort.expr.downcast_ref::<Column>()?.name(), sort.options));
+        }
+        self.direction_of(&columns)
+    }
+
+    /// Which way `columns`, each a name and its sort options, run through this
+    /// order: forward, backward (every column reversed, NULLs too unless never
+    /// NULL), or neither.
+    fn direction_of(&self, columns: &[(&str, SortOptions)]) -> Option<ReadDirection> {
+        let [(name, options)] = columns else {
+            return None;
+        };
+        if *name != self.column {
+            return None;
+        }
+        let runs = |backward: bool| {
+            options.descending == (self.descending != backward)
+                && (self.never_null || options.nulls_first == (!self.descending != backward))
+        };
+        if runs(false) {
+            Some(ReadDirection::Forward)
+        } else if runs(true) {
+            Some(ReadDirection::Backward)
+        } else {
+            None
+        }
+    }
+
+    /// The order a read ships for `demand`: this order, or its exact reverse
+    /// where `demand` asks for that ([`Self::direction_for`]). NULLs go where
+    /// `demand` puts them if the column is never NULL: the same rows in the same
+    /// order, so that the planner adds no sort for the query's own spelling.
+    fn ordering(&self, demand: Option<&Demand>) -> Vec<SortedColumn> {
+        let asked = demand.and_then(|demand| Some((&demand.ordering, self.direction_for(demand)?)));
+        let backward = matches!(asked, Some((_, ReadDirection::Backward)));
+        vec![SortedColumn {
+            name: self.column.to_owned(),
+            descending: self.descending != backward,
+            nulls_first: match asked.and_then(|(asked, _)| asked.first()) {
+                Some(asked) if self.never_null => asked.options.nulls_first,
+                _ => !self.descending != backward,
+            },
+        }]
+    }
 }
 
 /// One column of a declared order, by its SQL name, sent with index work.
@@ -186,29 +547,239 @@ pub(crate) struct SortedColumn {
     pub(crate) nulls_first: bool,
 }
 
+/// Which way to read `order` for work shipped with `ordering`, the order the
+/// coordinator planned for and declared to DataFusion: any other order fails the
+/// read, since nothing downstream checks that rows come in the declared order.
+/// Without an order ([`IndexUse::Unordered`]), forward.
+fn shipped_direction(
+    index: &str,
+    order: Option<Delivered<&'static str>>,
+    ordering: &[SortedColumn],
+) -> anyhow::Result<ReadDirection> {
+    if ordering.is_empty() {
+        return Ok(ReadDirection::Forward);
+    }
+    let columns: Vec<_> = ordering
+        .iter()
+        .map(|column| {
+            (
+                column.name.as_str(),
+                SortOptions {
+                    descending: column.descending,
+                    nulls_first: column.nulls_first,
+                },
+            )
+        })
+        .collect();
+    order
+        .and_then(|order| order.direction_of(&columns))
+        .ok_or_else(|| {
+            anyhow::anyhow!("index '{index}' can't return rows in the order {ordering:?}")
+        })
+}
+
+/// One list entry's read for one query, as a policy decides on it: its
+/// description by SQL column names, whether the query reads only columns it
+/// covers, and the table's preferences for the entry. Facts only: a policy
+/// reads a candidate and can't change it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    /// The definition read, such as `"entry_by_status_created/1"`.
+    pub(crate) index: &'static str,
+    /// Whether the view is read only with index reads switched on.
+    pub(crate) gated: bool,
+    /// The lanes the query keeps; `None` for a key without lanes.
+    pub(crate) lanes: Option<LaneChoice>,
+    /// How the query restricts each key field after the lanes, in key order, up
+    /// to the reference, by the column's SQL name.
+    pub(crate) fields: Vec<FieldRestriction<&'static str>>,
+    /// The order a read delivers, by its column's SQL name.
+    pub(crate) order: Option<Delivered<&'static str>>,
+    /// Whether the reader writes every column the query reads from the index
+    /// alone, fetching no record.
+    pub(crate) covered: bool,
+    /// Whether the reader skips rows of its own besides the query's conditions.
+    pub(crate) drops_rows: bool,
+    /// The table's preferences for this entry.
+    pub(crate) prefer: Preferences,
+}
+
+/// How many of a key's lanes a query keeps, of all the key holds, and whether
+/// one of them is in the entry's bulk stages ([`CompleteIndex::BULK_LANES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneChoice {
+    pub(crate) kept: usize,
+    pub(crate) total: usize,
+    pub(crate) bulk: bool,
+}
+
+impl LaneChoice {
+    /// Whether the query keeps fewer lanes than all.
+    fn narrow(&self) -> bool {
+        self.kept < self.total
+    }
+}
+
+/// A table's preferences for one list entry ([`CompleteIndex`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Preferences {
+    pub(crate) covered_without_demand: bool,
+    pub(crate) limit_without_order: bool,
+    pub(crate) narrowed_by: Narrowing,
+}
+
+impl Candidate {
+    /// List entry `B`'s candidate for a query whose restriction on its view is
+    /// `restriction`, reading `projection`.
+    fn of<B: CompleteIndex>(restriction: &IndexRestriction<B::Index>, projection: &Schema) -> Self {
+        let description = describe::<B::Index, B::Reader>(restriction);
+        Self {
+            index: description.index,
+            gated: description.gated,
+            lanes: description.lanes.map(|lanes| LaneChoice {
+                kept: lanes.kept,
+                total: lanes.total,
+                bulk: B::BULK_LANES.iter().any(|&stage| lanes.opens(stage)),
+            }),
+            fields: description
+                .fields
+                .iter()
+                .map(|field| FieldRestriction {
+                    column: field.column.and_then(sql_name::<B>),
+                    restriction: field.restriction,
+                })
+                .collect(),
+            order: description.order.and_then(named::<B>),
+            covered: covered::<B>(&description.covers, projection),
+            drops_rows: description.drops_rows,
+            prefer: Preferences {
+                covered_without_demand: B::COVERED_WITHOUT_DEMAND,
+                limit_without_order: B::LIMIT_WITHOUT_ORDER,
+                narrowed_by: B::NARROWED_BY,
+            },
+        }
+    }
+
+    /// The query's conditions on `column`, by its SQL name, where a key field
+    /// shows or buckets it.
+    fn restriction_of(&self, column: &str) -> Option<Restriction> {
+        self.fields
+            .iter()
+            .find(|field| field.column == Some(column))
+            .and_then(|field| field.restriction)
+    }
+}
+
+/// Why the planner reads an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexUse {
+    /// For what a bounded sort or a LIMIT above the source asks of its rows: the
+    /// read ships the index's order, which is the demand's, and stops early.
+    Demand,
+    /// In no order. Nothing above the source relies on an order, so a partition
+    /// that can't read the index scans without sorting.
+    Unordered,
+}
+
+/// Decides whether to read a candidate, and why: the one replaceable part of
+/// choosing an index read (see the module docs). A policy sees each list entry's
+/// finished candidate in turn, with the demand, and can't make a read ordered,
+/// or covered, when its reader can't do that, nor read past the index-reads
+/// switch; the switch, the order contract, the fallback bound, admission and the
+/// workers' versions stay with `select_access`.
+pub(crate) trait AccessPolicy {
+    /// Whether to read `candidate` for a query whose source is asked `demand`
+    /// of its rows, if anything: for the demand, in its order, or in no order.
+    /// `None`: not this one.
+    fn choose(&self, candidate: &Candidate, demand: Option<&Demand>) -> Option<IndexUse>;
+}
+
+/// Today's rules, generic over the candidates (rules G1–G5, module docs). Like
+/// the rule-based optimizer of Oracle, it judges by fixed rules on the shape of
+/// a read, such as how many lanes it keeps or whether a time is bounded from
+/// below, not by statistics; their size guesses, such as "fewer lanes than all"
+/// or "since T", stand in for estimates until a cost-based policy ranks reads
+/// by them.
+pub(crate) struct RuleBased;
+
+impl AccessPolicy for RuleBased {
+    fn choose(&self, candidate: &Candidate, demand: Option<&Demand>) -> Option<IndexUse> {
+        let Some(order) = candidate.order else {
+            return Self::unordered(candidate);
+        };
+        let narrow = candidate.lanes.is_none_or(|lanes| lanes.narrow());
+        let served = demand.filter(|_| narrow).and_then(|demand| {
+            if demand.ordering.is_empty() {
+                // G2: a LIMIT without an ORDER BY, where the read narrows.
+                let narrowed = match candidate.lanes {
+                    Some(_) => true,
+                    None => candidate
+                        .fields
+                        .iter()
+                        .any(|field| field.restriction.is_some()),
+                };
+                (candidate.prefer.limit_without_order && narrowed).then_some(IndexUse::Unordered)
+            } else {
+                // G1: the demand's order.
+                order.direction_for(demand).map(|_| IndexUse::Demand)
+            }
+        });
+        // G3: the keys alone, since a time.
+        served.or_else(|| {
+            (candidate.covered
+                && candidate.prefer.covered_without_demand
+                && candidate
+                    .restriction_of(order.column)
+                    .is_some_and(Restriction::bounded_below))
+            .then_some(IndexUse::Unordered)
+        })
+    }
+}
+
+impl RuleBased {
+    /// G4: an index without an order, by what narrows it.
+    fn unordered(candidate: &Candidate) -> Option<IndexUse> {
+        let points = || {
+            candidate
+                .fields
+                .first()
+                .is_some_and(|field| matches!(field.restriction, Some(Restriction::Points(_))))
+        };
+        let lanes = || {
+            candidate
+                .lanes
+                .is_some_and(|lanes| lanes.narrow() && (candidate.covered || !lanes.bulk))
+        };
+        let narrowed = match candidate.prefer.narrowed_by {
+            Narrowing::Points => points(),
+            Narrowing::Lanes => lanes(),
+            Narrowing::Either => points() || lanes(),
+        };
+        narrowed.then_some(IndexUse::Unordered)
+    }
+}
+
 /// A complete index declared on a source whose logical schema is `P`.
 ///
 /// [`Self::of`] is the only constructor. It derives the identity sent with index
-/// work, the restriction analysis and the policy from one [`CompleteIndex`], so
-/// they cannot disagree, and it requires `P` to be that index's primary schema:
+/// work, the restriction analysis and the candidate from one [`CompleteIndex`],
+/// so they cannot disagree, and it requires `P` to be that index's primary
+/// schema:
 ///
 /// ```
 /// use datafusion::arrow::datatypes::DataType;
 /// use restate_distributed_datafusion::access::{CompleteIndex, IndexAccess};
+/// use restate_partition_store::vqueue_table::StageReads;
 /// use restate_storage_query_api::schema::index::PrimarySchema;
-/// use restate_storage_query_api::tables::index::{EntryByQueue, EntryByQueueDomains};
+/// use restate_storage_query_api::tables::index::EntryByQueue;
 /// use restate_storage_query_api::tables::vqueue_entry_status::VqueueEntryStatus;
 /// use restate_storage_query_api::{ShardingScheme, define_schema};
-/// use restate_types::SemanticRestateVersion;
 /// use restate_types::identifiers::InvocationId;
 ///
 /// struct Queues;
 /// impl CompleteIndex for Queues {
 ///     type Index = EntryByQueue;
-///     const INTRODUCED: SemanticRestateVersion = SemanticRestateVersion::new(1, 8, 2);
-///     fn useful(restriction: &EntryByQueueDomains) -> bool {
-///         restriction.vqueue_id.to_predicate().is_some()
-///     }
+///     type Reader = StageReads;
 /// }
 /// const QUEUES: IndexAccess<VqueueEntryStatus> = IndexAccess::of::<Queues>();
 ///
@@ -231,17 +802,14 @@ pub(crate) struct SortedColumn {
 /// ```compile_fail
 /// # use datafusion::arrow::datatypes::DataType;
 /// # use restate_distributed_datafusion::access::{CompleteIndex, IndexAccess};
-/// # use restate_storage_query_api::tables::index::{EntryByQueue, EntryByQueueDomains};
+/// # use restate_partition_store::vqueue_table::StageReads;
+/// # use restate_storage_query_api::tables::index::EntryByQueue;
 /// # use restate_storage_query_api::{ShardingScheme, define_schema};
-/// # use restate_types::SemanticRestateVersion;
 /// # use restate_types::identifiers::InvocationId;
 /// # struct Queues;
 /// # impl CompleteIndex for Queues {
 /// #     type Index = EntryByQueue;
-/// #     const INTRODUCED: SemanticRestateVersion = SemanticRestateVersion::new(1, 8, 2);
-/// #     fn useful(restriction: &EntryByQueueDomains) -> bool {
-/// #         restriction.vqueue_id.to_predicate().is_some()
-/// #     }
+/// #     type Reader = StageReads;
 /// # }
 /// # define_schema! {
 /// #     invocations {
@@ -269,9 +837,8 @@ impl<P> IndexAccess<P> {
         Self {
             declared: DeclaredIndex {
                 identity: <B::Index as LogicalSchema>::NAME,
-                select: select::<B>,
-                orders: orders::<B>,
-                ordering: ordering::<B>,
+                candidate: candidate::<B>,
+                admits: admits::<B>,
                 introduced: introduced::<B>,
             },
             primary: PhantomData,
@@ -284,185 +851,41 @@ impl<P> IndexAccess<P> {
     }
 }
 
-/// Why the planner reads an index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IndexUse {
-    /// For what a bounded sort or a LIMIT above the source asks of its rows
-    /// ([`CompleteIndex::NEEDS_ORDERED_DEMAND`]): the read ships the index's
-    /// order and stops early.
-    Demand,
-    /// In no order: an index that pays off without a demand, a LIMIT without
-    /// an ORDER BY that the index narrows ([`CompleteIndex::useful_unordered`]),
-    /// or a covered read whose restriction pays off
-    /// ([`CompleteIndex::useful_covered`]). Nothing above the source relies on
-    /// an order, so a partition that can't read the index scans without
-    /// sorting.
-    Unordered,
+/// `B`'s candidate for a source's filters and projection, if any row can
+/// match: proven-empty restrictions read nothing, as the primary scan does.
+fn candidate<B: CompleteIndex>(
+    filters: &[Arc<dyn PhysicalExpr>],
+    projection: &Schema,
+) -> anyhow::Result<Option<Candidate>> {
+    Ok(index_restriction::<B::Index>(filters)?
+        .map(|restriction| Candidate::of::<B>(&restriction, projection)))
 }
 
-fn select<B: CompleteIndex>(
-    filters: &[Arc<dyn PhysicalExpr>],
-    demand: Option<&Demand>,
-    projection: &Schema,
-) -> anyhow::Result<Option<IndexUse>> {
-    let Some(restriction) = index_restriction::<B::Index>(filters)? else {
-        return Ok(None);
-    };
-    let covered = covers::<B>(projection) && B::useful_covered(&restriction);
-    let useful = B::useful(&restriction);
-    if !covered && !useful {
-        return Ok(None);
-    }
+/// Whether `B` holds every row a source's filters can return
+/// ([`CompleteIndex::admits`]), each Boolean alternative checked before they
+/// are unioned.
+fn admits<B: CompleteIndex>(filters: &[Arc<dyn PhysicalExpr>]) -> anyhow::Result<bool> {
     let alternatives = <PrimaryOf<B> as SelectionSchema>::analyze(
         &static_conjuncts(filters),
         NonZeroUsize::new(16).unwrap(),
     )?;
-    if !B::admits(&alternatives) {
-        return Ok(None);
-    }
-    if !B::NEEDS_ORDERED_DEMAND {
-        return Ok(Some(IndexUse::Unordered));
-    }
-    let served = demand.filter(|_| useful).and_then(|demand| {
-        if demand.ordering.is_empty() {
-            B::useful_unordered(&restriction).then_some(IndexUse::Unordered)
-        } else {
-            orders::<B>(demand).map(|_| IndexUse::Demand)
-        }
-    });
-    Ok(served.or_else(|| covered.then_some(IndexUse::Unordered)))
-}
-
-/// Whether `projection`, a scan's columns, its conditions' included, lies in
-/// the columns the index holds ([`CompleteIndex::COVERS`]): the coordinator and
-/// the worker read the same projection, so they agree on a covered read.
-pub(crate) fn covers<B: CompleteIndex>(projection: &Schema) -> bool {
-    !B::COVERS.is_empty()
-        && projection.fields().iter().all(|field| {
-            B::COVERS
-                .iter()
-                .any(|&column| PrimaryOf::<B>::sql_name(column) == Some(field.name()))
-        })
-}
-
-/// Which way a read of the index returns rows in `demand`'s order, if one
-/// does: forward for exactly the declared order, backward for its exact
-/// reverse, where NULLs go included unless the column is never NULL.
-fn orders<B: CompleteIndex>(demand: &Demand) -> Option<ReadDirection> {
-    if B::ORDERING.is_empty() {
-        return None;
-    }
-    // Any order will do: read forward.
-    if demand.ordering.is_empty() {
-        return Some(ReadDirection::Forward);
-    }
-    let mut columns = Vec::with_capacity(demand.ordering.len());
-    for sort in demand.ordering.iter() {
-        columns.push((sort.expr.downcast_ref::<Column>()?.name(), sort.options));
-    }
-    direction_of::<B>(&columns)
-}
-
-/// Which way `columns`, each a name and its sort options, run through the
-/// index's declared order: forward, backward (every column reversed, NULLs too
-/// unless never NULL), or neither. An index without a declared order reads
-/// forward, unordered.
-fn direction_of<B: CompleteIndex>(columns: &[(&str, SortOptions)]) -> Option<ReadDirection> {
-    let declared = ordering::<B>(None);
-    if columns.len() != declared.len()
-        || columns
-            .iter()
-            .zip(&declared)
-            .any(|((name, _), declared)| *name != declared.name)
-    {
-        return None;
-    }
-    let runs = |backward: bool| {
-        columns.iter().zip(declared.iter().zip(B::ORDERING)).all(
-            |((_, options), (declared, order))| {
-                options.descending == (declared.descending != backward)
-                    && (order.never_null
-                        || options.nulls_first == (declared.nulls_first != backward))
-            },
-        )
-    };
-    if runs(false) {
-        Some(ReadDirection::Forward)
-    } else if runs(true) {
-        Some(ReadDirection::Backward)
-    } else {
-        None
-    }
+    Ok(B::admits(&alternatives))
 }
 
 fn introduced<B: CompleteIndex>() -> SemanticRestateVersion {
-    B::INTRODUCED
+    <B::Index as ViewBinding>::INTRODUCED
 }
 
-/// The order of the index's read for `demand`: its declared order, or the
-/// exact reverse where `demand` asks for that ([`orders`]). NULLs go where
-/// `demand` puts them if a column is never NULL: the same rows in the same
-/// order, so that the planner adds no sort for the query's own spelling. A
-/// read in no order ships none ([`IndexUse::Unordered`]).
-fn ordering<B: CompleteIndex>(demand: Option<&Demand>) -> Vec<SortedColumn> {
-    let asked = demand.and_then(|demand| Some((&demand.ordering, orders::<B>(demand)?)));
-    let backward = matches!(asked, Some((_, ReadDirection::Backward)));
-    B::ORDERING
-        .iter()
-        .enumerate()
-        .map(|(at, order)| SortedColumn {
-            name: <<B::Index as IndexSchema>::Primary as SelectionSchema>::sql_name(order.column)
-                .expect("an ordered column has a SQL name")
-                .to_owned(),
-            descending: order.options.descending != backward,
-            nulls_first: match asked.and_then(|(asked, _)| asked.get(at)) {
-                Some(asked) if order.never_null => asked.options.nulls_first,
-                _ => order.options.nulls_first != backward,
-            },
-        })
-        .collect()
-}
-
-/// Which way to read `B` for work shipped with `ordering`: the order the
-/// coordinator planned for, and declared to DataFusion. Any other order fails
-/// the read: nothing downstream checks that rows come in the declared order.
-/// Without an order ([`IndexUse::Unordered`]), forward.
-fn shipped_direction<B: CompleteIndex>(ordering: &[SortedColumn]) -> anyhow::Result<ReadDirection> {
-    if ordering.is_empty() {
-        return Ok(ReadDirection::Forward);
-    }
-    let columns: Vec<_> = ordering
-        .iter()
-        .map(|column| {
-            (
-                column.name.as_str(),
-                SortOptions {
-                    descending: column.descending,
-                    nulls_first: column.nulls_first,
-                },
-            )
-        })
-        .collect();
-    direction_of::<B>(&columns).ok_or_else(|| {
-        anyhow::anyhow!(
-            "index '{}' can't return rows in the order {ordering:?}",
-            <B::Index as LogicalSchema>::NAME
-        )
-    })
-}
-
-/// Whether, and why, the planner reads an index for a source's filters, under a
-/// demand.
-type SelectIndex =
-    fn(&[Arc<dyn PhysicalExpr>], Option<&Demand>, &Schema) -> anyhow::Result<Option<IndexUse>>;
+/// A declared index's candidate for a source's filters and projection, if any
+/// row can match.
+type DescribeCandidate = fn(&[Arc<dyn PhysicalExpr>], &Schema) -> anyhow::Result<Option<Candidate>>;
 
 /// A declared index of a registered source.
 #[derive(Clone, Copy)]
 pub(crate) struct DeclaredIndex {
     identity: &'static str,
-    select: SelectIndex,
-    orders: fn(&Demand) -> Option<ReadDirection>,
-    ordering: fn(Option<&Demand>) -> Vec<SortedColumn>,
+    candidate: DescribeCandidate,
+    admits: fn(&[Arc<dyn PhysicalExpr>]) -> anyhow::Result<bool>,
     introduced: fn() -> SemanticRestateVersion,
 }
 
@@ -473,40 +896,31 @@ impl DeclaredIndex {
         self.identity
     }
 
-    /// Whether, and why, the planner reads the index for `filters` under
-    /// `demand`, for a scan of `projection`.
-    pub(crate) fn select(
+    /// The index's candidate for `filters` and a scan of `projection`; `None`
+    /// if no row can match.
+    pub(crate) fn candidate(
         &self,
         filters: &[Arc<dyn PhysicalExpr>],
-        demand: Option<&Demand>,
         projection: &Schema,
-    ) -> anyhow::Result<Option<IndexUse>> {
-        (self.select)(filters, demand, projection)
+    ) -> anyhow::Result<Option<Candidate>> {
+        (self.candidate)(filters, projection)
     }
 
-    /// Which way a read of the index returns rows in exactly `demand`'s order,
-    /// if one does (see [`IndexOrder::never_null`]).
-    pub(crate) fn orders(&self, demand: &Demand) -> Option<ReadDirection> {
-        (self.orders)(demand)
+    /// Whether the index holds every row `filters` can return.
+    pub(crate) fn admits(&self, filters: &[Arc<dyn PhysicalExpr>]) -> anyhow::Result<bool> {
+        (self.admits)(filters)
     }
 
-    /// The order of a partition's rows read through the index, if declared:
-    /// reversed where `demand` asks for the reverse, with NULLs where `demand`
-    /// puts them if that changes nothing (see [`IndexOrder::never_null`]).
-    pub(crate) fn ordering(&self, demand: Option<&Demand>) -> Vec<SortedColumn> {
-        (self.ordering)(demand)
-    }
-
-    /// The Restate version that introduced reading the index
-    /// ([`CompleteIndex::INTRODUCED`]).
+    /// The first release that reads the index for its table
+    /// ([`ViewBinding::INTRODUCED`]).
     pub(crate) fn introduced(&self) -> SemanticRestateVersion {
         (self.introduced)()
     }
 }
 
 /// An index a partition may read for a source, with the order of the rows its
-/// read returns: the index's declared order, or the exact reverse for a read
-/// backwards, or none ([`IndexUse::Unordered`]). Sent with index work.
+/// read returns: the index's order, or the exact reverse for a read backwards,
+/// or none ([`IndexUse::Unordered`]). Sent with index work.
 #[derive(Debug, Clone, PartialEq, Eq, bilrost::Message)]
 pub(crate) struct IndexCandidate {
     #[bilrost(1)]
@@ -532,11 +946,22 @@ pub(crate) enum Access {
     },
 }
 
-/// One selector for ordinary and shard-JOIN inputs: complete primary keys first,
-/// then the declared indexes whose restriction is useful and that every worker
-/// knows (see [`workers_know`]), else a scan.
+/// One selector for ordinary and shard-JOIN inputs, by today's rules
+/// ([`RuleBased`]): see [`select_access_with`].
+pub(crate) fn select_access(
+    source: &PartitionSourceDescriptor,
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+    demand: Option<&Demand>,
+    projection: &Schema,
+) -> anyhow::Result<Access> {
+    select_access_with(&RuleBased, source, predicate, demand, projection)
+}
+
+/// Complete primary keys first, then the declared indexes `policy` chooses,
+/// that admit the query and that every worker knows (see [`workers_know`]),
+/// else a scan.
 ///
-/// Every such index is a candidate, in declaration order, if it returns rows in
+/// Each chosen index is a candidate, in declaration order, if it returns rows in
 /// the first one's order: the order the plan above relies on. A partition reads
 /// the first candidate it can, such as one whose index is Complete on its
 /// snapshot, and scans if none can (`PartitionReadExec` sorts a scan that must
@@ -550,14 +975,14 @@ pub(crate) enum Access {
 /// through the primary table's source.
 ///
 /// `demand` is what a bounded sort above the source asks of its rows, if any
-/// ([`crate::distributed::demand`]). An index that needs one
-/// ([`CompleteIndex::NEEDS_ORDERED_DEMAND`]) is chosen for it, in its order, or
-/// for a covered read whose restriction pays off without one, in no order
-/// ([`IndexUse`]). An ordered read's fallback bound is the sort's fetch when the
-/// source's predicate is exactly every condition between the sort and the
-/// source: a partition that scans instead applies that predicate before keeping
-/// its first rows, so none of the rows the sort needs is lost.
-pub(crate) fn select_access(
+/// ([`crate::distributed::demand`]). A candidate chosen for it ships the
+/// demand's order, which its read must deliver ([`IndexUse`]). An ordered
+/// read's fallback bound is the sort's fetch when the source's predicate is
+/// exactly every condition between the sort and the source: a partition that
+/// scans instead applies that predicate before keeping its first rows, so none
+/// of the rows the sort needs is lost.
+pub(crate) fn select_access_with(
+    policy: &(impl AccessPolicy + ?Sized),
     source: &PartitionSourceDescriptor,
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     demand: Option<&Demand>,
@@ -570,11 +995,31 @@ pub(crate) fn select_access(
         return Ok(Access::Primary(keys));
     }
     let nodes = source.manager.metadata().nodes_config_ref();
+    // The operator's switch, before any policy: a view that waits for index
+    // reads is never read where this coordinator doesn't read indexes.
+    let index_reads = Configuration::pinned().index_reads_enabled();
     let mut candidates: Vec<IndexCandidate> = Vec::new();
     let mut bound = None;
     for index in &source.indexes {
-        let Some(chosen) = index.select(filters, demand, projection)? else {
+        let Some(candidate) = index.candidate(filters, projection)? else {
             continue;
+        };
+        if candidate.gated && !index_reads {
+            continue;
+        }
+        let ordered = match policy.choose(&candidate, demand) {
+            None => continue,
+            Some(IndexUse::Unordered) => None,
+            // A read chosen for the demand delivers its order, or isn't read.
+            Some(IndexUse::Demand) => {
+                let Some((order, demand)) = candidate.order.zip(demand) else {
+                    continue;
+                };
+                if order.direction_for(demand).is_none() {
+                    continue;
+                }
+                Some((order, demand))
+            }
         };
         if !workers_know(&nodes, &index.introduced())
             // Declarations sharing a read, such as the stage tables read by
@@ -582,14 +1027,12 @@ pub(crate) fn select_access(
             || candidates
                 .iter()
                 .any(|candidate| candidate.index == index.identity())
+            || !index.admits(filters)?
         {
             continue;
         }
-        let demand = demand.filter(|_| chosen == IndexUse::Demand);
-        let ordering = match chosen {
-            IndexUse::Demand => index.ordering(demand),
-            IndexUse::Unordered => Vec::new(),
-        };
+        let ordering =
+            ordered.map_or_else(Vec::new, |(order, demand)| order.ordering(Some(demand)));
         let ordering = match candidates.first() {
             None => {
                 let conditions = filters
@@ -597,12 +1040,9 @@ pub(crate) fn select_access(
                     .flat_map(split_conjunction)
                     .cloned()
                     .collect::<Vec<_>>();
-                bound = demand
-                    .filter(|demand| {
-                        index.orders(demand).is_some()
-                            && physical_exprs_bag_equal(&demand.residual, &conditions)
-                    })
-                    .map(|demand| demand.fetch);
+                bound = ordered
+                    .filter(|(_, demand)| physical_exprs_bag_equal(&demand.residual, &conditions))
+                    .map(|(_, demand)| demand.fetch);
                 ordering
             }
             // The plan above relies on no order: read this one in none either.
@@ -746,12 +1186,20 @@ impl IndexRead {
     /// its declared order, backward for the exact reverse. Any other order is
     /// an error.
     pub fn direction<B: CompleteIndex>(&self) -> anyhow::Result<ReadDirection> {
-        shipped_direction::<B>(&self.ordering)
+        shipped_direction(
+            <B::Index as LogicalSchema>::NAME,
+            order::<B>(),
+            &self.ordering,
+        )
     }
 }
 
 #[cfg(test)]
+mod descriptions;
+#[cfg(test)]
 mod pinned_choices;
+#[cfg(test)]
+mod policy_guards;
 
 #[cfg(test)]
 mod tests {
@@ -1049,23 +1497,12 @@ mod tests {
             (false, false, Some(51))
         );
         // A column that can be NULL keeps its placement: the other one needs a
-        // sort.
-        struct Nullable;
-        impl CompleteIndex for Nullable {
-            type Index = restate_storage_query_api::tables::index::EntryByCreated;
-            const INTRODUCED: SemanticRestateVersion = SemanticRestateVersion::new(1, 8, 2);
-            const ORDERING: &'static [IndexOrder<PrimaryColumn<Self>>] = &[IndexOrder {
-                column: restate_storage_query_api::tables::invocation_status::InvocationStatusColumn::CreatedAt,
-                options: SortOptions {
-                    descending: true,
-                    nulls_first: false,
-                },
-                never_null: false,
-            }];
-            fn useful(_: &restate_storage_query_api::tables::index::EntryByCreatedDomains) -> bool {
-                true
-            }
-        }
+        // sort. NULL, the least value, comes last in a descending order.
+        let nullable = Delivered {
+            column: "created_at",
+            descending: true,
+            never_null: false,
+        };
         let spelled = |descending, nulls_first| Demand {
             ordering: vec![PhysicalSortExpr {
                 options: SortOptions {
@@ -1080,25 +1517,21 @@ mod tests {
         // DESC NULLS LAST, DESC NULLS FIRST, ASC NULLS FIRST, ASC NULLS LAST.
         let spellings = [(true, false), (true, true), (false, true), (false, false)];
         assert_eq!(
-            spellings.map(|(descending, nulls)| orders::<Nullable>(&spelled(descending, nulls))),
+            spellings
+                .map(|(descending, nulls)| nullable.direction_for(&spelled(descending, nulls))),
             [Some(Forward), None, Some(Backward), None]
         );
-        assert!(!super::ordering::<Nullable>(Some(&nulls_first))[0].nulls_first);
-        assert!(super::ordering::<Nullable>(Some(&spelled(false, true)))[0].nulls_first);
+        assert!(!nullable.ordering(Some(&nulls_first))[0].nulls_first);
+        assert!(nullable.ordering(Some(&spelled(false, true)))[0].nulls_first);
         // A worker reads in the direction of the order shipped to it, and
         // refuses any other order.
         let shipped = |descending, nulls_first| {
-            IndexRead::new(
-                ReString::from_static("i"),
-                vec![SortedColumn {
-                    name: "created_at".to_owned(),
-                    descending,
-                    nulls_first,
-                }]
-                .into(),
-            )
-            .direction::<Nullable>()
-            .ok()
+            let ordering = [SortedColumn {
+                name: "created_at".to_owned(),
+                descending,
+                nulls_first,
+            }];
+            shipped_direction("i", Some(nullable), &ordering).ok()
         };
         assert_eq!(
             spellings.map(|(descending, nulls)| shipped(descending, nulls)),
@@ -1232,7 +1665,7 @@ mod tests {
         use restate_types::config::Configuration;
 
         use crate::source_registry::SourceRegistry;
-        use crate::tables::vqueue_entry_status::read::StatusTransitionedIndex;
+        use crate::tables::vqueue_entry_status::schema::StatusTransitionedIndex;
         use crate::tables::vqueue_entry_status::schema::SysVqueueEntryStatusTable;
 
         let env = TestCoreEnv::create_with_single_node(1, 1).await;
@@ -1357,13 +1790,11 @@ mod tests {
                 .indexes
                 .iter()
                 .filter_map(|index| {
-                    index
-                        .select(
-                            std::slice::from_ref(&predicate),
-                            Some(&demand),
-                            &projection(&covered),
-                        )
-                        .unwrap()
+                    let candidate = index
+                        .candidate(std::slice::from_ref(&predicate), &projection(&covered))
+                        .unwrap()?;
+                    RuleBased
+                        .choose(&candidate, Some(&demand))
                         .map(|chosen| (index.identity(), chosen))
                 })
                 .collect::<Vec<_>>()
