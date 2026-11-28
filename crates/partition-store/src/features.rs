@@ -9,8 +9,6 @@
 // by the Apache License, Version 2.0.
 
 mod aggregated_status_stats;
-#[cfg(test)]
-pub(crate) use aggregated_status_stats::legacy_status_gauge_key;
 mod journal_entry_blobs;
 mod registry_fence;
 mod scoped_promise_migration;
@@ -96,8 +94,9 @@ storage_features! {
     pub VqueueMetadataCleanupV1,
 
     /// Retired: marked a store whose status gauges were kept under static
-    /// statistic IDs. Registered instances replace them; opening a store deletes
-    /// the legacy gauges and this marker, and nothing enables it again.
+    /// statistic IDs. Registered instances replace them; a store's leftover
+    /// legacy gauges and this marker stay in place, never read, and nothing
+    /// enables it again.
     ///
     /// Since v1.8.2
     pub TrackStatusGauges,
@@ -247,28 +246,6 @@ impl LoadedStorageFeatures {
             append_min_restate_version_to_wb(cf_handle, batch, partition_id, min.clone())?;
             *current_min_restate_version = min.clone();
         }
-        Ok(true)
-    }
-
-    /// Drops the retired status-gauge marker, adding the ledger without it to
-    /// `batch`. Call `mark_persisted` once the batch commits. Returns whether the
-    /// marker was present.
-    pub(crate) fn append_legacy_status_gauges_removal(
-        &mut self,
-        cf_handle: &std::sync::Arc<rocksdb::BoundColumnFamily<'_>>,
-        batch: &mut WriteBatch,
-        partition_id: restate_types::identifiers::PartitionId,
-    ) -> Result<bool, StorageError> {
-        if self
-            .persisted
-            .features
-            .remove(TrackStatusGaugesFeature::persisted_name())
-            .is_none()
-        {
-            return Ok(false);
-        }
-        self.enabled.is_track_status_gauges = false;
-        append_storage_features_to_wb(cf_handle, batch, partition_id, &self.persisted)?;
         Ok(true)
     }
 
@@ -781,7 +758,7 @@ mod tests {
             serde_json::from_value(serde_json::to_value(features.ledger()).unwrap()).unwrap();
         let reloaded =
             LoadedStorageFeatures::load(Some(persisted), StorageVersion::V1_5, &version).unwrap();
-        // Opening detects the marker, and deletes it with the legacy gauges.
+        // The marker loads as a known feature, and stays.
         assert!(reloaded.enabled().is_track_status_gauges);
         let mut config = Configuration::default();
         config.common.experimental.set_indexes(true);

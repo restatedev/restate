@@ -77,9 +77,9 @@
 //! effect depends on them, and a failed flush publishes nothing.
 //!
 //! Reconciliation, from its reads to that publication, is work of the
-//! partition's session, like the legacy cleanup: closing the partition waits for
-//! it, and a closed partition rejects it with `OperationalError`, so the handle
-//! of a closed partition can neither write nor publish into a later session.
+//! partition's session: closing the partition waits for it, and a closed
+//! partition rejects it with `OperationalError`, so the handle of a closed
+//! partition can neither write nor publish into a later session.
 //!
 //! Walks do not run here. They run in the background, a slice per commit,
 //! through the walk engine (see [`crate::walk::engine`]) once the processor is
@@ -4627,10 +4627,6 @@ mod open_tests {
         invalid.register("stat/1", IndexKind::Aggregate).unwrap();
         invalid.next_id = 10;
         write_unflushed(&db, &invalid, &Walks::default());
-        // A legacy gauge, which a successful open would delete first.
-        let legacy = crate::features::legacy_status_gauge_key(db.partition().id(), 1);
-        let raw = db.rocksdb().inner().as_raw_db();
-        raw.put_cf(db.cf_handle(), &legacy, b"value").unwrap();
         let ledger = |db: &PartitionDb| {
             serde_json::to_value(get_storage_features_from_partition_db(db).unwrap()).unwrap()
         };
@@ -4647,10 +4643,6 @@ mod open_tests {
             "the_registry_fails_the_open: {error}"
         );
         assert_eq!(ledger(&db), before, "no_feature_was_enabled");
-        assert!(
-            raw.get_cf(db.cf_handle(), &legacy).unwrap().is_some(),
-            "no_legacy_gauge_was_deleted"
-        );
         assert!(
             get_registry(&db).is_err(),
             "the_invalid_registry_is_left_as_is"

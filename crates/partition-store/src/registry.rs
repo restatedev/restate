@@ -95,9 +95,9 @@ pub fn fill_capability(name: &str) -> Option<bool> {
 /// and statistic (1–3) identities that predate the registry.
 ///
 /// This floor constrains registry envelopes only: an ID below it is invalid.
-/// Opening a partition deletes the legacy status gauges
-/// (`PartitionStore::remove_legacy_status_gauges`); keys under the static index
-/// identities are not handled here.
+/// Neither the legacy status gauges, which stay under their retired key kind
+/// (`KeyKind::LegacyStats`), never read, nor keys under the static index
+/// identities are handled here.
 pub const FIRST_ID: u32 = 64;
 
 /// The first walk ID the registry issues: a store without a registry has

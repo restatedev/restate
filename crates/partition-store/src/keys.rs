@@ -293,9 +293,9 @@ pub enum KeyKind {
     /// index ID (see `crate::stats`).
     Stats,
     /// Retired. A pre-release build kept statistics under this kind with a
-    /// different layout. Nothing decodes or writes them, a later commit deletes
-    /// them when a store opens, and the bytes are never reused.
-    #[deprecated(note = "statistics of a pre-release build; deleted at open, never read")]
+    /// different layout. Nothing decodes, writes or deletes them: leftover keys
+    /// stay as dead data, and the bytes are never reused.
+    #[deprecated(note = "statistics of a pre-release build; never read or written")]
     LegacyStats,
 
     /// The partition's registry records: the registry, its walks and its
@@ -463,8 +463,8 @@ impl KeyKind {
             KeyKind::VQueueMeta => vqueue_meta_merge::full_merge(key, existing_val, operands),
             KeyKind::Blob => blob_table::merge::full_merge(key, existing_val, operands),
             KeyKind::Stats => crate::stats::full_merge(key, existing_val, operands),
-            // A later commit deletes retired keys at open. Until then, keep whatever
-            // is stored rather than failing the merge, which would fail the compaction.
+            // Leftover retired keys stay: keep whatever is stored rather than
+            // failing the merge, which would fail the compaction.
             KeyKind::LegacyStats => Some(existing_val.unwrap_or_default().to_vec()),
             _ => None,
         }

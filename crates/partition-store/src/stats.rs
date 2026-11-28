@@ -32,7 +32,9 @@
 //! stored value.
 //!
 //! `KeyKind::LegacyStats` is the retired layout a pre-release build used. It is
-//! never decoded here; a later commit deletes such keys when a store opens.
+//! never decoded here. Restate 1.8.2 leaves such keys, and their storage feature
+//! marker, in place: dead data that nothing reads. A store that kept legacy
+//! gauges has them reset with the legacy build's reset option before upgrading.
 
 pub mod aggregated;
 mod codec;
