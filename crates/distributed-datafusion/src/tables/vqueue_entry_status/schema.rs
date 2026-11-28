@@ -103,9 +103,6 @@ pub(crate) struct StatusTransitionedIndex;
 impl CompleteIndex for StatusTransitionedIndex {
     type Index = EntryStatusByStatusTransitioned;
     type Reader = StatusTransitionedRead;
-    /// Not for a LIMIT without an ORDER BY, as before the policy was generic;
-    /// no reason was recorded, so it is kept until judged on its own.
-    const LIMIT_WITHOUT_ORDER: bool = false;
 }
 
 /// Entries of every stage, newest created first, through `entry_by_created/1`,

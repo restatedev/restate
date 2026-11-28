@@ -382,17 +382,17 @@ async fn each_table_chooses_its_index_reads_as_today() {
         // row is checked against.
         ("SELECT entry_id, status, created_at WHERE (stage = 'inbox' AND created_at >= T1) OR (stage = 'finished' AND created_at >= T2) ORDER BY created_at DESC NULLS LAST LIMIT 5",
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
-        // Any rows: the creation index narrows by time only; an active stage
-        // reads the stage tables too; the transition index isn't read for
-        // any rows.
+        // Any rows: the creation index narrows by time only; a stage reads
+        // both status indexes, the transition index after its sibling, and an
+        // active stage the stage tables too.
         ("SELECT entry_id, deployment LIMIT 5",
             "scan"),
         ("SELECT entry_id, deployment WHERE created_at >= T1 LIMIT 5",
             "entry_by_created/1"),
         ("SELECT entry_id, deployment WHERE stage = 'inbox' LIMIT 5",
-            "entry_by_status_created/1, vqueue_stages"),
+            "entry_by_status_created/1, entry_by_status_transitioned/1, vqueue_stages"),
         ("SELECT entry_id, deployment WHERE stage = 'finished' LIMIT 5",
-            "entry_by_status_created/1"),
+            "entry_by_status_created/1, entry_by_status_transitioned/1"),
         // No rows asked for: the stage tables for a queue, or for active
         // stages; any stages where the query reads only what they hold.
         ("SELECT entry_id, deployment WHERE vqueue_id = '{queue}'",
@@ -493,10 +493,11 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
         // scan: they read no index for its keys alone.
         (count, "created_at >= T1", "created_at >= T1", "",
             "scan", Differ("entry_by_status_created/1")),
-        // Entries' transition index, which invocations lack, isn't read for
-        // any rows, as its creation sibling is: alike while it isn't.
+        // Entries' transition index, which invocations lack, is read for any
+        // rows too, after its creation sibling.
         (ids, "stage = 'finished'", "stage = 'finished'", "LIMIT 5",
-            "entry_by_status_created/1", Alike),
+            "entry_by_status_created/1",
+            Differ("entry_by_status_created/1, entry_by_status_transitioned/1")),
         // Invocations read no index for its keys alone; entries read a status
         // index's, and the stage tables'.
         (count, "stage = 'finished' AND created_at >= T1", "stage = 'finished' AND created_at >= T1", "",

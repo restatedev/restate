@@ -80,9 +80,8 @@
 //!
 //! A table's preferences, each next to its list with its reason, adjust these
 //! rules for one entry ([`CompleteIndex`]): no keys-only read without an
-//! ordered demand (G3), no read for a LIMIT without an ORDER BY (G2), and, for
-//! the stage tables listed twice, what narrows each entry and which lanes are
-//! bulk (G4).
+//! ordered demand (G3), and, for the stage tables listed twice, what narrows
+//! each entry and which lanes are bulk (G4).
 //!
 //! **Examples.**
 //!
@@ -158,10 +157,6 @@ pub trait CompleteIndex: 'static {
     /// Whether to read the index for its keys alone without an ordered demand
     /// (rule G3). Yes, unless the entry says otherwise.
     const COVERED_WITHOUT_DEMAND: bool = true;
-
-    /// Whether to read the index for a LIMIT without an ORDER BY (rule G2).
-    /// Yes, unless the entry says otherwise.
-    const LIMIT_WITHOUT_ORDER: bool = true;
 
     /// What narrows a read of an index without an order (rule G4). Either,
     /// unless the entry says otherwise, as where a table lists an index twice.
@@ -624,7 +619,6 @@ impl LaneChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub(crate) covered_without_demand: bool,
-    pub(crate) limit_without_order: bool,
     pub(crate) narrowed_by: Narrowing,
 }
 
@@ -654,7 +648,6 @@ impl Candidate {
             drops_rows: description.drops_rows,
             prefer: Preferences {
                 covered_without_demand: B::COVERED_WITHOUT_DEMAND,
-                limit_without_order: B::LIMIT_WITHOUT_ORDER,
                 narrowed_by: B::NARROWED_BY,
             },
         }
@@ -718,7 +711,7 @@ impl AccessPolicy for RuleBased {
                         .iter()
                         .any(|field| field.restriction.is_some()),
                 };
-                (candidate.prefer.limit_without_order && narrowed).then_some(IndexUse::Unordered)
+                narrowed.then_some(IndexUse::Unordered)
             } else {
                 // G1: the demand's order.
                 order.direction_for(demand).map(|_| IndexUse::Demand)
