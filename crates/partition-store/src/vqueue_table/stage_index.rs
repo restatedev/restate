@@ -24,14 +24,18 @@ use std::ops::ControlFlow;
 
 use restate_clock::RoughTimestamp;
 use restate_storage_api::StorageError;
-use restate_storage_api::vqueue_table::Stage;
+use restate_storage_api::vqueue_table::stats::EntryStatistics;
+use restate_storage_api::vqueue_table::{EntryMetadata, EntryValue, Stage, Status};
+use restate_storage_query_api::schema::index::lane;
+use restate_storage_query_api::schema::index::{LaneColumn, LaneView, PrimaryColumnOf};
 use restate_storage_query_api::schema::{RecordProgress, row_written};
 use restate_storage_query_api::selection::domain::Domain;
 use restate_storage_query_api::selection::{Selection, SelectionPrecision, ValuePredicate};
 use restate_storage_query_api::tables::index::{
-    EntryByQueue, EntryByQueueClause, EntryByQueueColumn, EntryByQueueView,
+    EntryByQueue, EntryByQueueClause, EntryByQueueColumn, EntryByQueueColumnTypes, EntryByQueueView,
 };
 use restate_storage_query_api::{PreparedRead, RowSink, SchemaBinding, Table};
+use restate_types::identifiers::{CanonicalEntryId, PartitionKey};
 use restate_types::vqueues::{EntryId, Seq, VQueueId};
 
 use crate::keys::FieldCodec;
@@ -43,17 +47,57 @@ use crate::keys::header::{
     KeySchema, PartitionKeyHeader, PartitionKeyed, prepare_partition_keyed_with,
 };
 use crate::keys::selection::codec::FieldPredicateCodec;
-use crate::keys::selection::{KeySelection, OrderedKeyField, OrderedKeySchema};
+use crate::keys::selection::{
+    KeySelection, OrderedKeyField, OrderedKeySchema, PreparedFieldPredicate,
+};
 use crate::keys::{DecodeTableKey, EncodeTableKeyPrefix, KeyDecode, KeyDecoder, KeyKind};
 use crate::table::PhysicalTable;
 use crate::{Result, break_on_err};
 
 use super::inbox::{FinishedKey, InboxKey, PausedKey, RunningKey, SuspendedKey};
 
-/// Prepares a read of one stage's slice of the index.
+/// A reference that no key field holds, assembled from the parts of a stage key
+/// that do, and taken apart again to navigate to the keys that can name it.
+pub trait AssembledReference {
+    /// The reference of the entry a stage key names, from the header's queue,
+    /// the sequence number and the entry ID.
+    fn assemble(queue: &VQueueId, sequence_number: Seq, entry_id: EntryId) -> CanonicalEntryId;
+
+    /// What a reference fixes of the stage keys that can name it: the header's
+    /// partition key, the sequence number and the entry ID. A query keeps its
+    /// condition on the reference as a residual.
+    fn parts(reference: &CanonicalEntryId) -> (PartitionKey, Seq, EntryId);
+}
+
+/// The stage tables' reference, the entry's canonical ID: the queue's partition
+/// key, the entry ID and the sequence number, as the entry status table keys the
+/// entry. `prepare` restricts the parts, and the binding's rows assemble them.
+pub enum StageReference {}
+
+impl AssembledReference for StageReference {
+    fn assemble(queue: &VQueueId, sequence_number: Seq, entry_id: EntryId) -> CanonicalEntryId {
+        entry_id
+            .to_base_id(queue.partition_key())
+            .canonicalize(sequence_number)
+    }
+
+    fn parts(reference: &CanonicalEntryId) -> (PartitionKey, Seq, EntryId) {
+        (
+            reference.partition_key(),
+            reference.seq(),
+            *reference.as_entry_id(),
+        )
+    }
+}
+
+/// Prepares a read of one stage's slice of the index. `field` restricts each key
+/// field through the column that shows it, with the field's declared codec
+/// (`stage_index!`); the stage, the header's partition key and the canonical
+/// ID's parts are restricted here.
 fn prepare<K: PartitionKeyed>(
     selection: &Selection<EntryByQueue>,
     stage: Stage,
+    field: impl FnMut(&EntryByQueueClause, &mut Vec<u8>) -> Result<Option<PreparedFieldPredicate>>,
 ) -> Result<(KeySelection<K>, SelectionPrecision)> {
     if let Selection::Predicates(columns) = selection {
         let excluded = columns
@@ -102,24 +146,7 @@ fn prepare<K: PartitionKeyed>(
             }
             _ => None,
         },
-        |clause, literals| match clause {
-            EntryByQueueClause::VqueueId(predicate) => {
-                VQueueIdSuffixCodec::try_prepare_value(predicate, literals)
-            }
-            EntryByQueueClause::HasLock(predicate) => {
-                ReverseBoolCodec::try_prepare_value(predicate, literals)
-            }
-            EntryByQueueClause::NextAt(predicate) => {
-                RestateEpochMillisCodec::try_prepare_value(predicate, literals)
-            }
-            EntryByQueueClause::SequenceNumber(predicate) => {
-                SeqCodec::try_prepare_value(predicate, literals)
-            }
-            EntryByQueueClause::EntryId(predicate) => {
-                EntryIdCodec::try_prepare_value(predicate, literals)
-            }
-            _ => Ok(None),
-        },
+        field,
         |tag, literals| {
             let Some(ids) = &canonical else {
                 return Ok(None);
@@ -161,121 +188,209 @@ pub(super) fn decode_stage_key(
     Ok((qid, has_lock, RoughTimestamp::new(seconds), seq, entry_id))
 }
 
+/// Declares the scheduler's stage tables as one index: a table per stage, each
+/// keyed by its key kind, then the queue's partition key (the header), then the
+/// fields of `key`, in byte order, each with its direction and codec. It
+/// generates each stage's physical table and its binding to the view it
+/// `serves:`, and that view's [`ViewBinding`](crate::index::ViewBinding),
+/// checked against the view when the crate builds: the lane is the key kind, so
+/// every field is plain, and the tables are always maintained, so reads aren't
+/// gated. The view states the lane after its key, `key kind => lanes { … }`,
+/// and the binding takes what it shows from there. The reference is no field:
+/// `ref column = R` assembles it from a key with `R`'s [`AssembledReference`].
+/// Reads restrict the key's fields through the view's columns with the declared
+/// codecs, and the stage, the header and the reference's parts by hand
+/// ([`prepare`]).
 macro_rules! stage_index {
-    ($(#[$meta:meta])* $table:ident, $binding:ident, $key:ty, $stage:expr) => {
+    (
+        $(#[$meta:meta])*
+        name: $name:ident = $literal:literal,
+        introduced: ($major:literal, $minor:literal, $patch:literal),
+        lane $lane:ident: {
+            $first_stage:ident: $first_key:ident $(, $stage:ident: $key:ident)* $(,)?
+        },
+        key { $($field:ident: $direction:ident $codec:ty),+ $(,)? },
+        ref $reference:ident = $assembled:ident,
+        value: $value:ident { $($value_field:ident: $value_type:ty),* $(,)? },
+        delivers: none,
+        serves: [$view:ident] $(,)?
+    ) => {
         $(#[$meta])*
-        pub enum $table {}
+        pub const $name: &str = $literal;
 
-        impl Table for $table {
-            type Record<'a> = (KeyDecoder<'a, $key>, &'a [u8]);
-            type Scan = KeySelection<$key>;
-        }
+        impl crate::index::ViewBinding for $view {
+            type Key = $first_key;
+            const DEFINITION: &'static str = $name;
+            const INTRODUCED: restate_types::SemanticRestateVersion =
+                restate_types::SemanticRestateVersion::new($major, $minor, $patch);
+            const GATED: bool = false;
+            const ROLES: &'static [(&'static str, crate::index::Role)] = &[$(
+                (stringify!($field), crate::index::Role::Plain(stage_index!(@direction $direction))),
+            )+];
+            const ASSEMBLED_REFERENCE: Option<&'static str> = Some(stringify!($reference));
+            const VALUE: &'static [&'static str] = &[$(stringify!($value_field)),*];
+            const DELIVERS: Option<(&'static str, restate_storage_query_api::schema::index::Direction)> =
+                None;
+            const LANE_COLUMNS: &'static [LaneColumn<PrimaryColumnOf<Self>>] =
+                <$view as LaneView>::LANE_COLUMNS;
 
-        impl PhysicalTable for $table {
-            type Key = $key;
-        }
-
-        impl KeySchema for $key {
-            type Header = PartitionKeyHeader<Self>;
-
-            fn decoder(key: &[u8]) -> Result<KeyDecoder<'_, Self>> {
-                // The queue ID includes the partition key. Retain the full key.
-                Ok(KeyDecoder::from_payload(key))
+            fn lanes(alternatives: &[Selection<Self>]) -> Option<crate::index::Lanes> {
+                // A stage's table holds its entries in every status: a read
+                // opens it if a lane of its stage may hold a match.
+                let admitted = <$view as LaneView>::admitted_by_any(alternatives);
+                let stages = [Stage::$first_stage $(, Stage::$stage)*];
+                let kept = stages
+                    .into_iter()
+                    .filter(|&stage| lane::all().any(|lane| lane.0 == stage && admitted(lane)));
+                Some(crate::index::Lanes::new(stages.len(), kept))
             }
         }
+        const _: () = crate::index::check_view::<$view>();
 
-        impl KeyDecode for $key {
-            fn decode(source: &mut &[u8]) -> Result<Self> {
-                Self::deserialize_from(source)
-            }
+        // Each field sorts as its codec does; the lane and the reference are
+        // the view's stage and canonical ID; the value's fields are typed.
+        const _: () = {
+            $(assert!(
+                <$codec as crate::keys::OrderedFieldCodec>::DESCENDING
+                    == stage_index!(@direction $direction).is_descending(),
+                concat!("stage_index: `", stringify!($field), "` sorts as its codec does"),
+            );)+
+        };
+        paste::paste! {
+            const _: fn(Stage) -> <$view as [<$view ColumnTypes>]>::[<$lane:camel>] = |stage| stage;
+            const _: fn(CanonicalEntryId) -> <$view as [<$view ColumnTypes>]>::[<$reference:camel>] =
+                |id| id;
         }
+        const _: fn($value) -> ($($value_type,)*) = |value| {
+            let $value { $($value_field),* } = value;
+            ($($value_field,)*)
+        };
 
-        impl OrderedKeySchema for $key {
-            const KEY_KIND: KeyKind = <$key as EncodeTableKeyPrefix>::KEY_KIND;
-            const FIELDS: &'static [OrderedKeyField] = &[
-                OrderedKeyField::new::<VQueueIdSuffixCodec>("vqueue_id"),
-                OrderedKeyField::new::<ReverseBoolCodec>("has_lock"),
-                OrderedKeyField::new::<RestateEpochMillisCodec>("next_at"),
-                OrderedKeyField::new::<SeqCodec>("sequence_number"),
-                OrderedKeyField::new::<EntryIdCodec>("entry_id"),
-            ];
-        }
+        stage_index!(@stages $view $assembled
+            [$first_stage $first_key $($stage $key)*]
+            [$($field $codec)+]
+        );
+    };
+    (@stages $view:ident $assembled:ident [$($stage:ident $key:ident)*] $fields:tt) => {
+        $(stage_index!(@stage $view $assembled $stage $key $fields);)*
+    };
+    (@stage $view:ident $assembled:ident $stage:ident $key:ident [$($field:ident $codec:ty)+]) => {
+        paste::paste! {
+            #[doc = concat!("Entries in the stage `", stringify!($stage), "`.")]
+            pub enum [<$stage IndexTable>] {}
 
-        pub enum $binding {}
-
-        impl SchemaBinding for $binding {
-            type Schema = EntryByQueue;
-            type Table = $table;
-            type Materializer = ();
-
-            fn materialize_next(
-                record: <Self::Table as Table>::Record<'_>,
-                _: &mut (),
-                emit: &mut impl RowSink<Self::Schema>,
-            ) -> Result<RecordProgress> {
-                row_written(Self::materialize_projected(record, emit))?;
-                Ok(RecordProgress::Done)
+            impl Table for [<$stage IndexTable>] {
+                type Record<'a> = (KeyDecoder<'a, $key>, &'a [u8]);
+                type Scan = KeySelection<$key>;
             }
 
-            fn prepare(selection: &Selection<EntryByQueue>) -> Result<PreparedRead<$table>> {
-                let (request, precision) = prepare(selection, $stage)?;
-                Ok(PreparedRead::new(request, precision))
+            impl PhysicalTable for [<$stage IndexTable>] {
+                type Key = $key;
             }
 
-            fn materialize(
-                (key, _): <Self::Table as Table>::Record<'_>,
-                emit: &mut impl for<'a> FnMut(EntryByQueueView<'a>) -> ControlFlow<Result<()>>,
-            ) -> ControlFlow<Result<()>> {
-                let (qid, has_lock, run_at, seq, entry_id) = break_on_err(decode_stage_key(
-                    key.remaining,
-                    <$key as EncodeTableKeyPrefix>::KEY_KIND,
-                ))?;
-                emit(EntryByQueueView {
-                    stage: $stage,
-                    vqueue_id: &qid,
-                    has_lock,
-                    next_at: run_at.as_unix_millis(),
-                    canonical_id: entry_id.to_base_id(qid.partition_key()).canonicalize(seq),
-                })
+            impl KeySchema for $key {
+                type Header = PartitionKeyHeader<Self>;
+
+                fn decoder(key: &[u8]) -> Result<KeyDecoder<'_, Self>> {
+                    // The queue ID includes the partition key. Retain the full key.
+                    Ok(KeyDecoder::from_payload(key))
+                }
+            }
+
+            impl KeyDecode for $key {
+                fn decode(source: &mut &[u8]) -> Result<Self> {
+                    Self::deserialize_from(source)
+                }
+            }
+
+            impl OrderedKeySchema for $key {
+                const KEY_KIND: KeyKind = <$key as EncodeTableKeyPrefix>::KEY_KIND;
+                const FIELDS: &'static [OrderedKeyField] = &[
+                    $(OrderedKeyField::new::<$codec>(stringify!($field)),)+
+                ];
+            }
+
+            pub enum [<$stage IndexBinding>] {}
+
+            impl SchemaBinding for [<$stage IndexBinding>] {
+                type Schema = $view;
+                type Table = [<$stage IndexTable>];
+                type Materializer = ();
+
+                fn materialize_next(
+                    record: <Self::Table as Table>::Record<'_>,
+                    _: &mut (),
+                    emit: &mut impl RowSink<Self::Schema>,
+                ) -> Result<RecordProgress> {
+                    row_written(Self::materialize_projected(record, emit))?;
+                    Ok(RecordProgress::Done)
+                }
+
+                fn prepare(selection: &Selection<$view>) -> Result<PreparedRead<Self::Table>> {
+                    let (request, precision) =
+                        prepare(selection, Stage::$stage, |clause, literals| {
+                            $view::prepare_key_clause(
+                                clause,
+                                literals,
+                                ($(crate::index::binding::ColumnField::<$codec>::NEW,)+),
+                            )
+                        })?;
+                    Ok(PreparedRead::new(request, precision))
+                }
+
+                fn materialize(
+                    (key, _): <Self::Table as Table>::Record<'_>,
+                    emit: &mut impl for<'a> FnMut(EntryByQueueView<'a>) -> ControlFlow<Result<()>>,
+                ) -> ControlFlow<Result<()>> {
+                    let (qid, has_lock, run_at, seq, entry_id) = break_on_err(decode_stage_key(
+                        key.remaining,
+                        <$key as EncodeTableKeyPrefix>::KEY_KIND,
+                    ))?;
+                    emit(EntryByQueueView {
+                        stage: Stage::$stage,
+                        vqueue_id: &qid,
+                        has_lock,
+                        next_at: run_at.as_unix_millis(),
+                        canonical_id: <$assembled as AssembledReference>::assemble(&qid, seq, entry_id),
+                    })
+                }
             }
         }
     };
+    (@direction asc) => { restate_storage_query_api::schema::index::Direction::Asc };
+    (@direction desc) => { restate_storage_query_api::schema::index::Direction::Desc };
 }
 
 stage_index!(
-    /// Entries in the inbox stage.
-    InboxIndexTable,
-    InboxIndexBinding,
-    InboxKey,
-    Stage::Inbox
-);
-stage_index!(
-    /// Entries in the running stage.
-    RunningIndexTable,
-    RunningIndexBinding,
-    RunningKey,
-    Stage::Running
-);
-stage_index!(
-    /// Entries in the suspended stage.
-    SuspendedIndexTable,
-    SuspendedIndexBinding,
-    SuspendedKey,
-    Stage::Suspended
-);
-stage_index!(
-    /// Entries in the paused stage.
-    PausedIndexTable,
-    PausedIndexBinding,
-    PausedKey,
-    Stage::Paused
-);
-stage_index!(
-    /// Entries in the finished stage.
-    FinishedIndexTable,
-    FinishedIndexBinding,
-    FinishedKey,
-    Stage::Finished
+    /// The scheduler's stage tables read as one index, `vqueue_stages`. Not a
+    /// registry definition: the scheduler keeps the tables, always, so the name
+    /// has no version and reads wait for no switch.
+    name: STAGE_TABLES = "vqueue_stages",
+    introduced: (1, 8, 2), // V2's first reader of them
+    // The lane is the key kind: one table per stage.
+    lane stage: {
+        Inbox: InboxKey,
+        Running: RunningKey,
+        Suspended: SuspendedKey,
+        Paused: PausedKey,
+        Finished: FinishedKey,
+    },
+    // The key, in byte order after the key kind and the queue's partition key:
+    key {
+        vqueue_id:       asc  VQueueIdSuffixCodec,     // the queue ID after its partition key
+        has_lock:        desc ReverseBoolCodec,        // lock holders first
+        next_at:         asc  RestateEpochMillisCodec,
+        sequence_number: asc  SeqCodec,
+        entry_id:        asc  EntryIdCodec,
+    },
+    // No field: assembled from the header's queue and the last two fields.
+    ref canonical_id = StageReference,
+    // Rewritten with every stage change; a change of the metadata alone doesn't
+    // rewrite it.
+    value: EntryValue { status: Status, metadata: EntryMetadata, stats: EntryStatistics },
+    // Queue IDs' bytes are not their text's order.
+    delivers: none,
+    serves: [EntryByQueue],
 );
 
 #[cfg(test)]

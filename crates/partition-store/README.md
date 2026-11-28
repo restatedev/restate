@@ -43,6 +43,12 @@ what to store for each of them. There are two kinds:
   RocksDB a signed delta, which RocksDB adds to the stored value later; this
   avoids reading the counter on every write.
 
+A secondary index's key, field by field, and the views tables read it through
+are declared with `define_secondary_index!`: its rustdoc (`src/index/macros.rs`)
+and the `index::binding` module docs explain the declaration and what the build
+and the generated tests check. How the V2 planner chooses among indexes is in
+the `access` module docs of `restate-distributed-datafusion`.
+
 **Index.** One concrete build of a definition inside one partition store. The
 store gives it an **index ID**, a number that prefixes all of its keys, so a
 build's keys are one key range. Rebuilding a definition creates a new index with

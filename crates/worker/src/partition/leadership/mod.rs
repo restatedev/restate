@@ -64,6 +64,7 @@ use restate_vqueues::{RefillMode, ResourceManager, SchedulerService, VQueueHandl
 use restate_wal_protocol::control::{AnnounceLeaderCommand, VersionBarrierCommand};
 use restate_wal_protocol::timer::TimerKeyValue;
 use restate_wal_protocol::v2::{Envelope, ErasedCommand, Raw};
+use restate_worker_api::invoker::InvokerHandle as _;
 use restate_worker_api::{
     LeaderQueryCommand, LeaderQueryRequest, LeaderQueryResponse, LeaderQuerySender,
 };
@@ -644,6 +645,13 @@ where
                 feature_changes.push(PartitionFeatureChange::EnableInvocationStatusOutputBlob);
             }
 
+            // Its barrier arm runs after the ones above, such as the vqueues migration.
+            if (on_by_default_from_1_9 || config.common.experimental.is_retire_journal_v1_enabled())
+                && !processor.fsm().features().is_journal_v1_retired()
+            {
+                feature_changes.push(PartitionFeatureChange::RetireJournalV1);
+            }
+
             // Changes that cost no rollback ride along once every replica is held to their
             // minimum version: by the changes enabled before, or by the barrier this round
             // proposes anyway, which also holds the replicas to the partition's current minimum.
@@ -763,12 +771,15 @@ where
 
             let invoker_name = format_restring!("invoker-{}", processor.partition_id());
             let invoker_config = Configuration::live().map(|c| &c.worker.invoker);
-            let invoker_task_guard =
-                TaskCenter::spawn_unmanaged(TaskKind::SystemService, invoker_name, async move {
+            let invoker_task_guard = TaskCenter::spawn_unmanaged_local(
+                TaskKind::SystemService,
+                invoker_name,
+                async move {
                     let _invoker_status_guard = invoker_status_guard;
                     invoker.run(invoker_config).await
-                })?
-                .into_guard();
+                },
+            )?
+            .into_guard();
 
             let scheduler_service = if config.worker.disable_scheduler {
                 warn!(
@@ -783,15 +794,25 @@ where
                 } else {
                     RefillMode::Blocking
                 };
+                // Blocked queues ask this partition's invoker to suspend a waiting invocation
+                // that holds the permit they need. The invoker ignores these requests while
+                // eager suspension is disabled in its live configuration.
+                let mut invoker_handle = invoker_handle.clone();
+                let resource_manager = ResourceManager::create(
+                    partition_store.partition_db().clone(),
+                    node_ctx.invoker_capacity.concurrency.clone(),
+                    node_ctx.invoker_capacity.invocation_token_bucket.clone(),
+                    node_ctx.invoker_capacity.memory_pool.clone(),
+                    node_ctx.invoker_capacity.initial_invocation_memory,
+                )
+                .await?
+                .with_eager_suspension_sink(Box::new(move |target| {
+                    // The invoker only stops when leadership ends, and the scheduler goes away
+                    // with it.
+                    let _ = invoker_handle.suspend_idle(target);
+                }));
                 SchedulerService::create(
-                    ResourceManager::create(
-                        partition_store.partition_db().clone(),
-                        node_ctx.invoker_capacity.concurrency.clone(),
-                        node_ctx.invoker_capacity.invocation_token_bucket.clone(),
-                        node_ctx.invoker_capacity.memory_pool.clone(),
-                        node_ctx.invoker_capacity.initial_invocation_memory,
-                    )
-                    .await?,
+                    resource_manager,
                     partition_store.partition_db().clone(),
                     processor.vqueues_mut(),
                     refill_mode,
@@ -1172,7 +1193,7 @@ mod tests {
     const PARTITION_KEY_RANGE: KeyRange = KeyRange::FULL;
     const PARTITION: Partition = Partition::new(PARTITION_ID, PARTITION_KEY_RANGE);
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn become_leader_then_step_down() -> googletest::Result<()> {
         let env = TestCoreEnv::create_with_single_node(0, 0).await;
 
@@ -1404,7 +1425,7 @@ mod tests {
     /// Pausing a vqueue invocation fences invoker activity: after the leader appends the pause
     /// command and clears the fencing token, effects carrying the paused attempt's token are
     /// dropped at write time while the resumed attempt's effects are accepted.
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn pause_fences_stale_invoker_effects() -> googletest::Result<()> {
         let env = TestCoreEnv::create_with_single_node(0, 0).await;
 
@@ -1443,6 +1464,7 @@ mod tests {
                 byte_offsets: true,
                 vq_lifecycle_refined: true,
                 invocation_status_output_blob: true,
+                journal_v1_retired: true,
             },
         );
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();

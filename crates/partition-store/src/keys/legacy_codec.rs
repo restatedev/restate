@@ -45,7 +45,9 @@ impl AsRef<[u8]> for DelimitedField<'_> {
     }
 }
 
-impl OrderedFieldCodec for DelimitedBytesCodec {}
+impl OrderedFieldCodec for DelimitedBytesCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for DelimitedBytesCodec {
     type Value = Vec<u8>;
@@ -113,7 +115,9 @@ impl AsRef<[u8]> for OptionalScopeField<'_> {
     }
 }
 
-impl OrderedFieldCodec for OptionalScopeCodec {}
+impl OrderedFieldCodec for OptionalScopeCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for OptionalScopeCodec {
     type Value = Option<ReString>;

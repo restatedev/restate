@@ -126,7 +126,9 @@ impl PartitionStore {
                     .and(EntryByStatusCreatedClause::CompletionResult(
                         ValuePredicate::Equal(completion_result.map(ReString::from_static)),
                     ));
-                if !EntryByStatusCreatedKey::lanes(&selection).any(|lane| lane == entry) {
+                if !EntryByStatusCreatedKey::lanes(std::slice::from_ref(&selection))
+                    .any(|lane| lane == entry)
+                {
                     mismatches.push(LaneMismatch {
                         id,
                         status,

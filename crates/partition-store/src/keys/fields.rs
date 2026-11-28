@@ -50,7 +50,9 @@ impl FieldCodec for StringCodec {
     }
 }
 
-impl OrderedFieldCodec for StringCodec {}
+impl OrderedFieldCodec for StringCodec {
+    const DESCENDING: bool = false;
+}
 
 fn map_decode_error(error: MemCmpStringError) -> StorageError {
     match error {
@@ -99,7 +101,9 @@ impl FieldCodec for ServiceNameCodec {
     }
 }
 
-impl OrderedFieldCodec for ServiceNameCodec {}
+impl OrderedFieldCodec for ServiceNameCodec {
+    const DESCENDING: bool = false;
+}
 
 /// Fixed-width, big-endian unsigned integers.
 pub enum U64Codec {}
@@ -134,7 +138,9 @@ impl FieldCodec for U64Codec {
     }
 }
 
-impl OrderedFieldCodec for U64Codec {}
+impl OrderedFieldCodec for U64Codec {
+    const DESCENDING: bool = false;
+}
 
 /// One byte, matching the legacy `KeyEncode` for `u8`.
 pub enum U8Codec {}
@@ -169,7 +175,9 @@ impl FieldCodec for U8Codec {
     }
 }
 
-impl OrderedFieldCodec for U8Codec {}
+impl OrderedFieldCodec for U8Codec {
+    const DESCENDING: bool = false;
+}
 
 /// Fixed-width, big-endian `u32`, matching the legacy `KeyEncode` for `u32`.
 pub enum U32Codec {}
@@ -204,7 +212,9 @@ impl FieldCodec for U32Codec {
     }
 }
 
-impl OrderedFieldCodec for U32Codec {}
+impl OrderedFieldCodec for U32Codec {
+    const DESCENDING: bool = false;
+}
 
 #[cfg(test)]
 mod tests {

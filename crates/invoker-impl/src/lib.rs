@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 mod error;
+mod fair_channel;
 mod input_command;
 mod invocation_state_machine;
 mod invocation_task;
@@ -59,7 +60,7 @@ use restate_util_time::DurationExt;
 use restate_worker_api::invoker::capacity::TokenBucket;
 use restate_worker_api::invoker::invocation_reader::InvocationReader;
 use restate_worker_api::invoker::{
-    Effect, EffectKind, FencedEffect, InvocationStatusReport, YieldReason,
+    Effect, EffectKind, FencedEffect, InvocationStatusReport, SuspendIdleTarget, YieldReason,
 };
 
 use crate::error::InvocationMemoryExhausted;
@@ -71,6 +72,7 @@ use crate::invocation_state_machine::OnTaskError;
 use crate::invocation_task::InvocationTask;
 use crate::invocation_task::{InvocationTaskOutput, InvocationTaskOutputInner};
 use crate::metric_definitions::{
+    EAGER_SUSPENSION_NO_CANDIDATE, EAGER_SUSPENSION_SUSPENDED, INVOKER_EAGER_SUSPENSION,
     INVOKER_ENQUEUE, INVOKER_INVOCATION_TASKS, TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED,
     TASK_OP_SUSPENDED,
 };
@@ -118,13 +120,15 @@ trait InvocationTaskRunner<SR> {
         idempotency_key: Option<ReString>,
         retry_count_since_last_stored_entry: u32,
         storage_reader: SR,
-        invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+        invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle;
 }
 
+/// Invocation tasks run on the invoker's thread, sharing their output channel with it.
+///
 /// `JoinSet` does not propagate TaskCenter task-locals; preserve the spawner's context for
 /// invocation code that needs it, including GCP credential construction.
 fn spawn_invocation_task<F>(
@@ -133,14 +137,14 @@ fn spawn_invocation_task<F>(
     future: F,
 ) -> AbortHandle
 where
-    F: Future<Output = ()> + Send + 'static,
+    F: Future<Output = ()> + 'static,
 {
     task_pool
         .build_task()
         .name(name)
         // Box before adding task-local scopes so spawning moves a pointer rather
         // than repeatedly moving the large invocation future through the wrappers.
-        .spawn(Box::pin(future).in_current_tc())
+        .spawn_local(Box::pin(future).in_current_tc())
         .expect("to spawn invocation task")
 }
 
@@ -166,7 +170,7 @@ where
         idempotency_key: Option<ReString>,
         retry_count_since_last_stored_entry: u32,
         storage_reader: IR,
-        invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+        invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
@@ -263,16 +267,13 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
 
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (status_tx, status_rx) = mpsc::unbounded_channel();
-        let (invocation_tasks_tx, invocation_tasks_rx) = mpsc::unbounded_channel();
-
         Self {
             input_tx,
             status_tx,
             inner: ServiceInner {
                 input_rx,
                 status_rx,
-                invocation_tasks_tx,
-                invocation_tasks_rx,
+                task_outputs: Default::default(),
                 invocation_task_runner: DefaultInvocationTaskRunner {
                     client,
                     schemas: Live::clone(&schemas),
@@ -379,9 +380,8 @@ struct ServiceInner<InvocationTaskRunner, Schemas, StorageReader> {
         restate_futures_util::command::Command<KeyRange, Vec<InvocationStatusReport>>,
     >,
 
-    // Channel to communicate with invocation tasks
-    invocation_tasks_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
-    invocation_tasks_rx: mpsc::UnboundedReceiver<InvocationTaskOutput>,
+    // Output of the invocation tasks
+    task_outputs: fair_channel::Receiver<InvocationTaskOutput>,
 
     // Invocation task factory
     invocation_task_runner: InvocationTaskRunner,
@@ -444,9 +444,12 @@ where
                     InputCommand::StoredCommandAck { invocation_id, command_index } => {
                         self.handle_stored_command_ack(options, invocation_id, command_index);
                     }
+                    InputCommand::SuspendIdle(target) => {
+                        self.handle_suspend_idle(options, target);
+                    }
                 }
             },
-            Some(invocation_task_msg) = self.invocation_tasks_rx.recv() => {
+            invocation_task_msg = self.task_outputs.recv() => {
                 let InvocationTaskOutput {
                     invocation_id,
                     fencing_token,
@@ -454,7 +457,7 @@ where
                 } = invocation_task_msg;
                 // Fence stale task output: if the invocation was aborted and restarted, the
                 // in-flight state machine has moved to a newer epoch. Output from the old task
-                // still draining out of the channel must be dropped so it neither mutates the new
+                // still queued in the output channel must be dropped so it neither mutates the new
                 // attempt's state machine nor gets emitted as an effect stamped with the new epoch.
                 if self.invocation_state_machine_manager.is_stale_fencing_token(&invocation_id, fencing_token) {
                     trace!(restate.invocation.id = %invocation_id, "Dropping stale invoker task output from a previous attempt");
@@ -480,10 +483,12 @@ where
                             requested_ack,
                         ).await
                     },
-                    InvocationTaskOutputInner::AwaitingOn { unresolved_future } => {
+                    InvocationTaskOutputInner::AwaitingOn { unresolved_future, suspendable, .. } => {
                         self.handle_awaiting_on(
+                            options,
                             invocation_id,
-                            unresolved_future
+                            unresolved_future,
+                            suspendable,
                         )
                     },
                     InvocationTaskOutputInner::Closed => {
@@ -705,6 +710,9 @@ where
         notification: RawNotification,
         requested_ack: bool,
     ) {
+        // The SDK made progress, its last reported await point is outdated.
+        self.invocation_state_machine_manager
+            .clear_suspendable(&invocation_id);
         if let Some((output_tx, ism)) = self
             .invocation_state_machine_manager
             .resolve_invocation(&invocation_id)
@@ -762,6 +770,9 @@ where
         command: RawCommand,
         requested_ack: bool,
     ) {
+        // The SDK made progress, its last reported await point is outdated.
+        self.invocation_state_machine_manager
+            .clear_suspendable(&invocation_id);
         if let Some((output_tx, ism)) = self
             .invocation_state_machine_manager
             .resolve_invocation(&invocation_id)
@@ -833,8 +844,10 @@ where
     )]
     fn handle_awaiting_on(
         &mut self,
+        options: &InvokerOptions,
         invocation_id: InvocationId,
         unresolved_future: UnresolvedFuture,
+        suspendable: bool,
     ) {
         self.invocation_state_machine_manager
             .handle_for_invocation(&invocation_id, |_, ism| {
@@ -848,6 +861,50 @@ where
                 self.status_store
                     .on_awaiting_on(&invocation_id, unresolved_future);
             });
+
+        // Trust the SDK's latest report: it is blocked on this await point and, unless it says
+        // otherwise, not executing side effects. Suspending it is then as safe as the
+        // inactivity timeout, unless the service or handler opted out of eager suspension.
+        // A report that says otherwise outdates an earlier one.
+        if suspendable && !options.disable_eager_suspension {
+            self.invocation_state_machine_manager
+                .mark_suspendable(&invocation_id);
+        } else {
+            self.invocation_state_machine_manager
+                .clear_suspendable(&invocation_id);
+        }
+    }
+
+    /// A vqueue is blocked on `target`: suspend the invocation that has been waiting the
+    /// longest among those whose suspension releases it. The released permit reaches the
+    /// scheduler through the usual permit release path.
+    #[instrument(level = "trace", skip_all, fields(?target))]
+    fn handle_suspend_idle(
+        &mut self,
+        options: &InvokerOptions,
+        target: SuspendIdleTarget,
+    ) -> Option<InvocationId> {
+        if options.disable_eager_suspension {
+            return None;
+        }
+        let suspended = self.invocation_state_machine_manager.eager_suspend(&target);
+        counter!(
+            INVOKER_EAGER_SUSPENSION,
+            "outcome" => if suspended.is_some() {
+                EAGER_SUSPENSION_SUSPENDED
+            } else {
+                EAGER_SUSPENSION_NO_CANDIDATE
+            },
+            "partition_id" => self.invoker_id_label.clone()
+        )
+        .increment(1);
+        if let Some(invocation_id) = &suspended {
+            debug!(
+                restate.invocation.id = %invocation_id,
+                "Suspending waiting invocation eagerly, a queue is blocked on its permit"
+            );
+        }
+        suspended
     }
 
     #[instrument(
@@ -1553,7 +1610,8 @@ where
             ism.idempotency_key.clone(),
             ism.start_message_retry_count_since_last_stored_command,
             storage_reader,
-            self.invocation_tasks_tx.clone(),
+            self.task_outputs
+                .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
             completions_rx,
             &mut self.invocation_tasks,
             budget,
@@ -1689,14 +1747,12 @@ mod tests {
         ) {
             let (input_tx, input_rx) = mpsc::unbounded_channel();
             let (status_tx, status_rx) = mpsc::unbounded_channel();
-            let (invocation_tasks_tx, invocation_tasks_rx) = mpsc::unbounded_channel();
             let (output_tx, output_rx) = mpsc::channel(1024);
 
             let service_inner = Self {
                 input_rx,
                 status_rx,
-                invocation_tasks_tx,
-                invocation_tasks_rx,
+                task_outputs: Default::default(),
                 invocation_task_runner,
                 schemas: Live::from_value(schemas),
                 invocation_tasks: Default::default(),
@@ -1749,6 +1805,13 @@ mod tests {
             }
         }
 
+        /// Helper for tests: checks if an invocation is marked suspendable.
+        fn is_suspendable(&mut self, invocation_id: &InvocationId) -> bool {
+            self.invocation_state_machine_manager
+                .resolve_invocation(invocation_id)
+                .is_some_and(|(_, ism)| ism.suspendable_seq().is_some())
+        }
+
         /// Helper for tests: checks if an invocation's ISM is in WaitingRetry state.
         fn is_invocation_waiting_retry(&mut self, invocation_id: &InvocationId) -> bool {
             self.invocation_state_machine_manager
@@ -1763,11 +1826,11 @@ mod tests {
             InvocationId,
             InvocationTarget,
             IR,
-            mpsc::UnboundedSender<InvocationTaskOutput>,
+            fair_channel::Sender<InvocationTaskOutput>,
             mpsc::UnboundedReceiver<Notification>,
         ) -> Fut,
         IR: InvocationReader + Clone + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
     {
         fn start_invocation_task(
             &self,
@@ -1779,7 +1842,7 @@ mod tests {
             _idempotency_key: Option<ReString>,
             _retry_count_since_last_stored_entry: u32,
             storage_reader: IR,
-            invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+            invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             invoker_rx: mpsc::UnboundedReceiver<Notification>,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
@@ -1813,7 +1876,7 @@ mod tests {
             _idempotency_key: Option<ReString>,
             _retry_count_since_last_stored_entry: u32,
             _storage_reader: SR,
-            _invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+            _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             _invoker_rx: mpsc::UnboundedReceiver<Notification>,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
@@ -1836,7 +1899,7 @@ mod tests {
             _idempotency_key: Option<ReString>,
             _retry_count_since_last_stored_entry: u32,
             _storage_reader: SR,
-            _invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+            _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             _invoker_rx: mpsc::UnboundedReceiver<Notification>,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
@@ -1918,7 +1981,7 @@ mod tests {
         }
     }
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn spawn_invocation_task_carries_task_center_context() {
         let mut task_pool: JoinSet<()> = JoinSet::new();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1935,7 +1998,7 @@ mod tests {
             .expect("task doesn't panic");
     }
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn input_order_is_maintained() {
         let invoker_options = InvokerOptionsBuilder::default()
             .inactivity_timeout(FriendlyDuration::ZERO)
@@ -1969,7 +2032,7 @@ mod tests {
 
         let mut handle = service.handle();
 
-        let invoker_task = TaskCenter::spawn_unmanaged(
+        let invoker_task = TaskCenter::spawn_unmanaged_local(
             TaskKind::SystemService,
             "invoker",
             service.run(Constant::new(invoker_options)),
@@ -1998,7 +2061,7 @@ mod tests {
         invoker_task.cancel_and_wait().await.unwrap();
     }
 
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn notification_triggers_retry() {
         let invoker_options = InvokerOptionsBuilder::default()
             .inactivity_timeout(FriendlyDuration::ZERO)
@@ -2084,7 +2147,7 @@ mod tests {
         assert_eq!(target, invocation_target);
     }
 
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn status_store_clears_last_failure_on_new_command() {
         let invocation_id = InvocationId::mock_random();
 
@@ -2150,7 +2213,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn transient_error_event_deduplication() {
         // Enable proposing events and keep timers short for the test
         let invoker_options = InvokerOptionsBuilder::default()
@@ -2263,7 +2326,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn error_message_should_pause() {
         // Enable proposing events and keep timers short for the test
         let invoker_options = InvokerOptionsBuilder::default()
@@ -2324,7 +2387,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn error_message_should_fail() {
         // Enable proposing events and keep timers short for the test
         let invoker_options = InvokerOptionsBuilder::default()
@@ -2384,7 +2447,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn abort_error_counts_towards_retry_policy() {
         // Enable proposing events and keep timers short for the test
         let invocation_id = InvocationId::mock_random();
@@ -2422,7 +2485,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn pause_effect_emitted_when_pause_on_max_attempts_and_max_attempts_one() {
         // Configure invoker to propose events to flush transient error event (not strictly needed for pause)
         let invoker_options = InvokerOptionsBuilder::default()
@@ -2482,7 +2545,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn retry_iter_updates_on_pinned_deployment_and_not_reset_on_same_dp() {
         use restate_types::service_protocol::ServiceProtocolVersion;
 
@@ -2588,7 +2651,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn manual_pause_while_waiting_retry() {
         let invoker_options = InvokerOptionsBuilder::default()
             .inactivity_timeout(FriendlyDuration::ZERO)
@@ -2649,7 +2712,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn manual_pause_while_in_flight_then_suspended() {
         let invoker_options = InvokerOptionsBuilder::default()
             .inactivity_timeout(FriendlyDuration::ZERO)
@@ -2707,7 +2770,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn manual_pause_while_in_flight_then_error() {
         let invoker_options = InvokerOptionsBuilder::default()
             .inactivity_timeout(FriendlyDuration::ZERO)
@@ -2767,7 +2830,7 @@ mod tests {
         );
     }
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn manual_pause_while_waiting_retry_with_previous_failure() {
         let invoker_options = InvokerOptionsBuilder::default()
             .inactivity_timeout(FriendlyDuration::ZERO)
@@ -2827,7 +2890,7 @@ mod tests {
 
     /// On global memory pool exhaustion, the invoker sends EffectKind::Yield and
     /// releases the invocation slot.
-    #[test(restate_core::test(start_paused = true))]
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn pool_exhaustion_sends_yield_effect() {
         let invoker_options = InvokerOptionsBuilder::default()
             .inactivity_timeout(FriendlyDuration::ZERO)
@@ -2891,5 +2954,169 @@ mod tests {
                 .resolve_invocation(&invocation_id)
                 .is_none()
         );
+    }
+
+    #[test(restate_core::test(flavor = "local"))]
+    async fn eager_suspension_marks_and_suspends_waiting_invocations() {
+        use restate_types::Scope;
+        use restate_worker_api::resources::{SystemPermit, UserPermitKind};
+
+        let options = InvokerOptions::default();
+
+        // Each invocation task reports when its notification channel gets closed.
+        let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
+        let runner =
+            move |invocation_id: InvocationId,
+                  _: InvocationTarget,
+                  _: EmptyStorageReader,
+                  _: fair_channel::Sender<InvocationTaskOutput>,
+                  mut notifications: mpsc::UnboundedReceiver<Notification>| {
+                let closed_tx = closed_tx.clone();
+                async move {
+                    while notifications.recv().await.is_some() {}
+                    let _ = closed_tx.send(invocation_id);
+                }
+            };
+        let (_, _status_tx, _effects_rx, mut service_inner) =
+            ServiceInner::mock(runner, MockSchemas::default(), EmptyStorageReader);
+
+        let scope = Scope::try_non_interned("tenants").unwrap();
+        let mut start = |invocation_id: InvocationId, limit_key: Option<&str>| {
+            let (permit, limit_key) = match limit_key {
+                None => (ReservedResources::new_empty(), LimitKey::None),
+                Some(limit_key) => {
+                    let limit_key: LimitKey<ReString> = limit_key.parse().unwrap();
+                    let (manager_tx, _) = mpsc::unbounded_channel();
+                    let permit = ReservedResources::new(
+                        Default::default(),
+                        vec![UserPermitKind::LimitKeyConcurrency(
+                            scope.clone(),
+                            limit_key.clone(),
+                        )]
+                        .into(),
+                        SystemPermit::default(),
+                        manager_tx,
+                    );
+                    (permit, limit_key)
+                }
+            };
+            service_inner.handle_vqueue_invoke(
+                &options,
+                VQueueInvokeCommand {
+                    qid: VQueueId::custom(invocation_id.partition_key(), invocation_id.to_string()),
+                    permit,
+                    invocation_id,
+                    fencing_token: 0,
+                    invocation_target: InvocationTarget::mock_service(),
+                    limit_key,
+                    idempotency_key: None,
+                },
+            );
+        };
+        let unscoped = InvocationId::mock_random();
+        let tenant1 = InvocationId::mock_random();
+        let tenant2 = InvocationId::mock_random();
+        start(unscoped, None);
+        start(tenant1, Some("t1/x"));
+        start(tenant2, Some("t2"));
+
+        let awaiting = |id: u32| UnresolvedFuture::Single(NotificationId::CompletionId(id));
+
+        // AwaitingOn marks the invocation, unless it is not suspendable (the SDK reports running
+        // side effects or the handler is non-preemptable). Such a report also clears the mark
+        // of an earlier one.
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        service_inner.handle_awaiting_on(&options, tenant2, awaiting(1), false);
+        assert!(service_inner.is_suspendable(&unscoped));
+        assert!(!service_inner.is_suspendable(&tenant2));
+        service_inner.handle_awaiting_on(&options, tenant2, awaiting(1), true);
+        assert!(service_inner.is_suspendable(&tenant2));
+        service_inner.handle_awaiting_on(&options, tenant2, awaiting(1), false);
+        assert!(!service_inner.is_suspendable(&tenant2));
+        service_inner.handle_awaiting_on(&options, tenant2, awaiting(1), true);
+        assert!(service_inner.is_suspendable(&tenant2));
+
+        // An ack that isn't forwarded to the SDK leaves the mark in place. Any notification sent
+        // to the SDK clears it, awaited or not, until the SDK reports again that it is blocked.
+        service_inner.handle_stored_command_ack(&options, unscoped, 1);
+        assert!(service_inner.is_suspendable(&unscoped));
+        service_inner.handle_notification(&options, unscoped, 2, NotificationId::CompletionId(2));
+        assert!(!service_inner.is_suspendable(&unscoped));
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        assert!(service_inner.is_suspendable(&unscoped));
+
+        // A limit-key target only matches holders under the blocked prefix.
+        let t1 = SuspendIdleTarget::LimitKey {
+            scope: scope.clone(),
+            limit_key: "t1".parse().unwrap(),
+        };
+        assert_eq!(
+            service_inner.handle_suspend_idle(&options, t1.clone()),
+            None
+        );
+        service_inner.handle_awaiting_on(&options, tenant1, awaiting(1), true);
+        assert_eq!(
+            service_inner.handle_suspend_idle(&options, t1.clone()),
+            Some(tenant1)
+        );
+        assert!(!service_inner.is_suspendable(&tenant1));
+        assert_eq!(service_inner.handle_suspend_idle(&options, t1), None);
+
+        // A node slot target picks the invocation marked the longest ago.
+        assert_eq!(
+            service_inner.handle_suspend_idle(&options, SuspendIdleTarget::InvokerConcurrency),
+            Some(tenant2)
+        );
+
+        // The suspended invocations get their notification channel closed, as with the
+        // inactivity timeout.
+        let mut closed = Vec::new();
+        for _ in 0..2 {
+            closed.push(
+                tokio::time::timeout(Duration::from_secs(10), closed_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        closed.sort();
+        let mut expected = vec![tenant1, tenant2];
+        expected.sort();
+        assert_eq!(closed, expected);
+
+        // A new command clears the mark: nothing is left to suspend.
+        service_inner
+            .handle_new_command(
+                unscoped,
+                1,
+                ServiceProtocolV4Codec::encode_entry(Entry::Command(Command::Output(
+                    OutputCommand {
+                        result: OutputResult::Success(Bytes::default()),
+                        name: Default::default(),
+                    },
+                )))
+                .try_as_command()
+                .unwrap(),
+                false,
+            )
+            .await;
+        assert_eq!(
+            service_inner.handle_suspend_idle(&options, SuspendIdleTarget::InvokerConcurrency),
+            None
+        );
+
+        // With eager suspension disabled, AwaitingOn marks nothing and invocations marked
+        // before stay running.
+        let mut disabled = InvokerOptions::default();
+        disabled.disable_eager_suspension = true;
+        service_inner.handle_awaiting_on(&disabled, unscoped, awaiting(1), true);
+        assert!(!service_inner.is_suspendable(&unscoped));
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        assert_eq!(
+            service_inner.handle_suspend_idle(&disabled, SuspendIdleTarget::InvokerConcurrency),
+            None
+        );
+        assert!(service_inner.is_suspendable(&unscoped));
+        assert!(closed_rx.try_recv().is_err());
     }
 }

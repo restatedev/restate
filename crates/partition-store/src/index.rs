@@ -40,6 +40,9 @@
 //! - **Scope** ([`SecondaryIndex::Scope`]): where one partition's keys of the
 //!   index live: the partition plus the index ID.
 //!
+//! - **View binding** ([`ViewBinding`]): how storage serves one table's view of
+//!   an index, checked against the view when the crate builds ([`binding`]).
+//!
 //! This module is the machinery; definitions live with their source table, such
 //! as the entry indexes in `crate::vqueue_table`. Writes keep an index up to date
 //! (`maintenance`); reads go through the physical table every declaration
@@ -54,10 +57,15 @@ use crate::keys::header::KeyScope;
 use crate::keys::{IndexKeyPrefix, KeyEncode};
 use crate::table::ReadMetadata;
 
+pub mod binding;
 pub(crate) mod macros;
 mod maintenance;
 mod partition_keys;
 
+pub use binding::{
+    BucketTime, Lanes, PrepareLaneSelection, ReadsColumn, Role, TimeBucket, ViewBinding,
+    bucket_source, check_view, reads_column,
+};
 pub use partition_keys::PartitionKeyFilter;
 
 /// Identifies a secondary index and the primary-key type it references.

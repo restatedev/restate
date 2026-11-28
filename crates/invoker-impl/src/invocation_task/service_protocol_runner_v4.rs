@@ -616,7 +616,17 @@ where
         release_interval.tick().await; // consume initial immediate tick
         let mut inactivity_timeout =
             std::pin::pin!(tokio::time::sleep(self.invocation_task.inactivity_timeout));
+        let mut was_full = false;
         loop {
+            // Stop reading from the deployment while the invoker hasn't caught up.
+            let has_capacity = self.invocation_task.invoker_tx.has_capacity();
+            if was_full && has_capacity {
+                // Not reading while the output queue was full isn't deployment inactivity.
+                inactivity_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
+            }
+            was_full = !has_capacity;
             tokio::select! {
                 opt_completion = self.invocation_task.invoker_rx.recv() => {
                     match opt_completion {
@@ -678,7 +688,7 @@ where
 
                     inactivity_timeout.as_mut().reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
                 },
-                chunk = http_stream_rx.next() => {
+                chunk = http_stream_rx.next(), if has_capacity => {
                     match shortcircuit!(chunk.transpose()) {
                         None => {
                             return TerminalLoopState::Failed(InvokerError::SdkV2(SdkInvocationErrorV2::unknown()));
@@ -698,10 +708,11 @@ where
 
                     inactivity_timeout.as_mut().reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
                 },
+                _ = self.invocation_task.invoker_tx.capacity(), if !has_capacity => {},
                 _ = release_interval.tick() => {
                     outbound_budget.release_excess();
                 },
-                _ = &mut inactivity_timeout => {
+                _ = &mut inactivity_timeout, if has_capacity => {
                     debug!("Inactivity detected, going to suspend invocation");
                     // Just return. This will drop the invoker_rx and http_stream_tx,
                     // closing the request stream and the invoker input channel.
@@ -723,11 +734,10 @@ where
         IR: InvocationReader,
     {
         loop {
+            // Stop reading from the deployment while the invoker hasn't caught up.
+            let has_capacity = self.invocation_task.invoker_tx.has_capacity();
             tokio::select! {
-                chunk = http_stream_rx.next() => {
-                    // don't read again until all buffered messages has been consumed
-                    // to force a back pressure on the read stream
-
+                chunk = http_stream_rx.next(), if has_capacity => {
                     match shortcircuit!(chunk.transpose()) {
                         None => {
                             return TerminalLoopState::Failed(InvokerError::SdkV2(SdkInvocationErrorV2::unknown()));
@@ -745,7 +755,8 @@ where
                         }
                     }
                 },
-                _ = tokio::time::sleep(self.invocation_task.abort_timeout) => {
+                _ = self.invocation_task.invoker_tx.capacity(), if !has_capacity => {},
+                _ = tokio::time::sleep(self.invocation_task.abort_timeout), if has_capacity => {
                     warn!("Inactivity detected, going to close invocation");
                     return TerminalLoopState::Failed(InvokerError::AbortTimeoutFired(self.invocation_task.abort_timeout.into()))
                 },
@@ -1026,6 +1037,8 @@ where
                 TerminalLoopState::Failed(InvokerError::UnexpectedMessageV4(m.ty()))
             }
             Message::GetStateEphemeralCommand(command) => {
+                // Answered right here, without involving the invoker: neither this command nor
+                // its reply clears the invocation's suspendable mark, see `SuspendableMark`.
                 let Some(http_stream_tx) = http_stream_tx else {
                     // The request stream is closed already, so we can't answer anymore:
                     // the SDK will notice the request stream closed and will fail the attempt on its own if it really needs this value to make progress.
@@ -1069,7 +1082,9 @@ where
                 TerminalLoopState::Continue(())
             }
             Message::Suspension(suspension) => self.handle_suspension_message(suspension),
-            Message::AwaitingOn(awaiting_on) => self.handle_awaiting_on_message(awaiting_on),
+            Message::AwaitingOn(awaiting_on) => {
+                self.handle_awaiting_on_message(awaiting_on, mh.frame_length() as usize)
+            }
             Message::Error(e) => self.handle_error_message(e),
             Message::End(_) => TerminalLoopState::Closed,
 
@@ -1527,10 +1542,11 @@ where
     fn handle_awaiting_on_message(
         &mut self,
         awaiting_on: proto::AwaitingOnMessage,
+        encoded_length: usize,
     ) -> TerminalLoopState<()> {
-        // this message should mark this invocation as suspendable.
-        // if it's not running any side effects.
-
+        // The invoker uses this message to mark the invocation as eagerly suspendable, unless
+        // the SDK reports that it is executing side effects or the handler is non-preemptable.
+        let suspendable = self.invocation_task.preemptable && !awaiting_on.executing_side_effects;
         let Some(awaiting_on) = awaiting_on.awaiting_on else {
             return TerminalLoopState::Failed(InvokerError::EmptyAwaitingOnMessage);
         };
@@ -1547,10 +1563,12 @@ where
                 .map_err(|e| InvokerError::Encoding(GenericError::from(e).into()))
         );
         self.invocation_task
-            .send_invoker_tx(InvocationTaskOutputInner::AwaitingOn { unresolved_future });
+            .send_invoker_tx(InvocationTaskOutputInner::AwaitingOn {
+                unresolved_future,
+                encoded_length,
+                suspendable,
+            });
 
-        // todo(azmy): Handle awaiting on message
-        //  Also verify that we keep correctly updated the InvocationStatusReportInner.last_awaiting_on_unresolved_future field!
         TerminalLoopState::Continue(())
     }
 

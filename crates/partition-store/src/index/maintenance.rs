@@ -150,10 +150,10 @@ mod tests {
         definition: "test_index/1",
         introduced: (1, 8, 2),
         key: TestIndexKey {
-            stage: StageRankCodec,
-            service_name: ServiceNameCodec => str,
-            transitioned_at: ReverseUniqueTimestampCodec,
-            canonical_id: CanonicalEntryIdCodec (primary_key),
+                stage:           asc  StageRankCodec,
+                service_name:    asc  ServiceNameCodec => str,
+                transitioned_at: desc ReverseUniqueTimestampCodec,
+            ref canonical_id:         CanonicalEntryIdCodec,
         }
     );
 
@@ -184,8 +184,8 @@ mod tests {
         definition: "test_valued_index/1",
         introduced: (1, 8, 2),
         key: TestValuedIndexKey {
-            service_name: ServiceNameCodec => str,
-            canonical_id: CanonicalEntryIdCodec (primary_key),
+                service_name: asc ServiceNameCodec => str,
+            ref canonical_id:     CanonicalEntryIdCodec,
         },
         value: Handler,
     );

@@ -532,33 +532,43 @@ impl RoutingFixture {
     }
 }
 
+/// `sql` over a table of `arrow`, as a physical expression whose string
+/// literals are of its string columns' type.
+fn physical(
+    arrow: datafusion::arrow::datatypes::SchemaRef,
+    sql: &str,
+) -> std::sync::Arc<dyn datafusion::physical_plan::PhysicalExpr> {
+    let schema = DFSchema::try_from(arrow.as_ref().clone()).unwrap();
+    let context = SessionContext::new();
+    let expr = context
+        .parse_sql_expr(sql, &schema)
+        .unwrap()
+        .transform(|expr| match expr {
+            Expr::Literal(ScalarValue::Utf8(value), metadata) => Ok(Transformed::yes(
+                Expr::Literal(ScalarValue::LargeUtf8(value), metadata),
+            )),
+            expr => Ok(Transformed::no(expr)),
+        })
+        .unwrap()
+        .data;
+    context.create_physical_expr(expr, &schema).unwrap()
+}
+
 #[test]
 fn index_restrictions_keep_whole_predicate_domains() {
     use restate_storage_api::vqueue_table::Stage;
 
-    use crate::schema::index::index_restriction;
+    use crate::schema::index::index_alternatives;
     use crate::tables::index::EntryByQueue;
     use crate::tables::vqueue_entry_status::VqueueEntryStatus;
 
-    let schema = DFSchema::try_from(VqueueEntryStatus::arrow_schema().as_ref().clone()).unwrap();
-    let context = SessionContext::new();
     let queues: Vec<_> = (0..20)
         .map(|n| VQueueId::custom(7, format!("q{n}")).to_string())
         .collect();
     let restrict = |sql: &str| {
-        let expr = context
-            .parse_sql_expr(sql, &schema)
-            .unwrap()
-            .transform(|expr| match expr {
-                Expr::Literal(ScalarValue::Utf8(value), metadata) => Ok(Transformed::yes(
-                    Expr::Literal(ScalarValue::LargeUtf8(value), metadata),
-                )),
-                expr => Ok(Transformed::no(expr)),
-            })
-            .unwrap()
-            .data;
-        let expr = context.create_physical_expr(expr, &schema).unwrap();
-        index_restriction::<EntryByQueue>(&[expr]).unwrap()
+        let expr = physical(VqueueEntryStatus::arrow_schema(), sql);
+        // The alternatives' union, which restricts the key's fields.
+        EntryByQueue::guarantees(&index_alternatives::<EntryByQueue>(&[expr]).unwrap())
     };
     let queue = |n: usize| queues[n].parse::<VQueueId>().unwrap();
     let (a, b) = (&queues[0], &queues[1]);
@@ -616,4 +626,88 @@ fn index_restrictions_keep_whole_predicate_domains() {
         (0..20).all(|n| domains.vqueue_id.contains(&queue(n))),
         "exhausted_budgets_widen"
     );
+}
+
+/// The lane rule takes a query's Boolean alternatives one at a time and reads
+/// the lanes one of them admits, so a correlated OR keeps what each
+/// alternative ties together, which the alternatives' union, column by column,
+/// loses. A conjunction, or a list of values, is one alternative: it reads the
+/// lanes of the union, as before.
+#[test]
+fn lanes_are_chosen_per_alternative() {
+    use datafusion::arrow::datatypes::SchemaRef;
+    use restate_storage_api::vqueue_table::{Stage, Status};
+
+    use crate::schema::index::lane::{self, Lane};
+    use crate::schema::index::{IndexRestriction, IndexSchema, LaneView, index_restriction};
+    use crate::tables::index::{EntryByQueue, EntryByStatusCreated, EntryStatusByStatusCreated};
+    use crate::tables::invocation_status::InvocationStatus;
+    use crate::tables::vqueue_entry_status::VqueueEntryStatus;
+
+    fn restrict<I: IndexSchema>(arrow: SchemaRef, sql: &str) -> IndexRestriction<I> {
+        index_restriction::<I>(&[physical(arrow, sql)])
+            .unwrap()
+            .unwrap()
+    }
+    /// The lanes a read of `restriction` opens, by alternative and by the union.
+    fn lanes<V: LaneView>(restriction: &IndexRestriction<V>) -> (Vec<Lane>, Vec<Lane>) {
+        let read = |alternatives: &[Selection<V>]| {
+            let admitted = V::admitted_by_any(alternatives);
+            lane::all().filter(|lane| admitted(*lane)).collect()
+        };
+        (
+            read(restriction.alternatives()),
+            read(std::slice::from_ref(restriction.union())),
+        )
+    }
+    let entries = |sql: &str| {
+        lanes(&restrict::<EntryStatusByStatusCreated>(
+            VqueueEntryStatus::arrow_schema(),
+            sql,
+        ))
+    };
+    let in_stages = |stages: &[Stage]| -> Vec<Lane> {
+        lane::all()
+            .filter(|(stage, _)| stages.contains(stage))
+            .collect()
+    };
+
+    // The inbox's `new` and `ready`, (inbox, new) and (inbox, started), and
+    // every lane of Running; not the inbox's others, such as (inbox,
+    // scheduled), which the union, unrestricted in the status, keeps.
+    let correlated = "(stage = 'inbox' AND status IN ('new', 'ready')) OR stage = 'running'";
+    let (read, union) = entries(correlated);
+    let tied: Vec<Lane> = lane::all()
+        .filter(|&(stage, status)| {
+            stage == Stage::Running
+                || (stage == Stage::Inbox && matches!(status, Status::New | Status::Started))
+        })
+        .collect();
+    assert_eq!(read, tied);
+    assert_eq!(union, in_stages(&[Stage::Inbox, Stage::Running]));
+    assert!(union.contains(&(Stage::Inbox, Status::Scheduled)));
+    // Invocations, by their effective status, read the same lanes.
+    let invocations = restrict::<EntryByStatusCreated>(
+        InvocationStatus::arrow_schema(),
+        &correlated.replace("status", "effective_status"),
+    );
+    assert_eq!(lanes(&invocations), (read, union));
+    // The stage tables' lane is the stage alone: both stages either way.
+    let stages = restrict::<EntryByQueue>(VqueueEntryStatus::arrow_schema(), correlated);
+    assert_eq!(stages.alternatives().len(), 2);
+    let (read, union) = lanes(&stages);
+    assert_eq!(read, union);
+    assert_eq!(read, in_stages(&[Stage::Inbox, Stage::Running]));
+
+    // One alternative: the union's lanes.
+    for (sql, expected) in [
+        ("stage = 'inbox' AND status IN ('new', 'ready')", &tied[..2]),
+        (
+            "stage IN ('running', 'paused')",
+            &in_stages(&[Stage::Running, Stage::Paused])[..],
+        ),
+    ] {
+        let (read, union) = entries(sql);
+        assert_eq!((&read[..], &union[..]), (expected, expected), "{sql}");
+    }
 }

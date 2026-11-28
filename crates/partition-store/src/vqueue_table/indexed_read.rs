@@ -59,6 +59,7 @@ use restate_rocksdb::reads::{OwnedPinnedBatch, ReadSnapshot as RocksReadSnapshot
 use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::{RawStatusHeaderRef, Stage, Status};
 use restate_storage_query_api::scan::{CursorStep, ReadDirection};
+use restate_storage_query_api::schema::index::IndexRestriction;
 use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::tables::index::{
     EntryStatusByCreated as CreatedIndex, EntryStatusByStatusCreated as StatusCreatedIndex,
@@ -70,7 +71,7 @@ use crate::index::{PartitionKeyFilter, RegisteredIndex};
 use crate::invocation_status_table::entry_index_read::{
     EntryIndexExecution, EntryIndexPath, Execution, Held, ScanReason, SharedMemory,
 };
-use crate::keys::selection::{KeySelection, OrderedKeySchema};
+use crate::keys::selection::{KeySelection, OrderedKeySchema, PrepareKeySelection};
 use crate::keys::{EncodeTableKey, KeyDecoder, KeyKind};
 use crate::ordered_runs::{OrderedRuns, OrderedRunsDiscovery, OrderedRunsLimits};
 use crate::partition_db::PhysicalPartition;
@@ -217,7 +218,7 @@ impl CreatedRead {
     /// allows, every hour without a condition on them.
     pub fn prepare(selection: &Selection<CreatedIndex>, direction: ReadDirection) -> Result<Self> {
         Ok(Self {
-            keys: IndexKeys::Hours(Arc::new(EntryByCreatedKey::prepare_entries(selection)?)),
+            keys: IndexKeys::Hours(Arc::new(EntryByCreatedKey::prepare_candidates(selection)?)),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
         })
@@ -230,12 +231,15 @@ impl CreatedRead {
 }
 
 impl StatusCreatedRead {
+    /// A read of the lanes one of `restriction`'s alternatives admits, each
+    /// restricted by their union.
     pub fn prepare(
-        selection: &Selection<StatusCreatedIndex>,
+        restriction: &IndexRestriction<StatusCreatedIndex>,
         direction: ReadDirection,
     ) -> Result<Self> {
+        let selection = restriction.union();
         let lanes = StatusLanes::new(
-            EntryByStatusCreatedKey::entry_lanes(selection),
+            EntryByStatusCreatedKey::entry_lanes(restriction.alternatives()),
             |stages, statuses| {
                 EntryByStatusCreatedKey::prepare_entry_lanes(selection, stages, statuses)
             },
@@ -255,12 +259,14 @@ impl StatusCreatedRead {
 }
 
 impl StatusTransitionedRead {
+    /// As [`StatusCreatedRead::prepare`].
     pub fn prepare(
-        selection: &Selection<StatusTransitionedIndex>,
+        restriction: &IndexRestriction<StatusTransitionedIndex>,
         direction: ReadDirection,
     ) -> Result<Self> {
+        let selection = restriction.union();
         let lanes = StatusLanes::new(
-            EntryByStatusTransitionedKey::entry_lanes(selection),
+            EntryByStatusTransitionedKey::entry_lanes(restriction.alternatives()),
             |stages, statuses| {
                 EntryByStatusTransitionedKey::prepare_entry_lanes(selection, stages, statuses)
             },
@@ -920,10 +926,11 @@ mod tests {
         charge: Charge,
         stop: Stop,
     ) -> Run {
+        let restriction = selection.into();
         run_scan(
             store,
             |execution| EntryStatusScan::StatusTransitioned {
-                read: Arc::new(StatusTransitionedRead::prepare(&selection, direction).unwrap()),
+                read: Arc::new(StatusTransitionedRead::prepare(&restriction, direction).unwrap()),
                 fallback: scan_all(),
                 execution,
             },
@@ -1221,7 +1228,7 @@ mod tests {
                 &store,
                 |execution| EntryStatusScan::StatusTransitioned {
                     read: Arc::new(
-                        StatusTransitionedRead::prepare(&finished(), ReadDirection::Forward)
+                        StatusTransitionedRead::prepare(&finished().into(), ReadDirection::Forward)
                             .unwrap()
                             .with_partition_keys(keys),
                     ),
@@ -1245,7 +1252,7 @@ mod tests {
         // A refused charge fails the read with the refusal, never a scan in
         // its place; every charge is released and the snapshot completes.
         // Refused for the read's own state, as it opens: no work, no path.
-        let fixed = StatusTransitionedRead::prepare(&finished(), ReadDirection::Forward)
+        let fixed = StatusTransitionedRead::prepare(&finished().into(), ReadDirection::Forward)
             .unwrap()
             .retained_bytes()
             + WINDOW * std::mem::size_of::<Reference>()
@@ -1702,9 +1709,11 @@ mod tests {
         // in the last six hours, newest transitioned first.
         let since = BASE + 6 * HOUR;
         let finished = |stage: &Stage| *stage == Stage::Finished;
-        let by_created = Selection::All.and(EntryStatusByStatusCreatedClause::Stage(
-            ValuePredicate::Equal(Stage::Finished),
-        ));
+        let by_created = Selection::All
+            .and(EntryStatusByStatusCreatedClause::Stage(
+                ValuePredicate::Equal(Stage::Finished),
+            ))
+            .into();
         let by_transitioned = Selection::All
             .and(EntryStatusByStatusTransitionedClause::Stage(
                 ValuePredicate::Equal(Stage::Finished),
@@ -1714,7 +1723,8 @@ mod tests {
                     lower: std::ops::Bound::Included(MillisSinceEpoch::new(since)),
                     upper: std::ops::Bound::Unbounded,
                 },
-            ));
+            ))
+            .into();
         let created = |execution| EntryKeyScan::StatusCreated {
             read: Arc::new(
                 StatusCreatedRead::prepare(&by_created, ReadDirection::Forward).unwrap(),

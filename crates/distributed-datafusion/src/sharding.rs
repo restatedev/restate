@@ -58,6 +58,14 @@ pub(crate) trait PartitionSource: QuerySource {
     /// [`Self::ORDERS`] take: a sharding column each of their functions applies to.
     const ID_COLUMN: Option<<Self::Schema as SelectionSchema>::Column> = None;
 
+    /// Whether `index` names one of [`Self::INDEXES`]: the indexes the source's
+    /// scanner reads (`ScanPartition::supports_index`), dispatched by name.
+    fn declares_index(index: &str) -> bool {
+        Self::INDEXES
+            .iter()
+            .any(|declared| declared.declared().identity() == index)
+    }
+
     fn requires_leader() -> bool {
         match Self::Schema::SHARDING {
             ShardingScheme::ByPartitionId { is_leader_required }

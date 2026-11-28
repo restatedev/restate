@@ -9,11 +9,10 @@
 // by the Apache License, Version 2.0.
 
 use std::num::NonZeroUsize;
-use std::ops::{Bound, ControlFlow, RangeBounds};
+use std::ops::{ControlFlow, RangeBounds};
 use std::sync::Arc;
 
 use bilrost::{Message, OwnedMessage};
-use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_expr::conjunction_opt;
@@ -23,45 +22,38 @@ use datafusion::physical_plan::metrics::Count;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 
 use restate_partition_store::ReadSnapshot;
-use restate_partition_store::index::RegisteredIndex;
 use restate_partition_store::invocation_status_table::{
     EntryIndexExecution, EntryIndexPath, ScanReason,
 };
 use restate_partition_store::keys::selection::KeySelection;
 use restate_partition_store::vqueue_table::{
-    CreatedRead, EntryByCreated as StoredCreated, EntryByStatusCreated as StoredStatusCreated,
-    EntryByStatusCreatedKey, EntryByStatusTransitioned as StoredStatusTransitioned,
-    EntryByStatusTransitionedKey, EntryKeyRecords, EntryKeyScan, EntryStatusCursor, EntryStatusKey,
-    EntryStatusKeys, EntryStatusRecords, EntryStatusScan, StagePrefilter, StageReads,
-    StageRowRecords, StageRowScan, StageRowsCursor, StatusCreatedRead, StatusTransitionedRead,
+    CreatedRead, EntryKeyRecords, EntryKeyScan, EntryStatusCursor, EntryStatusKey, EntryStatusKeys,
+    EntryStatusRecords, EntryStatusScan, StagePrefilter, StageReads, StageRowRecords, StageRowScan,
+    StageRowsCursor, StatusCreatedRead, StatusTransitionedRead,
 };
-use restate_storage_api::vqueue_table::Stage;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_query_api::scan::{CursorScan, CursorStep, ReadCursor, Table};
 use restate_storage_query_api::schema::index::index_restriction;
+use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::selection::domain::Domain;
-use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_storage_query_api::tables::index::{
-    EntryByQueue, EntryByQueueDomains, EntryStatusByCreated, EntryStatusByCreatedDomains,
-    EntryStatusByStatusCreated, EntryStatusByStatusCreatedDomains, EntryStatusByStatusTransitioned,
-    EntryStatusByStatusTransitionedDomains,
+    EntryByQueue, EntryStatusByCreated, EntryStatusByStatusCreated, EntryStatusByStatusTransitioned,
 };
 use restate_storage_query_api::tables::vqueue_entry_status::{
     VqueueEntryStatus, VqueueEntryStatusColumn,
 };
 use restate_storage_query_api::{LogicalSchema, RowSink, SelectionSchema};
-use restate_types::SemanticRestateVersion;
-use restate_types::config::Configuration;
 use restate_types::identifiers::{BaseEntryId, PartitionKey};
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::{EntryId, EntryKind};
 
 use crate::access::{
-    CompleteIndex, IndexOrder, PrimaryKeys, PrimaryRead, PrimarySelection, covers,
+    PrimaryKeys, PrimaryRead, PrimarySelection, ViewReader, check_reader, covered_columns, covers,
 };
 use crate::batches::{BatchSink, Batches, scan_rows_into};
 use crate::distributed::emission::emission_filter;
 use crate::schema_scan::compile_selection;
+use crate::sharding::PartitionSource;
 use crate::table_providers::{
     InOrder, PartitionReadContext, PreparedPartitionRead, ReadMetrics, ScanPartition,
 };
@@ -69,6 +61,10 @@ use crate::table_providers::{
 use super::row::{
     EntryPlace, EntryState, append_entry_row, append_index_key_row, append_vqueue_entry_status_row,
     covered_row,
+};
+use super::schema::{
+    CreatedIndex, StageIndex, StatusCreatedIndex, StatusTransitionedIndex,
+    SysVqueueEntryStatusTable,
 };
 
 /// Complete physical locators, independently of the SQL string representation.
@@ -91,49 +87,8 @@ struct EntryKeys {
 #[derive(Debug)]
 pub(crate) struct EntrySelection(pub(crate) Vec<BaseEntryId>);
 
-/// The columns a stage record holds exactly as its entry status does: its
-/// key's, and its value's status and statistics, which the scheduler writes
-/// with every stage change. Not the metadata (deployment, needed memory, retry
-/// counts): the scheduler doesn't rewrite the record when only that changes.
-const STAGE_COVERS: &[VqueueEntryStatusColumn] = &[
-    VqueueEntryStatusColumn::PartitionKey,
-    VqueueEntryStatusColumn::EntryId,
-    VqueueEntryStatusColumn::VqueueId,
-    VqueueEntryStatusColumn::Stage,
-    VqueueEntryStatusColumn::Status,
-    VqueueEntryStatusColumn::HasLock,
-    VqueueEntryStatusColumn::NextAt,
-    VqueueEntryStatusColumn::SequenceNumber,
-    VqueueEntryStatusColumn::EntryKind,
-    VqueueEntryStatusColumn::CreatedAt,
-    VqueueEntryStatusColumn::TransitionedAt,
-    VqueueEntryStatusColumn::NumAttempts,
-    VqueueEntryStatusColumn::NumErrors,
-    VqueueEntryStatusColumn::NumPauses,
-    VqueueEntryStatusColumn::NumSuspensions,
-    VqueueEntryStatusColumn::NumYields,
-    VqueueEntryStatusColumn::FirstAttemptAt,
-    VqueueEntryStatusColumn::LatestAttemptAt,
-    VqueueEntryStatusColumn::FirstRunnableAt,
-    VqueueEntryStatusColumn::LatestAttemptBlockedOnInvokerConcurrency,
-    VqueueEntryStatusColumn::LatestAttemptBlockedOnThrottlingRules,
-    VqueueEntryStatusColumn::LatestAttemptBlockedOnInvokerThrottling,
-    VqueueEntryStatusColumn::LatestAttemptBlockedOnInvokerMemory,
-    VqueueEntryStatusColumn::LatestAttemptBlockedOnConcurrencyRules,
-    VqueueEntryStatusColumn::LatestAttemptBlockedOnLock,
-    VqueueEntryStatusColumn::LatestAttemptBlockedOnDeploymentConcurrency,
-    VqueueEntryStatusColumn::TotalBlockedOnInvokerConcurrency,
-    VqueueEntryStatusColumn::TotalBlockedOnThrottlingRules,
-    VqueueEntryStatusColumn::TotalBlockedOnInvokerThrottling,
-    VqueueEntryStatusColumn::TotalBlockedOnInvokerMemory,
-    VqueueEntryStatusColumn::TotalBlockedOnConcurrencyRules,
-    VqueueEntryStatusColumn::TotalBlockedOnLock,
-    VqueueEntryStatusColumn::TotalBlockedOnDeploymentConcurrency,
-    VqueueEntryStatusColumn::CanonicalId,
-];
-
-/// Of [`STAGE_COVERS`], the columns of the stage key: a covered read of only
-/// these decodes no stage value.
+/// Of the columns the stage tables cover, those of the stage key: a covered
+/// read of only these decodes no stage value.
 const STAGE_KEY_COLUMNS: &[VqueueEntryStatusColumn] = &[
     VqueueEntryStatusColumn::PartitionKey,
     VqueueEntryStatusColumn::EntryId,
@@ -146,8 +101,9 @@ const STAGE_KEY_COLUMNS: &[VqueueEntryStatusColumn] = &[
     VqueueEntryStatusColumn::CanonicalId,
 ];
 
-/// The query's conditions on columns a stage record holds exactly
-/// ([`STAGE_COVERS`]), as a check of the record before its status is fetched:
+/// The query's conditions on columns a stage record holds exactly (those the
+/// stage tables cover, [`covered_columns`]), as a check of the record before
+/// its status is fetched:
 /// only the conjuncts that read no other column are checked, which every row
 /// the query keeps passes. `None` without such conditions, or if any part of
 /// the predicate, over `schema`, could fail: a rejected record must still reach
@@ -172,7 +128,7 @@ pub(super) fn covered_prefilter(
             .filter_map(|&column| VqueueEntryStatus::sql_name(column))
             .collect()
     };
-    let (covered, keys) = (names(STAGE_COVERS), names(STAGE_KEY_COLUMNS));
+    let (covered, keys) = (covered_columns::<StageIndex>(), names(STAGE_KEY_COLUMNS));
     let conjuncts: Vec<_> = split_conjunction(predicate)
         .into_iter()
         .filter(|conjunct| {
@@ -213,264 +169,6 @@ pub(super) fn covered_prefilter(
         };
         covered_row(id, &place, &state).matches(&selection)
     })))
-}
-
-/// The scheduler's stage tables, read as `vqueue_stages` for a finite set
-/// of queues. They hold exactly one key per current entry status, maintained
-/// unconditionally by the scheduler. A conservative policy: a queue's entries
-/// are taken to be few, which is not a measurement.
-pub(crate) struct QueueIndex;
-
-impl CompleteIndex for QueueIndex {
-    type Index = EntryByQueue;
-    /// The stage tables are always maintained; V2 reads them as an index from
-    /// v1.8.2, its first release.
-    const INTRODUCED: SemanticRestateVersion = SemanticRestateVersion::new(1, 8, 2);
-
-    const COVERS: &'static [VqueueEntryStatusColumn] = STAGE_COVERS;
-
-    fn useful(restriction: &EntryByQueueDomains) -> bool {
-        matches!(
-            restriction.vqueue_id.to_predicate(),
-            Some(ValuePredicate::In(_))
-        )
-    }
-}
-
-/// The stage tables again, for a finite set of stages, when no other index fits
-/// ([`StatusCreatedIndex`] reads stages in creation order). A read that fetches
-/// statuses avoids `finished`, which retains most entries and would be fetched
-/// by random lookups; a covered read fetches none, so it reads any stages. A
-/// query without a stage or queue restriction doesn't read them: the stage
-/// tables hold the same entries, but only under the scheduler's stage/status
-/// correspondence, which every stage-table read relies on.
-pub(crate) struct StageIndex;
-
-impl CompleteIndex for StageIndex {
-    type Index = EntryByQueue;
-    const INTRODUCED: SemanticRestateVersion = QueueIndex::INTRODUCED;
-
-    const COVERS: &'static [VqueueEntryStatusColumn] = STAGE_COVERS;
-
-    fn useful(restriction: &EntryByQueueDomains) -> bool {
-        matches!(
-            restriction.stage.to_predicate(),
-            Some(ValuePredicate::In(stages)) if !stages.is_empty() && !stages.contains(&Stage::Finished)
-        )
-    }
-
-    fn useful_covered(restriction: &EntryByQueueDomains) -> bool {
-        // An unrestricted stage is every value the column can take.
-        matches!(
-            restriction.stage.to_predicate(),
-            Some(ValuePredicate::In(stages))
-                if !stages.is_empty() && stages.len() < Stage::VALUES.len()
-        )
-    }
-}
-
-/// Entries of some stages and statuses, newest created first, through
-/// `entry_by_status_created/1`, as the UI's invocation list asks:
-///
-/// ```sql
-/// SELECT v.entry_id AS id FROM sys_vqueues v
-/// WHERE v.stage = 'finished' AND v.status IN ('succeeded', 'failed', 'cancelled', 'killed')
-/// ORDER BY v.created_at DESC NULLS LAST LIMIT 250
-/// ```
-///
-/// Each stage and status is a lane, read newest created first and merged with
-/// the others, so the read stops after the page's entries instead of reading
-/// every entry of the stage. Ascending, the index is read backwards.
-pub(crate) struct StatusCreatedIndex;
-
-impl CompleteIndex for StatusCreatedIndex {
-    type Index = EntryStatusByStatusCreated;
-    const INTRODUCED: SemanticRestateVersion = <StoredStatusCreated as RegisteredIndex>::INTRODUCED;
-    /// The lanes merge by creation time, newest first. The index keeps the
-    /// full timestamp, whose millisecond is the entry's `created_at`: the read
-    /// checks that for every row.
-    ///
-    /// `created_at` is never NULL: every entry has a creation time, and the row
-    /// writer always sets it (`row.rs`).
-    const ORDERING: &'static [IndexOrder<VqueueEntryStatusColumn>] = &[IndexOrder {
-        column: VqueueEntryStatusColumn::CreatedAt,
-        options: SortOptions {
-            descending: true,
-            nulls_first: false,
-        },
-        never_null: true,
-    }];
-
-    /// Only where this coordinator reads indexes, and only if the stage and
-    /// status leave fewer lanes than all of them.
-    fn useful(restriction: &EntryStatusByStatusCreatedDomains) -> bool {
-        index_reads()
-            && EntryByStatusCreatedKey::entry_lanes(&restriction.to_selection()).count()
-                < EntryByStatusCreatedKey::entry_lanes(&Selection::All).count()
-    }
-
-    /// The columns of the index's keys: a query that needs no other reads the
-    /// keys alone, fetching no status.
-    const COVERS: &'static [VqueueEntryStatusColumn] =
-        &status_covers(VqueueEntryStatusColumn::CreatedAt);
-
-    /// For a query that reads the keys alone without a supported demand, only
-    /// where the query restricts the creation time to points or from below, a
-    /// window since some time: the read visits only the hours since then. An
-    /// upper bound alone keeps the existing access selection, as do other such
-    /// queries. A selection policy, not a cost estimate; an ordered demand the
-    /// index serves stays eligible whatever the time restriction.
-    fn useful_covered(restriction: &EntryStatusByStatusCreatedDomains) -> bool {
-        index_reads() && since(restriction.created_at.to_predicate())
-    }
-
-    const NEEDS_ORDERED_DEMAND: bool = true;
-
-    /// A LIMIT without an ORDER BY, such as the UI's failed entries of a
-    /// deployment, reads the lanes its stages and statuses leave and stops at
-    /// the LIMIT, as [`Self::useful`] requires fewer lanes than all of them:
-    ///
-    /// ```sql
-    /// SELECT v.entry_id AS id FROM sys_vqueues v
-    /// WHERE v.stage = 'finished' AND v.status IN ('failed')
-    ///   AND v.deployment IN ('dp_…') LIMIT 250
-    /// ```
-    fn useful_unordered(restriction: &EntryStatusByStatusCreatedDomains) -> bool {
-        Self::useful(restriction)
-    }
-}
-
-/// Entries of some stages and statuses, newest transitioned first, through
-/// `entry_by_status_transitioned/1`: as [`StatusCreatedIndex`], by the time
-/// each entry entered its stage, and for a window of those times, only the
-/// hours that may hold it. Finished entries newest finished first read their
-/// stage's lanes:
-///
-/// ```sql
-/// SELECT … FROM sys_vqueue_entry_status
-/// WHERE stage = 'finished' [AND status IN ('failed', 'killed')]
-/// ORDER BY transitioned_at DESC
-/// LIMIT 50
-/// ```
-pub(crate) struct StatusTransitionedIndex;
-
-impl CompleteIndex for StatusTransitionedIndex {
-    type Index = EntryStatusByStatusTransitioned;
-    const INTRODUCED: SemanticRestateVersion =
-        <StoredStatusTransitioned as RegisteredIndex>::INTRODUCED;
-    /// The lanes merge by the time each entry entered its stage, newest first.
-    /// The index keeps the full timestamp, whose millisecond is the entry's
-    /// `transitioned_at`: the read checks that for every row.
-    ///
-    /// `transitioned_at` is never NULL: every entry has a transition time from
-    /// its creation on, and the row writer always sets it (`row.rs`).
-    const ORDERING: &'static [IndexOrder<VqueueEntryStatusColumn>] = &[IndexOrder {
-        column: VqueueEntryStatusColumn::TransitionedAt,
-        options: SortOptions {
-            descending: true,
-            nulls_first: false,
-        },
-        never_null: true,
-    }];
-
-    /// As [`StatusCreatedIndex::useful`].
-    fn useful(restriction: &EntryStatusByStatusTransitionedDomains) -> bool {
-        index_reads()
-            && EntryByStatusTransitionedKey::entry_lanes(&restriction.to_selection()).count()
-                < EntryByStatusTransitionedKey::entry_lanes(&Selection::All).count()
-    }
-
-    /// As [`StatusCreatedIndex::COVERS`].
-    const COVERS: &'static [VqueueEntryStatusColumn] =
-        &status_covers(VqueueEntryStatusColumn::TransitionedAt);
-
-    /// As [`StatusCreatedIndex::useful_covered`], by transition time.
-    fn useful_covered(restriction: &EntryStatusByStatusTransitionedDomains) -> bool {
-        index_reads() && since(restriction.transitioned_at.to_predicate())
-    }
-
-    const NEEDS_ORDERED_DEMAND: bool = true;
-}
-
-/// Entries of every stage, newest created first, through `entry_by_created/1`,
-/// which holds a key for every entry, as the UI's entry list asks:
-///
-/// ```sql
-/// SELECT v.entry_id AS id FROM sys_vqueues v
-/// ORDER BY v.created_at DESC NULLS LAST LIMIT 250
-/// ```
-///
-/// Each partition merges one creation hour's runs at a time, a run per
-/// service, so the read stops after the page's entries instead of reading
-/// every entry status. Ascending, the index is read backwards. The same rule
-/// as for invocations (`sys_invocation_status`'s creation index): read for any
-/// query that asks for this order, its other conditions checked on each entry
-/// read. A stage or status condition reads a status index first, whose lanes
-/// hold only the entries it may match.
-pub(crate) struct CreatedIndex;
-
-impl CompleteIndex for CreatedIndex {
-    type Index = EntryStatusByCreated;
-    const INTRODUCED: SemanticRestateVersion = <StoredCreated as RegisteredIndex>::INTRODUCED;
-    /// As [`StatusCreatedIndex::ORDERING`]: the runs merge by creation time.
-    const ORDERING: &'static [IndexOrder<VqueueEntryStatusColumn>] = StatusCreatedIndex::ORDERING;
-
-    /// Wherever this coordinator reads indexes: the index holds every entry.
-    fn useful(_restriction: &EntryStatusByCreatedDomains) -> bool {
-        index_reads()
-    }
-
-    /// The columns of the index's keys, each entry's ID and creation time: a
-    /// query that needs no other reads the keys alone, fetching no status.
-    const COVERS: &'static [VqueueEntryStatusColumn] = &[
-        VqueueEntryStatusColumn::PartitionKey,
-        VqueueEntryStatusColumn::EntryId,
-        VqueueEntryStatusColumn::CanonicalId,
-        VqueueEntryStatusColumn::SequenceNumber,
-        VqueueEntryStatusColumn::EntryKind,
-        VqueueEntryStatusColumn::CreatedAt,
-    ];
-
-    const NEEDS_ORDERED_DEMAND: bool = true;
-
-    /// A LIMIT without an ORDER BY reads the newest matches and stops, where
-    /// the query restricts the creation time: the read visits only the hours
-    /// that may hold it. Without one, the scan, which stops at the LIMIT too,
-    /// reads instead.
-    fn useful_unordered(restriction: &EntryStatusByCreatedDomains) -> bool {
-        restriction.created_at.to_predicate().is_some() && Self::useful(restriction)
-    }
-}
-
-/// The columns a status index's keys hold, `time` being the index's: written
-/// from them as from an entry status ([`append_index_key_row`]).
-const fn status_covers(time: VqueueEntryStatusColumn) -> [VqueueEntryStatusColumn; 8] {
-    [
-        VqueueEntryStatusColumn::PartitionKey,
-        VqueueEntryStatusColumn::EntryId,
-        VqueueEntryStatusColumn::CanonicalId,
-        VqueueEntryStatusColumn::SequenceNumber,
-        VqueueEntryStatusColumn::EntryKind,
-        VqueueEntryStatusColumn::Stage,
-        VqueueEntryStatusColumn::Status,
-        time,
-    ]
-}
-
-/// Whether a time predicate bounds the times from below: points, or a range
-/// with a lower end.
-fn since<V>(predicate: Option<ValuePredicate<V>>) -> bool {
-    match predicate {
-        Some(ValuePredicate::Equal(_) | ValuePredicate::In(_)) => true,
-        Some(ValuePredicate::Range { lower, .. }) => !matches!(lower, Bound::Unbounded),
-        None => false,
-    }
-}
-
-/// Whether this coordinator reads indexes: `experimental-enable-indexes`, and
-/// not `admin.query-engine.disable-index-reads`.
-fn index_reads() -> bool {
-    Configuration::pinned().index_reads_enabled()
 }
 
 pub(crate) fn select_primary(
@@ -538,6 +236,47 @@ pub(crate) fn decode_keys(keys: &PrimaryKeys) -> anyhow::Result<Vec<BaseEntryId>
         .collect())
 }
 
+/// `entry_by_created/1`'s reader merges each creation hour's runs, one per
+/// service, into creation order, and writes a covered query's rows from the keys
+/// alone (`Keys::Created`). It skips no entry of its own.
+impl ViewReader<EntryStatusByCreated> for CreatedRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryStatusByCreated, CreatedRead>();
+
+/// `entry_by_status_created/1`'s reader merges the lanes it opens, and each
+/// lane's hours and runs, into creation order, and writes a covered query's
+/// rows from the keys alone (`Keys::StatusCreated`). It skips no entry of its
+/// own.
+impl ViewReader<EntryStatusByStatusCreated> for StatusCreatedRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryStatusByStatusCreated, StatusCreatedRead>();
+
+/// `entry_by_status_transitioned/1`'s reader, as the creation-time one, by
+/// transition time (`Keys::StatusTransitioned`).
+impl ViewReader<EntryStatusByStatusTransitioned> for StatusTransitionedRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryStatusByStatusTransitioned, StatusTransitionedRead>();
+
+/// The stage tables' reader takes each stage in key order and merges nothing:
+/// the tables deliver no order. A covered query reads the stage records alone
+/// (`EntryStatusAccess::Covered`), of exact copies only: the view declares no
+/// metadata stored. It skips no entry of its own.
+impl ViewReader<EntryByQueue> for StageReads {
+    const MERGES: bool = false;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryByQueue, StageReads>();
+
 #[derive(derive_more::Debug)]
 pub(crate) struct EntryStatusScanner;
 
@@ -547,10 +286,7 @@ impl ScanPartition for EntryStatusScanner {
     }
 
     fn supports_index(&self, index: &str) -> bool {
-        index == EntryByQueue::NAME
-            || index == EntryStatusByStatusCreated::NAME
-            || index == EntryStatusByStatusTransitioned::NAME
-            || index == EntryStatusByCreated::NAME
+        SysVqueueEntryStatusTable::declares_index(index)
     }
 
     fn prepare_read(
@@ -577,14 +313,16 @@ impl ScanPartition for EntryStatusScanner {
                 // The planner's choice is fixed; the restriction is derived again
                 // from the shipped predicate, and the predicate stays residual. A
                 // partition that can't read the index scans with the same one.
-                let selection =
+                // The lanes are those of its alternatives, which the coordinator
+                // counted.
+                let restriction =
                     index_restriction::<EntryStatusByStatusCreated>(predicate.as_slice())?
-                        .map_or(Selection::Empty, |domains| domains.to_selection());
+                        .unwrap_or_else(|| Selection::Empty.into());
                 // An index key of another partition key is skipped before its
                 // entry status is fetched.
                 let read = Arc::new(
                     StatusCreatedRead::prepare(
-                        &selection,
+                        &restriction,
                         index.direction::<StatusCreatedIndex>()?,
                     )?
                     .with_partition_keys(crate::selection::partition_key_filter(&partition_keys)),
@@ -600,14 +338,14 @@ impl ScanPartition for EntryStatusScanner {
             }
             PrimaryRead::Index(index) if index.name() == EntryStatusByStatusTransitioned::NAME => {
                 // As for the creation index.
-                let selection =
+                let restriction =
                     index_restriction::<EntryStatusByStatusTransitioned>(predicate.as_slice())?
-                        .map_or(Selection::Empty, |domains| domains.to_selection());
+                        .unwrap_or_else(|| Selection::Empty.into());
                 // An index key of another partition key is skipped before its
                 // entry status is fetched.
                 let read = Arc::new(
                     StatusTransitionedRead::prepare(
-                        &selection,
+                        &restriction,
                         index.direction::<StatusTransitionedIndex>()?,
                     )?
                     .with_partition_keys(crate::selection::partition_key_filter(&partition_keys)),
@@ -620,11 +358,11 @@ impl ScanPartition for EntryStatusScanner {
                 }
             }
             PrimaryRead::Index(index) if index.name() == EntryStatusByCreated::NAME => {
-                // As for the status indexes.
-                let selection = index_restriction::<EntryStatusByCreated>(predicate.as_slice())?
-                    .map_or(Selection::Empty, |domains| domains.to_selection());
+                // As for the status indexes, without lanes.
+                let restriction = index_restriction::<EntryStatusByCreated>(predicate.as_slice())?
+                    .unwrap_or_else(|| Selection::Empty.into());
                 let read = Arc::new(
-                    CreatedRead::prepare(&selection, index.direction::<CreatedIndex>()?)?
+                    CreatedRead::prepare(restriction.union(), index.direction::<CreatedIndex>()?)?
                         .with_partition_keys(crate::selection::partition_key_filter(
                             &partition_keys,
                         )),
@@ -644,9 +382,11 @@ impl ScanPartition for EntryStatusScanner {
                 );
                 // The planner's choice is fixed; the restriction is derived again
                 // from the shipped predicate, and the predicate stays residual.
-                let selection = index_restriction::<EntryByQueue>(predicate.as_slice())?
-                    .map_or(Selection::Empty, |domains| domains.to_selection());
-                let reads = StageReads::prepare(&selection)?;
+                // The lane, the stage, is the only lane column: the union's
+                // stages are those its alternatives admit.
+                let restriction = index_restriction::<EntryByQueue>(predicate.as_slice())?
+                    .unwrap_or_else(|| Selection::Empty.into());
+                let reads = StageReads::prepare(restriction.union())?;
                 if covers::<StageIndex>(&projection) {
                     // The stage records alone, values only for columns beyond
                     // their keys.
@@ -692,7 +432,7 @@ enum EntryStatusAccess {
     MultiGet(Arc<[BaseEntryId]>),
     /// Statuses referenced by the stage tables, fetched.
     Stages(#[debug(skip)] Arc<StageReads>),
-    /// The stage tables alone, for a query they cover ([`StageIndex::COVERS`]).
+    /// The stage tables alone, for a query they cover ([`covers`]).
     Covered(#[debug(skip)] StageRowScan),
     /// Entries of some stages and statuses through `entry_by_status_created/1`,
     /// or the fallback scan.

@@ -57,6 +57,7 @@ use restate_worker_api::invoker::invocation_reader::{
 use super::Notification;
 use crate::TokenBucket;
 use crate::error::{InvocationMemoryExhausted, InvokerError};
+use crate::fair_channel;
 use crate::metric_definitions::{INVOKER_EAGER_STATE_TRUNCATED, INVOKER_TASK_DURATION};
 
 // Clippy false positive, might be caused by Bytes contained within HeaderValue.
@@ -183,6 +184,36 @@ pub(super) struct InvocationTaskOutput {
     pub(super) inner: InvocationTaskOutputInner,
 }
 
+/// Rough weight of the heap allocations of outputs whose payload isn't measured.
+const UNMEASURED_PAYLOAD_WEIGHT: usize = 64;
+
+impl fair_channel::Weight for InvocationTaskOutput {
+    fn weight(&self) -> usize {
+        // Every output counts its inline size. On top of that, the deployment-controlled payloads
+        // are measured; the other outputs' allocations are small or sent at most once per
+        // attempt, so they count a fixed weight.
+        size_of::<Self>()
+            + match &self.inner {
+                InvocationTaskOutputInner::NewCommand { command, .. } => {
+                    command.serialized_length()
+                }
+                InvocationTaskOutputInner::NewNotificationProposal { notification, .. } => {
+                    notification.serialized_length()
+                }
+                InvocationTaskOutputInner::AwaitingOn { encoded_length, .. } => *encoded_length,
+                // Sent once per attempt, when the deployment is selected or responds.
+                InvocationTaskOutputInner::PinnedDeployment(..)
+                | InvocationTaskOutputInner::ServerHeaderReceived(_)
+                // Terminal: the last output of an attempt.
+                | InvocationTaskOutputInner::Closed
+                | InvocationTaskOutputInner::SuspendedV2(_)
+                | InvocationTaskOutputInner::SuspendedV3(_)
+                | InvocationTaskOutputInner::Failed(..)
+                | InvocationTaskOutputInner::ShouldYield { .. } => UNMEASURED_PAYLOAD_WEIGHT,
+            }
+    }
+}
+
 pub(super) enum InvocationTaskOutputInner {
     // `has_changed` indicates if we believe this is a freshly selected endpoint or not.
     PinnedDeployment(PinnedDeployment, /* has_changed: */ bool),
@@ -208,6 +239,12 @@ pub(super) enum InvocationTaskOutputInner {
     },
     AwaitingOn {
         unresolved_future: UnresolvedFuture,
+        /// Length of the encoded message, a proxy for the future's size.
+        encoded_length: usize,
+        /// False if the invocation must not be suspended eagerly: the SDK reports that some
+        /// awaited notification is a side effect it is still executing, or the service or
+        /// handler is declared non-preemptable.
+        suspendable: bool,
     },
     Closed,
     SuspendedV2(HashSet<NotificationId>),
@@ -279,6 +316,8 @@ pub(super) struct InvocationTask<DMR> {
     idempotency_key: Option<ReString>,
     inactivity_timeout: Duration,
     abort_timeout: Duration,
+    /// Whether the invoked handler allows eager suspension, resolved per attempt.
+    preemptable: bool,
     eager_state_size_limit: usize,
     message_size_warning: NonZeroUsize,
     message_size_limit: NonZeroUsize,
@@ -287,7 +326,7 @@ pub(super) struct InvocationTask<DMR> {
 
     // Invoker tx/rx
     schemas: Live<DMR>,
-    invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+    invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
     invoker_rx: mpsc::UnboundedReceiver<Notification>,
 
     // throttling
@@ -364,7 +403,7 @@ where
         message_size_limit: NonZeroUsize,
         retry_count_since_last_stored_entry: u32,
         deployment_metadata_resolver: Live<Schemas>,
-        invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+        invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
         action_token_bucket: Option<TokenBucket>,
         limit_key: LimitKey<ReString>,
@@ -379,6 +418,7 @@ where
             invocation_target,
             inactivity_timeout: default_inactivity_timeout,
             abort_timeout: default_abort_timeout,
+            preemptable: true,
             // Make sure eager_state_size_limit is capped to message size limit
             eager_state_size_limit: cmp::min(eager_state_size_limit, message_size_limit.get()),
             schemas: deployment_metadata_resolver,
@@ -566,6 +606,7 @@ where
         if let Some(abort_timeout) = invocation_attempt_options.abort_timeout {
             self.abort_timeout = abort_timeout;
         }
+        self.preemptable = invocation_attempt_options.preemptable;
 
         if chosen_service_protocol_version < ServiceProtocolVersion::V4 {
             // We don't support migrating from journal v2 to journal v1!
@@ -611,7 +652,7 @@ where
 impl<Schemas> InvocationTask<Schemas> {
     /// Send a non-terminal message to the invoker main loop.
     pub(crate) fn send_invoker_tx(&self, invocation_task_output_inner: InvocationTaskOutputInner) {
-        let _ = self.invoker_tx.send(InvocationTaskOutput {
+        self.invoker_tx.send(InvocationTaskOutput {
             invocation_id: self.invocation_id,
             fencing_token: self.fencing_token,
             inner: invocation_task_output_inner,
