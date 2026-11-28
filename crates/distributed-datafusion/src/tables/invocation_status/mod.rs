@@ -19,9 +19,10 @@ use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use datafusion::physical_plan::{PhysicalExpr, SendableRecordBatchStream};
 
 use restate_partition_store::invocation_status_table::{
-    EntryIndexExecution, EntryIndexPath, EntryIndexRead, InvocationEntry,
-    InvocationStatusEntryRecords, InvocationStatusKey, InvocationStatusKeys,
-    InvocationStatusRecords, InvocationStatusScan, ScanReason,
+    EntryIndexExecution, EntryIndexPath, EntryIndexRead, InvocationEntry, InvocationKeyRecord,
+    InvocationKeyRecords, InvocationKeyRow, InvocationKeyScan, InvocationStatusEntryRecords,
+    InvocationStatusKey, InvocationStatusKeys, InvocationStatusRecords, InvocationStatusScan,
+    ScanReason,
 };
 use restate_partition_store::keys::selection::KeySelection;
 use restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
@@ -40,7 +41,7 @@ use restate_worker_api::PartitionCaptureRequirements;
 
 use crate::access::{
     CompleteIndex, IndexAccess, PrimaryKeys, PrimaryRead, PrimarySelection, ViewReader,
-    check_reader,
+    check_reader, covers,
 };
 use crate::batches::{BatchSink, Batches, scan_rows_into};
 use crate::context::SelectPartitions;
@@ -121,22 +122,36 @@ impl CompleteIndex for StatusIndex {
 }
 
 /// The invocations' reader of `entry_by_created/1` merges each creation hour's
-/// runs into creation order. It always fetches each invocation's status, so it
-/// never answers from the keys alone, and it skips the state mutations the
-/// index also holds, which name no invocation.
+/// runs into creation order, and writes a covered query's rows from the keys
+/// alone (`StatusAccess::EntryIndex` with `keys_only`): the invocation's ID and
+/// partition key, its service, handler and scope, and when it was created. It
+/// skips the state mutations the index also holds, which name no invocation.
+///
+/// A keys-only read fetches no status, so it doesn't check each entry against
+/// its invocation's status, as a fetching read does: an invocation and its
+/// entry are created and deleted by the same command, with the same creation
+/// time, record and target, and it reads only a Complete index of a fully
+/// migrated partition, as the entries' keys-only reads do.
 impl ViewReader<EntryByCreated> for EntryIndexRead {
     const MERGES: bool = true;
-    const KEYS_ONLY: bool = false;
+    const KEYS_ONLY: bool = true;
     const DROPS_ROWS: bool = true;
 }
 const _: () = check_reader::<EntryByCreated, EntryIndexRead>();
 
 /// The same reader of `entry_by_status_created/1`, which also merges the lanes
-/// it opens.
+/// it opens, and writes the lane columns of a covered query's rows from each
+/// lane's images, as a fetched row shows them for every pair that makes an
+/// effective status ([`row::append_key_row`]). In the lanes of the `unknown`
+/// sentinel, a pair no code path writes, it shows NULL in the deprecated
+/// `status` and `completion_result`, where a fetched row shows the stored
+/// ones, as it shows NULL in `effective_status`: such a row exists only
+/// outside supported operation, so no read falls back to fetching it.
 impl ViewReader<EntryByStatusCreated> for EntryIndexRead {
     const MERGES: bool = true;
-    const KEYS_ONLY: bool = false;
+    const KEYS_ONLY: bool = true;
     const DROPS_ROWS: bool = true;
+    const SENTINEL_AS_NULL: bool = true;
 }
 const _: () = check_reader::<EntryByStatusCreated, EntryIndexRead>();
 
@@ -260,18 +275,29 @@ impl ScanPartition for StatusScanner {
                 // residual.
                 // The status index's lanes are those of the predicate's
                 // alternatives, which the coordinator counted.
-                let index = if read.name() == EntryByStatusCreated::NAME {
+                // The coordinator and the worker read the same projection, so
+                // they agree on a keys-only read.
+                let (index, keys_only) = if read.name() == EntryByStatusCreated::NAME {
                     let restriction =
                         index_restriction::<EntryByStatusCreated>(predicate.as_slice())?
                             .unwrap_or_else(|| Selection::Empty.into());
-                    EntryIndexRead::prepare_by_status(
-                        &restriction,
-                        read.direction::<StatusIndex>()?,
-                    )?
+                    (
+                        EntryIndexRead::prepare_by_status(
+                            &restriction,
+                            read.direction::<StatusIndex>()?,
+                        )?,
+                        covers::<StatusIndex>(&projection),
+                    )
                 } else {
                     let restriction = index_restriction::<EntryByCreated>(predicate.as_slice())?
                         .unwrap_or_else(|| Selection::Empty.into());
-                    EntryIndexRead::prepare(restriction.union(), read.direction::<EntryIndex>()?)?
+                    (
+                        EntryIndexRead::prepare(
+                            restriction.union(),
+                            read.direction::<EntryIndex>()?,
+                        )?,
+                        covers::<EntryIndex>(&projection),
+                    )
                 };
                 // An entry of another partition key is skipped before its status
                 // is fetched.
@@ -280,6 +306,7 @@ impl ScanPartition for StatusScanner {
                 StatusAccess::EntryIndex {
                     index: Arc::new(index),
                     fallback: scan()?,
+                    keys_only,
                 }
             }
             PrimaryRead::MultiGet(keys) => {
@@ -321,6 +348,9 @@ enum StatusAccess {
         index: Arc<EntryIndexRead>,
         #[debug(skip)]
         fallback: Arc<KeySelection<InvocationStatusKey>>,
+        /// Whether the query reads only columns the index's keys hold: then
+        /// the read writes them from the keys alone, fetching no status.
+        keys_only: bool,
     },
 }
 
@@ -429,7 +459,11 @@ impl StatusRead {
                     }
                     InvocationStatusScan::Ids(keys.iter().copied().collect())
                 }
-                StatusAccess::EntryIndex { index, fallback } => {
+                StatusAccess::EntryIndex {
+                    index,
+                    fallback,
+                    keys_only,
+                } => {
                     // Why a read scanned, and how much of the index a read
                     // examined: the runs it merged and the keys it went through.
                     let (not_migrated, not_complete, too_many_runs) = (
@@ -439,35 +473,67 @@ impl StatusRead {
                     );
                     let runs = metrics.counter("entry_index_runs");
                     let examined = metrics.counter("entry_index_keys_examined");
+                    let execution = Arc::new(EntryIndexExecution::new(
+                        memory,
+                        move |path| {
+                            match path {
+                                EntryIndexPath::Index { runs: merged } => {
+                                    index_reads.add(1);
+                                    runs.add(merged);
+                                }
+                                EntryIndexPath::Scan(reason) => {
+                                    index_scans.add(1);
+                                    match reason {
+                                        ScanReason::NotMigrated => not_migrated.add(1),
+                                        ScanReason::NotComplete => not_complete.add(1),
+                                        ScanReason::TooManyRuns => too_many_runs.add(1),
+                                    }
+                                }
+                            }
+                            if let Some(chosen) = chosen {
+                                let _ = chosen.send(path);
+                            }
+                        },
+                        move |statuses, keys| {
+                            index_statuses.add(statuses);
+                            examined.add(usize::try_from(keys).unwrap_or(usize::MAX));
+                        },
+                    ));
+                    if keys_only {
+                        // The keys alone, or the fallback's statuses with the
+                        // entries the projection reads.
+                        let entries = row::reads_entries(&projection);
+                        return scan_rows_into::<InvocationKeyRecords, InvocationStatus, _>(
+                            store,
+                            &executor,
+                            Arc::new(InvocationKeyScan {
+                                index,
+                                fallback,
+                                execution,
+                                entries,
+                            }),
+                            BatchSink::new(
+                                Batches::<InvocationStatus>::new(
+                                    projection,
+                                    batch_size,
+                                    limit,
+                                    metrics.elapsed_compute,
+                                ),
+                                tx.clone(),
+                            ),
+                            |record, batches: &mut Batches<InvocationStatus>| match record {
+                                InvocationKeyRecord::Key(key) => append_key(batches, &key),
+                                InvocationKeyRecord::Status(id, status, entry) => {
+                                    append_status(batches, id, &status, entry)
+                                }
+                            },
+                        )
+                        .await;
+                    }
                     InvocationStatusScan::EntryIndex {
                         index,
                         fallback,
-                        execution: Arc::new(EntryIndexExecution::new(
-                            memory,
-                            move |path| {
-                                match path {
-                                    EntryIndexPath::Index { runs: merged } => {
-                                        index_reads.add(1);
-                                        runs.add(merged);
-                                    }
-                                    EntryIndexPath::Scan(reason) => {
-                                        index_scans.add(1);
-                                        match reason {
-                                            ScanReason::NotMigrated => not_migrated.add(1),
-                                            ScanReason::NotComplete => not_complete.add(1),
-                                            ScanReason::TooManyRuns => too_many_runs.add(1),
-                                        }
-                                    }
-                                }
-                                if let Some(chosen) = chosen {
-                                    let _ = chosen.send(path);
-                                }
-                            },
-                            move |statuses, keys| {
-                                index_statuses.add(statuses);
-                                examined.add(usize::try_from(keys).unwrap_or(usize::MAX));
-                            },
-                        )),
+                        execution,
                     }
                 }
             };
@@ -509,6 +575,20 @@ impl StatusRead {
         });
         Ok(stream.build())
     }
+}
+
+fn append_key(
+    batches: &mut Batches<InvocationStatus>,
+    key: &InvocationKeyRow<'_>,
+) -> restate_storage_api::Result<()> {
+    batches.set_record(&key.id);
+    if let ControlFlow::Break(result) = batches.append_with(|builder| {
+        row::append_key_row(builder, key);
+        Ok(())
+    }) {
+        result?;
+    }
+    Ok(())
 }
 
 fn append_status(
