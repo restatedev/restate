@@ -12,6 +12,8 @@ mod row;
 pub(crate) mod schema;
 mod table;
 
+#[cfg(test)]
+mod declared_columns_tests;
 pub(crate) mod read;
 #[cfg(test)]
 mod tests;

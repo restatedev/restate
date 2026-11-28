@@ -169,7 +169,7 @@ struct IndexWork {
     /// The candidate indexes, each with the order of its read: the index's
     /// declared order, or its exact reverse for a read backwards, except that a
     /// never-NULL column's null placement follows the query
-    /// ([`IndexOrder::never_null`](crate::access::IndexOrder::never_null)). The
+    /// ([`Delivered::never_null`](crate::access::Delivered::never_null)). The
     /// worker reads in the direction this order says ([`IndexRead::direction`]).
     /// Never empty.
     #[bilrost(5)]

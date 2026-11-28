@@ -41,7 +41,10 @@ use datafusion::physical_plan::PhysicalExpr;
 
 use restate_types::nodes_config::Role;
 
-use crate::selection::{BranchOutcome, ValuePredicateBuilder, analyze_branches, static_conjuncts};
+use crate::selection::{
+    BranchOutcome, Restriction, Selection, ValuePredicateBuilder, analyze_branches,
+    static_conjuncts,
+};
 
 use self::sharding::{Candidates, Sharding, ShardingColumn};
 
@@ -122,6 +125,12 @@ pub trait SelectionSchema {
     /// Borrows the prefix of a prefix clause; other clauses return `None`.
     fn starts_with_prefix(clause: &Self::Clause) -> Option<&str>;
 
+    /// The shape of a clause's condition, whatever its column's type
+    /// ([`ValuePredicate::restriction`](crate::selection::ValuePredicate::restriction)).
+    /// A prefix is a range from the prefix, without an upper end if it is
+    /// empty.
+    fn restriction(clause: &Self::Clause) -> Restriction;
+
     /// Analyzes one conjunction, including unexpanded Boolean subexpressions.
     /// Intersects declared complete domains, runs derivations once in declaration
     /// order, and rejects a branch as soon as any modeled column is impossible.
@@ -131,6 +140,12 @@ pub trait SelectionSchema {
 
     /// Unions corresponding columns, potentially losing correlations.
     fn union_domains(left: Self::Domains, right: Self::Domains) -> Self::Domains;
+
+    /// `domains` as a conjunction of native predicates, one per restricted
+    /// column: the generated `to_selection` of a schema's domains.
+    fn selection(domains: &Self::Domains) -> Selection<Self>
+    where
+        Self: Sized;
 
     /// Preserves bounded alternatives through normalization and derivation.
     /// Inputs must satisfy [`analyze_branches`]' lifetime and residual contracts.

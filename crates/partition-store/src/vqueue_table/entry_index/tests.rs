@@ -822,7 +822,7 @@ fn invocation_conditions_select_the_lanes_their_entries_can_be_in() {
     assert_eq!(KEYED_STATUSES.len(), Status::VARIANTS.len());
 
     let lanes = |selection: Selection<InvocationsByStatus>| {
-        EntryByStatusCreatedKey::lanes(&selection).collect::<Vec<_>>()
+        EntryByStatusCreatedKey::lanes(&[selection]).collect::<Vec<_>>()
     };
     let public = |values: &[&str]| {
         Public(ValuePredicate::In(
@@ -994,7 +994,7 @@ fn invocation_conditions_select_the_lanes_their_entries_can_be_in() {
             entry = entry.and(Entry::Status(values));
         }
         let read = lanes(invocation);
-        let expected: Vec<_> = EntryByStatusCreatedKey::entry_lanes(&entry).collect();
+        let expected: Vec<_> = EntryByStatusCreatedKey::entry_lanes(&[entry]).collect();
         assert_eq!(read, expected, "{stage:?} {names:?}");
         read
     };
@@ -1073,7 +1073,7 @@ fn entry_conditions_select_exactly_their_effective_lanes() {
     use restate_storage_query_api::tables::index::EntryStatusByStatusCreatedClause as Clause;
 
     let lanes = |selection: Selection<EntriesByStatusCreated>| {
-        EntryByStatusCreatedKey::entry_lanes(&selection).collect::<Vec<_>>()
+        EntryByStatusCreatedKey::entry_lanes(&[selection]).collect::<Vec<_>>()
     };
     let named = |names: &[&str]| {
         Clause::Status(ValuePredicate::In(

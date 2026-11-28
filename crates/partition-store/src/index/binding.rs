@@ -82,11 +82,15 @@
 //! lanes it reads follow the view's lane rule
 //! ([`LaneView`](restate_storage_query_api::schema::index::LaneView)). The stage
 //! tables' binding comes from `stage_index!`; their navigation stays written by
-//! hand next to it. The planner doesn't read the bindings yet.
+//! hand next to it. The planner of distributed-datafusion describes each read
+//! from them and chooses among the descriptions by its rules (its `access`
+//! module).
 
 use std::marker::PhantomData;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ops::RangeInclusive;
+
+use enum_map::EnumMap;
 
 use restate_clock::time::MillisSinceEpoch;
 use restate_clock::{RoughTimestamp, UniqueTimestamp};
@@ -95,7 +99,8 @@ use restate_storage_api::vqueue_table::{Stage, Status};
 use restate_storage_query_api::LogicalSchema;
 use restate_storage_query_api::schema::index::lane::Lane;
 use restate_storage_query_api::schema::index::{
-    Direction, IndexView, LaneView, PrepareKeyBucket, PrepareKeyColumn, Shown,
+    Direction, IndexView, LaneColumn, LaneView, PrepareKeyBucket, PrepareKeyColumn,
+    PrimaryColumnOf, Shown,
 };
 use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_types::SemanticRestateVersion;
@@ -197,6 +202,50 @@ pub trait ViewBinding: IndexView {
     /// The order a merging read returns, by tag and direction: not the key
     /// order (see the module docs). `None`: no order.
     const DELIVERS: Option<(&'static str, Direction)>;
+
+    /// What a row in each of the key's lanes shows, as the view's lane images
+    /// say ([`LaneView::LANE_COLUMNS`]); empty for a key without lanes.
+    const LANE_COLUMNS: &'static [LaneColumn<PrimaryColumnOf<Self>>] = &[];
+
+    /// How many of the key's lanes a read of a query of `alternatives` opens,
+    /// by the view's lane rule ([`LaneView::admitted_by_any`]), of all the key
+    /// holds, and in which stages; `None` for a key without lanes. The status
+    /// indexes' lanes are their stage and status pairs, the stage tables' their
+    /// stages.
+    fn lanes(_alternatives: &[Selection<Self>]) -> Option<Lanes> {
+        None
+    }
+}
+
+/// How many of a key's lanes a read opens, of all the key holds, and in which
+/// stages: `stage = 'finished'` opens 10 of the status indexes' 50 lanes, all
+/// in the finished stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lanes {
+    pub kept: usize,
+    pub total: usize,
+    stages: EnumMap<Stage, bool>,
+}
+
+impl Lanes {
+    /// Of `total` lanes, those `kept` opens, each by its stage.
+    pub fn new(total: usize, kept: impl IntoIterator<Item = Stage>) -> Self {
+        let mut lanes = Self {
+            kept: 0,
+            total,
+            stages: EnumMap::default(),
+        };
+        for stage in kept {
+            lanes.kept += 1;
+            lanes.stages[stage] = true;
+        }
+        lanes
+    }
+
+    /// Whether the read opens a lane in `stage`.
+    pub fn opens(&self, stage: Stage) -> bool {
+        self.stages[stage]
+    }
 }
 
 /// What a key field does for a read, with the direction its codec sorts it in
@@ -252,10 +301,11 @@ pub trait PrepareLaneSelection<V: LaneView>: OrderedKeySchema + Sized {
     /// Every lane the key holds, in key order: the definition's membership.
     const LANES: &'static [Lane];
 
-    /// The lanes, in key order, whose keys can hold a row `selection` matches:
-    /// the view's lane rule. The caller keeps its predicate.
-    fn candidate_lanes(selection: &Selection<V>) -> impl Iterator<Item = Lane> {
-        let admitted = V::admitted(selection);
+    /// The lanes, in key order, whose keys can hold a row one of
+    /// `alternatives` matches: the view's lane rule
+    /// ([`LaneView::admitted_by_any`]). The caller keeps its predicate.
+    fn candidate_lanes(alternatives: &[Selection<V>]) -> impl Iterator<Item = Lane> {
+        let admitted = V::admitted_by_any(alternatives);
         Self::LANES
             .iter()
             .copied()

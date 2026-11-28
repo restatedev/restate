@@ -26,6 +26,8 @@ use restate_clock::RoughTimestamp;
 use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{EntryMetadata, EntryValue, Stage, Status};
+use restate_storage_query_api::schema::index::lane;
+use restate_storage_query_api::schema::index::{LaneColumn, LaneView, PrimaryColumnOf};
 use restate_storage_query_api::schema::{RecordProgress, row_written};
 use restate_storage_query_api::selection::domain::Domain;
 use restate_storage_query_api::selection::{Selection, SelectionPrecision, ValuePredicate};
@@ -193,10 +195,12 @@ pub(super) fn decode_stage_key(
 /// `serves:`, and that view's [`ViewBinding`](crate::index::ViewBinding),
 /// checked against the view when the crate builds: the lane is the key kind, so
 /// every field is plain, and the tables are always maintained, so reads aren't
-/// gated. The reference is no field: `ref column = R` assembles it from a key
-/// with `R`'s [`AssembledReference`]. Reads restrict the key's fields through
-/// the view's columns with the declared codecs, and the stage, the header and
-/// the reference's parts by hand ([`prepare`]).
+/// gated. The view states the lane after its key, `key kind => lanes { … }`,
+/// and the binding takes what it shows from there. The reference is no field:
+/// `ref column = R` assembles it from a key with `R`'s [`AssembledReference`].
+/// Reads restrict the key's fields through the view's columns with the declared
+/// codecs, and the stage, the header and the reference's parts by hand
+/// ([`prepare`]).
 macro_rules! stage_index {
     (
         $(#[$meta:meta])*
@@ -227,6 +231,19 @@ macro_rules! stage_index {
             const VALUE: &'static [&'static str] = &[$(stringify!($value_field)),*];
             const DELIVERS: Option<(&'static str, restate_storage_query_api::schema::index::Direction)> =
                 None;
+            const LANE_COLUMNS: &'static [LaneColumn<PrimaryColumnOf<Self>>] =
+                <$view as LaneView>::LANE_COLUMNS;
+
+            fn lanes(alternatives: &[Selection<Self>]) -> Option<crate::index::Lanes> {
+                // A stage's table holds its entries in every status: a read
+                // opens it if a lane of its stage may hold a match.
+                let admitted = <$view as LaneView>::admitted_by_any(alternatives);
+                let stages = [Stage::$first_stage $(, Stage::$stage)*];
+                let kept = stages
+                    .into_iter()
+                    .filter(|&stage| lane::all().any(|lane| lane.0 == stage && admitted(lane)));
+                Some(crate::index::Lanes::new(stages.len(), kept))
+            }
         }
         const _: () = crate::index::check_view::<$view>();
 

@@ -139,6 +139,8 @@ crate::define_schema! {
             sequence_number => asc,
             entry_id        => asc,
         }
+        // The stage is the lane: a table per stage, each showing its own.
+        key kind => lanes { stage => lane::stage },
         // No field holds it: storage assembles it from the queue's partition key,
         // the sequence number and the entry ID.
         reference: canonical_id gives {
@@ -390,6 +392,7 @@ mod tests {
     use restate_util_string::ReString;
 
     use super::*;
+    use crate::SelectionSchema;
     use crate::schema::index::lane::Lane;
     use crate::schema::index::{IndexView, LaneView, Shown};
     use crate::selection::{Selection, ValuePredicate};
@@ -456,5 +459,41 @@ mod tests {
             Shown::Bucket(EntryByCreatedColumn::CreatedAt, "created_at")
         ));
         assert_eq!(<EntryByCreated as IndexView>::STORED[0].field, "handler");
+    }
+
+    /// Each view keeps what its lanes show, for a read to rebuild a column from
+    /// the lane alone: one value of the stage and the effective status in every
+    /// lane, any of several of an invocation's deprecated `status` and
+    /// `completion_result` in the sentinel's lanes. The stage tables' lane is
+    /// their key kind, the stage, which no field holds.
+    #[test]
+    fn views_keep_what_their_lanes_show() {
+        fn one_per_lane<V: LaneView>() -> Vec<(&'static str, bool)> {
+            V::LANE_COLUMNS
+                .iter()
+                .map(|lane| (V::Primary::tag(lane.column), lane.one_per_lane()))
+                .collect()
+        }
+        assert_eq!(
+            one_per_lane::<EntryByStatusCreated>(),
+            [
+                ("stage", true),
+                ("effective_status", true),
+                ("status", false),
+                ("completion_result", false),
+            ]
+        );
+        assert_eq!(
+            one_per_lane::<EntryStatusByStatusCreated>(),
+            [("stage", true), ("status", true)]
+        );
+        assert_eq!(one_per_lane::<EntryByQueue>(), [("stage", true)]);
+        let stages = Selection::<EntryByQueue>::All.and(EntryByQueueClause::Stage(
+            ValuePredicate::In(vec![Stage::Inbox, Stage::Paused]),
+        ));
+        let admitted = EntryByQueue::admitted(&stages);
+        assert!(
+            admitted((Stage::Paused, Status::Unknown)) && !admitted((Stage::Running, Status::New))
+        );
     }
 }

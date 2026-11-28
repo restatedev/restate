@@ -810,11 +810,18 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
             "{select} WHERE stage IN ('finished', 'running') \
              ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
         ),
-    ];
-    let scans = [
-        // Alternatives that together restrict neither column.
+        // Alternatives of a stage and a status: each one's lanes, Finished's
+        // and (inbox, new), merged, though their union restricts neither
+        // column.
         format!(
             "{select} WHERE stage = 'finished' OR status = 'new' \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
+    ];
+    let scans = [
+        // An alternative that restricts no lane column: every lane.
+        format!(
+            "{select} WHERE stage = 'finished' OR num_attempts = 0 \
              ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
         ),
         // `unknown` names no status: the query selects nothing before any read.
@@ -1399,6 +1406,9 @@ async fn active_entries_read_through_the_status_index_match_the_scan() {
             "{select} WHERE (stage = 'inbox' AND status = 'new') OR stage = 'suspended' \
              {newest} LIMIT 6"
         ),
+        // Alternatives of a stage and a status: each one's lanes, the inbox's,
+        // which hold (inbox, new), though their union restricts neither column.
+        format!("{select} WHERE stage = 'inbox' OR status = 'new' {newest} LIMIT 5"),
         // The index holds Finished entries too.
         format!("{select} WHERE stage IN ('inbox', 'finished') {newest} LIMIT 5"),
         // Lanes that aren't every combination of their stages and statuses:
@@ -1426,8 +1436,8 @@ async fn active_entries_read_through_the_status_index_match_the_scan() {
         ),
     ];
     let scans = [
-        // Alternatives that together restrict neither column.
-        format!("{select} WHERE stage = 'inbox' OR status = 'new' {newest} LIMIT 5"),
+        // An alternative that restricts no lane column: every lane.
+        format!("{select} WHERE stage = 'inbox' OR num_attempts = 0 {newest} LIMIT 5"),
         // `unknown` names no stage: the query selects nothing before any read.
         format!("{select} WHERE stage = 'unknown' {newest} LIMIT 5"),
         // The transition index's order.
@@ -1573,6 +1583,136 @@ async fn active_entries_read_through_the_status_index_match_the_scan() {
         !analyzed.contains("entry_index_keys_examined=0"),
         "{analyzed}"
     );
+}
+
+/// The active entries, the inbox's of some statuses and every other active
+/// stage's, read through the status index the lanes one of the query's
+/// alternatives admits: the same rows as the scan, newest or oldest first,
+/// without walking (inbox, scheduled), where most entries may wait. The
+/// alternatives' union, which restricts no status, would read every inbox lane.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_entries_read_only_the_lanes_their_alternatives_admit() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    Configuration::set(config.clone());
+
+    // 20 active entries among 180 scheduled ones, all in one hour.
+    const BASE: u64 = 1_744_050_000_000;
+    const ACTIVE: u64 = 20;
+    const SCHEDULED: u64 = 180;
+    let active = [
+        (Stage::Inbox, Status::New),
+        (Stage::Running, Status::Started),
+        (Stage::Suspended, Status::Yielded),
+        (Stage::Paused, Status::BackingOff),
+        (Stage::Inbox, Status::Yielded),
+    ];
+    let qid = VQueueId::custom(7, "q");
+    let mut tx = store.transaction();
+    for n in 0..ACTIVE + SCHEDULED {
+        let (stage, status) = if n % 10 == 0 {
+            active[(n / 10) as usize % active.len()]
+        } else {
+            (Stage::Inbox, Status::Scheduled)
+        };
+        let created = UniqueTimestamp::from_parts_unchecked(BASE + n, 0);
+        let key = EntryKey::new(
+            false,
+            created.to_unix_millis(),
+            n + 1,
+            EntryId::new(EntryKind::Invocation, [n as u8; 16]),
+        );
+        let stats = EntryStatistics::new(created, key.run_at());
+        tx.put_vqueue_inbox(
+            &qid,
+            stage,
+            &key,
+            &EntryValue {
+                status,
+                metadata: EntryMetadata::default(),
+                stats: stats.clone(),
+            },
+        );
+        tx.create_vqueue_entry_status(
+            &EntryContext {
+                qid: &qid,
+                target: &EntryTargetRef::Service {
+                    scope: None,
+                    service: "Utils",
+                    handler: "run",
+                },
+            },
+            EntryStateRef {
+                stage,
+                status,
+                entry_key: &key,
+                metadata: &EntryMetadata::default(),
+                stats: &stats,
+            },
+        );
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let session = crate::mocks::v2_session(
+        &manager,
+        vec![(
+            PartitionId::MIN,
+            Partition::new(PartitionId::MIN, KeyRange::FULL),
+        )],
+        2,
+    )
+    .await;
+    let rows = async |sql: &str| crate::mocks::rows(session.as_ref(), sql).await;
+    let metric = |plan: &str, name: &str| -> u64 {
+        let (_, value) = plan.split_once(&format!("{name}=")).expect(name);
+        let digits = value.find(|c: char| !c.is_ascii_digit()).unwrap();
+        value[..digits].parse().unwrap()
+    };
+    for direction in ["DESC", "ASC"] {
+        let sql = format!(
+            "SELECT entry_id, status, created_at FROM sys_vqueue_entry_status \
+             WHERE stage IN ('inbox', 'running', 'suspended', 'paused') AND ((stage = 'inbox' \
+             AND status IN ('new', 'backing-off', 'started', 'ready', 'yielded')) \
+             OR stage = 'running' OR stage = 'suspended' OR stage = 'paused') \
+             ORDER BY created_at {direction} NULLS LAST LIMIT 250"
+        );
+        let read = rows(&sql).await;
+        let scanned = rows(&sql.replacen(
+            "FROM sys_vqueue_entry_status",
+            "FROM (SELECT * FROM sys_vqueue_entry_status LIMIT 1000000) AS sys_vqueue_entry_status",
+            1,
+        ))
+        .await;
+        assert_eq!(read.len(), ACTIVE as usize, "{sql}");
+        assert_eq!(read, scanned, "{sql}");
+        // Through the index, its keys alone, examining each active entry's key
+        // and a few more as the lanes open, not the 180 scheduled ones.
+        let analyzed = rows(&format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert!(
+            analyzed.contains("entry_index_reads=1") && !analyzed.contains("entry_index_scans=1"),
+            "{analyzed}"
+        );
+        let examined = metric(&analyzed, "entry_index_keys_examined");
+        assert!(
+            examined < 2 * ACTIVE,
+            "{direction}: {examined} keys examined"
+        );
+    }
 }
 
 /// `vqueue_stages`, the scheduler's stage records, holds every column of

@@ -51,8 +51,9 @@ use datafusion::physical_expr::{PhysicalSortExpr, expressions, split_conjunction
 use datafusion::prelude::SessionContext;
 
 use restate_core::test_env::TestCoreEnv;
-use restate_storage_api::vqueue_table::Stage;
-use restate_storage_query_api::schema::index::index_restriction;
+use restate_partition_store::vqueue_table::EntryByStatusCreatedKey;
+use restate_storage_api::vqueue_table::{Stage, Status};
+use restate_storage_query_api::schema::index::{index_alternatives, index_restriction};
 use restate_storage_query_api::tables::index::{
     EntryByCreated, EntryByStatusCreated, EntryStatusByStatusCreated,
 };
@@ -228,6 +229,22 @@ impl Planner {
             })
             .collect()
     }
+
+    /// The lanes `index`'s candidate for `condition` keeps, as the policy sees
+    /// them.
+    fn lanes(&self, index: &str, condition: &str) -> Option<LaneChoice> {
+        let declared = self
+            .source
+            .indexes
+            .iter()
+            .find(|declared| declared.identity() == index)
+            .unwrap();
+        declared
+            .candidate(&[self.condition(condition)], &Schema::empty())
+            .unwrap()
+            .unwrap()
+            .lanes
+    }
 }
 
 /// The planners of `sys_invocation_status` and `sys_vqueue_entry_status`, on
@@ -397,11 +414,13 @@ async fn each_table_chooses_its_index_reads_as_today() {
     mismatches.extend(entries.mismatches(&entry_rows));
     assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
 
-    // The alternatives' restriction: both stages, from the earlier time.
-    let restriction = index_restriction::<EntryStatusByStatusCreated>(&[entries.condition(
-        "(stage = 'inbox' AND created_at >= T1) OR (stage = 'finished' AND created_at >= T2)",
-    )])
-    .unwrap()
+    // The alternatives' union: both stages, from the earlier time.
+    let restriction = EntryStatusByStatusCreated::guarantees(
+        &index_alternatives::<EntryStatusByStatusCreated>(&[entries.condition(
+            "(stage = 'inbox' AND created_at >= T1) OR (stage = 'finished' AND created_at >= T2)",
+        )])
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(
         restriction.stage,
@@ -427,7 +446,8 @@ enum Entries {
 /// later change that removes a difference flips its own row.
 ///
 /// A row selects the IDs, `id` of invocations, `entry_id` and `deployment`,
-/// which no index holds, of entries; or `count(*)`, nothing.
+/// which no index holds, of entries, or only `entry_id`; or `count(*)`,
+/// nothing.
 #[restate_core::test]
 async fn the_same_conditions_choose_alike_on_both_tables() {
     use Entries::{Alike, Differ};
@@ -435,6 +455,16 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
     let (invocations, entries) = planners().await;
     let (ids, count) = (("id", "entry_id, deployment"), ("count(*)", "count(*)"));
     let page = "ORDER BY created_at DESC NULLS LAST LIMIT 5";
+    // The active entries, as a query found slow on a cluster asks for them:
+    // the inbox's of some statuses, every other active stage's.
+    let active = |status: &str| {
+        format!(
+            "stage IN ('inbox', 'running', 'suspended', 'paused') AND ((stage = 'inbox' AND \
+             {status} IN ('new', 'backing-off', 'started', 'ready', 'yielded')) OR \
+             stage = 'running' OR stage = 'suspended' OR stage = 'paused')"
+        )
+    };
+    let (active_invocations, active_entries) = (active("effective_status"), active("status"));
     #[rustfmt::skip]
     let rows = [
         // (selected, invocations' condition, the entries', the rest of the
@@ -469,10 +499,14 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
         // index's, and the stage tables'.
         (count, "stage = 'finished' AND created_at >= T1", "stage = 'finished' AND created_at >= T1", "",
             "scan", Differ("entry_by_status_created/1, vqueue_stages")),
+        // Each alternative of the active entries keeps its own lanes, below,
+        // which narrow the status index as their union did.
+        (("id", "entry_id"), active_invocations.as_str(), active_entries.as_str(), "ORDER BY created_at DESC NULLS LAST LIMIT 250",
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 250", Alike),
         // An impossible condition reads complete primary keys, none of them,
         // before any index is considered; nor would an index get a restriction
-        // (below). So invocations' check for an empty list of services never
-        // runs. Entries have no services: an impossible stage.
+        // (below). So no index needs to check for an empty list of services.
+        // Entries have no services: an impossible stage.
         (ids, "target_service_name = 'A' AND target_service_name = 'B'", "stage = 'inbox' AND stage = 'running'", page,
             "primary", Alike),
     ];
@@ -497,10 +531,48 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
     }
     assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
 
+    // The active entries' lanes, alike on both tables: each alternative's, 4
+    // of the inbox's and the 30 of the other stages, not (inbox, scheduled),
+    // which may hold most entries. The alternatives' union restricts no
+    // status, since the other stages' alternatives don't: it keeps every lane
+    // of the four stages, 40.
+    for (planner, condition) in [
+        (&invocations, &active_invocations),
+        (&entries, &active_entries),
+    ] {
+        assert_eq!(
+            planner.lanes("entry_by_status_created/1", condition),
+            Some(LaneChoice {
+                kept: 34,
+                total: 50,
+                bulk: false
+            }),
+            "{condition}"
+        );
+    }
+    let invocation =
+        index_restriction::<EntryByStatusCreated>(&[invocations.condition(&active_invocations)])
+            .unwrap()
+            .unwrap();
+    let entry =
+        index_restriction::<EntryStatusByStatusCreated>(&[entries.condition(&active_entries)])
+            .unwrap()
+            .unwrap();
+    let read: Vec<_> = EntryByStatusCreatedKey::entry_lanes(entry.alternatives()).collect();
+    assert_eq!(
+        EntryByStatusCreatedKey::lanes(invocation.alternatives()).collect::<Vec<_>>(),
+        read
+    );
+    assert!(!read.contains(&(Stage::Inbox, Status::Scheduled)));
+    let union: Vec<_> =
+        EntryByStatusCreatedKey::entry_lanes(std::slice::from_ref(entry.union())).collect();
+    assert_eq!(union.len(), 40);
+    assert!(union.contains(&(Stage::Inbox, Status::Scheduled)));
+    assert!(read.iter().all(|lane| union.contains(lane)));
+
     // Nor would an index's policy run: no alternative of an impossible
     // condition survives the analysis, so neither index of invocations gets a
-    // restriction, and their check for an empty list of services, in
-    // `useful`, is unreachable.
+    // restriction, and none needs to check for an empty list of services.
     for condition in [
         "target_service_name = 'A' AND target_service_name = 'B'",
         "target_service_name IN ('A', 'B') AND target_service_name = 'C'",

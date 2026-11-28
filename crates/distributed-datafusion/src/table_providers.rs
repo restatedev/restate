@@ -61,7 +61,9 @@ pub trait ScanPartition: Send + Sync + Debug + 'static {
         false
     }
 
-    /// Whether this backend reads its rows through the named complete index.
+    /// Whether this backend reads its rows through the named complete index. A
+    /// declared source's scanner reads the indexes its source lists
+    /// (`PartitionSource::declares_index`).
     fn supports_index(&self, _index: &str) -> bool {
         false
     }

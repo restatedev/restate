@@ -413,26 +413,26 @@ const fn status_bit(status: Status) -> u16 {
 // statuses whose keys can hold a row of a query, in key order, and the
 // selection of a lane's keys.
 impl EntryByStatusCreatedKey {
-    /// The lanes of an invocation query, from its conditions on `stage`,
-    /// `effective_status` and the deprecated `status` and
-    /// `completion_result`, which hold together. An invocation shows its
+    /// The lanes of an invocation query of `alternatives`, from each one's
+    /// conditions on `stage`, `effective_status` and the deprecated `status`
+    /// and `completion_result`, which hold together. An invocation shows its
     /// entry's stage and effective status, so conditions on them keep exactly
     /// the pairs [`Self::entry_lanes`] keeps for an entry. A pair no code path
     /// writes makes the `unknown` sentinel, and its invocation shows its stored
     /// status and result: completed with either result in Finished, any other
     /// status without a result elsewhere.
     pub fn lanes(
-        selection: &Selection<InvocationsByStatus>,
+        alternatives: &[Selection<InvocationsByStatus>],
     ) -> impl Iterator<Item = (Stage, Status)> {
-        Self::candidate_lanes(selection)
+        Self::candidate_lanes(alternatives)
     }
 
-    /// The lanes of an entry query, from its conditions on the stage and the
-    /// effective status.
+    /// The lanes of an entry query of `alternatives`, from each one's
+    /// conditions on the stage and the effective status.
     pub fn entry_lanes(
-        selection: &Selection<EntriesByStatusCreated>,
+        alternatives: &[Selection<EntriesByStatusCreated>],
     ) -> impl Iterator<Item = (Stage, Status)> {
-        Self::candidate_lanes(selection)
+        Self::candidate_lanes(alternatives)
     }
 
     /// The keys an invocation query may match in the lanes of every one of
@@ -457,11 +457,12 @@ impl EntryByStatusCreatedKey {
 }
 
 impl EntryByStatusTransitionedKey {
-    /// The lanes of an entry query, as [`EntryByStatusCreatedKey::entry_lanes`].
+    /// The lanes of an entry query of `alternatives`, as
+    /// [`EntryByStatusCreatedKey::entry_lanes`].
     pub fn entry_lanes(
-        selection: &Selection<EntriesByStatusTransitioned>,
+        alternatives: &[Selection<EntriesByStatusTransitioned>],
     ) -> impl Iterator<Item = (Stage, Status)> {
-        Self::candidate_lanes(selection)
+        Self::candidate_lanes(alternatives)
     }
 
     /// The keys an entry query may match in the lanes of every one of `stages`

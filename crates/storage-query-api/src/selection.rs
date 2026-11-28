@@ -69,7 +69,7 @@ pub enum SelectionPrecision {
 
 pub use branches::{BranchOutcome, analyze_branches};
 pub use model::{
-    ColumnPredicates, LiveSelection, Selection, ValuePredicate, ValuePredicateBuilder,
+    ColumnPredicates, LiveSelection, Restriction, Selection, ValuePredicate, ValuePredicateBuilder,
 };
 pub use typed::{InList, comparison_domain, parse_clause};
 pub use value::{LiteralConversionError, SelectionLiteral, SelectionValue};

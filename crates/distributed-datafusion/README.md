@@ -7,11 +7,11 @@ The experimental distributed query engine (V2). It shares
 executed by `datafusion-distributed` over Restate RPC. Register
 `DistributedQueryServer` on each participating owner.
 
-The planner reads a table through a complete index when a query restricts the
-indexed columns. For example, `sys_vqueues` filtered by queue reads the
-scheduler's queue stages, the `vqueue_stages` index. This needs no option.
-The entry indexes, such as invocations by creation time, are built and read only
-with `experimental-enable-indexes`. Indexes aren't tables in SQL: `EXPLAIN` shows
+The planner may read a table through a complete index instead of scanning it;
+how it chooses, with examples, is in the `access` module docs
+(`src/access.rs`). The scheduler's `vqueue_stages` need no option; the entry
+indexes, such as invocations by creation time, are built and read only with
+`experimental-enable-indexes`. Indexes aren't tables in SQL: `EXPLAIN` shows
 which index a query reads.
 
 Distributed query tasks require network protocol V7 or later. The network fabric
