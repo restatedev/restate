@@ -105,13 +105,14 @@ impl CompleteIndex for EntryIndex {
 /// LIMIT 250
 /// ```
 ///
-/// The `stage`, `effective_status`, public `status` and `completion_result`
-/// select the stages and stored statuses their entries can be in, the index's
-/// **lanes**: an effective status the pairs that make it (`failed` is
-/// Finished's `failed`), a stage all of its pairs, and each public status the
-/// pairs whose effective status tells it (`invoked` is the inbox's `ready`,
-/// `yielded` and `backing-off` and all of Running), failed invocations Finished
-/// in any stored status but Succeeded (see `EntryByStatusCreatedKey::lanes`).
+/// The `stage`, `effective_status`, `completed`, public `status` and
+/// `completion_result` select the stages and stored statuses their entries can
+/// be in, the index's **lanes**: an effective status the pairs that make it
+/// (`failed` is Finished's `failed`), a stage all of its pairs, `completed`
+/// all of Finished's, and each public status the pairs whose effective status
+/// tells it (`invoked` is the inbox's `ready`, `yielded` and `backing-off` and
+/// all of Running), failed invocations Finished in any stored status but
+/// Succeeded (see `EntryByStatusCreatedKey::lanes`).
 pub(crate) struct StatusIndex;
 
 impl CompleteIndex for StatusIndex {

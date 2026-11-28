@@ -18,12 +18,12 @@
 //! column, or, for a pair no code path writes, which makes the `unknown`
 //! sentinel, any of the values the row's own record may hold ([`Shows`]).
 //!
-//! | lane                    | `stage`  | `effective_status`, an entry's `status` | an invocation's `status` | `completion_result` |
-//! |-------------------------|----------|-----------------------------------------|--------------------------|---------------------|
-//! | (inbox, started)        | inbox    | ready                                   | invoked                  | NULL                |
-//! | (finished, failed)      | finished | failed                                  | completed                | failure             |
-//! | (finished, new)         | finished | the sentinel, shown as NULL             | any of: completed        | any of: success, failure |
-//! | (inbox, succeeded)      | inbox    | the sentinel, shown as NULL             | any of: inboxed, scheduled, invoked, suspended, paused | NULL |
+//! | lane                    | `stage`  | `effective_status`, an entry's `status` | an invocation's `status` | `completion_result` | `completed` |
+//! |-------------------------|----------|-----------------------------------------|--------------------------|---------------------|-------------|
+//! | (inbox, started)        | inbox    | ready                                   | invoked                  | NULL                | false       |
+//! | (finished, failed)      | finished | failed                                  | completed                | failure             | true        |
+//! | (finished, new)         | finished | the sentinel, shown as NULL             | any of: completed        | any of: success, failure | true   |
+//! | (inbox, succeeded)      | inbox    | the sentinel, shown as NULL             | any of: inboxed, scheduled, invoked, suspended, paused | NULL | false |
 
 use strum::VariantArray;
 
@@ -106,6 +106,13 @@ pub fn completion_result(lane: Lane) -> Shows<Option<ReString>> {
         None if lane.0 == Stage::Finished => Shows::AnyOf(RESULTS),
         None => Shows::One(None),
     }
+}
+
+/// Whether an invocation `completed`: whether its `status` is `completed`
+/// ([`invocation_status`]), which is so exactly in Finished, the sentinel's
+/// lanes included. Every row in a lane shows the same value, never NULL.
+pub fn completed((stage, _): Lane) -> Shows<bool> {
+    Shows::One(stage == Stage::Finished)
 }
 
 /// The conditions on a lane column that restrict its lanes: each of

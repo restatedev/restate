@@ -305,11 +305,14 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_status_created/1 (created_at ASC NULLS FIRST), entry_by_created/1 (created_at ASC NULLS FIRST); bound 5"),
         ("SELECT id WHERE effective_status = 'failed' ORDER BY created_at ASC NULLS LAST LIMIT 5",
             "entry_by_status_created/1 (created_at ASC NULLS LAST), entry_by_created/1 (created_at ASC NULLS LAST); bound 5"),
-        // The deprecated `status` narrows the lanes too; `completed` doesn't.
+        // The deprecated `status` narrows the lanes too, and so does
+        // `completed`, either way.
         ("SELECT id WHERE status = 'completed' ORDER BY created_at DESC NULLS LAST LIMIT 5",
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
         ("SELECT id WHERE completed ORDER BY created_at DESC NULLS LAST LIMIT 5",
-            "entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
+        ("SELECT id WHERE NOT completed ORDER BY created_at DESC NULLS LAST LIMIT 5",
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
         // Another order, or a longer one, isn't an index's: scan.
         ("SELECT id WHERE stage = 'finished' ORDER BY modified_at DESC NULLS LAST LIMIT 5",
             "scan"),
@@ -440,9 +443,9 @@ enum Entries {
     Differ(&'static str),
 }
 
-/// The same conditions choose alike on both tables: invocations' `stage`, and
-/// their `effective_status` as the entries' `status`, and windows of creation
-/// time. Where they don't today, the row says why and pins both sides, so a
+/// The same conditions choose alike on both tables: invocations' `stage`, their
+/// `effective_status` as the entries' `status`, their `completed` as the
+/// entries' Finished stage, and windows of creation time. Where they don't today, the row says why and pins both sides, so a
 /// later change that removes a difference flips its own row.
 ///
 /// A row selects the IDs, `id` of invocations, `entry_id` and `deployment`,
@@ -481,11 +484,10 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
             "entry_by_created/1 (created_at DESC NULLS LAST); bound 5", Alike),
         (ids, "created_at >= T2 AND created_at < T1", "created_at >= T2 AND created_at < T1", "LIMIT 5",
             "entry_by_created/1", Alike),
-        // Invocations' `completed` doesn't narrow the status index's lanes,
-        // though it follows the effective status; the finished stage does.
+        // Invocations' `completed` narrows the status index's lanes to
+        // Finished's, as the finished stage does.
         (ids, "completed", "stage = 'finished'", page,
-            "entry_by_created/1 (created_at DESC NULLS LAST); bound 5",
-            Differ("entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5")),
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5", Alike),
         // Entries count since a time through the status index's keys alone,
         // all of its lanes, never through the creation index's. Invocations
         // scan: they read no index for its keys alone.

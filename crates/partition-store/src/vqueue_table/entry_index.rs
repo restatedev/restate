@@ -414,13 +414,14 @@ const fn status_bit(status: Status) -> u16 {
 // selection of a lane's keys.
 impl EntryByStatusCreatedKey {
     /// The lanes of an invocation query of `alternatives`, from each one's
-    /// conditions on `stage`, `effective_status` and the deprecated `status`
-    /// and `completion_result`, which hold together. An invocation shows its
-    /// entry's stage and effective status, so conditions on them keep exactly
-    /// the pairs [`Self::entry_lanes`] keeps for an entry. A pair no code path
-    /// writes makes the `unknown` sentinel, and its invocation shows its stored
-    /// status and result: completed with either result in Finished, any other
-    /// status without a result elsewhere.
+    /// conditions on `stage`, `effective_status`, `completed` and the
+    /// deprecated `status` and `completion_result`, which hold together. An
+    /// invocation shows its entry's stage and effective status, so conditions
+    /// on them keep exactly the pairs [`Self::entry_lanes`] keeps for an entry;
+    /// `completed` keeps Finished's. A pair no code path writes makes the
+    /// `unknown` sentinel, and its invocation shows its stored status and
+    /// result: completed with either result in Finished, any other status
+    /// without a result elsewhere.
     pub fn lanes(
         alternatives: &[Selection<InvocationsByStatus>],
     ) -> impl Iterator<Item = (Stage, Status)> {

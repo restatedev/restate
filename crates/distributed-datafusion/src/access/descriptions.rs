@@ -354,12 +354,14 @@ fn capabilities_bound_what_a_description_states() {
     );
     // On the status index, the deprecated `status` and `completion_result` show
     // any of several values in the sentinel's lanes: not rebuilt from a lane.
+    // `completed` shows one in every lane.
     let (_, by_status, _) = tags(describe::<EntryByStatusCreated, KeysOnly>(
         &Selection::All.into(),
     ));
     assert_eq!(
         by_status,
         [
+            "completed",
             "created_at",
             "effective_status",
             "stage",
