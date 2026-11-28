@@ -17,7 +17,8 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryKey, EntryMetadata, ReadVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
+    EntryKey, EntryMetadata, EntryValue, ReadVQueueTable, Stage, Status, StoredEntryRef,
+    WriteVQueueTable,
 };
 use restate_types::config::Configuration;
 use restate_types::identifiers::PartitionId;
@@ -70,10 +71,15 @@ type Entry = (Vec<u8>, Vec<u8>);
 
 /// The keys and values of every secondary index in this partition's store.
 fn index_entries(store: &PartitionStore) -> Vec<Entry> {
+    entries_of_kind(store, KeyKind::SecondaryIndex)
+}
+
+/// The keys and values of `kind` in this partition's store, in storage order.
+fn entries_of_kind(store: &PartitionStore, kind: KeyKind) -> Vec<Entry> {
     let db = store.partition_db();
     let mut options = ReadOptions::default();
     options.set_total_order_seek(true);
-    options.set_iterate_range(rocksdb::PrefixRange(KeyKind::SecondaryIndex.as_bytes()));
+    options.set_iterate_range(rocksdb::PrefixRange(kind.as_bytes()));
     let mut it = db
         .rocksdb()
         .inner()
@@ -1276,4 +1282,250 @@ async fn disabled_background_migrations_stay_off_after_a_fenced_registration() {
         index(&store).map(|(_, status)| status),
         Some(IndexStatus::Backfilling)
     );
+}
+
+/// The bytes each entry index and the scheduler's stage tables store for two
+/// entries, an invocation and a state mutation, as they are created, change
+/// stage and status, change only their metadata, finish and are deleted,
+/// pinned as hex: changing a byte under an unchanged definition name fails
+/// here, since a new layout needs a new name (README rule 1), and the stage
+/// tables' records are persisted formats too (rule 8). Index keys are pinned
+/// without their header, whose index ID the registry assigns; the stage
+/// tables' keys whole. A pinned line separates its fields with spaces, which
+/// the comparison ignores.
+#[restate_core::test]
+async fn stored_bytes_are_pinned() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    open(&mut store, &tracking()).await;
+
+    let hex = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    // The definitions pinned here. A later definition pins its own bytes
+    // without touching these lines.
+    let definitions = [
+        "entry_by_created/1",
+        "entry_by_status_created/1",
+        "entry_by_status_transitioned/1",
+    ];
+    // `<definition><key>=<value>`: a pinned line without its spaces.
+    let stored = |store: &PartitionStore| {
+        let mut lines: Vec<String> = payloads(store)
+            .into_iter()
+            .filter(|(name, _)| definitions.contains(name))
+            .flat_map(|(name, entries)| {
+                entries
+                    .into_iter()
+                    .map(move |(key, value)| format!("{name}{}={}", hex(&key), hex(&value)))
+            })
+            .collect();
+        for kind in [
+            KeyKind::VQueueInboxStage,
+            KeyKind::VQueueRunningStage,
+            KeyKind::VQueueSuspendedStage,
+            KeyKind::VQueuePausedStage,
+            KeyKind::VQueueFinishedStage,
+        ] {
+            lines.extend(
+                entries_of_kind(store, kind)
+                    .into_iter()
+                    .map(|(key, value)| format!("stage{}={}", hex(&key), hex(&value))),
+            );
+        }
+        lines
+    };
+    let pinned = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| line.split_whitespace().collect::<String>())
+            .collect::<Vec<_>>()
+    };
+
+    let qid = VQueueId::custom(7, "q");
+    let invocation = EntryTargetRef::Service {
+        scope: Some("tenant-a"),
+        service: "Utils",
+        handler: "run",
+    };
+    let mutation = EntryTargetRef::VirtualObject {
+        scope: None,
+        service: "Counter",
+        key: "k",
+        handler: HandlerRef::StateMutation,
+    };
+    let at = |millis: u64| {
+        UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(1_744_010_000_000 + millis))
+            .unwrap()
+    };
+    // (target, kind, ID byte, created at): a second apart, in one hour.
+    let entries = [
+        (&invocation, EntryKind::Invocation, 0x11, 1_000),
+        (&mutation, EntryKind::StateMutation, 0x22, 2_000),
+    ]
+    .map(|(target, kind, byte, created)| {
+        let key = EntryKey::new(
+            false,
+            at(created).to_unix_millis(),
+            u64::from(byte),
+            EntryId::new(kind, [byte; 16]),
+        );
+        (target, key, EntryStatistics::new(at(created), key.run_at()))
+    });
+    let value = |status, stats: &EntryStatistics, metadata: &EntryMetadata| EntryValue {
+        status,
+        metadata: metadata.clone(),
+        stats: stats.clone(),
+    };
+    let none = EntryMetadata::default();
+
+    // Both enter the inbox, as new.
+    let mut tx = store.transaction();
+    for (target, key, stats) in &entries {
+        let value = value(Status::New, stats, &none);
+        tx.put_vqueue_inbox(&qid, Stage::Inbox, key, &value);
+        tx.create_vqueue_entry_status(
+            &EntryContext { qid: &qid, target },
+            EntryStateRef::from_value(Stage::Inbox, key, &value),
+        );
+    }
+    tx.commit().await.unwrap();
+    // An index line: its definition, then the key's fields, `[stage rank,
+    // status rank,] hour, service, time, canonical entry ID` (partition key,
+    // sequence, kind, ID bytes), hours and times reversed so that the newest
+    // sort first; after `=`, which of handler and scope the value holds, then
+    // each, its length first. A stage line: `q` and the stage's letter, the
+    // queue's partition key and ID, `00` if the entry holds its queue's lock
+    // and `01` if not, run time, sequence, kind and ID bytes; after `=`, the
+    // stored entry value: status, metadata and statistics.
+    let created = [
+        "entry_by_created/1 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
+        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_created/1 14 32 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
+        "entry_by_status_created/1 14 32 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_transitioned/1 14 32 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
+        "entry_by_status_transitioned/1 14 32 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "stage 7149 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 00000017fc291e68 0000000000000011 69 11111111111111111111111111111111 = 0601000000091b070000009a470aff05070000009a470aff052368ba180f96010000",
+        "stage 7149 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 00000017fc292250 0000000000000022 73 22222222222222222222222222222222 = 0601000000091b0700000094480aff050700000094480aff052350be180f96010000",
+    ];
+    assert_eq!(stored(&store), pinned(&created), "create");
+
+    // The invocation runs an hour later, holding its queue's lock: a new stage,
+    // status and transition time. The state mutation backs off in the inbox:
+    // a new status only.
+    let (target, key, stats) = &entries[0];
+    let mut running = stats.clone();
+    running.transitioned_at = at(3_605_000);
+    let running_key = key.acquire_lock();
+    let mut tx = store.transaction();
+    let header = tx
+        .get_vqueue_entry_status(&key.entry_id().to_base_id(qid.partition_key()))
+        .await
+        .unwrap()
+        .unwrap();
+    let value_running = value(Status::Started, &running, &none);
+    tx.delete_vqueue_inbox(&qid, Stage::Inbox, key);
+    tx.put_vqueue_inbox(&qid, Stage::Running, &running_key, &value_running);
+    tx.update_vqueue_entry_status(
+        &EntryContext { qid: &qid, target },
+        StoredEntryRef::from_header(&header),
+        EntryStateRef::from_value(Stage::Running, &running_key, &value_running),
+    );
+    let (target, key, stats) = &entries[1];
+    let header = tx
+        .get_vqueue_entry_status(&key.entry_id().to_base_id(qid.partition_key()))
+        .await
+        .unwrap()
+        .unwrap();
+    let backing_off = value(Status::BackingOff, stats, &none);
+    tx.put_vqueue_inbox(&qid, Stage::Inbox, key, &backing_off);
+    tx.update_vqueue_entry_status(
+        &EntryContext { qid: &qid, target },
+        StoredEntryRef::from_header(&header),
+        EntryStateRef::from_value(Stage::Inbox, key, &backing_off),
+    );
+    tx.commit().await.unwrap();
+    let changed = [
+        "entry_by_created/1 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
+        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_created/1 14 0a f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
+        "entry_by_status_created/1 28 46 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_transitioned/1 14 0a f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
+        "entry_by_status_transitioned/1 28 46 f9dc137f 5574696c7300000005 fa00e7f8ddffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "stage 7149 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 00000017fc292250 0000000000000022 73 22222222222222222222222222222222 = 0604000000091b0700000094480aff050700000094480aff052350be180f96010000",
+        "stage 7152 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 00 00000017fc291e68 0000000000000011 69 11111111111111111111111111111111 = 0603000000091b070000009a470aff0507000000220718ff052368ba180f96010000",
+    ];
+    assert_eq!(stored(&store), pinned(&changed), "stage and status change");
+
+    // The running invocation's metadata changes alone, as the scheduler
+    // writes it: only the entry status. No byte changes.
+    let (target, key, _) = &entries[0];
+    let mut tx = store.transaction();
+    let header = tx
+        .get_vqueue_entry_status(&key.entry_id().to_base_id(qid.partition_key()))
+        .await
+        .unwrap()
+        .unwrap();
+    let deployed = EntryMetadata {
+        deployment: Some(ReString::from_static("dp_pinned")),
+        retry_attempts: 2,
+        ..EntryMetadata::default()
+    };
+    tx.update_vqueue_entry_status(
+        &EntryContext { qid: &qid, target },
+        StoredEntryRef::from_header(&header),
+        EntryStateRef {
+            metadata: &deployed,
+            ..EntryStateRef::from_header(&header)
+        },
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(stored(&store), pinned(&changed), "metadata-only change");
+
+    // The invocation succeeds two hours after it was created, releasing the
+    // lock, kept until its retention ends; the state mutation is deleted.
+    let mut finished = running.clone();
+    finished.transitioned_at = at(7_201_000);
+    let retained = at(7_201_000 + 86_400_000).to_unix_millis();
+    let finished_key = running_key.release_lock().set_run_at(Some(retained.into()));
+    let mut tx = store.transaction();
+    let header = tx
+        .get_vqueue_entry_status(&key.entry_id().to_base_id(qid.partition_key()))
+        .await
+        .unwrap()
+        .unwrap();
+    let value_finished = value(Status::Succeeded, &finished, &deployed);
+    tx.delete_vqueue_inbox(&qid, Stage::Running, &running_key);
+    tx.put_vqueue_inbox(&qid, Stage::Finished, &finished_key, &value_finished);
+    tx.update_vqueue_entry_status(
+        &EntryContext { qid: &qid, target },
+        StoredEntryRef::from_header(&header),
+        EntryStateRef::from_value(Stage::Finished, &finished_key, &value_finished),
+    );
+    let (target, key, _) = &entries[1];
+    let header = tx
+        .get_vqueue_entry_status(&key.entry_id().to_base_id(qid.partition_key()))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.delete_vqueue_inbox(&qid, Stage::Inbox, key);
+    tx.delete_vqueue_entry_status(
+        &EntryContext { qid: &qid, target },
+        StoredEntryRef::from_header(&header),
+    );
+    tx.commit().await.unwrap();
+    let ended = [
+        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_created/1 0a 50 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_transitioned/1 0a 50 f9dc056f 5574696c7300000005 fa00da4125ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "stage 7146 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 0000001801bd5768 0000000000000011 69 11111111111111111111111111111111 = 06090000000510050964705f70696e6e65640a02000000051b070000009a470aff0507000000dabe25ff052368ba180f96010000",
+    ];
+    assert_eq!(stored(&store), pinned(&ended), "finish and delete");
 }
