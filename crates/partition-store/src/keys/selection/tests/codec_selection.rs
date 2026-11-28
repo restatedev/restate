@@ -60,7 +60,9 @@ impl FieldCodec for StageNameCodec {
     }
 }
 
-impl OrderedFieldCodec for StageNameCodec {}
+impl OrderedFieldCodec for StageNameCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldPredicateCodec for StageNameCodec {
     type Literal = Stage;

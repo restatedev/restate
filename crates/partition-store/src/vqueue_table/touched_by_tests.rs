@@ -42,9 +42,9 @@ crate::index::macros::define_secondary_index!(
     definition: "inbox_index/1",
     introduced: (1, 8, 2),
     key: InboxIndexKey {
-        stage: StageRankCodec,
-        transitioned_at: ReverseUniqueTimestampCodec,
-        canonical_id: CanonicalEntryIdCodec (primary_key),
+            stage:           asc  StageRankCodec,
+            transitioned_at: desc ReverseUniqueTimestampCodec,
+        ref canonical_id:         CanonicalEntryIdCodec,
     }
 );
 

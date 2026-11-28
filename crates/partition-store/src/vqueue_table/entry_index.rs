@@ -74,7 +74,8 @@
 //! writes only when the two differ.
 
 use std::cmp::Reverse;
-use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::ops::Bound;
+use std::ops::RangeInclusive;
 
 use bytes::{Buf, BufMut};
 use prost::encoding::{decode_varint, encode_varint, encoded_len_varint};
@@ -84,61 +85,35 @@ use restate_clock::{RoughTimestamp, UniqueTimestamp};
 use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{EntryContext, EntryStateRef, Stage, Status};
-use restate_storage_query_api::SelectionSchema;
-use restate_storage_query_api::selection::{Selection, ValuePredicate};
+use restate_storage_query_api::selection::Selection;
+// The tests take these from here (`use super::*`).
+#[cfg(test)]
+use restate_storage_query_api::selection::ValuePredicate;
 use restate_storage_query_api::tables::index::{
-    EntryByCreated as InvocationsByCreation, EntryByCreatedClause, EntryByCreatedColumn,
-    EntryByStatusCreated as InvocationsByStatus, EntryByStatusCreatedClause,
-    EntryByStatusCreatedColumn, EntryStatusByCreated as EntriesByCreated,
-    EntryStatusByCreatedClause, EntryStatusByCreatedColumn,
-    EntryStatusByStatusCreated as EntriesByStatusCreated, EntryStatusByStatusCreatedClause,
-    EntryStatusByStatusCreatedColumn,
+    EntryByCreated as InvocationsByCreation, EntryByStatusCreated as InvocationsByStatus,
+    EntryStatusByCreated as EntriesByCreated, EntryStatusByStatusCreated as EntriesByStatusCreated,
     EntryStatusByStatusTransitioned as EntriesByStatusTransitioned,
-    EntryStatusByStatusTransitionedClause, EntryStatusByStatusTransitionedColumn,
 };
-use restate_types::vqueues::{CanonicalEntryId, EffectiveStatus};
+use restate_types::vqueues::CanonicalEntryId;
+#[cfg(test)]
+use restate_types::vqueues::EffectiveStatus;
+#[cfg(test)]
 use restate_util_string::ReString;
 
 use crate::PartitionStoreTransaction;
-use crate::index::{IndexValue, IndexValueRef, RegisteredIndex, SecondaryIndex, SecondaryIndexKey};
+use crate::index::{
+    IndexValue, IndexValueRef, PrepareLaneSelection, SecondaryIndex, SecondaryIndexKey, TimeBucket,
+};
 use crate::keys::codecs::{
     CanonicalEntryIdCodec, ReverseRoughTimestampCodec, ReverseUniqueTimestampCodec,
     ServiceNameCodec, StageRankCodec, StatusCodec,
 };
 use crate::keys::header::IndexScope;
-use crate::keys::selection::codec::{FieldPredicateCodec, prepare_hour_buckets};
-use crate::keys::selection::{KeySelection, PrepareKeySelection, PreparedFieldPredicate};
-use crate::registry::{Family, IndexDefinition, IndexKind};
-
-/// Every entry by creation hour and service, newest created first, with its
-/// handler and scope.
-pub(crate) static ENTRY_BY_CREATED: IndexDefinition = IndexDefinition {
-    name: EntryByCreated::DEFINITION,
-    introduced: EntryByCreated::INTRODUCED,
-    kind: IndexKind::Secondary,
-    apply: apply_entry_by_created,
-    can_fill: true,
-};
-
-/// Every entry in a known stage by stage, status, creation hour and service,
-/// newest created first, with its handler and scope.
-pub(crate) static ENTRY_BY_STATUS_CREATED: IndexDefinition = IndexDefinition {
-    name: EntryByStatusCreated::DEFINITION,
-    introduced: EntryByStatusCreated::INTRODUCED,
-    kind: IndexKind::Secondary,
-    apply: apply_entry_by_status_created,
-    can_fill: true,
-};
-
-/// Every entry in a known stage by stage, status, transition hour and service,
-/// newest transitioned first, with its handler and scope.
-pub(crate) static ENTRY_BY_STATUS_TRANSITIONED: IndexDefinition = IndexDefinition {
-    name: EntryByStatusTransitioned::DEFINITION,
-    introduced: EntryByStatusTransitioned::INTRODUCED,
-    kind: IndexKind::Secondary,
-    apply: apply_entry_by_status_transitioned,
-    can_fill: true,
-};
+use crate::keys::selection::KeySelection;
+use crate::keys::selection::codec::hour_bucket_range;
+use crate::registry::Family;
+#[cfg(test)]
+use crate::registry::IndexDefinition;
 
 /// The entry indexes, released together.
 pub(crate) const ENTRY_INDEXES: Family = Family {
@@ -158,154 +133,38 @@ crate::index::macros::define_secondary_index!(
     EntryByCreated,
     definition: "entry_by_created/1",
     introduced: (1, 8, 2),
+    family: ENTRY_INDEXES, apply: apply_entry_by_created,
+    // The key, in byte order after `xI | partition | index ID`:
     key: EntryByCreatedKey {
-        created_hour: ReverseRoughTimestampCodec,
-        target_service_name: ServiceNameCodec => str,
-        created_at: ReverseUniqueTimestampCodec,
-        canonical_id: CanonicalEntryIdCodec (primary_key),
+        bucket created_hour:        desc ReverseRoughTimestampCodec = hour(created_at),
+        run    target_service_name: asc  ServiceNameCodec => str,
+               created_at:          desc ReverseUniqueTimestampCodec,
+        ref    canonical_id:             CanonicalEntryIdCodec,
     },
-    value: EntryTargetValue,
+    // Fixed when the entry is created; encoded below.
+    value: EntryTargetValue {
+        handler: Option<&str>, // none: a state mutation
+        scope: Option<&str>,
+    },
+    // What a read returns after merging each hour's runs: not the key order.
+    delivers: created_at desc,
+    serves: [InvocationsByCreation, EntriesByCreated],
 );
 
-// A query on invocations restricts `entry_by_created/1` through the invocation
-// columns its fields are named after, and the creation hour through
-// `created_at`: the hours that may hold a matching time. The handler is in the
-// value, which the read checks before fetching the entry's status.
-impl PrepareKeySelection<InvocationsByCreation> for EntryByCreatedKey {
-    fn prepare_candidates(
-        selection: &Selection<InvocationsByCreation>,
-    ) -> crate::Result<KeySelection<Self>> {
-        KeySelection::for_key_fields_with(
-            selection,
-            |clause, literals| match clause {
-                EntryByCreatedClause::TargetServiceName(predicate) => {
-                    ServiceNameCodec::try_prepare_value(predicate, literals)
-                }
-                EntryByCreatedClause::CreatedAt(predicate) => {
-                    ReverseUniqueTimestampCodec::try_prepare_value(predicate, literals)
-                }
-                _ => Ok(None),
-            },
-            |tag, literals| {
-                if tag != "created_hour" {
-                    return Ok(None);
-                }
-                let times =
-                    created_times(
-                        selection,
-                        EntryByCreatedColumn::CreatedAt,
-                        |clause| match clause {
-                            EntryByCreatedClause::CreatedAt(times) => Some(times),
-                            _ => None,
-                        },
-                    );
-                Ok(hour_buckets(times, literals))
-            },
-        )
-    }
-}
+/// The hour of a time: the bucket that orders `entry_by_created/1` and the two
+/// status indexes, as a write stores it ([`hour_bucket`]) and as a read takes it
+/// for an interval of times, the hours of its ends.
+pub const HOUR: TimeBucket = TimeBucket {
+    write: hour_bucket,
+    read: hours_between,
+};
 
-impl EntryByCreatedKey {
-    /// The selection of the keys of entries `selection` may match: their
-    /// creation time, and the hours that may hold it. The keys hold no other
-    /// column of the entry statuses. The caller keeps its predicate.
-    pub fn prepare_entries(
-        selection: &Selection<EntriesByCreated>,
-    ) -> crate::Result<KeySelection<Self>> {
-        KeySelection::for_key_fields_with(
-            selection,
-            |clause, literals| match clause {
-                EntryStatusByCreatedClause::CreatedAt(predicate) => {
-                    ReverseUniqueTimestampCodec::try_prepare_value(predicate, literals)
-                }
-                _ => Ok(None),
-            },
-            |tag, literals| {
-                if tag != "created_hour" {
-                    return Ok(None);
-                }
-                let times =
-                    created_times(selection, EntryStatusByCreatedColumn::CreatedAt, |clause| {
-                        match clause {
-                            EntryStatusByCreatedClause::CreatedAt(times) => Some(times),
-                            _ => None,
-                        }
-                    });
-                Ok(hour_buckets(times, literals))
-            },
-        )
-    }
-}
-
-/// The hours that may hold a time in `times`, if anything restricts them.
-fn hour_buckets(
-    times: Option<CreatedTimes<'_>>,
-    literals: &mut Vec<u8>,
-) -> Option<PreparedFieldPredicate> {
-    match times? {
-        CreatedTimes::Clause(times) => Some(prepare_hour_buckets(times, literals)),
-        CreatedTimes::Range(times) => Some(prepare_hour_buckets(&times, literals)),
-    }
-}
-
-/// The creation times every match has: one of its equalities or IN lists, or
-/// its ranges intersected.
-enum CreatedTimes<'a> {
-    Clause(&'a ValuePredicate<MillisSinceEpoch>),
-    Range(ValuePredicate<MillisSinceEpoch>),
-}
-
-/// The creation times every match of `selection` has: one of its `created_at`
-/// equalities or IN lists, each of which every match satisfies, or else its
-/// ranges intersected. `None` when nothing restricts the creation time.
-/// `column` is the creation time's column, and `times` its predicate in a
-/// clause.
-fn created_times<'a, T: SelectionSchema>(
-    selection: &'a Selection<T>,
-    column: T::Column,
-    times: impl Fn(&'a T::Clause) -> Option<&'a ValuePredicate<MillisSinceEpoch>>,
-) -> Option<CreatedTimes<'a>> {
-    let Selection::Predicates(predicates) = selection else {
-        return None;
-    };
-    let (mut lower, mut upper) = (Unbounded, Unbounded);
-    let mut ranged = false;
-    for predicate in predicates.for_column(column).iter().filter_map(times) {
-        match predicate {
-            ValuePredicate::Equal(_) | ValuePredicate::In(_) => {
-                return Some(CreatedTimes::Clause(predicate));
-            }
-            ValuePredicate::Range {
-                lower: low,
-                upper: high,
-            } => {
-                lower = tighter(lower, *low, |a, b| a > b);
-                upper = tighter(upper, *high, |a, b| a < b);
-                ranged = true;
-            }
-        }
-    }
-    ranged.then_some(CreatedTimes::Range(ValuePredicate::Range { lower, upper }))
-}
-
-/// The stricter of two bounds on the same side: `beyond(a, b)` says whether `a`
-/// is further into the interval than `b`; at the same value, exclusive wins.
-fn tighter(
-    current: Bound<MillisSinceEpoch>,
-    other: Bound<MillisSinceEpoch>,
-    beyond: impl Fn(u64, u64) -> bool,
-) -> Bound<MillisSinceEpoch> {
-    let value = |bound: &Bound<MillisSinceEpoch>| match bound {
-        Included(millis) | Excluded(millis) => Some(millis.as_u64()),
-        Unbounded => None,
-    };
-    match (value(&current), value(&other)) {
-        (_, None) => current,
-        (None, Some(_)) => other,
-        (Some(a), Some(b)) if beyond(b, a) => other,
-        (Some(a), Some(b)) if a == b && matches!(other, Excluded(_)) => other,
-        _ => current,
-    }
+/// The hours, oldest to newest, that may hold a time in an interval.
+fn hours_between(
+    lower: Bound<&MillisSinceEpoch>,
+    upper: Bound<&MillisSinceEpoch>,
+) -> Option<RangeInclusive<RoughTimestamp>> {
+    hour_bucket_range(lower, upper).map(|(Reverse(newest), Reverse(oldest))| oldest..=newest)
 }
 
 /// The start of the hour in which `at` falls: the bucket that orders the keys of
@@ -442,15 +301,22 @@ crate::index::macros::define_secondary_index!(
     EntryByStatusCreated,
     definition: "entry_by_status_created/1",
     introduced: (1, 8, 2),
+    family: ENTRY_INDEXES, apply: apply_entry_by_status_created,
+    // The key, in byte order after `xI | partition | index ID`:
     key: EntryByStatusCreatedKey {
-        stage: StageRankCodec,
-        status: StatusCodec,
-        created_hour: ReverseRoughTimestampCodec,
-        target_service_name: ServiceNameCodec => str,
-        created_at: ReverseUniqueTimestampCodec,
-        canonical_id: CanonicalEntryIdCodec (primary_key),
+        lane   stage:               asc  StageRankCodec,
+        lane   status:              asc  StatusCodec,
+        bucket created_hour:        desc ReverseRoughTimestampCodec = hour(created_at),
+        run    target_service_name: asc  ServiceNameCodec => str,
+               created_at:          desc ReverseUniqueTimestampCodec,
+        ref    canonical_id:             CanonicalEntryIdCodec,
     },
-    value: EntryTargetValue,
+    value: EntryTargetValue { handler: Option<&str>, scope: Option<&str> },
+    // Every stage this binary knows with every status (`status_indexes_hold`).
+    lanes: KEYED_LANES,
+    // What a read returns after merging the lanes, and each one's runs.
+    delivers: created_at desc,
+    serves: [InvocationsByStatus, EntriesByStatusCreated],
 );
 
 crate::index::macros::define_secondary_index!(
@@ -462,15 +328,22 @@ crate::index::macros::define_secondary_index!(
     EntryByStatusTransitioned,
     definition: "entry_by_status_transitioned/1",
     introduced: (1, 8, 2),
+    family: ENTRY_INDEXES, apply: apply_entry_by_status_transitioned,
+    // The key, in byte order after `xI | partition | index ID`:
     key: EntryByStatusTransitionedKey {
-        stage: StageRankCodec,
-        status: StatusCodec,
-        transitioned_hour: ReverseRoughTimestampCodec,
-        target_service_name: ServiceNameCodec => str,
-        transitioned_at: ReverseUniqueTimestampCodec,
-        canonical_id: CanonicalEntryIdCodec (primary_key),
+        lane   stage:               asc  StageRankCodec,
+        lane   status:              asc  StatusCodec,
+        bucket transitioned_hour:   desc ReverseRoughTimestampCodec = hour(transitioned_at),
+        run    target_service_name: asc  ServiceNameCodec => str,
+               transitioned_at:     desc ReverseUniqueTimestampCodec,
+        ref    canonical_id:             CanonicalEntryIdCodec,
     },
-    value: EntryTargetValue,
+    value: EntryTargetValue { handler: Option<&str>, scope: Option<&str> },
+    // Every stage this binary knows with every status (`status_indexes_hold`).
+    lanes: KEYED_LANES,
+    // What a read returns after merging the lanes, and each one's runs.
+    delivers: transitioned_at desc,
+    serves: [EntriesByStatusTransitioned],
 );
 
 /// Whether the two status indexes hold an entry in `stage`: every stage this
@@ -516,20 +389,22 @@ const KEYED_STATUSES: [Status; 10] = [
     Status::Yielded,
 ];
 
-/// The bit of `stage` in [`Keyed::stages`]: its position in [`KEYED_STAGES`].
-const fn stage_bit(stage: Stage) -> u8 {
+/// The lanes of the two status indexes, in key order: every one of
+/// [`KEYED_STAGES`] with every one of [`KEYED_STATUSES`].
+const KEYED_LANES: [(Stage, Status); KEYED_STAGES.len() * KEYED_STATUSES.len()] = {
+    let mut lanes = [(Stage::Unknown, Status::Unknown); KEYED_STAGES.len() * KEYED_STATUSES.len()];
     let mut at = 0;
-    while at < KEYED_STAGES.len() {
-        if KEYED_STAGES[at] as u8 == stage as u8 {
-            return 1 << at;
-        }
+    while at < lanes.len() {
+        lanes[at] = (
+            KEYED_STAGES[at / KEYED_STATUSES.len()],
+            KEYED_STATUSES[at % KEYED_STATUSES.len()],
+        );
         at += 1;
     }
-    0
-}
+    lanes
+};
 
-/// The bit of `status` in [`Keyed::statuses`]: its position in
-/// [`KEYED_STATUSES`].
+/// The bit of `status` in a set of [`KEYED_STATUSES`]: its position.
 #[cfg(test)]
 const fn status_bit(status: Status) -> u16 {
     let mut at = 0;
@@ -542,378 +417,71 @@ const fn status_bit(status: Status) -> u16 {
     0
 }
 
-/// Sets of stored stages and statuses, a bit for each of [`KEYED_STAGES`] and
-/// [`KEYED_STATUSES`] by position. They stand for every pair of one of the
-/// stages with one of the statuses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Keyed {
-    stages: u8,
-    statuses: u16,
-}
-
-impl Keyed {
-    const ALL: Self = Self {
-        stages: (1 << KEYED_STAGES.len()) - 1,
-        statuses: (1 << KEYED_STATUSES.len()) - 1,
-    };
-    const NONE: Self = Self {
-        stages: 0,
-        statuses: 0,
-    };
-
-    fn union(self, other: Self) -> Self {
-        Self {
-            stages: self.stages | other.stages,
-            statuses: self.statuses | other.statuses,
-        }
-    }
-
-    fn intersect(self, other: Self) -> Self {
-        Self {
-            stages: self.stages & other.stages,
-            statuses: self.statuses & other.statuses,
-        }
-    }
-
-    /// The entries of the invocations whose value satisfies `predicate`, with
-    /// `of` mapping one value. A range is no restriction.
-    fn matching<V>(predicate: &ValuePredicate<V>, of: impl Fn(&V) -> Self) -> Self {
-        match predicate {
-            ValuePredicate::Equal(value) => of(value),
-            ValuePredicate::In(values) => values
-                .iter()
-                .fold(Self::NONE, |keyed, value| keyed.union(of(value))),
-            ValuePredicate::Range { .. } => Self::ALL,
-        }
-    }
-
-    /// The entries in `stage`, in any status.
-    fn of_stage(stage: &Stage) -> Self {
-        Self {
-            stages: stage_bit(*stage),
-            statuses: Self::ALL.statuses,
-        }
-    }
-
-    /// The pairs `selection`'s clauses allow, each clause mapped by `of`, or
-    /// left out if it doesn't restrict them.
-    fn of_selection<T: SelectionSchema>(
-        selection: &Selection<T>,
-        of: impl Fn(&T::Clause) -> Option<Self>,
-    ) -> Self {
-        match selection {
-            Selection::All => Self::ALL,
-            Selection::Empty => Self::NONE,
-            Selection::Predicates(predicates) => predicates
-                .iter()
-                .flat_map(|(_, clauses)| clauses.iter())
-                .filter_map(of)
-                .fold(Self::ALL, Self::intersect),
-        }
-    }
-
-    /// The pairs of the stages `selection`'s conditions on the entry's stage
-    /// allow, each kept only if its effective status satisfies every condition
-    /// on the entry's `status`: exactly the pairs of the entries it may match,
-    /// as an entry's effective status is a function of its stored pair.
-    fn of_entry_selection<T: SelectionSchema>(
-        selection: &Selection<T>,
-        stage: impl Fn(&T::Clause) -> Option<&ValuePredicate<Stage>>,
-        status: impl Fn(&T::Clause) -> Option<&ValuePredicate<EffectiveStatus>>,
-    ) -> impl Iterator<Item = (Stage, Status)> {
-        // A condition every value satisfies restricts nothing, as a column
-        // without one comes: it keeps the lanes of entries showing the
-        // `unknown` sentinel, which is no value, and leaves them to the
-        // caller's predicate.
-        let conditions: Vec<_> = match selection {
-            Selection::Predicates(predicates) => predicates
-                .iter()
-                .flat_map(|(_, clauses)| clauses.iter())
-                .filter_map(&status)
-                .filter(|condition| {
-                    !EffectiveStatus::VALUES
-                        .iter()
-                        .all(|value| condition.matches(value))
-                })
-                .cloned()
-                .collect(),
-            Selection::All | Selection::Empty => Vec::new(),
-        };
-        Self::of_selection(selection, |clause| {
-            stage(clause).map(|stage| Self::matching(stage, Self::of_stage))
-        })
-        .pairs()
-        .filter(move |&(stage, stored)| {
-            let effective = EffectiveStatus::new(stage, stored);
-            conditions
-                .iter()
-                .all(|condition| condition.matches(&effective))
-        })
-    }
-
-    /// Every pair of an allowed stage and an allowed status, in key order.
-    fn pairs(self) -> impl Iterator<Item = (Stage, Status)> {
-        let member = |bits: u16, at: usize| bits & (1 << at) != 0;
-        KEYED_STAGES
-            .into_iter()
-            .enumerate()
-            .filter(move |&(at, _)| member(self.stages.into(), at))
-            .flat_map(move |(_, stage)| {
-                KEYED_STATUSES
-                    .into_iter()
-                    .enumerate()
-                    .filter(move |&(at, _)| member(self.statuses, at))
-                    .map(move |(_, status)| (stage, status))
-            })
-    }
-}
-
+// Each view's lanes, by the lane rule of its `lanes {}` images
+// (`restate_storage_query_api::schema::index::LaneView`): the stages and stored
+// statuses whose keys can hold a row of a query, in key order, and the
+// selection of a lane's keys.
 impl EntryByStatusCreatedKey {
-    /// The stages and stored statuses whose keys can hold the entry of an
-    /// invocation `selection` matches, in key order: derived from its
-    /// conditions on `stage`, `effective_status`, `status` and
-    /// `completion_result`, which all hold together. The caller keeps its
-    /// predicate. Each pair is a lane of the index ([`Self::prepare_lanes`]).
-    ///
-    /// An invocation shows its entry's stage and effective status, so
-    /// conditions on them keep exactly the pairs [`Self::entry_lanes`] keeps
-    /// for the same conditions on an entry: `effective_status = 'failed'` is
-    /// Finished's `failed`, and `stage = 'running'` every pair of Running. A
-    /// pair no code path writes makes the `unknown` sentinel, shown as NULL,
-    /// which no status name selects.
-    ///
-    /// An invocation's public `status` and `completion_result` are the ones
-    /// its entry's effective status tells
-    /// ([`EffectiveStatus::invocation_status`],
-    /// [`EffectiveStatus::completion_result`]), so conditions on them keep
-    /// exactly the pairs whose values satisfy them: `invoked` is the inbox's
-    /// `started`, `backing-off` and `yielded` and every pair of Running;
-    /// `failure` is Finished's `failed`, `killed` and `cancelled`. A pair no
-    /// code path writes makes the `unknown` sentinel, and its invocation shows
-    /// its stored values instead. Completing an invocation is what finishes its
-    /// entry, so those are `completed` with a result in Finished, and another
-    /// status without one elsewhere: such a pair stays for the conditions one
-    /// of those satisfies, as all pairs did before the entry told the values.
+    /// The lanes of an invocation query, from its conditions on `stage`,
+    /// `effective_status` and the deprecated `status` and
+    /// `completion_result`, which hold together. An invocation shows its
+    /// entry's stage and effective status, so conditions on them keep exactly
+    /// the pairs [`Self::entry_lanes`] keeps for an entry. A pair no code path
+    /// writes makes the `unknown` sentinel, and its invocation shows its stored
+    /// status and result: completed with either result in Finished, any other
+    /// status without a result elsewhere.
     pub fn lanes(
         selection: &Selection<InvocationsByStatus>,
     ) -> impl Iterator<Item = (Stage, Status)> {
-        let (mut statuses, mut results) = (Vec::new(), Vec::new());
-        if let Selection::Predicates(predicates) = selection {
-            for clause in predicates.iter().flat_map(|(_, clauses)| clauses.iter()) {
-                match clause {
-                    EntryByStatusCreatedClause::Status(status) => statuses.push(status.clone()),
-                    EntryByStatusCreatedClause::CompletionResult(result) => {
-                        results.push(result.clone())
-                    }
-                    _ => {}
-                }
-            }
-        }
-        // Whether an invocation showing `status` and `result` satisfies them.
-        let satisfied = move |status: &'static str, result: Option<&'static str>| {
-            let status = ReString::from_static(status);
-            let result = result.map(ReString::from_static);
-            statuses.iter().all(|condition| condition.matches(&status))
-                && results.iter().all(|condition| condition.matches(&result))
-        };
-        // `Selection::Empty` selects no lane.
-        Keyed::of_entry_selection(
-            selection,
-            |clause| match clause {
-                EntryByStatusCreatedClause::Stage(stage) => Some(stage),
-                _ => None,
-            },
-            |clause| match clause {
-                EntryByStatusCreatedClause::EffectiveStatus(status) => Some(status),
-                _ => None,
-            },
-        )
-        .filter(move |&(stage, stored)| {
-            let effective = EffectiveStatus::new(stage, stored);
-            match effective.invocation_status() {
-                Some(status) => satisfied(status, effective.completion_result()),
-                None if stage == Stage::Finished => {
-                    satisfied("completed", Some("success"))
-                        || satisfied("completed", Some("failure"))
-                }
-                None => ["inboxed", "scheduled", "invoked", "suspended", "paused"]
-                    .into_iter()
-                    .any(|status| satisfied(status, None)),
-            }
-        })
+        Self::candidate_lanes(selection)
     }
 
-    /// The stages and stored statuses whose keys can hold an entry
-    /// `selection` matches, in key order: those its conditions on the entry's
-    /// stage and effective status allow. Each pair is a lane
-    /// ([`Self::prepare_entry_lanes`]).
+    /// The lanes of an entry query, from its conditions on the stage and the
+    /// effective status.
     pub fn entry_lanes(
         selection: &Selection<EntriesByStatusCreated>,
     ) -> impl Iterator<Item = (Stage, Status)> {
-        Keyed::of_entry_selection(
-            selection,
-            |clause| match clause {
-                EntryStatusByStatusCreatedClause::Stage(stage) => Some(stage),
-                _ => None,
-            },
-            |clause| match clause {
-                EntryStatusByStatusCreatedClause::Status(status) => Some(status),
-                _ => None,
-            },
-        )
+        Self::candidate_lanes(selection)
     }
 
-    /// The selection of the keys of entries `selection` may match in the lanes
-    /// of every one of `stages` with every one of `statuses`: their creation
-    /// time, and the hours that may hold it. The caller keeps its predicate.
-    pub fn prepare_entry_lanes(
-        selection: &Selection<EntriesByStatusCreated>,
-        stages: &[Stage],
-        statuses: &[Status],
-    ) -> crate::Result<KeySelection<Self>> {
-        KeySelection::for_key_fields_with(
-            selection,
-            |clause, literals| match clause {
-                EntryStatusByStatusCreatedClause::CreatedAt(predicate) => {
-                    ReverseUniqueTimestampCodec::try_prepare_value(predicate, literals)
-                }
-                // The stage and status select the lanes.
-                _ => Ok(None),
-            },
-            |tag, literals| match tag {
-                "stage" => pinned_stages(stages, literals),
-                "status" => pinned_statuses(statuses, literals),
-                "created_hour" => {
-                    let times = created_times(
-                        selection,
-                        EntryStatusByStatusCreatedColumn::CreatedAt,
-                        |clause| match clause {
-                            EntryStatusByStatusCreatedClause::CreatedAt(times) => Some(times),
-                            _ => None,
-                        },
-                    );
-                    Ok(hour_buckets(times, literals))
-                }
-                _ => Ok(None),
-            },
-        )
-    }
-
-    /// The selection of the keys `selection` may match in the lanes of every
-    /// one of `stages` with every one of `statuses`: their service and creation
-    /// time, and the hours that may hold that time. The caller keeps its
-    /// predicate.
+    /// The keys an invocation query may match in the lanes of every one of
+    /// `stages` with every one of `statuses`.
     pub fn prepare_lanes(
         selection: &Selection<InvocationsByStatus>,
         stages: &[Stage],
         statuses: &[Status],
     ) -> crate::Result<KeySelection<Self>> {
-        KeySelection::for_key_fields_with(
-            selection,
-            |clause, literals| match clause {
-                EntryByStatusCreatedClause::TargetServiceName(predicate) => {
-                    ServiceNameCodec::try_prepare_value(predicate, literals)
-                }
-                EntryByStatusCreatedClause::CreatedAt(predicate) => {
-                    ReverseUniqueTimestampCodec::try_prepare_value(predicate, literals)
-                }
-                // The stage and the statuses select the lanes; the handler is
-                // in each key's value.
-                _ => Ok(None),
-            },
-            |tag, literals| match tag {
-                "stage" => pinned_stages(stages, literals),
-                "status" => pinned_statuses(statuses, literals),
-                "created_hour" => {
-                    let times =
-                        created_times(selection, EntryByStatusCreatedColumn::CreatedAt, |clause| {
-                            match clause {
-                                EntryByStatusCreatedClause::CreatedAt(times) => Some(times),
-                                _ => None,
-                            }
-                        });
-                    Ok(hour_buckets(times, literals))
-                }
-                _ => Ok(None),
-            },
-        )
+        Self::prepare_lane_candidates(selection, stages, statuses)
+    }
+
+    /// The keys an entry query may match in the lanes of every one of `stages`
+    /// with every one of `statuses`.
+    pub fn prepare_entry_lanes(
+        selection: &Selection<EntriesByStatusCreated>,
+        stages: &[Stage],
+        statuses: &[Status],
+    ) -> crate::Result<KeySelection<Self>> {
+        Self::prepare_lane_candidates(selection, stages, statuses)
     }
 }
 
 impl EntryByStatusTransitionedKey {
-    /// The stages and stored statuses whose keys can hold an entry
-    /// `selection` matches, in key order: those its conditions on the entry's
-    /// stage and effective status allow. Each pair is a lane
-    /// ([`Self::prepare_entry_lanes`]).
+    /// The lanes of an entry query, as [`EntryByStatusCreatedKey::entry_lanes`].
     pub fn entry_lanes(
         selection: &Selection<EntriesByStatusTransitioned>,
     ) -> impl Iterator<Item = (Stage, Status)> {
-        Keyed::of_entry_selection(
-            selection,
-            |clause| match clause {
-                EntryStatusByStatusTransitionedClause::Stage(stage) => Some(stage),
-                _ => None,
-            },
-            |clause| match clause {
-                EntryStatusByStatusTransitionedClause::Status(status) => Some(status),
-                _ => None,
-            },
-        )
+        Self::candidate_lanes(selection)
     }
 
-    /// The selection of the keys of entries `selection` may match in the lanes
-    /// of every one of `stages` with every one of `statuses`: their transition
-    /// time, and the hours that may hold it. The caller keeps its predicate.
+    /// The keys an entry query may match in the lanes of every one of `stages`
+    /// with every one of `statuses`.
     pub fn prepare_entry_lanes(
         selection: &Selection<EntriesByStatusTransitioned>,
         stages: &[Stage],
         statuses: &[Status],
     ) -> crate::Result<KeySelection<Self>> {
-        KeySelection::for_key_fields_with(
-            selection,
-            |clause, literals| match clause {
-                EntryStatusByStatusTransitionedClause::TransitionedAt(predicate) => {
-                    ReverseUniqueTimestampCodec::try_prepare_value(predicate, literals)
-                }
-                // The stage and status select the lanes.
-                _ => Ok(None),
-            },
-            |tag, literals| match tag {
-                "stage" => pinned_stages(stages, literals),
-                "status" => pinned_statuses(statuses, literals),
-                "transitioned_hour" => {
-                    let times = created_times(
-                        selection,
-                        EntryStatusByStatusTransitionedColumn::TransitionedAt,
-                        |clause| match clause {
-                            EntryStatusByStatusTransitionedClause::TransitionedAt(times) => {
-                                Some(times)
-                            }
-                            _ => None,
-                        },
-                    );
-                    Ok(hour_buckets(times, literals))
-                }
-                _ => Ok(None),
-            },
-        )
+        Self::prepare_lane_candidates(selection, stages, statuses)
     }
-}
-
-/// A status index's stage field, pinned to `stages`.
-fn pinned_stages(
-    stages: &[Stage],
-    literals: &mut Vec<u8>,
-) -> crate::Result<Option<PreparedFieldPredicate>> {
-    StageRankCodec::try_prepare_value(&ValuePredicate::In(stages.to_vec()), literals)
-}
-
-/// A status index's status field, pinned to `statuses`.
-fn pinned_statuses(
-    statuses: &[Status],
-    literals: &mut Vec<u8>,
-) -> crate::Result<Option<PreparedFieldPredicate>> {
-    StatusCodec::try_prepare_value(&ValuePredicate::In(statuses.to_vec()), literals)
 }
 
 /// Removes the key of `before` and adds the key of `after` in

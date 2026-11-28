@@ -40,7 +40,7 @@ use super::PreparedFieldPredicate;
 
 mod timestamp;
 
-pub(crate) use timestamp::prepare_hour_buckets;
+pub(crate) use timestamp::{hour_bucket_range, prepare_time_buckets};
 
 #[cfg(test)]
 mod tests;

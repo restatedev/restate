@@ -26,8 +26,7 @@ use restate_storage_query_api::selection::ValuePredicate;
 
 use crate::keys::OrderedFieldCodec;
 use crate::keys::codecs::{
-    RestateEpochMillisCodec, ReverseRoughTimestampCodec, ReverseUniqueTimestampCodec,
-    RoughTimestampCodec,
+    RestateEpochMillisCodec, ReverseUniqueTimestampCodec, RoughTimestampCodec,
 };
 use crate::keys::predicate::{EncodedValuePredicate, EncodedValueRanges};
 
@@ -78,27 +77,25 @@ impl FieldPredicateCodec for RestateEpochMillisCodec {
     }
 }
 
-/// The hour buckets, newest first, that may hold a time matching `predicate`,
-/// for a field that keys each time by its hour (a `RoughTimestamp` floored to
-/// its hour, as `entry_by_created/1` does). Unlike the other translations this
-/// one widens: a bucket holds the whole hour, so an interval's end hours are
+/// The buckets that may hold a time matching `predicate`, for a field codec `C`
+/// that keys each time by its bucket, such as its hour, as `entry_by_created/1`
+/// does. `buckets` gives the first and last bucket, in `C`'s byte order, that
+/// can hold a time of an interval. Unlike the other translations this one
+/// widens: a bucket holds the whole hour, so an interval's end hours are
 /// included even where the interval covers only part of them, and the time
 /// itself stays to be checked.
-pub(crate) fn prepare_hour_buckets(
+pub(crate) fn prepare_time_buckets<C: OrderedFieldCodec>(
     predicate: &ValuePredicate<MillisSinceEpoch>,
     literals: &mut Vec<u8>,
+    buckets: impl Fn(Bound<&MillisSinceEpoch>, Bound<&MillisSinceEpoch>) -> Option<(C::Value, C::Value)>,
 ) -> PreparedFieldPredicate {
-    prepare_timestamp_predicate::<ReverseRoughTimestampCodec>(
-        predicate,
-        literals,
-        hour_bucket_range,
-    )
+    prepare_timestamp_predicate::<C>(predicate, literals, buckets)
 }
 
 /// The hours of a logical millisecond interval, newest first: the hour of each
 /// end, computed like the index computes an entry's, with times outside a
 /// `RoughTimestamp`'s range clamped to its ends as the index clamps them.
-fn hour_bucket_range(
+pub(crate) fn hour_bucket_range(
     lower: Bound<&MillisSinceEpoch>,
     upper: Bound<&MillisSinceEpoch>,
 ) -> Option<(Reverse<RoughTimestamp>, Reverse<RoughTimestamp>)> {

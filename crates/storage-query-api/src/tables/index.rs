@@ -11,12 +11,13 @@
 use datafusion::arrow::datatypes::DataType;
 
 use restate_storage_api::vqueue_table::Stage;
-use restate_types::identifiers::{CanonicalEntryId, InvocationId, InvocationUuid};
+use restate_types::identifiers::CanonicalEntryId;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
 
 use super::{invocation_status, vqueue_entry_status};
+use crate::schema::index::lane;
 
 crate::define_schema! {
     /// Persisted entries ordered by stage, service, next transition time, and sequence.
@@ -110,7 +111,6 @@ crate::define_schema! {
     entry_by_queue {
         name: "vqueue_stages",
         primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
         row: for<'a> EntryByQueueView<'a>, append: append_entry_by_queue,
         columns {
             /// The stage holding the entry.
@@ -130,12 +130,51 @@ crate::define_schema! {
             /// Partition key of the entry's queue.
             partition_key => DataType::UInt64,
         }
+        // Each stage has its own table, told apart by its key kind: the stage is
+        // no field. These follow the key kind and the queue's partition key.
         key {
-            stage: asc nulls_last,
-            vqueue_id: asc nulls_last,
-            has_lock: desc nulls_last,
-            next_at: asc nulls_last,
-            sequence_number: asc nulls_last,
+            vqueue_id       => asc,  // the queue ID after its partition key
+            has_lock        => desc, // lock holders first
+            next_at         => asc,
+            sequence_number => asc,
+            entry_id        => asc,
+        }
+        // No field holds it: storage assembles it from the queue's partition key,
+        // the sequence number and the entry ID.
+        reference: canonical_id gives {
+            partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+        },
+        // Exact copies only: the scheduler rewrites the status and the statistics
+        // with every stage change, but not the metadata when only the metadata
+        // changes.
+        stored {
+            status => status,
+            stats => [
+                created_at,
+                transitioned_at,
+                num_attempts,
+                num_errors,
+                num_pauses,
+                num_suspensions,
+                num_yields,
+                first_attempt_at,
+                latest_attempt_at,
+                first_runnable_at,
+                latest_attempt_blocked_on_invoker_concurrency,
+                latest_attempt_blocked_on_throttling_rules,
+                latest_attempt_blocked_on_invoker_throttling,
+                latest_attempt_blocked_on_invoker_memory,
+                latest_attempt_blocked_on_concurrency_rules,
+                latest_attempt_blocked_on_lock,
+                latest_attempt_blocked_on_deployment_concurrency,
+                total_blocked_on_invoker_concurrency,
+                total_blocked_on_throttling_rules,
+                total_blocked_on_invoker_throttling,
+                total_blocked_on_invoker_memory,
+                total_blocked_on_concurrency_rules,
+                total_blocked_on_lock,
+                total_blocked_on_deployment_concurrency,
+            ],
         }
     }
 }
@@ -170,11 +209,6 @@ crate::define_schema! {
     entry_by_created {
         name: "entry_by_created/1",
         primary: invocation_status::InvocationStatus,
-        // A locator only: a state mutation's names no invocation.
-        reference: canonical_id => |id| InvocationId::from_parts(
-            id.partition_key(),
-            InvocationUuid::from_bytes(*id.as_entry_id().remainder_bytes()),
-        ),
         columns {
             /// The invoked service.
             target_service_name => DataType::LargeUtf8,
@@ -187,10 +221,12 @@ crate::define_schema! {
             canonical_id: CanonicalEntryId => DataType::LargeUtf8,
         }
         key {
-            target_service_name: asc nulls_last,
-            target_handler_name: asc nulls_first,
-            created_at: desc nulls_last,
+            created_hour        => bucket(created_at),
+            target_service_name => asc,
+            created_at          => desc,
+            canonical_id        => ref, // a locator only: a state mutation names no invocation
         }
+        stored { handler => target_handler_name }
     }
 }
 
@@ -208,11 +244,6 @@ crate::define_schema! {
     entry_by_status_created {
         name: "entry_by_status_created/1",
         primary: invocation_status::InvocationStatus,
-        // A locator only: a state mutation's names no invocation.
-        reference: canonical_id => |id| InvocationId::from_parts(
-            id.partition_key(),
-            InvocationUuid::from_bytes(*id.as_entry_id().remainder_bytes()),
-        ),
         columns {
             /// The stage of the invocation's entry.
             stage => DataType::LargeUtf8,
@@ -232,7 +263,19 @@ crate::define_schema! {
             /// The complete indexed entry incarnation.
             canonical_id: CanonicalEntryId => DataType::LargeUtf8,
         }
-        key {}
+        key {
+            stage, status => lanes {
+                stage             => lane::stage,
+                effective_status  => lane::effective_status,
+                status            => lane::invocation_status, // deprecated since v1.8.2
+                completion_result => lane::completion_result, // deprecated since v1.8.2
+            },
+            created_hour        => bucket(created_at),
+            target_service_name => asc,
+            created_at          => desc,
+            canonical_id        => ref, // a locator only: a state mutation names no invocation
+        }
+        stored { handler => target_handler_name }
     }
 }
 
@@ -245,7 +288,6 @@ crate::define_schema! {
     entry_status_by_created {
         name: "entry_by_created/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
         columns {
             /// When the entry was created. The index keeps its full timestamp;
             /// this column compares at millisecond precision.
@@ -253,7 +295,15 @@ crate::define_schema! {
             /// The complete indexed entry incarnation.
             canonical_id => DataType::LargeUtf8,
         }
-        key {}
+        key {
+            created_hour        => bucket(created_at),
+            target_service_name => hidden, // entries show no service
+            created_at          => desc,
+            canonical_id        => ref gives {
+                partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+            },
+        }
+        stored {} // the value holds a handler and a scope; entries show neither
     }
 }
 
@@ -267,7 +317,6 @@ crate::define_schema! {
     entry_status_by_status_created {
         name: "entry_by_status_created/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
         columns {
             /// The entry's stored stage.
             stage => DataType::LargeUtf8,
@@ -279,7 +328,19 @@ crate::define_schema! {
             /// The complete indexed entry incarnation.
             canonical_id => DataType::LargeUtf8,
         }
-        key {}
+        key {
+            stage, status => lanes {
+                stage  => lane::stage,
+                status => lane::effective_status, // an entry's status is its effective status
+            },
+            created_hour        => bucket(created_at),
+            target_service_name => hidden, // entries show no service
+            created_at          => desc,
+            canonical_id        => ref gives {
+                partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+            },
+        }
+        stored {} // the value holds a handler and a scope; entries show neither
     }
 }
 
@@ -294,7 +355,6 @@ crate::define_schema! {
     entry_status_by_status_transitioned {
         name: "entry_by_status_transitioned/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
         columns {
             /// The entry's stored stage.
             stage => DataType::LargeUtf8,
@@ -306,6 +366,95 @@ crate::define_schema! {
             /// The complete indexed entry incarnation.
             canonical_id => DataType::LargeUtf8,
         }
-        key {}
+        key {
+            stage, status => lanes {
+                stage  => lane::stage,
+                status => lane::effective_status, // an entry's status is its effective status
+            },
+            transitioned_hour   => bucket(transitioned_at),
+            target_service_name => hidden, // entries show no service
+            transitioned_at     => desc,
+            canonical_id        => ref gives {
+                partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+            },
+        }
+        stored {} // the value holds a handler and a scope; entries show neither
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strum::VariantArray;
+
+    use restate_storage_api::vqueue_table::Status;
+    use restate_util_string::ReString;
+
+    use super::*;
+    use crate::schema::index::lane::Lane;
+    use crate::schema::index::{IndexView, LaneView, Shown};
+    use crate::selection::{Selection, ValuePredicate};
+
+    /// The lanes, of every stored stage and status, a query on view `V` reads.
+    fn read<V: LaneView>(selection: Selection<V>) -> Vec<Lane> {
+        let admitted = V::admitted(&selection);
+        Stage::VALUES
+            .into_iter()
+            .flat_map(|stage| Status::VARIANTS.iter().map(move |status| (stage, *status)))
+            .filter(|lane| admitted(*lane))
+            .collect()
+    }
+
+    /// The lane rule's worked example: the same question on invocations and
+    /// entries reads the same lanes, and each deprecated invocation column the
+    /// lanes whose rows may show the value, the sentinel's included.
+    #[test]
+    fn views_read_the_lanes_their_rows_can_show() {
+        use EntryByStatusCreatedClause as Invocations;
+        use EntryStatusByStatusCreatedClause as Entries;
+        let invocations = |clause| read(Selection::<EntryByStatusCreated>::All.and(clause));
+        let entries = |clause| read(Selection::<EntryStatusByStatusCreated>::All.and(clause));
+
+        let failed = ValuePredicate::Equal("failed".parse().unwrap());
+        let failed_invocations = invocations(Invocations::EffectiveStatus(failed.clone()));
+        assert_eq!(failed_invocations, [(Stage::Finished, Status::Failed)]);
+        assert_eq!(entries(Entries::Status(failed)), failed_invocations);
+
+        let running = ValuePredicate::Equal(Stage::Running);
+        let in_running = invocations(Invocations::Stage(running.clone()));
+        assert_eq!(in_running.len(), 10);
+        assert_eq!(entries(Entries::Stage(running)), in_running);
+
+        let named = |name| ValuePredicate::Equal(ReString::from_static(name));
+        // The inbox's backing-off, started and yielded, every lane of Running, and
+        // the 5 inbox pairs no code path writes, which show their stored status.
+        assert_eq!(invocations(Invocations::Status(named("invoked"))).len(), 18);
+        let failure = ValuePredicate::Equal(Some(ReString::from_static("failure")));
+        let failures = invocations(Invocations::CompletionResult(failure));
+        assert_eq!(failures.len(), 9);
+        assert!(!failures.contains(&(Stage::Finished, Status::Succeeded)));
+
+        assert_eq!(read(Selection::<EntryByStatusCreated>::All).len(), 50);
+        assert!(read(Selection::<EntryStatusByStatusCreated>::Empty).is_empty());
+
+        // `entry_by_created/1` as invocations see it: the hour leads and the
+        // handler is in the value.
+        let key: Vec<_> = <EntryByCreated as IndexView>::KEY
+            .iter()
+            .map(|field| field.tag)
+            .collect();
+        assert_eq!(
+            key,
+            [
+                "created_hour",
+                "target_service_name",
+                "created_at",
+                "canonical_id"
+            ]
+        );
+        assert!(matches!(
+            <EntryByCreated as IndexView>::KEY[0].shows,
+            Shown::Bucket(EntryByCreatedColumn::CreatedAt, "created_at")
+        ));
+        assert_eq!(<EntryByCreated as IndexView>::STORED[0].field, "handler");
     }
 }

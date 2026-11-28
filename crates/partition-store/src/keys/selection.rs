@@ -149,12 +149,20 @@ pub struct OrderedKeyField {
     take: for<'a> fn(&mut &'a [u8]) -> Result<&'a [u8]>,
     /// Whether the field runs to the end of the key without a prefix-free encoding.
     terminal: bool,
+    /// Whether its codec sorts the values largest first
+    /// ([`OrderedFieldCodec::DESCENDING`]); a terminal field promises no order.
+    descending: bool,
 }
 
 impl OrderedKeyField {
     /// The logical column bound to this physical position.
     pub(crate) const fn tag(&self) -> &'static str {
         self.tag
+    }
+
+    /// Whether the field's bytes sort its values largest first.
+    pub(crate) const fn descending(&self) -> bool {
+        self.descending
     }
 
     /// Borrows this field's encoding from the front of `input` and advances past it.
@@ -168,6 +176,7 @@ impl OrderedKeyField {
             tag,
             take: take_field::<C>,
             terminal: false,
+            descending: C::DESCENDING,
         }
     }
 
@@ -188,6 +197,7 @@ impl OrderedKeyField {
             tag,
             take: take_field::<C>,
             terminal: true,
+            descending: false,
         }
     }
 }
