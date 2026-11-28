@@ -8,6 +8,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+#[cfg(test)]
+mod binding_tests;
 mod entry;
 mod entry_index;
 mod inbox;
@@ -38,7 +40,7 @@ pub(crate) use entry_index::{
 pub use entry_index::{
     EntryByCreated, EntryByCreatedKey, EntryByStatusCreated, EntryByStatusCreatedKey,
     EntryByStatusTransitioned, EntryByStatusTransitionedKey, EntryTargetValue, EntryTargetValueRef,
-    hour_bucket, status_indexes_hold,
+    HOUR, hour_bucket, status_indexes_hold,
 };
 pub use inbox::InboxKey;
 pub use indexed_read::{CreatedRead, IndexedRead, StatusCreatedRead, StatusTransitionedRead};
@@ -51,9 +53,9 @@ pub use read_cursor::{
     EntryStatusRecords, EntryStatusScan,
 };
 pub use stage_index::{
-    FinishedIndexBinding, FinishedIndexTable, InboxIndexBinding, InboxIndexTable,
-    PausedIndexBinding, PausedIndexTable, RunningIndexBinding, RunningIndexTable,
-    SuspendedIndexBinding, SuspendedIndexTable,
+    AssembledReference, FinishedIndexBinding, FinishedIndexTable, InboxIndexBinding,
+    InboxIndexTable, PausedIndexBinding, PausedIndexTable, RunningIndexBinding, RunningIndexTable,
+    STAGE_TABLES, StageReference, SuspendedIndexBinding, SuspendedIndexTable,
 };
 pub use stage_reads::{StagePrefilter, StageReadCounters, StageReads};
 pub use stage_rows::{

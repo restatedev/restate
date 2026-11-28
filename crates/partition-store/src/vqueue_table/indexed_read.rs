@@ -70,7 +70,7 @@ use crate::index::{PartitionKeyFilter, RegisteredIndex};
 use crate::invocation_status_table::entry_index_read::{
     EntryIndexExecution, EntryIndexPath, Execution, Held, ScanReason, SharedMemory,
 };
-use crate::keys::selection::{KeySelection, OrderedKeySchema};
+use crate::keys::selection::{KeySelection, OrderedKeySchema, PrepareKeySelection};
 use crate::keys::{EncodeTableKey, KeyDecoder, KeyKind};
 use crate::ordered_runs::{OrderedRuns, OrderedRunsDiscovery, OrderedRunsLimits};
 use crate::partition_db::PhysicalPartition;
@@ -217,7 +217,7 @@ impl CreatedRead {
     /// allows, every hour without a condition on them.
     pub fn prepare(selection: &Selection<CreatedIndex>, direction: ReadDirection) -> Result<Self> {
         Ok(Self {
-            keys: IndexKeys::Hours(Arc::new(EntryByCreatedKey::prepare_entries(selection)?)),
+            keys: IndexKeys::Hours(Arc::new(EntryByCreatedKey::prepare_candidates(selection)?)),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
         })

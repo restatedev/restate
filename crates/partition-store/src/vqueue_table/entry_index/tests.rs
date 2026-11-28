@@ -20,17 +20,21 @@ use restate_storage_api::vqueue_table::{
     EntryKey, EntryMetadata, EntryValue, ReadVQueueTable, Stage, Status, StoredEntryRef,
     WriteVQueueTable,
 };
+use restate_storage_query_api::selection::ValuePredicate;
 use restate_types::config::Configuration;
 use restate_types::identifiers::PartitionId;
 use restate_types::partitions::Partition;
 use restate_types::sharding::KeyRange;
-use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId};
+use restate_types::vqueues::{
+    EffectiveStatus, EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId,
+};
+use restate_util_string::ReString;
 
 use crate::index::SecondaryIndexKey;
 use crate::keys::header::IndexScope;
 use crate::keys::{IndexKeyPrefix, KeyKind};
-use crate::registry::IndexStatus;
 use crate::registry::records::get_registry;
+use crate::registry::{IndexDefinition, IndexStatus};
 use crate::stats::aggregated::backfill::tests::seed;
 use crate::walk::engine;
 use crate::{PartitionStore, PartitionStoreManager};
@@ -795,7 +799,6 @@ fn invocation_conditions_select_the_lanes_their_entries_can_be_in() {
     use restate_storage_query_api::tables::index::EntryByStatusCreatedClause::{
         CompletionResult, Status as Public,
     };
-    use restate_util_string::ReString;
     use strum::VariantArray;
 
     use crate::keys::FieldCodec;

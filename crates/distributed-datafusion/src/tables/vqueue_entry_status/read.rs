@@ -57,7 +57,8 @@ use restate_types::sharding::KeyRange;
 use restate_types::vqueues::{EntryId, EntryKind};
 
 use crate::access::{
-    CompleteIndex, IndexOrder, PrimaryKeys, PrimaryRead, PrimarySelection, covers,
+    CompleteIndex, IndexOrder, PrimaryKeys, PrimaryRead, PrimarySelection, ViewReader,
+    check_reader, covers,
 };
 use crate::batches::{BatchSink, Batches, scan_rows_into};
 use crate::distributed::emission::emission_filter;
@@ -537,6 +538,28 @@ pub(crate) fn decode_keys(keys: &PrimaryKeys) -> anyhow::Result<Vec<BaseEntryId>
         .map(|key| BaseEntryId::new(key.partition_key, EntryId::new(key.kind, key.remainder)))
         .collect())
 }
+
+/// `entry_by_created/1`'s reader merges each creation hour's runs, one per
+/// service, into creation order, and writes a covered query's rows from the keys
+/// alone (`Keys::Created`). It skips no entry of its own.
+impl ViewReader for CreatedRead {
+    type View = EntryStatusByCreated;
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<CreatedRead>();
+
+/// The stage tables' reader takes each stage in key order and merges nothing:
+/// the tables deliver no order. A covered query reads the stage records alone
+/// (`EntryStatusAccess::Covered`). It skips no entry of its own.
+impl ViewReader for StageReads {
+    type View = EntryByQueue;
+    const MERGES: bool = false;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<StageReads>();
 
 #[derive(derive_more::Debug)]
 pub(crate) struct EntryStatusScanner;

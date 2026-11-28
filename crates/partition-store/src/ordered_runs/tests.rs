@@ -53,10 +53,10 @@ crate::index::macros::define_secondary_index!(
     definition: "test_runs_by_service_handler/1",
     introduced: (1, 8, 2),
     key: RunsByServiceHandlerKey {
-        target_service_name: ServiceNameCodec => str,
-        target_handler_name: Option<StringCodec> => str,
-        created_at: ReverseUniqueTimestampCodec,
-        canonical_id: CanonicalEntryIdCodec (primary_key),
+        run target_service_name: asc  ServiceNameCodec => str,
+        run target_handler_name: asc  Option<StringCodec> => str,
+            created_at:          desc ReverseUniqueTimestampCodec,
+        ref canonical_id:             CanonicalEntryIdCodec,
     }
 );
 
@@ -987,9 +987,9 @@ async fn buckets_without_a_match_are_skipped_in_both_directions() {
     let store = store_with(&[("A", 10, 1), ("B", HOUR + 10, 2), ("A", 2 * HOUR + 10, 3)]).await;
     let (snapshot, _closed) = store.query_read(CancellationToken::new()).unwrap();
     let only_a = || {
-        EntryByCreatedKey::prepare_candidates(&Selection::All.and(IndexClause::TargetServiceName(
-            ValuePredicate::Equal("A".into()),
-        )))
+        EntryByCreatedKey::prepare_candidates(&Selection::<Index>::All.and(
+            IndexClause::TargetServiceName(ValuePredicate::Equal("A".into())),
+        ))
         .unwrap()
     };
     let limits = OrderedRunsLimits {

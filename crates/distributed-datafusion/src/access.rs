@@ -22,6 +22,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{physical_exprs_bag_equal, split_conjunction};
 use datafusion::physical_plan::PhysicalExpr;
 
+use restate_partition_store::index::ViewBinding;
 use restate_partition_store::lookup::{LookupBinding, LookupCandidates, LookupTable};
 use restate_storage_query_api::scan::ReadDirection;
 use restate_storage_query_api::schema::index::{IndexSchema, PrimarySchema, index_restriction};
@@ -117,6 +118,44 @@ pub trait CompleteIndex: 'static {
     fn useful_unordered(_restriction: &<Self::Index as SelectionSchema>::Domains) -> bool {
         false
     }
+}
+
+/// What this binary's reader of an index view can do: facts about the code
+/// that reads it, not preferences. Storage's binding says which order a merging
+/// read delivers and which columns the index rebuilds; a reader that doesn't
+/// merge delivers no order, and one without a keys-only path fetches every
+/// record whatever the index holds. A later step applies these facts to each
+/// candidate before any policy runs, so that no policy can choose a read its
+/// reader can't serve. Nothing reads them yet; each reader's are written next
+/// to its table's `prepare_read`.
+///
+/// For example, `entry_by_created/1`'s reader merges each hour's runs into
+/// `created_at DESC` and answers a query of the columns the index rebuilds from
+/// its keys alone. The stage tables' reader merges nothing, since they deliver
+/// no order, and answers from the stage records alone, which copy exactly what
+/// the entry statuses hold, except the metadata.
+pub trait ViewReader {
+    /// The view it reads, and through it how storage serves that view.
+    type View: ViewBinding;
+    /// Whether it merges lanes, buckets and runs into the order the binding
+    /// delivers ([`ViewBinding::DELIVERS`]).
+    const MERGES: bool;
+    /// Whether, for a query of only the columns the index rebuilds, it writes
+    /// them from the index alone, fetching no primary record.
+    const KEYS_ONLY: bool;
+    /// Whether it skips rows of its own, besides the query's conditions, such as
+    /// state mutations, which an index of entries holds but invocations don't
+    /// show.
+    const DROPS_ROWS: bool;
+}
+
+/// Fails the build where reader `R` merges into an order its binding doesn't
+/// deliver: call it in a `const _: () = check_reader::<R>();` next to the reader.
+pub const fn check_reader<R: ViewReader>() {
+    assert!(
+        !R::MERGES || <R::View as ViewBinding>::DELIVERS.is_some(),
+        "check_reader: a reader merges into the order its binding delivers"
+    );
 }
 
 type PrimaryOf<B> = <<B as CompleteIndex>::Index as IndexSchema>::Primary;
