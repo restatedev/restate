@@ -1034,11 +1034,12 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
 /// query's filter rejects. Under EXPLAIN ANALYZE, with one lane per owner,
 /// which runs each partition's copy in turn, and with a lane per partition,
 /// each owner's stage shows exactly its own partitions' counts, every copy
-/// merged once: its scan read
-/// every status, its filter kept the qualifying ones, and its join output the
-/// joined ones. Each stage is the one task its owner installed for this query,
-/// every task completes, and no metric shows as missing, partial, ambiguous or
-/// truncated.
+/// merged once: its scan read every status, its filter kept the qualifying
+/// ones, and its LEFT JOIN output each of those once. (A LEFT JOIN, because it
+/// reads all of its left side; an inner sort-merge join stops reading once the
+/// other side has no more rows.) Each stage is the one task its owner installed
+/// for this query, every task completes, and no metric shows as missing,
+/// partial, ambiguous or truncated.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn operators_below_the_partition_reads_report_every_copy() {
     let (mut fixture, captures) = cross_schema_fixture().await;
@@ -1076,7 +1077,7 @@ async fn operators_below_the_partition_reads_report_every_copy() {
         let counts = expected.entry(owner(partition)).or_default();
         counts[0] += scanned;
         counts[1] += scanned - usize::from(rejected);
-        counts[2] += 2 - usize::from(rejected);
+        counts[2] += scanned - usize::from(rejected);
     }
     assert_eq!(expected.len(), 3);
     // One lane per owner, which runs a fresh copy for each of its partitions
@@ -1109,7 +1110,7 @@ async fn operators_below_the_partition_reads_report_every_copy() {
                 .collect::<Vec<_>>();
             (metadata, lines)
         };
-        let join = "FROM sys_invocation_status s JOIN sys_invocation_state l ON s.id = l.id \
+        let join = "FROM sys_invocation_status s LEFT JOIN sys_invocation_state l ON s.id = l.id \
         WHERE upper(s.target_service_name) <> 'DROP'";
         let sql = format!("EXPLAIN ANALYZE SELECT s.id {join}");
         let (metadata, lines) = text(&sql).await;

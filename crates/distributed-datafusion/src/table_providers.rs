@@ -426,7 +426,7 @@ where
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -489,12 +489,17 @@ where
                 );
             }
             plans.push(crate::distributed::source::TableScanExec::for_query(
-                source.project(projection.map(Vec::as_slice)),
+                source.project(projection),
                 Arc::clone(&topology),
                 physical_partitions.clone(),
                 placement,
                 Arc::clone(&projected_schema),
-                Arc::new(self.statistics.clone().project(projection).to_inexact()),
+                Arc::new(
+                    self.statistics
+                        .clone()
+                        .project(projection.as_ref())
+                        .to_inexact(),
+                ),
                 source.orders.clone(),
                 datafusion::physical_expr::conjunction_opt(filters.clone()),
                 limit,
@@ -583,7 +588,7 @@ impl TableProvider for GenericTableProvider {
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -625,7 +630,9 @@ impl TableProvider for GenericTableProvider {
                         owner,
                         projected_schema,
                         limit,
-                        Some(Arc::new(self.statistics.clone().project(projection))),
+                        Some(Arc::new(
+                            self.statistics.clone().project(projection.as_ref()),
+                        )),
                     )?));
                 }
             } else if role.is_some() {
@@ -645,7 +652,7 @@ impl TableProvider for GenericTableProvider {
             filters,
             limit,
             scanner,
-            self.statistics.clone().project(projection),
+            self.statistics.clone().project(projection.as_ref()),
         )))
     }
 

@@ -196,7 +196,7 @@ where
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -315,7 +315,7 @@ where
             predicate,
             scanner: self.partition_scanner.clone(),
             plan: Arc::new(plan),
-            statistics: Arc::new(self.statistics.clone().project(projection)),
+            statistics: Arc::new(self.statistics.clone().project(projection.as_ref())),
             metrics: ExecutionPlanMetricsSet::new(),
         }))
     }
@@ -575,7 +575,7 @@ impl TableProvider for GenericTableProvider {
     async fn scan(
         &self,
         _state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -589,7 +589,7 @@ impl TableProvider for GenericTableProvider {
             filters,
             limit,
             Arc::clone(&self.scanner),
-            self.statistics.clone().project(projection),
+            self.statistics.clone().project(projection.as_ref()),
         )))
     }
 
