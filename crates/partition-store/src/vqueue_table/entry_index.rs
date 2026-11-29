@@ -88,6 +88,7 @@ use restate_storage_api::vqueue_table::{EntryContext, EntryStateRef, Stage, Stat
 use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::tables::index::{
     EntryByCreated as InvocationsByCreation, EntryByStatusCreated as InvocationsByStatus,
+    EntryByStatusTransitioned as InvocationsByStatusTransitioned,
     EntryStatusByCreated as EntriesByCreated, EntryStatusByStatusCreated as EntriesByStatusCreated,
     EntryStatusByStatusTransitioned as EntriesByStatusTransitioned,
 };
@@ -334,7 +335,7 @@ crate::index::macros::define_secondary_index!(
     lanes: KEYED_LANES,
     // What a read returns after merging the lanes, and each one's runs.
     delivers: transitioned_at desc,
-    serves: [EntriesByStatusTransitioned],
+    serves: [InvocationsByStatusTransitioned, EntriesByStatusTransitioned],
 );
 
 /// Whether the two status indexes hold an entry in `stage`: every stage this
@@ -458,6 +459,24 @@ impl EntryByStatusCreatedKey {
 }
 
 impl EntryByStatusTransitionedKey {
+    /// The lanes of an invocation query of `alternatives`, as
+    /// [`EntryByStatusCreatedKey::lanes`].
+    pub fn lanes(
+        alternatives: &[Selection<InvocationsByStatusTransitioned>],
+    ) -> impl Iterator<Item = (Stage, Status)> {
+        Self::candidate_lanes(alternatives)
+    }
+
+    /// The keys an invocation query may match in the lanes of every one of
+    /// `stages` with every one of `statuses`.
+    pub fn prepare_lanes(
+        selection: &Selection<InvocationsByStatusTransitioned>,
+        stages: &[Stage],
+        statuses: &[Status],
+    ) -> crate::Result<KeySelection<Self>> {
+        Self::prepare_lane_candidates(selection, stages, statuses)
+    }
+
     /// The lanes of an entry query of `alternatives`, as
     /// [`EntryByStatusCreatedKey::entry_lanes`].
     pub fn entry_lanes(

@@ -108,6 +108,7 @@ pub(super) const SYS_INVOCATION_VIEW: &str = "CREATE VIEW restate.public.sys_inv
             ss.stage,
             ss.effective_status,
             ss.completed,
+            ss.transitioned_at,
             ss.completion_failure_code
         FROM restate.public.sys_invocation_state sis
         RIGHT JOIN restate.public.sys_invocation_status ss ON ss.id = sis.id";

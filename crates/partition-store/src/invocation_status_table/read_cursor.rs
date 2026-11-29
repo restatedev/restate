@@ -19,8 +19,8 @@
 //! out the current invocation's ID and its status, decoded lazily.
 //!
 //! A read of [`InvocationStatusEntryRecords`] also hands out each invocation's
-//! vqueue **entry**: its stage and stored status, read in step with the status
-//! through the same snapshot, with no JOIN. Within a partition key, statuses and
+//! vqueue **entry**: its stage, stored status and transition time, read in step
+//! with the status through the same snapshot, with no JOIN. Within a partition key, statuses and
 //! invocation entries are stored in the same order, by UUID:
 //!
 //! ```text
@@ -160,6 +160,10 @@ pub enum InvocationStatusScan {
         index: Arc<EntryIndexRead>,
         fallback: Arc<KeySelection<InvocationStatusKey>>,
         execution: Arc<EntryIndexExecution>,
+        /// Whether a read of entries hands out their transition times. A
+        /// status lane's keys hold an entry's stage and stored status but not
+        /// when it transitioned, so the read fetches the entries for it.
+        transitions: bool,
     },
 }
 
@@ -189,12 +193,16 @@ impl Table for InvocationStatusRecords {
     }
 }
 
-/// The stage and stored status of an invocation's vqueue entry, read with its
-/// status ([`InvocationStatusEntryRecords`]).
+/// An invocation's vqueue entry, read with its status
+/// ([`InvocationStatusEntryRecords`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvocationEntry {
     pub stage: Stage,
     pub status: Status,
+    /// When the entry entered its stage, to the millisecond. `None` where a
+    /// status lane's key told the entry and the read didn't ask for it
+    /// ([`InvocationStatusScan::EntryIndex`]'s `transitions`).
+    pub transitioned_at: Option<MillisSinceEpoch>,
 }
 
 /// An invocation as an entry index's key holds it, for a query of no other
@@ -204,12 +212,15 @@ pub struct InvocationEntry {
 pub struct InvocationKeyRow<'a> {
     pub id: InvocationId,
     /// When it was created, to the millisecond, as its status records it.
-    pub created_at: MillisSinceEpoch,
+    /// `None` through `entry_by_status_transitioned/1`, whose keys don't hold
+    /// it.
+    pub created_at: Option<MillisSinceEpoch>,
     pub target_service_name: &'a str,
     pub target_handler_name: &'a str,
     pub scope: Option<&'a str>,
-    /// Its entry's stage and stored status, a status lane's. `None` through
-    /// `entry_by_created/1`, whose keys don't hold them.
+    /// Its entry's stage and stored status, a status lane's, and through
+    /// `entry_by_status_transitioned/1` when it entered its stage. `None`
+    /// through `entry_by_created/1`, whose keys don't hold them.
     pub entry: Option<InvocationEntry>,
 }
 
@@ -424,12 +435,13 @@ impl EntryLookups {
     }
 }
 
-/// The stage and stored status of a stored entry status.
+/// The entry of a stored entry status.
 pub(super) fn decode_entry(mut value: &[u8]) -> Result<InvocationEntry> {
     let header = RawStatusHeaderRef::decode_stored(&mut value)?;
     Ok(InvocationEntry {
         stage: header.stage,
         status: header.status,
+        transitioned_at: Some(header.stats.transitioned_at.to_unix_millis()),
     })
 }
 
@@ -483,7 +495,13 @@ impl ReadSnapshot {
                 index,
                 fallback,
                 execution,
-            } => match EntryIndexCursor::open_with(self, &index, &execution, entries)? {
+                transitions,
+            } => match EntryIndexCursor::open_with(
+                self,
+                &index,
+                &execution,
+                entries.then_some(transitions),
+            )? {
                 Some(cursor) => (
                     Mode::EntryIndex(Box::new(cursor)),
                     entries.then_some(Entries::Index),
@@ -798,7 +816,8 @@ mod tests {
     /// key scan steps an entry iterator past state mutations and entries
     /// without statuses, lookups by ID fetch the entries of their IDs, an
     /// `entry_by_created/1` read fetches its window's, and a status lane read
-    /// takes them from its keys. An invocation without an entry has none.
+    /// takes them from its keys, without their transition times unless asked,
+    /// when it fetches them too. An invocation without an entry has none.
     #[restate_core::test]
     async fn entries_are_read_with_their_statuses() {
         use std::collections::BTreeMap;
@@ -867,7 +886,11 @@ mod tests {
                 status.creation_seq = Some(Seq::new(seq));
                 tx.put_invocation_status(&id, &StoredStatus::Completed(status))
                     .unwrap();
-                let entry_of = stage.map(|(stage, status)| InvocationEntry { stage, status });
+                let entry_of = stage.map(|(stage, status)| InvocationEntry {
+                    stage,
+                    status,
+                    transitioned_at: Some(MillisSinceEpoch::new(BASE + seq)),
+                });
                 expected.insert(id, entry_of);
                 let Some((stage, status)) = *stage else {
                     continue;
@@ -990,16 +1013,32 @@ mod tests {
         let by_service_lanes = Selection::All.and(EntryByStatusCreatedClause::TargetServiceName(
             ValuePredicate::Equal("S".into()),
         ));
-        let lanes =
-            EntryIndexRead::prepare_by_status(&by_service_lanes.into(), ReadDirection::Forward)
-                .unwrap();
-        for (name, index) in [("created", created), ("lanes", lanes)] {
+        let by_service_lanes = by_service_lanes.into();
+        let lanes = || {
+            EntryIndexRead::prepare_by_status(&by_service_lanes, ReadDirection::Forward).unwrap()
+        };
+        let from_lane_keys: BTreeMap<_, _> = indexed
+            .iter()
+            .map(|(id, entry)| {
+                let entry = entry.map(|entry| InvocationEntry {
+                    transitioned_at: None,
+                    ..entry
+                });
+                (*id, entry)
+            })
+            .collect();
+        for (name, index, transitions, expected) in [
+            ("created", created, false, &indexed),
+            ("lanes", lanes(), false, &from_lane_keys),
+            ("lanes with transitions", lanes(), true, &indexed),
+        ] {
             let found = read(InvocationStatusScan::EntryIndex {
                 index: Arc::new(index),
                 fallback: Arc::clone(&all),
                 execution: execution(),
+                transitions,
             });
-            assert_eq!(found, indexed, "{name}");
+            assert_eq!(&found, expected, "{name}");
         }
     }
 

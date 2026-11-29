@@ -185,6 +185,12 @@ define_table!(sys_invocation_status(
     /// effective status, or for an invocation without one, its stored status.
     /// Since v1.8.2.
     completed: DataType::Boolean,
+
+    /// When the invocation's vqueue entry entered its current stage, as
+    /// `sys_vqueue_entry_status.transitioned_at` shows it: for a finished invocation,
+    /// when it finished. NULL for an invocation without an entry.
+    /// Since v1.8.2.
+    transitioned_at: TimestampMillisecond,
 ));
 
 impl SysInvocationStatusBuilder {
@@ -198,5 +204,6 @@ impl SysInvocationStatusBuilder {
             || self.arrays.stage.is_some()
             || self.arrays.effective_status.is_some()
             || self.arrays.completed.is_some()
+            || self.arrays.transitioned_at.is_some()
     }
 }

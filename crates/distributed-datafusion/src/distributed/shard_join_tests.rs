@@ -1896,3 +1896,76 @@ async fn id_joins_merge_on_native_orders() {
         );
     }
 }
+
+/// A shard-local hash join publishes its build keys as a dynamic filter, and
+/// the probe side's source of the same partition reads it. Each partition's
+/// copy of the template has its own filter: with several copies running at
+/// once, a shared one would drop a partition's matches by another partition's
+/// keys, and the page would show NULL where an entry exists. The probe source
+/// reads the keys by primary key, once the join has published them, instead of
+/// scanning its partition.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_filters_stay_within_each_partition() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    // Several lanes per owner, and batches of one row, so copies interleave.
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    const PAGE: &str = "SELECT s.id, e.stage FROM sys_invocation_status s \
+         LEFT JOIN sys_vqueue_entry_status e ON s.id = e.entry_id \
+         ORDER BY s.created_at DESC, s.id";
+    // Every row, merged on ID order without a filter; the page is its first 20.
+    let (all, ..) = rows_of_execution(session.as_ref(), PAGE).await;
+    assert_eq!(all.len(), 32);
+    assert_eq!(all.iter().filter(|row| !row.ends_with('|')).count(), 8);
+    let page = format!("{PAGE} LIMIT 20");
+    let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {page}"))
+        .await
+        .0
+        .join("\n");
+    let probe = plan
+        .lines()
+        .find(|line| line.contains("table=sys_vqueue_entry_status"))
+        .unwrap_or_else(|| panic!("a probe read: {plan}"));
+    assert!(plan.contains("HashJoinExec"), "{plan}");
+    assert!(probe.contains("dynamic_filter=DynamicFilter"), "{plan}");
+    for _ in 0..10 {
+        assert_eq!(
+            rows_of_execution(session.as_ref(), &page).await.0,
+            all[..20],
+            "{page}"
+        );
+    }
+    // Every partition's probe source reads its build keys, all of its 4
+    // statuses, by key, and finds the 8 entries.
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {page}"))
+        .await
+        .0
+        .join("\n");
+    let probes: Vec<_> = analyzed
+        .lines()
+        .filter(|line| line.contains("TableScanExec: table=sys_vqueue_entry_status"))
+        .collect();
+    let total = |name: &str| -> u64 {
+        probes
+            .iter()
+            .map(|line| {
+                let start = line.find(&format!("{name}=")).expect(name) + name.len() + 1;
+                let digits: String = line[start..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse::<u64>().unwrap()
+            })
+            .sum()
+    };
+    assert_eq!(total("dynamic_lookups"), 8, "{analyzed}");
+    assert_eq!(total("requested_keys"), 32, "{analyzed}");
+    assert_eq!(total("read_rows"), 8, "{analyzed}");
+}
