@@ -20,12 +20,13 @@ use restate_types::vqueues::{EffectiveStatus, Seq};
 
 use crate::invocation_status::schema::{SysInvocationStatusBuilder, SysInvocationStatusRowBuilder};
 
-/// Writes one invocation. The `stage`, `effective_status` and `completed` columns,
-/// and `status` and `completion_result`, come from its vqueue `entry`, read with
-/// its status when the scan shows one of them
-/// ([`SysInvocationStatusBuilder::reads_entries`]), as in V2: NULL stage and
-/// effective status without an entry, and the others falling back to the stored
-/// ones without an effective status ([`EffectiveStatus::invocation_status`]).
+/// Writes one invocation. The `stage`, `effective_status`, `completed` and
+/// `transitioned_at` columns, and `status` and `completion_result`, come from its
+/// vqueue `entry`, read with its status when the scan shows one of them
+/// ([`SysInvocationStatusBuilder::reads_entries`]), as in V2: NULL stage,
+/// effective status and transition time without an entry, and the others falling
+/// back to the stored ones without an effective status
+/// ([`EffectiveStatus::invocation_status`]).
 #[inline]
 pub(crate) fn append_invocation_status_row<'a>(
     builder: &mut SysInvocationStatusBuilder,
@@ -123,6 +124,11 @@ pub(crate) fn append_invocation_status_row<'a>(
         && let Some(name) = effective.and_then(EffectiveStatus::name)
     {
         row.effective_status(name);
+    }
+    if row.is_transitioned_at_defined()
+        && let Some(at) = entry.and_then(|entry| entry.transitioned_at)
+    {
+        row.transitioned_at(at.as_u64() as i64);
     }
     // The entry tells the status and the result; the stored ones show only
     // without it. The failure itself is only stored.

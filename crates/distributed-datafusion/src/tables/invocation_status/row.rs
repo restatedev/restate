@@ -22,8 +22,9 @@ use restate_types::invocation::{ServiceType, TraceId};
 use restate_types::vqueues::{EffectiveStatus, Seq};
 
 /// The columns read from the invocation's vqueue entry, the `entry` read with
-/// its status if the read asked for them ([`reads_entries`]): its stage and
-/// effective status, NULL without one, and the `status` and `completion_result`
+/// its status if the read asked for them ([`reads_entries`]): its stage,
+/// effective status and transition time, NULL without one, and the `status` and
+/// `completion_result`
 /// the effective status tells ([`EffectiveStatus::invocation_status`]) with
 /// `completed`, which fall back to the stored ones without an entry or without
 /// an effective status.
@@ -128,6 +129,9 @@ pub(super) fn append_row(
         && let Some(name) = effective.and_then(EffectiveStatus::name)
     {
         row.effective_status(name);
+    }
+    if let Some(at) = entry.and_then(|entry| entry.transitioned_at) {
+        row.transitioned_at(at.as_u64() as i64);
     }
     // The entry tells the status; the stored one shows only without it.
     let public = match effective.and_then(EffectiveStatus::invocation_status) {
@@ -349,9 +353,16 @@ pub(super) fn reads_entries(projection: &datafusion::arrow::datatypes::Schema) -
         "stage",
         "effective_status",
         "completed",
+        "transitioned_at",
     ]
     .iter()
     .any(|name| projection.column_with_name(name).is_some())
+}
+
+/// Whether a read with `projection` needs each entry's transition time, which
+/// a status lane's keys don't hold.
+pub(super) fn reads_transitions(projection: &datafusion::arrow::datatypes::Schema) -> bool {
+    projection.column_with_name("transitioned_at").is_some()
 }
 
 fn fill_source(

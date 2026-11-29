@@ -61,6 +61,7 @@ CREATE VIEW restate.public.sys_invocation AS SELECT
     ss.stage,
     ss.effective_status,
     ss.completed,
+    ss.transitioned_at,
     ss.completion_failure_code
 FROM restate.public.sys_invocation_state sis
 RIGHT JOIN restate.public.sys_invocation_status ss
