@@ -572,7 +572,8 @@ async fn count_with_selectors(
     array_value_to_string(batches[0].column(0), 0).unwrap()
 }
 
-/// Case name, selectors, query prefix, expected value, admissions, combined captures.
+/// Case name, selectors, query with its JOIN condition as `{on}`, expected value,
+/// admissions, combined captures.
 type TopologyCase<'a> = (
     &'a str,
     &'a dyn Fn() -> (Reread, Reread),
@@ -582,6 +583,11 @@ type TopologyCase<'a> = (
     usize,
 );
 
+/// Each input reads the partitions of its own source, and a JOIN of both reads
+/// only those where it can produce rows: for an inner or semi JOIN, those of both
+/// inputs, for a LEFT or anti JOIN the left input's, for a FULL JOIN either's.
+/// Every row matches the same query without a shard-local JOIN, and a boundary
+/// that moved between the inputs' reads keeps ordinary execution.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_inputs_keep_their_sources_and_require_consistent_topologies() {
     let (fixture, captures) = cross_schema_fixture().await;
@@ -615,18 +621,48 @@ async fn join_inputs_keep_their_sources_and_require_consistent_topologies() {
         let selector = Reread::new(first, then);
         (selector.clone(), selector)
     };
-    let inner = "SELECT COUNT(*) FROM sys_invocation_status s JOIN sys_invocation_state l";
-    let outer = "SELECT COUNT(*) FROM sys_invocation_status s LEFT JOIN sys_invocation_state l";
+    // Every partition holds four invocations, two of them with invocation state.
+    let inner = "SELECT COUNT(*) FROM sys_invocation_status s JOIN sys_invocation_state l ON {on}";
+    let outer =
+        "SELECT COUNT(*) FROM sys_invocation_status s LEFT JOIN sys_invocation_state l ON {on}";
+    let full =
+        "SELECT COUNT(*) FROM sys_invocation_status s FULL JOIN sys_invocation_state l ON {on}";
+    let exists = |not: &str| {
+        format!(
+            "SELECT COUNT(*) FROM sys_invocation_status s WHERE {not} EXISTS \
+             (SELECT 1 FROM sys_invocation_state l WHERE {{on}})"
+        )
+    };
+    let (semi, anti) = (exists(""), exists("NOT"));
+    // The object page's shape: the semi JOIN's subquery limits itself to one
+    // partition, and one invocation state, by its own condition.
+    let key = all.0[2].1.key_range.start();
+    let semi_on_key = format!(
+        "SELECT COUNT(*) FROM sys_invocation_status s WHERE EXISTS \
+         (SELECT 1 FROM sys_invocation_state l WHERE {{on}} AND l.partition_key = {key})"
+    );
     #[rustfmt::skip]
-    let cases: [TopologyCase; 7] = [
+    let cases: [TopologyCase; 13] = [
         // Disjoint sources stay disjoint: no partition borrows the other's universe.
-        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), inner, "0", 2, 0),
-        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), outer, "4", 2, 0),
-        // A source restricted to a subset reads only its own partitions.
-        ("subset", &|| fixed(all.clone(), only(0..=3)), inner, "8", 8, 4),
+        // An inner JOIN reads nothing then, and a LEFT JOIN the left input's.
+        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), inner, "0", 0, 0),
+        ("disjoint", &|| fixed(only(0..=0), only(7..=7)), outer, "4", 1, 0),
+        // A source restricted to a subset limits an inner JOIN to its partitions,
+        // and a LEFT JOIN where it is the right input reads every left partition.
+        ("subset", &|| fixed(all.clone(), only(0..=3)), inner, "8", 4, 4),
         ("subset", &|| fixed(all.clone(), only(0..=3)), outer, "32", 8, 4),
+        // A subquery of one partition, by its source or by its own condition: a
+        // semi JOIN reads only that partition, an anti JOIN every left partition.
+        ("one", &|| fixed(all.clone(), only(2..=2)), &semi, "2", 1, 1),
+        ("condition", &|| fixed(all.clone(), all.clone()), &semi_on_key, "1", 1, 1),
+        ("one", &|| fixed(all.clone(), only(2..=2)), &anti, "30", 8, 1),
+        // A LEFT JOIN whose left input is restricted reads only its partitions.
+        ("left one", &|| fixed(only(2..=2), all.clone()), outer, "4", 1, 1),
+        // A FULL JOIN reads either input's partitions: 2 and 3 have both.
+        ("overlap", &|| fixed(only(0..=3), only(2..=5)), full, "20", 6, 2),
+        ("overlap", &|| fixed(only(0..=3), only(2..=5)), inner, "4", 2, 2),
         // A later read without a partition still agrees on every shared range.
-        ("shrunk", &|| shared(all.clone(), only(0..=6)), inner, "14", 8, 7),
+        ("shrunk", &|| shared(all.clone(), only(0..=6)), inner, "14", 7, 7),
         // A boundary that moved between the two reads keeps ordinary execution.
         ("split", &|| shared(all.clone(), split.clone()), inner, "16", 16, 0),
         ("split", &|| shared(all.clone(), split.clone()), outer, "32", 16, 0),
@@ -634,13 +670,14 @@ async fn join_inputs_keep_their_sources_and_require_consistent_topologies() {
     for (case, selectors, query, expected, admissions, combined) in cases {
         captures.lock().clear();
         let actual =
-            count_with_selectors(&fixture, selectors(), &format!("{query} ON s.id = l.id")).await;
+            count_with_selectors(&fixture, selectors(), &query.replace("{on}", "s.id = l.id"))
+                .await;
         let observed = requirements(&captures);
         captures.lock().clear();
         let control = count_with_selectors(
             &fixture,
             selectors(),
-            &format!("{query} ON trim(s.id) = l.id"),
+            &query.replace("{on}", "trim(s.id) = l.id"),
         )
         .await;
         assert_eq!(

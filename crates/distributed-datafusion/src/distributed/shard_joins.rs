@@ -46,6 +46,40 @@
 //! Each shard then reads every layout's share of its partitions. A column of a
 //! union qualifies only as the same sharding column in each of its inputs.
 //!
+//! # Partitions
+//!
+//! Each input's scan is planned over the partitions its own conditions allow, and
+//! has no rows elsewhere. A shard's JOIN produces rows only where each input whose
+//! rows it needs has some, so both inputs read only those partitions:
+//!
+//! ```text
+//! JOIN                            needs rows of   both inputs read the partitions of
+//! inner, semi                     both inputs     both inputs (intersection)
+//! LEFT, LEFT anti, LEFT mark      the left one    the left one
+//! RIGHT, RIGHT anti, RIGHT mark   the right one   the right one
+//! FULL                            either input    either input (union)
+//! ```
+//!
+//! A virtual object's page finds its oldest inboxed entry with a semi JOIN, whose
+//! queue input the lock name limits to the partition of the object's key. Its
+//! entries come from that partition only, not from every partition's inbox: an
+//! entry elsewhere has no queue there to match.
+//!
+//! ```text
+//! SELECT MIN(v.transitioned_at) FROM sys_vqueues v
+//! WHERE v.id IN (SELECT vm.id FROM sys_vqueue_meta vm
+//!                WHERE vm.service_name = 'Counter' AND vm.lock_name = 'Counter/k'
+//!                  AND vm.scope IS NULL AND vm.num_inbox > 0)
+//!   AND v.stage = 'inbox'
+//!
+//!                  planned over   read
+//!   vm (queues)    2              2      the partition of hash(k)
+//!   v (entries)    1 2 3 4        2
+//! ```
+//!
+//! Where no partition remains, as for inputs limited to different partitions, the
+//! JOIN reads nothing and returns no rows.
+//!
 //! # Limits
 //!
 //! A `LIMIT n OFFSET k` above an outer JOIN needs `n + k` of its rows, and each
@@ -635,8 +669,9 @@ fn group(
 }
 
 /// Partitions: one native JOIN per owner, inside a [`PartitionReadExec`] that
-/// admits all inputs' partitions once. Each side reads its scans' partitions on
-/// that owner: one scan's, or each scan's of a union. With `needed`, each of its
+/// admits once each partition where the JOIN can produce rows
+/// ([`producing_partitions`]). Each side reads its scans' partitions among those
+/// on that owner: one scan's, or each scan's of a union. With `needed`, each of its
 /// scheduling lanes stops opening partitions once it produced that many rows, so
 /// several lanes may each produce them; the enclosing limit stays above and bounds
 /// the result. `None` keeps ordinary execution.
@@ -672,16 +707,28 @@ fn group_partitions(
     // Each provider listed the partitions of its own source. Matching shard keys
     // share a partition only if all lists agree wherever they overlap; a split
     // between the reads breaks that, so keep ordinary execution. The lists may
-    // still select different partitions, and each scan keeps its own.
+    // still select different partitions, and each scan keeps its own where the
+    // JOIN can produce rows. As the lists agree, a partition is the same key range
+    // in all of them.
     if !consistent_topologies(scans().map(|scan| &scan.0.planning.as_ref().unwrap().topology[..])) {
         return Ok(None);
     }
+    let producing = producing_partitions(
+        *join.join_type(),
+        [left, right].map(|side| {
+            side.iter()
+                .flat_map(|scan| &scan.0.planning.as_ref().unwrap().partitions)
+                .map(|(partition, _)| *partition)
+                .collect()
+        }),
+    );
     let merge = merge_plan(join)?;
     // A scan beneath a preserved input's own sort is asked for that sort's first
     // rows, as it would be with the sort right above it. Only a sort's: a scan
     // beneath a limit keeps the access it has without one.
     let demands = Demands::of(plan);
-    // Each scan's partitions by owner, with the access that reads them.
+    // Each scan's partitions where the JOIN can produce rows, by owner, with the
+    // access that reads them.
     let mut owners = BTreeSet::new();
     let mut sides = Vec::new();
     for side in [left, right] {
@@ -690,6 +737,9 @@ fn group_partitions(
             let planning = scan.0.planning.as_ref().unwrap();
             let mut groups: BTreeMap<Option<GenerationalNodeId>, Vec<_>> = BTreeMap::new();
             for (partition, metadata) in &planning.partitions {
+                if !producing.contains(partition) {
+                    continue;
+                }
                 let owner = if planning.local {
                     None
                 } else {
@@ -834,6 +884,30 @@ fn group_partitions(
         return Ok(Some(Arc::new(EmptyExec::new(plan.schema()))));
     }
     Ok(Some(UnionExec::try_new(groups)?))
+}
+
+/// The partitions where a shard-local JOIN of `join_type` can produce rows, from
+/// those its inputs are planned over, `[left, right]`: where each input whose rows
+/// it needs has some.
+fn producing_partitions(
+    join_type: JoinType,
+    [mut left, right]: [BTreeSet<PartitionId>; 2],
+) -> BTreeSet<PartitionId> {
+    match join_type {
+        // Rows of both inputs, or of one with a match in the other.
+        JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi => {
+            left.retain(|partition| right.contains(partition));
+            left
+        }
+        // Rows of one input, matched or not, or only unmatched ones.
+        JoinType::Left | JoinType::LeftAnti | JoinType::LeftMark => left,
+        JoinType::Right | JoinType::RightAnti | JoinType::RightMark => right,
+        // A row of either.
+        JoinType::Full => {
+            left.extend(right);
+            left
+        }
+    }
 }
 
 /// How a shard's JOIN merges its inputs instead of hashing them: on the equality
