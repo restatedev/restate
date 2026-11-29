@@ -374,7 +374,7 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
         // While the planner's bounded sorts still sit above their sources.
         let demands = Demands::of(&plan);
         plan.transform_up(|plan| {
-            let demand = demands.on(&plan);
+            let demand = demands.on(plan.as_ref());
             let Some(scan) = plan.downcast_ref::<TableScanExec>() else {
                 return Ok(Transformed::no(plan));
             };
