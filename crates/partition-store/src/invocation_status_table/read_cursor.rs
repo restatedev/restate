@@ -212,12 +212,15 @@ pub struct InvocationEntry {
 pub struct InvocationKeyRow<'a> {
     pub id: InvocationId,
     /// When it was created, to the millisecond, as its status records it.
-    pub created_at: MillisSinceEpoch,
+    /// `None` through `entry_by_status_transitioned/1`, whose keys don't hold
+    /// it.
+    pub created_at: Option<MillisSinceEpoch>,
     pub target_service_name: &'a str,
     pub target_handler_name: &'a str,
     pub scope: Option<&'a str>,
-    /// Its entry's stage and stored status, a status lane's. `None` through
-    /// `entry_by_created/1`, whose keys don't hold them.
+    /// Its entry's stage and stored status, a status lane's, and through
+    /// `entry_by_status_transitioned/1` when it entered its stage. `None`
+    /// through `entry_by_created/1`, whose keys don't hold them.
     pub entry: Option<InvocationEntry>,
 }
 

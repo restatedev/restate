@@ -1276,7 +1276,11 @@ mod tests {
                     .create_declared_source::<SysInvocationStatusTable>()
                     .indexes
             ),
-            [stored::<EntryByStatusCreated>(), stored::<EntryByCreated>()]
+            [
+                stored::<EntryByStatusCreated>(),
+                stored::<EntryByStatusTransitioned>(),
+                stored::<EntryByCreated>(),
+            ]
         );
         assert_eq!(
             declared(
