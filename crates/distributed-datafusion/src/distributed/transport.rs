@@ -8,13 +8,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
@@ -39,6 +40,7 @@ use restate_types::net::distributed_query::{
     QueryTaskAnalyze, QueryTaskClose, QueryTaskClosed, QueryTaskExecute, QueryTaskId,
     QueryTaskInstall, QueryTaskNext, QueryTaskReplyBody, QueryTaskRequest,
 };
+use restate_util_string::ReString;
 
 use crate::decode_schema;
 
@@ -47,6 +49,51 @@ use super::ipc;
 use super::report::{digest, read_report};
 
 type Tasks = Arc<Mutex<HashMap<TaskKey, RemoteTask>>>;
+
+/// The DataFusion options a task carries to its worker: those DataFusion reads
+/// while it runs a plan, which a session's `SET` or a node's
+/// `admin.query-engine.datafusion-options` can change. An option read only while
+/// planning stays on the coordinator, whose plan carries its effect. The worker
+/// starts from DataFusion's defaults, sets these, and skips any its DataFusion
+/// doesn't know, so that an option a newer DataFusion added or renamed doesn't
+/// fail the task on a node with an older one.
+pub(super) const TASK_OPTIONS: &[&str] = &[
+    // Batches: the rows per batch that most operators emit, and whether the
+    // symmetric hash join holds its output to that size.
+    "datafusion.execution.batch_size",
+    "datafusion.execution.enforce_batch_size_in_joins",
+    // Spilling: the memory a sort reserves to merge before it spills and the size
+    // below which it sorts in one batch, and spill files' size and compression.
+    "datafusion.execution.sort_spill_reservation_bytes",
+    "datafusion.execution.sort_in_place_threshold_bytes",
+    "datafusion.execution.max_spill_file_size_bytes",
+    "datafusion.execution.spill_compression",
+    // Aggregation: when a partial aggregation stops grouping and passes rows on,
+    // and which aggregation implementation runs.
+    "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
+    "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+    "datafusion.execution.enable_migration_aggregate",
+    // Hash join build: when the build side gets a perfect hash table, and up to
+    // what size and how many distinct values it becomes an IN list in the probe
+    // side's dynamic filter.
+    "datafusion.execution.perfect_hash_join_small_build_threshold",
+    "datafusion.execution.perfect_hash_join_min_key_density",
+    "datafusion.optimizer.hash_join_inlist_pushdown_max_size",
+    "datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values",
+    // Functions: `to_unixtime` of a string reads the session's time zone while it
+    // runs.
+    "datafusion.execution.time_zone",
+];
+
+/// The set values of [`TASK_OPTIONS`] in `options`.
+fn task_options(options: &ConfigOptions) -> BTreeMap<ReString, ReString> {
+    options
+        .entries()
+        .into_iter()
+        .filter(|entry| TASK_OPTIONS.contains(&entry.key.as_str()))
+        .filter_map(|entry| entry.value.map(|value| (entry.key.into(), value.into())))
+        .collect()
+}
 
 pub(super) struct RestateChannelResolver<N> {
     network: N,
@@ -207,14 +254,7 @@ impl WorkerChannel for RestateWorkerChannel {
         let install = QueryTaskInstall {
             id: id.clone(),
             plan: request.plan.encode(ctx)?.into(),
-            options: ctx
-                .session_config()
-                .options()
-                .entries()
-                .into_iter()
-                .filter(|entry| entry.key.starts_with("datafusion."))
-                .filter_map(|entry| entry.value.map(|value| (entry.key.into(), value.into())))
-                .collect(),
+            options: task_options(ctx.session_config().options()),
             runtime_headers: headers
                 .iter()
                 .map(|(name, value)| {

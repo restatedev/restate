@@ -369,6 +369,14 @@ impl DataFusionEnv {
     ) -> Result<SessionState, DataFusionError> {
         let mut state =
             apply_default_features(builder.with_runtime_env(Arc::clone(&self.runtime))).build();
+        // A worker's session starts from DataFusion's defaults, and its task carries
+        // only the options in `TASK_OPTIONS`: keep the nested-loop join's coordinated
+        // fallback off here too (see `new`).
+        state
+            .config_mut()
+            .options_mut()
+            .execution
+            .enable_nlj_coordinated_fallback = false;
         datafusion_functions_json::register_all(&mut state)?;
         crate::order_key::register_on_worker(&mut state)?;
         Ok(state)

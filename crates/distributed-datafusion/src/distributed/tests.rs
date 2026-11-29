@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -16,10 +16,12 @@ use bytes::Bytes;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Statistics};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::prelude::SessionConfig;
 use datafusion_proto::physical_plan::{DeduplicatingProtoConverter, PhysicalExtensionCodec};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -49,6 +51,7 @@ use restate_types::net::node::{GetNodeState, GossipService, NodeStateResponse};
 use restate_types::net::{CURRENT_PROTOCOL_VERSION, ProtocolVersion};
 use restate_types::partition_table::Partition;
 use restate_types::sharding::KeyRange;
+use restate_util_string::ReString;
 use restate_worker_api::invoker::InvocationStatusReport;
 use restate_worker_api::{
     OfflinePartitionQueryAccess, PartitionQueryAccess, PartitionQueryStream,
@@ -67,8 +70,8 @@ use crate::{DataFusionEnv, QuerySource};
 
 use super::DistributedQueryServer;
 use super::source::{SourceCodec, plan_partition_access};
-use super::transport::rpc;
-use super::worker::{Hold, Tamper, TaskObservation, WorkerEvent};
+use super::transport::{TASK_OPTIONS, rpc};
+use super::worker::{Hold, Tamper, TaskObservation, WorkerEvent, set_task_options};
 
 const OWNER: GenerationalNodeId = GenerationalNodeId::new(2, 1);
 
@@ -789,10 +792,20 @@ async fn single_owner_runtime_matches_independent_references() {
                     .as_deref(),
                 Some(&task.id.query_ts)
             );
+            // The task carries the batch size, an execution option, but not the
+            // target partition count, a planning one: the plan has its lanes.
             assert_eq!(task.context.session_config().batch_size(), batch_size);
             assert_eq!(
                 task.context.session_config().target_partitions(),
-                partitions
+                SessionConfig::new().target_partitions()
+            );
+            assert!(
+                !task
+                    .context
+                    .session_config()
+                    .options()
+                    .execution
+                    .enable_nlj_coordinated_fallback
             );
         }
         // Both physical layouts share one owner task and one final count lane.
@@ -871,6 +884,83 @@ async fn single_owner_runtime_matches_independent_references() {
                     && task.id.query_ts == query.query_ts)
                 .count(),
             1
+        );
+    }
+}
+
+/// A task carries the options DataFusion reads while it runs a plan
+/// ([`TASK_OPTIONS`]), each of which this DataFusion knows: a session's `SET` of
+/// one reaches the worker, while a `SET` of a planning option stays on the
+/// coordinator. The worker skips a key its DataFusion doesn't know, and fails a
+/// known key with an invalid value.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_carry_the_execution_options_a_worker_knows() {
+    let known: HashSet<String> = ConfigOptions::new()
+        .entries()
+        .into_iter()
+        .map(|entry| entry.key)
+        .collect();
+    for option in TASK_OPTIONS {
+        assert!(
+            known.contains(*option),
+            "{option} is not a DataFusion option"
+        );
+    }
+
+    let fixture = setup(false).await;
+    let session = fixture
+        .engine(1, 2)
+        .create_session(SessionOptions {
+            allow_statements: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut query = None;
+    for sql in [
+        "SET datafusion.execution.sort_spill_reservation_bytes = 12345",
+        "SET datafusion.optimizer.max_passes = 7",
+        "SELECT COUNT(*) FROM state",
+    ] {
+        let result = session.execute(sql, QueryOptions {}).await.unwrap();
+        result.stream.try_collect::<Vec<_>>().await.unwrap();
+        query = Some(result.metadata);
+    }
+    let query = query.unwrap();
+    let observations = fixture.observations.lock();
+    let task = observations
+        .iter()
+        .find(|task| task.id.session_id == query.session_id && task.id.query_ts == query.query_ts)
+        .expect("the query ran a task");
+    let worker = task.context.session_config().options();
+    assert_eq!(worker.execution.sort_spill_reservation_bytes, 12345);
+    assert_eq!(
+        worker.optimizer.max_passes,
+        ConfigOptions::new().optimizer.max_passes
+    );
+
+    let mut config = ConfigOptions::new();
+    let options = |entries: &[(&str, &str)]| {
+        entries
+            .iter()
+            .map(|(name, value)| (ReString::from(*name), ReString::from(*value)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    set_task_options(
+        &mut config,
+        &options(&[
+            ("datafusion.execution.batch_size", "17"),
+            ("datafusion.execution.added_by_a_later_version", "1"),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(config.execution.batch_size.get(), 17);
+    for invalid in [
+        ("datafusion.execution.batch_size", "seventeen"),
+        ("restate.option", "1"),
+    ] {
+        assert!(
+            set_task_options(&mut config, &options(&[invalid])).is_err(),
+            "{invalid:?}"
         );
     }
 }
