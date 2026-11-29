@@ -83,8 +83,9 @@ still being built that already contain this row. (The list names the index's
 *build job*, which for now has the same ID as the index.) Writes and walks are
 the only ways a row gets a token, and the token is the only proof that an index
 being built contains the row. A row carries a token until that index is Complete or
-dropped; the next write then drops it. Each source table stores its tokens in
-its own rows; for the example, that is the `entry_status` header.
+dropped; the next write, or the next fill by another build, then drops it. Each
+source table stores its tokens in its own rows; for the example, that is the
+`entry_status` header.
 
 **Registry.** The per-store record of which indexes exist, with their
 definition name, ID and status, and of the one-time migrations the store runs
@@ -150,7 +151,10 @@ are their foundation.
    filled, its cursor and, at the end, `Complete` together.** A crash loses them
    together, which is why the store needs no write-ahead log for this. The same
    holds for a write: the row change, its index effects and its token change are
-   one commit. A fill keeps the tokens the row already holds.
+   one commit. A fill keeps the row's tokens of indexes still Backfilling, as a
+   write does, and drops only the others: a Complete or dropped index never
+   reads a token again (rule 3), and its ID never returns (rule 2). Dropping the
+   token of an index still Backfilling would make its walk fill the row twice.
 6. **Only a full pass with no gap makes an index Complete.** A walk's indexes join
    it when it starts, at the beginning of its source, and every definition today
    can fill a row, so each row the walk passes holds the token or gets it before

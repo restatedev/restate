@@ -2502,9 +2502,10 @@ mod backfill_tests {
             "started_walks_wait"
         );
 
-        // Filling keeps the tokens an entry already lists: the fifth entry lists
-        // both walks' indexes, the fifteenth RESUMED's only. Deleting them removes
-        // exactly the counts they contributed.
+        // Filling keeps the tokens of indexes still Backfilling that an entry
+        // already lists: the fifth entry lists both walks' indexes, the fifteenth
+        // RESUMED's only. Deleting them removes exactly the counts they
+        // contributed.
         let entries = read_chunk(&store, None, usize::MAX).unwrap();
         let tokens = |entry: usize| {
             let listed = entries[entry].2.touched_by();
