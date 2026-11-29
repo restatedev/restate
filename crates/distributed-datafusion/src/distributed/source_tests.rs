@@ -294,6 +294,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: old.encode_to_vec(),
         schema: encode_schema(&schema),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     assert!(
@@ -318,6 +319,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: descriptor(keys).encode_to_vec(),
             schema: encode_schema(&schema),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec();
         assert!(
@@ -337,6 +339,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: duplicate.encode_to_vec(),
         schema: encode_schema(&schema),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     assert!(
@@ -376,6 +379,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: malformed.encode_to_vec(),
             schema: encode_schema(&SysVqueueEntryStatusBuilder::schema()),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec();
         assert!(
@@ -408,6 +412,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: read.encode_to_vec(),
             schema: encode_schema(&VqueueMeta::arrow_schema()),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec()
     };
@@ -452,6 +457,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: outside.encode_to_vec(),
         schema: encode_schema(&SysVqueueEntryStatusBuilder::schema()),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     let decoded = SourceCodec {
@@ -1166,4 +1172,63 @@ fn key_ordered_reads_declare_their_orders() {
         assert_eq!(orderings, declared, "{columns:?}");
     }
     assert_eq!(orders.columns(), ["partition_key"]);
+}
+
+/// A filter's id comes from a counter of the process that created it. A copy's
+/// new filter can get the id of a filter decoded from the coordinator, as here,
+/// where the join's filter carries the id this process gives its next filter:
+/// the copy still gets its own filter, holding that id.
+#[test]
+fn copies_get_their_filters_whatever_ids_the_decoded_ones_carry() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::NullEquality;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion_proto::physical_plan::{
+        DefaultPhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
+    };
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let key = col("k", &schema).unwrap();
+    let created: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&key)],
+        lit(true),
+    ));
+    let next = created.expression_id().unwrap() + 1;
+    let (converter, codec) = (
+        DefaultPhysicalProtoConverter {},
+        DefaultPhysicalExtensionCodec {},
+    );
+    let mut encoded = converter.physical_expr_to_proto(&created, &codec).unwrap();
+    encoded.expr_id = Some(next);
+    let context = TaskContext::default();
+    let decoded = converter
+        .proto_to_physical_expr(
+            &encoded,
+            &schema,
+            &PhysicalPlanDecodeContext::new(&context, &codec),
+        )
+        .unwrap();
+    let decoded = Arc::downcast::<DynamicFilterPhysicalExpr>(decoded).unwrap();
+    let side = || Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+    let join = HashJoinExec::try_new(
+        side(),
+        side(),
+        vec![(Arc::clone(&key), Arc::clone(&key))],
+        None,
+        &datafusion::common::JoinType::Inner,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .unwrap();
+    #[expect(deprecated, reason = "a join holding a decoded filter")]
+    let join = join.with_dynamic_filter_expr(decoded).unwrap();
+    let owned = own_dynamic_filters(Arc::new(join)).unwrap();
+    let [produced] = &owned.dynamic_expressions_produced()[..] else {
+        panic!("one filter");
+    };
+    assert_eq!(produced.expression_id(), Some(next));
 }

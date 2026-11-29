@@ -430,7 +430,9 @@ impl ExecutionPlan for PartitionReadExec {
                         context.window_functions().clone(),
                         context.runtime_env(),
                     ));
-                    let executed = reset_plan_states(Arc::clone(&input))?;
+                    let executed = crate::distributed::source::own_dynamic_filters(
+                        reset_plan_states(Arc::clone(&input))?,
+                    )?;
                     let template = Arc::clone(&input);
                     let tx = tx.clone();
                     let run = async move {
