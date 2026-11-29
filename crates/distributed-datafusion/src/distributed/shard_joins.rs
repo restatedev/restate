@@ -65,6 +65,33 @@
 //!       Limit 1 on s        1 < 3: picks one row globally   -> global
 //! ```
 //!
+//! An `ORDER BY … LIMIT n OFFSET k` above an outer JOIN needs its first `n + k`
+//! rows in that order instead. When the order reads only the preserved side,
+//! DataFusion bounds that side by a copy of the sort, and keeps the outer one. The
+//! first `n + k` preserved rows give the JOIN's first `n + k` rows, as each yields
+//! output with its own sort values, and a shard's first `n + k` include every one
+//! of the overall first `n + k` that the shard holds. So the copy may apply per
+//! shard too: the union of the shards' first rows holds the overall first ones,
+//! and the outer sort, above all shards, picks them. It needs every shard's rows,
+//! so every partition is read:
+//!
+//! ```text
+//! SELECT … FROM status s LEFT JOIN state l ON s.id = l.id ORDER BY s.created_at DESC LIMIT 3
+//!   Sort created_at DESC, fetch 3          kept above the shard-local groups
+//!     LEFT JOIN
+//!       Sort created_at DESC, fetch 3 on s each shard's newest 3 of s -> shard-local
+//!
+//! partition 1: s newest 10:05 10:02 10:01 …   partition 2: s newest 10:04 10:03 …
+//!   kept: 10:05 10:02 10:01                     kept: 10:04 10:03 …
+//!   outer sort: 10:05 10:04 10:03, the 3 newest of all of s
+//! ```
+//!
+//! The read beneath that sort is asked for its rows as it would be with the sort
+//! right above it ([`super::demand`]): an index in that order stops after them.
+//! Where the query itself sorts the preserved side that way, DataFusion adds no
+//! copy, and the query's sort counts the same. A sort that keeps fewer rows, or in
+//! another order, selects rows globally, as does a filter between it and the JOIN.
+//!
 //! Bounds anywhere else (the other side, inputs of an inner JOIN, an OFFSET on an
 //! input) select rows globally and keep ordinary execution.
 //!
@@ -113,6 +140,7 @@ use datafusion::physical_plan::joins::utils::{
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode, SortMergeJoinExec};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr, displayable};
 use strum::VariantArray;
@@ -124,6 +152,7 @@ use restate_types::partition_table::Partition;
 use restate_types::{GenerationalNodeId, PlainNodeId};
 
 use crate::access::{Access, select_access};
+use crate::distributed::demand::Demands;
 use crate::node_fan_out::{NodeFanOutExecutionPlan, TargetNode};
 use crate::order_key::order_key;
 
@@ -156,6 +185,9 @@ fn column_lineage(plan: &Arc<dyn ExecutionPlan>, index: usize) -> Option<Shardin
     }
     if let Some(limit) = plan.downcast_ref::<LocalLimitExec>() {
         return column_lineage(limit.input(), index);
+    }
+    if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        return column_lineage(sort.input(), index);
     }
     if let Some(union) = plan.downcast_ref::<UnionExec>() {
         let mut inputs = union
@@ -282,6 +314,142 @@ fn shard_scan(plan: &Arc<dyn ExecutionPlan>, needed: Option<usize>) -> Option<Sh
     None
 }
 
+/// The scan beneath a preserved JOIN input of which an enclosing sort needs the
+/// first `fetch` rows in `ordering`, over the input's columns. Beneath projections
+/// only, the input may have a sort of its own in exactly that order that keeps at
+/// least `fetch` rows: the copy DataFusion adds, or the query's own sort where it
+/// adds none. A shard's first rows then include all of the overall first ones it
+/// holds. Any other input must not be bounded.
+///
+/// An order that the sort's rows merely satisfy isn't enough when the sort is the
+/// query's own. In `(SELECT … ORDER BY id LIMIT 5) s … ORDER BY 'x' LIMIT 3`, all
+/// rows tie in the enclosing order, which could then pick a row among a shard's
+/// first 5 by `id` that isn't among the overall first 5.
+fn first_rows_scan<'a>(
+    plan: &'a Arc<dyn ExecutionPlan>,
+    fetch: usize,
+    ordering: &[PhysicalSortExpr],
+) -> Option<ShardScan<'a>> {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>()
+        && let Some(ordering) = through_projection(ordering, projection)
+    {
+        return first_rows_scan(projection.input(), fetch, &ordering);
+    }
+    if let Some(sort) = plan.downcast_ref::<SortExec>()
+        && sort.fetch().is_some_and(|bound| bound >= fetch)
+        && sort.expr().iter().eq(ordering)
+    {
+        return shard_scan(sort.input(), None);
+    }
+    shard_scan(plan, None)
+}
+
+/// What an operator above a JOIN needs of its rows.
+enum Needed {
+    /// Any `n` of them: a limit's, OFFSET included.
+    Any(usize),
+    /// The first `n` of them in an order over their columns: a sort's with a
+    /// fetch, OFFSET included.
+    First(usize, Vec<PhysicalSortExpr>),
+}
+
+impl Needed {
+    /// The same need of the rows of `projection`'s input.
+    fn through(self, projection: &ProjectionExec) -> Option<Self> {
+        Some(match self {
+            Self::Any(n) => Self::Any(n),
+            Self::First(n, ordering) => Self::First(n, through_projection(&ordering, projection)?),
+        })
+    }
+
+    /// The scan beneath `input`, the preserved `side` input of `join`, which this
+    /// need of the JOIN's rows may bound.
+    fn preserved_scan<'a>(
+        &self,
+        join: &HashJoinExec,
+        side: JoinSide,
+        input: &'a Arc<dyn ExecutionPlan>,
+    ) -> Option<ShardScan<'a>> {
+        match self {
+            Self::Any(n) => shard_scan(input, Some(*n)),
+            Self::First(n, ordering) => match on_input(join, side, ordering) {
+                Some(ordering) => first_rows_scan(input, *n, &ordering),
+                // The order reads the other side: no bound on this one applies.
+                None => shard_scan(input, None),
+            },
+        }
+    }
+}
+
+/// `ordering`, over the columns of `projection`'s output, over its input's.
+fn through_projection(
+    ordering: &[PhysicalSortExpr],
+    projection: &ProjectionExec,
+) -> Option<Vec<PhysicalSortExpr>> {
+    remap(ordering, |column| {
+        projection
+            .expr()
+            .get(column.index())
+            .map(|expr| Arc::clone(&expr.expr))
+    })
+}
+
+/// `ordering`, over the columns of `join`'s output, over those of its `side`
+/// input, if it reads only that input.
+fn on_input(
+    join: &HashJoinExec,
+    side: JoinSide,
+    ordering: &[PhysicalSortExpr],
+) -> Option<Vec<PhysicalSortExpr>> {
+    let (_, columns) = build_join_schema(
+        &join.left().schema(),
+        &join.right().schema(),
+        join.join_type(),
+    );
+    let input = match side {
+        JoinSide::Left => join.left().schema(),
+        _ => join.right().schema(),
+    };
+    remap(ordering, |column| {
+        let at = match &join.projection {
+            Some(projection) => *projection.get(column.index())?,
+            None => column.index(),
+        };
+        let column = columns.get(at).filter(|column| column.side == side)?;
+        Some(Arc::new(Column::new(input.field(column.index).name(), column.index)) as _)
+    })
+}
+
+/// `ordering` with each column replaced by `column`'s expression for it, if it
+/// has one for each.
+fn remap(
+    ordering: &[PhysicalSortExpr],
+    column: impl Fn(&Column) -> Option<Arc<dyn PhysicalExpr>>,
+) -> Option<Vec<PhysicalSortExpr>> {
+    ordering
+        .iter()
+        .map(|sort| {
+            let mut unmapped = false;
+            let expr = Arc::clone(&sort.expr)
+                .transform(|expr| {
+                    let Some(read) = expr.downcast_ref::<Column>() else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    Ok(match column(read) {
+                        Some(mapped) => Transformed::yes(mapped),
+                        None => {
+                            unmapped = true;
+                            Transformed::no(expr)
+                        }
+                    })
+                })
+                .ok()?
+                .data;
+            (!unmapped).then(|| PhysicalSortExpr::new(expr, sort.options))
+        })
+        .collect()
+}
+
 /// Replaces each scan beneath a JOIN input with its `leaves` entry, keeping the
 /// filters, projections and unions above them.
 fn with_scan_leaves(
@@ -349,19 +517,27 @@ pub(super) fn group_join(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    // A limit above a JOIN states how many of its rows are needed.
-    let grouped = match plan.downcast_ref::<GlobalLimitExec>() {
-        Some(limit) => match limit.fetch() {
-            Some(fetch) => group_under_limit(limit.input(), limit.skip() + fetch, config)?
-                .map(|input| {
-                    Arc::clone(&plan).replace_children(
-                        vec![input],
-                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-                    )
-                })
-                .transpose()?,
-            None => None,
-        },
+    // A limit or a sort with a fetch above a JOIN states which of its rows are
+    // needed.
+    let needed = if let Some(limit) = plan.downcast_ref::<GlobalLimitExec>() {
+        limit
+            .fetch()
+            .map(|fetch| (limit.input(), Needed::Any(limit.skip() + fetch)))
+    } else if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        sort.fetch()
+            .map(|fetch| (sort.input(), Needed::First(fetch, sort.expr().to_vec())))
+    } else {
+        None
+    };
+    let grouped = match needed {
+        Some((input, needed)) => group_under_limit(input, needed, config)?
+            .map(|input| {
+                Arc::clone(&plan).replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+            })
+            .transpose()?,
         None => group(&plan, None, config)?,
     };
     Ok(match grouped {
@@ -370,14 +546,17 @@ pub(super) fn group_join(
     })
 }
 
-/// Groups the JOIN beneath row-preserving projections of an enclosing limit that
-/// needs `needed` rows.
+/// Groups the JOIN beneath row-preserving projections of an enclosing limit or
+/// sort that needs these rows of it.
 fn group_under_limit(
     plan: &Arc<dyn ExecutionPlan>,
-    needed: usize,
+    needed: Needed,
     config: &ConfigOptions,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let Some(needed) = needed.through(projection) else {
+            return Ok(None);
+        };
         return group_under_limit(projection.input(), needed, config)?
             .map(|input| {
                 Arc::clone(plan).replace_children(
@@ -387,14 +566,14 @@ fn group_under_limit(
             })
             .transpose();
     }
-    group(plan, Some(needed), config)
+    group(plan, Some(&needed), config)
 }
 
-/// Groups a JOIN by shard. `needed` is how many of its rows an enclosing limit
-/// needs, if any. `None` keeps ordinary execution.
+/// Groups a JOIN by shard. `needed` is which of its rows an enclosing limit or
+/// sort needs, if any. `None` keeps ordinary execution.
 fn group(
     plan: &Arc<dyn ExecutionPlan>,
-    needed: Option<usize>,
+    needed: Option<&Needed>,
     config: &ConfigOptions,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if plan.fetch().is_some() {
@@ -404,15 +583,20 @@ fn group(
         return Ok(None);
     };
     // Only the preserved side of an outer JOIN may be bounded: each of its rows
-    // yields output on its own, so any `needed` of them produce enough rows.
-    let (left_needed, right_needed) = match join.join_type() {
-        JoinType::Left => (needed, None),
-        JoinType::Right => (None, needed),
-        _ => (None, None),
+    // yields output on its own, so any `n` of them, or its first `n` in an order
+    // of its own columns, produce enough rows.
+    let preserved = match join.join_type() {
+        JoinType::Left => Some(JoinSide::Left),
+        JoinType::Right => Some(JoinSide::Right),
+        _ => None,
+    };
+    let scan = |side, input| match needed.filter(|_| preserved == Some(side)) {
+        Some(needed) => needed.preserved_scan(join, side, input),
+        None => shard_scan(input, None),
     };
     let (Some(left), Some(right)) = (
-        shard_scan(join.left(), left_needed),
-        shard_scan(join.right(), right_needed),
+        scan(JoinSide::Left, join.left()),
+        scan(JoinSide::Right, join.right()),
     ) else {
         return Ok(None);
     };
@@ -437,7 +621,11 @@ fn group(
             &left,
             &right,
             config.execution.target_partitions,
-            needed,
+            // A sort needs every shard's rows: no lane may stop early.
+            match needed {
+                Some(Needed::Any(n)) => Some(*n),
+                _ => None,
+            },
         )?,
         (ShardScan::Nodes(left), ShardScan::Nodes(right)) => {
             group_nodes(join, left, right, config)?
@@ -489,6 +677,10 @@ fn group_partitions(
         return Ok(None);
     }
     let merge = merge_plan(join)?;
+    // A scan beneath a preserved input's own sort is asked for that sort's first
+    // rows, as it would be with the sort right above it. Only a sort's: a scan
+    // beneath a limit keeps the access it has without one.
+    let demands = Demands::of(plan);
     // Each scan's partitions by owner, with the access that reads them.
     let mut owners = BTreeSet::new();
     let mut sides = Vec::new();
@@ -515,11 +707,14 @@ fn group_partitions(
                     .push((*partition, metadata.clone()));
                 owners.insert(owner);
             }
+            let demand = demands
+                .on(scan)
+                .filter(|demand| !demand.ordering.is_empty());
             for (owner, partitions) in groups {
                 let access = select_access(
                     &planning.source,
                     scan.0.predicate.as_ref(),
-                    None,
+                    demand,
                     &scan.0.schema,
                 )
                 .map_err(external)?;

@@ -809,7 +809,7 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
     .unwrap();
     let plan = newest(column("made", 1), Some(7), Arc::new(renamed));
     let demands = Demands::of(&plan);
-    let demand = demands.on(&source).unwrap();
+    let demand = demands.on(source.as_ref()).unwrap();
     assert_eq!(demand.fetch, 7);
     assert_eq!(
         demand.ordering,
@@ -838,9 +838,9 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
     )
     .unwrap();
     let plan = newest(column("later", 0), Some(7), Arc::new(computed));
-    assert!(Demands::of(&plan).on(&source).is_none());
+    assert!(Demands::of(&plan).on(source.as_ref()).is_none());
     let plan = newest(column("created_at", 1), None, Arc::clone(&source));
-    assert!(Demands::of(&plan).on(&source).is_none());
+    assert!(Demands::of(&plan).on(source.as_ref()).is_none());
 
     // One scan under two consumers: an unbounded one, or another bound. Two
     // scans are each their consumer's.
@@ -857,13 +857,16 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
         union(bounded(51, &shared), filter(service(), Arc::clone(&shared))),
         union(bounded(51, &shared), bounded(1, &shared)),
     ] {
-        assert!(Demands::of(&plan).on(&shared).is_none());
+        assert!(Demands::of(&plan).on(shared.as_ref()).is_none());
     }
     let (first, second) = (scan(), scan());
     let plan = union(bounded(51, &first), filter(service(), Arc::clone(&second)));
     let demands = Demands::of(&plan);
-    assert_eq!(demands.on(&first).map(|demand| demand.fetch), Some(51));
-    assert!(demands.on(&second).is_none());
+    assert_eq!(
+        demands.on(first.as_ref()).map(|demand| demand.fetch),
+        Some(51)
+    );
+    assert!(demands.on(second.as_ref()).is_none());
 }
 
 /// A partition that can't keep its index's order keeps its first `bound`

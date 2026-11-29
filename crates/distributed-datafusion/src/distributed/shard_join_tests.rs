@@ -15,7 +15,7 @@ use restate_clock::{UniqueTimestamp, time::MillisSinceEpoch};
 use restate_limiter::{Level, LimitKey};
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::invocation_status_table::{
-    InFlightInvocationMetadata, InvocationStatus, WriteInvocationStatusTable,
+    InFlightInvocationMetadata, InvocationStatus, StatusTimestamps, WriteInvocationStatusTable,
 };
 use restate_storage_api::journal_events::{EventView, WriteJournalEventsTable};
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
@@ -285,17 +285,26 @@ async fn cross_schema_fixture_with(
     for mut store in fixture.stores.iter().cloned() {
         let range = store.partition_key_range();
         let start = range.start();
+        let partition = u64::from(u16::from(store.partition_id()));
         let mut tx = store.transaction();
-        // Three unscoped invocations, two of them in flight, and one scoped one.
+        // Three unscoped invocations, two of them in flight, and one scoped one,
+        // created in that order, partition by partition: partition 7 holds the
+        // four newest.
+        let created = |n: u64| {
+            let mut invocation = InFlightInvocationMetadata::mock();
+            invocation.timestamps =
+                StatusTimestamps::init(MillisSinceEpoch::new(now.as_u64() + 4 * partition + n));
+            invocation
+        };
         for n in 0..3 {
             tx.put_invocation_status(
                 &InvocationId::from_parts(start + n, InvocationUuid::from_u128(n.into())),
-                &InvocationStatus::Invoked(InFlightInvocationMetadata::mock()),
+                &InvocationStatus::Invoked(created(n)),
             )
             .unwrap();
         }
         let scope = scope_in(range);
-        let mut scoped = InFlightInvocationMetadata::mock();
+        let mut scoped = created(3);
         scoped.invocation_target = scoped.invocation_target.with_scope(Some(scope.clone()));
         tx.put_invocation_status(
             &InvocationId::from_parts(scope.partition_key(), InvocationUuid::from_u128(9)),
@@ -751,11 +760,13 @@ impl Scan for FlakyNodeRows {
 
 /// Sorted rows, with columns joined by `|`, and sorted warned nodes.
 async fn rows_and_warnings(session: &dyn QuerySession, sql: &str) -> (Vec<String>, Vec<String>) {
-    let (rows, warned, _) = rows_of_execution(session, sql).await;
+    let (mut rows, warned, _) = rows_of_execution(session, sql).await;
+    rows.sort();
     (rows, warned)
 }
 
-/// [`rows_and_warnings`], with the execution that produced them.
+/// [`rows_and_warnings`], with the rows in the order the query returned them,
+/// and the execution that produced them.
 async fn rows_of_execution(
     session: &dyn QuerySession,
     sql: &str,
@@ -764,7 +775,7 @@ async fn rows_of_execution(
     let execution = (result.metadata.session_id.clone(), result.metadata.query_ts);
     let diagnostics = result.diagnostics;
     let batches = result.stream.try_collect::<Vec<_>>().await.unwrap();
-    let mut rows: Vec<_> = batches
+    let rows: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
             (0..batch.num_rows()).map(|row| {
@@ -777,7 +788,6 @@ async fn rows_of_execution(
             })
         })
         .collect();
-    rows.sort();
     let mut warned: Vec<_> = diagnostics
         .warnings()
         .iter()
@@ -886,6 +896,20 @@ async fn node_sharding_columns_join_per_node_and_drop_failed_nodes() {
         );
         assert_eq!(fixture.tasks.lock().len() - before, tasks, "{sql}");
     }
+    // A sorted page: each node's task keeps its own newest rows of `a`, beneath
+    // the JOIN, and the sort above all tasks picks the newest 2.
+    let before = fixture.tasks.lock().len();
+    assert_eq!(
+        rows_of_execution(
+            session.as_ref(),
+            "SELECT a.gen_node_id FROM nodes a LEFT JOIN nodes b ON a.plain_node_id = b.plain_node_id \
+             ORDER BY a.gen_node_id DESC LIMIT 2",
+        )
+        .await
+        .0,
+        strings(&["N3:1", "N2:1"]),
+    );
+    assert_eq!(fixture.tasks.lock().len() - before, 3);
     // A failed node drops its joined rows rather than NULL-extending the left side.
     assert_eq!(
         rows_and_warnings(
@@ -931,16 +955,25 @@ async fn node_sharding_columns_join_per_node_and_drop_failed_nodes() {
     );
 }
 
+/// The rows a query may return: any of these, or exactly these, in this order.
+enum Valid<'a> {
+    Among(&'a [String]),
+    Exactly(Vec<String>),
+}
+
 /// Query, row count, rows it may return, and admissions when shard-local.
 type LimitCase<'a> = (
     String,
     usize,
-    Option<&'a [String]>,
+    Option<Valid<'a>>,
     Option<std::ops::RangeInclusive<usize>>,
 );
 
+/// Bounds above an outer JOIN keep it shard-local when its preserved rows give
+/// enough: any `n` rows of a LIMIT, or the first `n` rows of a sort whose copy on
+/// the preserved side each partition then applies to its own rows.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
+async fn limits_keep_joins_shard_local_when_the_preserved_rows_suffice() {
     // One admission of the RIGHT JOIN is recorded late, during the next case, as
     // a query that stops early can leave admissions in flight. Each case counts
     // only its own execution's admissions.
@@ -963,23 +996,63 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
         "SELECT s.id, l.id FROM sys_invocation_status s JOIN sys_invocation_state l ON s.id = l.id";
     let view = "SELECT id, status FROM sys_invocation";
     let (all_left, all_inner, all_view) = (rows(left).await, rows(inner).await, rows(view).await);
+    let among = |rows| Some(Valid::Among(rows));
     #[rustfmt::skip]
-    let cases: [LimitCase; 7] = [
+    let mut cases: Vec<LimitCase> = vec![
         // Any 3 preserved rows give 3 rows: each owner opens at most one partition
         // of 4, and an owner that starts after the limit is met opens none.
-        (format!("{left} LIMIT 3"), 3, Some(&all_left), Some(1..=3)),
+        (format!("{left} LIMIT 3"), 3, among(&all_left), Some(1..=3)),
         ("SELECT l.id, s.id FROM sys_invocation_state l RIGHT JOIN sys_invocation_status s ON l.id = s.id LIMIT 3".to_owned(), 3, None, Some(1..=3)),
-        (format!("{view} LIMIT 3"), 3, Some(&all_view), Some(1..=3)),
+        (format!("{view} LIMIT 3"), 3, among(&all_view), Some(1..=3)),
         // An OFFSET needs its skipped rows too.
-        (format!("{left} LIMIT 3 OFFSET 30"), 2, Some(&all_left), Some(8..=8)),
+        (format!("{left} LIMIT 3 OFFSET 30"), 2, among(&all_left), Some(8..=8)),
         // Inner JOINs bound no input; an owner stops once it produced 3 rows, which
         // takes two partitions of 2.
-        (format!("{inner} LIMIT 3"), 3, Some(&all_inner), Some(2..=6)),
+        (format!("{inner} LIMIT 3"), 3, among(&all_inner), Some(2..=6)),
         // A smaller bound on the preserved side selects rows globally.
-        ("SELECT s.id, l.id FROM (SELECT id FROM sys_invocation_status LIMIT 1) s LEFT JOIN sys_invocation_state l ON s.id = l.id LIMIT 3".to_owned(), 1, Some(&all_left), None),
+        ("SELECT s.id, l.id FROM (SELECT id FROM sys_invocation_status LIMIT 1) s LEFT JOIN sys_invocation_state l ON s.id = l.id LIMIT 3".to_owned(), 1, among(&all_left), None),
         // So does any bound on the other side.
         ("SELECT s.id, l.id FROM sys_invocation_status s LEFT JOIN (SELECT id FROM sys_invocation_state LIMIT 1) l ON s.id = l.id LIMIT 3".to_owned(), 3, None, None),
+        // A sort without a LIMIT reads every row.
+        (format!("{left} ORDER BY s.created_at DESC"), 32, among(&all_left), Some(8..=8)),
     ];
+    // The first rows of a sort, `ORDER BY … LIMIT n OFFSET k`: DataFusion copies
+    // the sort onto the preserved side when its order reads only that side. Each
+    // partition keeps its own first `n + k` then, and the sort above all of them
+    // needs every partition: each is admitted once, for both inputs. The rows are
+    // the first of the same query without its LIMIT.
+    let preserved = |bound: &str| {
+        format!(
+            "SELECT s.id, l.id FROM (SELECT id, created_at FROM sys_invocation_status {bound}) s \
+             LEFT JOIN sys_invocation_state l ON s.id = l.id ORDER BY s.created_at DESC"
+        )
+    };
+    #[rustfmt::skip]
+    let sorted = [
+        // The UI's page of the view, whose JOIN is a RIGHT one, and a LEFT JOIN.
+        // Partition 7 holds the newest three invocations; with the OFFSET, the
+        // last comes from partition 6.
+        (format!("{view} ORDER BY created_at DESC"), 3, 0, true),
+        (format!("{left} ORDER BY s.created_at DESC"), 3, 0, true),
+        (format!("{left} ORDER BY s.created_at DESC"), 3, 2, true),
+        // Without a copy, as before: an inner JOIN, an order on the other side.
+        (format!("{inner} ORDER BY s.created_at DESC"), 3, 0, true),
+        (format!("{left} ORDER BY l.id DESC NULLS LAST, s.id"), 3, 0, true),
+        // A bound of the preserved input's own still selects rows globally: a sort
+        // that keeps fewer rows than the enclosing one needs, or an OFFSET.
+        (preserved("ORDER BY created_at DESC LIMIT 1"), 3, 0, false),
+        (preserved("ORDER BY created_at DESC LIMIT 3 OFFSET 2"), 3, 0, false),
+    ];
+    for (sql, limit, offset, local) in sorted {
+        let all = rows_of_execution(session.as_ref(), &sql).await.0;
+        let first: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+        let sql = match offset {
+            0 => format!("{sql} LIMIT {limit}"),
+            offset => format!("{sql} LIMIT {limit} OFFSET {offset}"),
+        };
+        let admissions = local.then_some(8..=8);
+        cases.push((sql, first.len(), Some(Valid::Exactly(first)), admissions));
+    }
     let delayed_into = format!("{view} LIMIT 3");
     let mut delayed_from = None;
     for (sql, expected, valid, admissions) in cases {
@@ -1006,11 +1079,13 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
             delayed_from = Some(execution);
         }
         assert_eq!(actual.len(), expected, "{sql}: {actual:?}");
-        if let Some(valid) = valid {
-            assert!(
+        match valid {
+            Some(Valid::Among(valid)) => assert!(
                 actual.iter().all(|row| valid.contains(row)),
                 "{sql}: {actual:?}"
-            );
+            ),
+            Some(Valid::Exactly(valid)) => assert_eq!(actual, valid, "{sql}"),
+            None => {}
         }
         let combined = observed
             .iter()
@@ -1023,6 +1098,33 @@ async fn limits_keep_joins_shard_local_when_any_preserved_rows_suffice() {
                 assert_eq!(combined, observed.len(), "{sql}: {observed:?}");
             }
             None => assert_eq!(combined, 0, "{sql}: {observed:?}"),
+        }
+    }
+    // A partition read runs its JOIN once per partition, and the copy of the sort
+    // right above the preserved read keeps that partition's first 3 rows.
+    for sql in [
+        format!("{view} ORDER BY created_at DESC LIMIT 3"),
+        format!("{left} ORDER BY s.created_at DESC LIMIT 3"),
+    ] {
+        let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .0
+            .into_iter()
+            .find_map(|row| row.strip_prefix("physical_plan|").map(str::to_owned))
+            .unwrap();
+        let lines: Vec<&str> = plan.lines().collect();
+        let reads: Vec<_> = (0..lines.len())
+            .filter(|&at| lines[at].contains("TableScanExec: table=sys_invocation_status"))
+            .collect();
+        assert_eq!(reads.len(), 3, "one per owner: {plan}");
+        for at in reads {
+            let ancestors = ancestors(&lines, at);
+            assert!(
+                ancestors[0].contains("SortExec: TopK(fetch=3)")
+                    && is_join(ancestors[1])
+                    && ancestors[2].contains("PartitionReadExec"),
+                "{sql}: {plan}"
+            );
         }
     }
 }
