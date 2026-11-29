@@ -1729,6 +1729,7 @@ async fn the_stage_index_covers_both_tables() {
     use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
     use restate_storage_api::vqueue_table::{ReadVQueueTable, StoredEntryRef};
     use restate_types::LockName;
+    use restate_types::identifiers::partitioner::HashPartitioner;
     use restate_types::vqueues::HandlerRef;
 
     RocksDbManager::init();
@@ -1742,7 +1743,13 @@ async fn the_stage_index_covers_both_tables() {
         UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(BASE + seconds * 1_000))
             .unwrap()
     };
-    let (a, b) = (VQueueId::custom(7, "a"), VQueueId::custom(7, "b"));
+    // Each object's queue is under its key's partition key, as the lock names
+    // below say.
+    let hash = HashPartitioner::compute_partition_key;
+    let (a, b) = (
+        VQueueId::custom(hash("k"), "a"),
+        VQueueId::custom(hash("j"), "b"),
+    );
     let target = |kind: EntryKind| EntryTargetRef::VirtualObject {
         scope: None,
         service: "Counter",
@@ -1892,8 +1899,8 @@ async fn the_stage_index_covers_both_tables() {
             },
         );
         ids.push((
-            key.entry_id().to_base_id(7),
-            key.entry_id().display(7).to_string(),
+            key.entry_id().to_base_id(qid.partition_key()),
+            key.entry_id().display(qid.partition_key()).to_string(),
         ));
     }
     tx.commit().await.unwrap();
@@ -2011,7 +2018,12 @@ async fn the_stage_index_covers_both_tables() {
         ),
     ] {
         let expected = sorted(&scanned(&sql)).await;
-        assert!(!expected.is_empty(), "{sql}");
+        // Not empty, nor an aggregate of no rows, such as the oldest entry of a
+        // queue the lock name didn't find.
+        assert!(
+            !expected.is_empty() && expected.iter().flatten().all(|value| !value.is_empty()),
+            "{sql}: {expected:?}"
+        );
         assert_eq!(sorted(&sql).await, expected, "{sql}");
         let plan = analyze(&sql).await;
         assert!(

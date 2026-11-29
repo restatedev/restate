@@ -16,6 +16,7 @@ use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
 
+use crate::selection::domain::Domain;
 use crate::{ShardingScheme, define_schema};
 
 define_schema! {
@@ -27,6 +28,12 @@ define_schema! {
         sharding: ShardingScheme::ByPartitionKey { is_leader_required: false },
         // A scoped vqueue's partition key is its scope's hash.
         sharding_columns { partition_key: PartitionKey, id: VQueueId, scope: Scope },
+        // An unscoped vqueue with a lock name, a virtual object's, is keyed by the
+        // lock name's key. That rule is conditional on a NULL scope, so it prunes
+        // shards but is not a sharding column.
+        shard_keys: |domains: VqueueMetaDomains| {
+            partition_keys(Domain::all(), domains.scope, &domains.lock_name)
+        },
         row: for<'a> VQueueMetaView<'a>, append: append_vqueue_meta,
         columns {
             /// Internal column that is used for partitioning. Can be ignored.
@@ -100,6 +107,20 @@ define_schema! {
             num_finished: u64 => DataType::UInt64,
         }
     }
+}
+
+/// Candidate partition keys of vqueues, as [`super::state::partition_keys`]
+/// gives them for objects: a scoped vqueue hashes its scope, and an unscoped one
+/// hashes its lock name's key ([`super::locks::lock_name_keys`]), as the vqueue
+/// of a virtual object's exclusive handlers does. A NULL lock name, or one that
+/// isn't `service/key`, leaves unscoped vqueues unrestricted.
+pub fn partition_keys(
+    keys: Domain<PartitionKey>,
+    scope: Domain<Option<ReString>>,
+    lock_name: &Domain<Option<ReString>>,
+) -> Domain<PartitionKey> {
+    let lock_name = lock_name.try_map_values(Clone::clone);
+    super::state::partition_keys(keys, scope, super::locks::lock_name_keys(&lock_name))
 }
 
 /// A borrowed vqueue metadata row.

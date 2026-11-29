@@ -67,11 +67,6 @@ pub fn partition_keys(
     lock_name: Domain<ReString>,
     acquired_by: Domain<Option<ReString>>,
 ) -> Domain<PartitionKey> {
-    let lock_keys = lock_name.try_map_values(|name| {
-        LockName::parse_unchecked(name)
-            .ok()
-            .map(|name| name.key().clone())
-    });
     let holders = acquired_by.try_map_values(|holder| {
         holder
             .as_deref()?
@@ -79,7 +74,17 @@ pub fn partition_keys(
             .ok()
             .map(|id| id.partition_key())
     });
-    super::state::partition_keys(keys, scope, lock_keys).intersect(holders)
+    super::state::partition_keys(keys, scope, lock_name_keys(&lock_name)).intersect(holders)
+}
+
+/// The keys of lock names: `Cart/alice` names the object `alice` and `Cart/a/b`
+/// the object `a/b`. A name that isn't `service/key` leaves them unrestricted.
+pub fn lock_name_keys(lock_name: &Domain<ReString>) -> Domain<ReString> {
+    lock_name.try_map_values(|name| {
+        LockName::parse_unchecked(name)
+            .ok()
+            .map(|name| name.key().clone())
+    })
 }
 
 /// A borrowed lock row.
