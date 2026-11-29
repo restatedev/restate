@@ -450,12 +450,14 @@ async fn explain_samples_show_types_and_nulls() {
             format!("SELECT s FROM typed WHERE s IN ({strings})"),
             r#"9 values, 9 distinct, sample=["NULL", "1", "a", …]"#,
         ),
+        // Selected rather than filtered: in a filter, DataFusion drops a NULL
+        // from an IN list and folds a NOT IN list with one to no rows.
         (
-            format!("SELECT s FROM typed WHERE s NOT IN ({strings}, NULL)"),
+            format!("SELECT s NOT IN ({strings}, NULL) FROM typed"),
             r#"10 values, 10 distinct, with NULL, sample=["NULL", "1", "a", …]"#,
         ),
         (
-            format!("SELECT s FROM typed WHERE s IN (NULL, {strings})"),
+            format!("SELECT s IN (NULL, {strings}) FROM typed"),
             r#"10 values, 10 distinct, with NULL, sample=[NULL, "NULL", "1", …]"#,
         ),
     ] {
@@ -578,7 +580,7 @@ impl TableProvider for ExplainCountingTable {
     async fn scan(
         &self,
         _: &dyn Session,
-        _: Option<&Vec<usize>>,
+        _: Option<&[usize]>,
         _: &[Expr],
         _: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

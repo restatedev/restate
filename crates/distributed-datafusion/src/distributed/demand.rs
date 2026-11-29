@@ -95,13 +95,13 @@ impl Demands {
     }
 
     /// The demand on `scan`, a table scan of the plan, if any.
-    pub(crate) fn on(&self, scan: &Arc<dyn ExecutionPlan>) -> Option<&Demand> {
+    pub(crate) fn on(&self, scan: &dyn ExecutionPlan) -> Option<&Demand> {
         self.0.get(&address(scan)).map(|(_, demand)| demand)
     }
 }
 
-fn address(plan: &Arc<dyn ExecutionPlan>) -> *const () {
-    Arc::as_ptr(plan) as *const ()
+fn address(plan: &dyn ExecutionPlan) -> *const () {
+    std::ptr::from_ref(plan) as *const ()
 }
 
 type Found = HashMap<*const (), (Arc<dyn ExecutionPlan>, Demand)>;
@@ -113,7 +113,7 @@ fn visit(
     reached: &mut HashMap<*const (), usize>,
 ) {
     if plan.downcast_ref::<TableScanExec>().is_some() {
-        *reached.entry(address(plan)).or_default() += 1;
+        *reached.entry(address(plan.as_ref())).or_default() += 1;
     }
     if let Some(sort) = plan.downcast_ref::<SortExec>()
         && let Some(fetch) = sort.fetch()
@@ -124,7 +124,7 @@ fn visit(
             residual: Vec::new(),
         };
         if let Some((scan, demand)) = follow(sort.input(), demand) {
-            found.insert(address(&scan), (scan, demand));
+            found.insert(address(scan.as_ref()), (scan, demand));
         }
     } else if let Some((fetch, input)) = unordered_limit(plan) {
         let demand = Demand {
@@ -134,7 +134,9 @@ fn visit(
         };
         // An ordered demand above, found first, takes precedence.
         if let Some((scan, demand)) = follow(input, demand) {
-            found.entry(address(&scan)).or_insert((scan, demand));
+            found
+                .entry(address(scan.as_ref()))
+                .or_insert((scan, demand));
         }
     }
     for child in plan.children() {

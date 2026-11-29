@@ -23,7 +23,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion::physical_optimizer::output_requirements::OutputRequirements;
-use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -121,7 +121,7 @@ fn optimize(
     // Restore native fetches after requirement enforcement has rebuilt exchanges.
     // In particular, absorb source limits before they can split same-owner stages.
     let plan = LimitPushdown::new().optimize(plan, &config)?;
-    let plan = SanityCheckPlan::new().optimize(plan, &config)?;
+    check_plan_tree_sanity(&plan, &config.optimizer)?;
     plan.transform_up(|plan| {
         if let Some(PlanningInput::UnionBranch(input)) = plan.downcast_ref::<PlanningInput>() {
             Ok(Transformed::yes(Arc::clone(input)))

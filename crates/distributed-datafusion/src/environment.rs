@@ -133,7 +133,8 @@ impl DataFusionEnv {
     ///
     /// Session defaults enable the information schema, use a batch size of 128, and resolve
     /// unqualified tables in `restate.public`. `datafusion_options` are applied last and may
-    /// override these settings, including the target partition count.
+    /// override these settings, including the target partition count, but not
+    /// `datafusion.execution.enable_nlj_coordinated_fallback`, which V2 keeps off.
     /// Query execution requires the binary's [`restate_clock::ClockUpkeep`] to be running.
     ///
     /// # Errors
@@ -172,6 +173,15 @@ impl DataFusionEnv {
         for (k, v) in datafusion_options {
             config.options_mut().set(k, v)?;
         }
+        // A memory-limited nested-loop join coordinates its fallback across all of its
+        // probe partitions, and waits until each has reached it. V2 runs partitions on
+        // their own (a partition read's template, a task on another node), so the wait
+        // would never end; with the fallback off, such a join fails as it did before
+        // DataFusion 56. V1 runs a plan's partitions together and keeps the default.
+        config
+            .options_mut()
+            .execution
+            .enable_nlj_coordinated_fallback = false;
 
         Ok(Self {
             runtime,
@@ -359,6 +369,14 @@ impl DataFusionEnv {
     ) -> Result<SessionState, DataFusionError> {
         let mut state =
             apply_default_features(builder.with_runtime_env(Arc::clone(&self.runtime))).build();
+        // A worker's session starts from DataFusion's defaults, and its task carries
+        // only the options in `TASK_OPTIONS`: keep the nested-loop join's coordinated
+        // fallback off here too (see `new`).
+        state
+            .config_mut()
+            .options_mut()
+            .execution
+            .enable_nlj_coordinated_fallback = false;
         datafusion_functions_json::register_all(&mut state)?;
         crate::order_key::register_on_worker(&mut state)?;
         Ok(state)

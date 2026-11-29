@@ -478,6 +478,14 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         "target_handler_name = 'promise'",
         "target_handler_name >= 'p' AND target_handler_name < 'q'",
     );
+    let view_status_page = "SELECT id, status, target FROM sys_invocation \
+        WHERE target_service_name = 'Promises' AND target_handler_name = 'promise' \
+        ORDER BY created_at DESC NULLS LAST LIMIT 9";
+    // The view passes the entry's stage and effective status through to the
+    // table's read as they are: conditions the status index's lanes narrow by.
+    let view_page = "SELECT id, stage, effective_status FROM sys_invocation \
+        WHERE stage = 'finished' AND effective_status = 'killed' \
+        AND target_service_name = 'Promises' ORDER BY created_at DESC NULLS LAST LIMIT 9";
     let indexed = [
         page.to_owned(),
         offset_page.clone(),
@@ -524,25 +532,18 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         outcomes.clone(),
         every_lane.into(),
         handler_range.clone(),
+        // Pages of the view: its sort and LIMIT reach the table through the
+        // view's outer join to the invoker's state.
+        view_status_page.to_owned(),
+        view_page.to_owned(),
     ];
-    // A view page scans too, but the view passes the entry's stage and
-    // effective status through to the table's read as they are: conditions the
-    // status index's lanes narrow by.
-    let view_page = "SELECT id, stage, effective_status FROM sys_invocation \
-        WHERE stage = 'finished' AND effective_status = 'killed' \
-        AND target_service_name = 'Promises' ORDER BY created_at DESC NULLS LAST LIMIT 9";
-    // Scanned: another order, a tie-breaker, no LIMIT, or a view above the
-    // table.
+    // Scanned: another order, a tie-breaker, or no LIMIT.
     let scans = [
         page.replace("NULLS LAST", "NULLS LAST, id"),
         "SELECT target_service_name, COUNT(*) FROM sys_invocation_status \
          WHERE target_service_name IN ('Promises', 'Utils', 'Missing') \
          GROUP BY target_service_name ORDER BY target_service_name"
             .into(),
-        "SELECT id, status, target FROM sys_invocation WHERE target_service_name = 'Promises' \
-         AND target_handler_name = 'promise' ORDER BY created_at DESC NULLS LAST LIMIT 9"
-            .into(),
-        view_page.into(),
     ];
     let sorted = |mut rows: Vec<Vec<String>>| {
         rows.sort();
@@ -637,10 +638,12 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     let plan = explained(view_page).await;
     let read = plan
         .lines()
-        .find(|line| line.contains("TableScanExec: table=sys_invocation_status"))
+        .find(|line| line.contains("IndexScanExec: table=sys_invocation_status"))
         .unwrap();
     assert!(
-        read.contains("stage@") && read.contains("effective_status@"),
+        read.contains("index=entry_by_status_created/1")
+            && read.contains("stage@")
+            && read.contains("effective_status@"),
         "{plan}"
     );
     // A partition that can't keep the index's order keeps the newest rows that

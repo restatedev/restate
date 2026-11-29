@@ -8,12 +8,13 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use arrow::ipc::CompressionType;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -47,6 +48,7 @@ use restate_types::net::distributed_query::{
     QueryTaskInstalled, QueryTaskReply, QueryTaskReplyBody, QueryTaskRequest, TaskOutcome,
 };
 use restate_types::net::{ProtocolVersion, RpcRequest};
+use restate_util_string::ReString;
 
 use crate::encode_schema;
 use crate::environment::DataFusionEnv;
@@ -501,6 +503,36 @@ fn closed_error() -> DataFusionError {
     )))
 }
 
+/// Sets a task's options ([`TASK_OPTIONS`](super::transport::TASK_OPTIONS)) on its
+/// session. A key this node's DataFusion doesn't know, which another version added
+/// or renamed, is skipped, so that nodes on different DataFusion versions still run
+/// each other's tasks; it is logged at debug level, since it recurs on every task
+/// while a cluster runs two versions. A known key with an invalid value fails the
+/// task.
+pub(super) fn set_task_options(
+    config: &mut ConfigOptions,
+    options: &BTreeMap<ReString, ReString>,
+) -> Result<()> {
+    static KNOWN: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        ConfigOptions::new()
+            .entries()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect()
+    });
+    for (name, value) in options {
+        if !name.starts_with("datafusion.") {
+            return Err(protocol_error(format!("invalid task option {name}")));
+        }
+        if !KNOWN.contains(name.as_str()) {
+            tracing::debug!(option = %name, "Skipping a query task option this node's DataFusion doesn't know");
+            continue;
+        }
+        config.set(name, value)?;
+    }
+    Ok(())
+}
+
 /// A request that doesn't fit the task's state, as a `PROTOCOL` task failure.
 fn protocol_error(message: impl Into<restate_util_string::ReString>) -> DataFusionError {
     DataFusionError::External(Box::new(QueryTaskError::new(
@@ -705,12 +737,7 @@ impl InstalledTask {
                         },
                     );
                 let mut state = env.build_worker_state(builder)?;
-                for (name, value) in options {
-                    if !name.starts_with("datafusion.") {
-                        return Err(protocol_error(format!("invalid task option {name}")));
-                    }
-                    state.config_mut().options_mut().set(&name, &value)?;
-                }
+                set_task_options(state.config_mut().options_mut(), &options)?;
                 state.config_mut().set_extension(Arc::new(id.query_ts));
                 state.config_mut().set_extension(metadata);
                 if let Some(collector) = collector {
