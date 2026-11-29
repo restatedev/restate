@@ -2756,8 +2756,9 @@ dependencies = [
 
 [[package]]
 name = "datafusion-distributed"
-version = "4.0.0"
-source = "git+https://github.com/restatedev/datafusion-distributed?rev=cbd361d25d1d3eb78c6d952e5e6f93526ddeb7f0#cbd361d25d1d3eb78c6d952e5e6f93526ddeb7f0"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17d4d6e03bcd728aac47a42b36ce79920df3c14bb953099ffe00b421e53baab9"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
