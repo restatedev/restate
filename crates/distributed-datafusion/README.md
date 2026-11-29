@@ -54,10 +54,10 @@ cargo nextest run -p restate-distributed-datafusion --all-features distributed::
 
 The [sparse MIN/MAX regression comparison](src/query_correctness/sparse_min_max.rs)
 runs the same sparse `sys_vqueue_entry_status` data through v1 and distributed v2, with aggregate
-dynamic-filter pushdown enabled and disabled. It is ignored by default while
-#5214 is unresolved; run it explicitly with:
+dynamic-filter pushdown enabled and disabled. It guards against #5214, wrong MIN/MAX results
+from the aggregate's dynamic filter, which DataFusion 56 fixed (apache/datafusion#25579):
 
 ```sh
 cargo nextest run -p restate-distributed-datafusion --all-features issue_5214 \
-  --run-ignored ignored-only --success-output immediate
+  --success-output immediate
 ```

@@ -573,7 +573,6 @@ fn cases(values: &[Option<i64>]) -> Vec<(Case, Vec<Cell>)> {
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Known failure: https://github.com/restatedev/restate/issues/5214"]
 async fn issue_5214_sparse_min_max_v1_v2() {
     run_sparse_min_max(true).await;
 }
@@ -706,7 +705,7 @@ async fn run_sparse_min_max(include_v1: bool) {
     let v2_predicates = fixture.v2_predicates.lock();
     eprintln!("issue_5214 v2_scan_predicates={v2_predicates:?}");
     // Current behaviour, to revisit when V2 accepts dynamic filters: no V2 scan
-    // receives one, which is also why V2 doesn't hit #5214 today.
+    // receives one, which is also why V2 didn't hit #5214 before DataFusion 56.
     assert!(
         v2_predicates.keys().all(|predicate| predicate == "<none>"),
         "a V2 scan received a dynamic filter: {v2_predicates:?}"
