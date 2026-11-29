@@ -283,7 +283,7 @@ impl datafusion::catalog::TableProvider for NodeFanOutTableProvider {
     async fn scan(
         &self,
         state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -312,7 +312,7 @@ impl datafusion::catalog::TableProvider for NodeFanOutTableProvider {
             limit,
             sharding_columns: crate::sharding::project_sharding_columns(
                 &self.sharding_columns,
-                projection.map(Vec::as_slice),
+                projection,
             ),
             distributed: state
                 .config()
@@ -323,7 +323,7 @@ impl datafusion::catalog::TableProvider for NodeFanOutTableProvider {
             projected_schema,
             filtered_nodes,
             scan,
-            self.statistics.clone().project(projection),
+            self.statistics.clone().project(projection.as_ref()),
         )?))
     }
 
