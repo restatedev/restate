@@ -1901,7 +1901,9 @@ async fn id_joins_merge_on_native_orders() {
 /// the probe side's source of the same partition reads it. Each partition's
 /// copy of the template has its own filter: with several copies running at
 /// once, a shared one would drop a partition's matches by another partition's
-/// keys, and the page would show NULL where an entry exists.
+/// keys, and the page would show NULL where an entry exists. The probe source
+/// reads the keys by primary key, once the join has published them, instead of
+/// scanning its partition.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn join_filters_stay_within_each_partition() {
     let (fixture, _captures) = cross_schema_fixture().await;
@@ -1940,4 +1942,30 @@ async fn join_filters_stay_within_each_partition() {
             "{page}"
         );
     }
+    // Every partition's probe source reads its build keys, all of its 4
+    // statuses, by key, and finds the 8 entries.
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {page}"))
+        .await
+        .0
+        .join("\n");
+    let probes: Vec<_> = analyzed
+        .lines()
+        .filter(|line| line.contains("TableScanExec: table=sys_vqueue_entry_status"))
+        .collect();
+    let total = |name: &str| -> u64 {
+        probes
+            .iter()
+            .map(|line| {
+                let start = line.find(&format!("{name}=")).expect(name) + name.len() + 1;
+                let digits: String = line[start..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse::<u64>().unwrap()
+            })
+            .sum()
+    };
+    assert_eq!(total("dynamic_lookups"), 8, "{analyzed}");
+    assert_eq!(total("requested_keys"), 32, "{analyzed}");
+    assert_eq!(total("read_rows"), 8, "{analyzed}");
 }
