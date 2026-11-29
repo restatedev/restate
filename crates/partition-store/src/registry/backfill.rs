@@ -24,12 +24,16 @@
 //! (see [`super::active`]). Entries written since an index was registered already
 //! list it, so a walk fills every other entry, in entry-status key order: it
 //! applies the entry to each of its indexes, its members, that the entry does not
-//! list yet, and rewrites the entry with their tokens added, keeping the tokens it
-//! already lists. Members share the traversal: each entry's status is read and its
-//! target resolved once. The contributions, the rewritten entries and the walk's
-//! cursor commit together, a slice at a time, so a write after the commit finds
-//! the tokens and replaces the filled contributions instead of adding them again.
-//! The cursor only records how far the walk got.
+//! list yet, and rewrites the entry with their tokens added. Of the tokens it
+//! already lists, the rewrite keeps those of indexes still Backfilling, as a write
+//! does, and drops the others: a Complete or dropped index never reads them, and
+//! its ID is never reused. An index another walk is still filling keeps its token,
+//! or that walk would fill the entry again. Members share the traversal: each
+//! entry's status is read and its target resolved once. The contributions, the
+//! rewritten entries and the walk's cursor commit together, a slice at a time,
+//! so a write after the commit finds the tokens and replaces the filled
+//! contributions instead of adding them again. The cursor only records how far
+//! the walk got.
 //!
 //! **Completion.** Once no entry remains up to the walk's end, the same commit
 //! settles each member, unlinks it and removes the walk. A member that joined at
@@ -64,6 +68,7 @@
 //! a slice at a time (see [`crate::walk::engine`]).
 
 use restate_storage_api::StorageError;
+use restate_storage_api::migration_job::MigrationJobIds;
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryStateRef, EntryStatusHeader, OwnedEntryStatusHeader,
 };
@@ -87,6 +92,9 @@ type Member = (&'static IndexDefinition, u32);
 /// The members of one walk.
 pub(crate) struct IndexBackfill {
     members: Vec<Member>,
+    /// The Backfilling indexes' tokens, which a filled entry keeps of those it
+    /// lists: the list a write in the same transaction stores.
+    unfinished: Vec<u8>,
 }
 
 impl IndexBackfill {
@@ -97,7 +105,10 @@ impl IndexBackfill {
                 "walk {walk} has more than 64 indexes"
             )));
         }
-        Ok(Self { members })
+        Ok(Self {
+            members,
+            unfinished: active.touched_by_on_write().to_vec(),
+        })
     }
 
     /// The members whose position is set in `filled_by`.
@@ -160,8 +171,12 @@ impl WalkJob for IndexBackfill {
             Ok(())
         })
         .map_err(|err| StorageError::Generic(err.context(format!("entry {entry}"))))?;
-        // Members are sorted by ID, so the tokens they add are too.
-        let touched_by = touched_by.with(self.filled(filled_by).map(|(_, id)| *id));
+        // Members are sorted by ID, so the tokens they add are too. The tokens of
+        // indexes no longer Backfilling are dropped.
+        let touched_by = touched_by.with(
+            self.filled(filled_by).map(|(_, id)| *id),
+            MigrationJobIds::from_bytes(&self.unfinished),
+        );
         tx.put_entry_status(key, header.vqueue_id(), &state, &touched_by);
         Ok(staged)
     }

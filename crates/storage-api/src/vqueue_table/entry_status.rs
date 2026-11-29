@@ -222,7 +222,8 @@ pub trait EntryStatusHeader: std::fmt::Debug {
     fn display_entry_id(&self) -> impl std::fmt::Display + '_;
     /// Which unfinished migration jobs already reflect this entry, as stored with
     /// the header; see [`MigrationJobIds`] for what that means and why it exists.
-    /// May include stale tokens of finished jobs until the entry is next written.
+    /// May include stale tokens of finished jobs until the entry is next written,
+    /// or filled by another job.
     /// A header built in memory has none unless stored tokens are attached with
     /// [`OwnedEntryStatusHeader::with_touched_by`].
     fn touched_by(&self) -> MigrationJobIds<'_>;
