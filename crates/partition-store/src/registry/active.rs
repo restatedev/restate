@@ -325,7 +325,8 @@ impl PublishedRegistry {
         Ok(entry.id)
     }
 
-    /// The token list every entry written now stores.
+    /// The token list every entry written now stores: the Backfilling indexes'
+    /// IDs. A backfill keeps only these of a filled entry's earlier tokens.
     pub(crate) fn touched_by_on_write(&self) -> &[u8] {
         &self.maintaining
     }
