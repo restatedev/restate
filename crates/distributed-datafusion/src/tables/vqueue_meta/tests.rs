@@ -313,6 +313,11 @@ async fn lock_names_find_their_partition() {
         |condition: &str| format!("SELECT id FROM sys_vqueue_meta WHERE {condition} ORDER BY id");
     let all = "[1, 2, 3, 4]".to_owned();
     let (k, tenant) = (partitions(&[hash("k")]), partitions(&[hash("tenant-a")]));
+    // The oldest inboxed entry's queries, with their queues' partition key.
+    let oldest = [
+        (unscoped_oldest.clone(), hash("k")),
+        (scoped_oldest.clone(), hash("tenant-a")),
+    ];
     // (query, meta partitions planned over four, meta rows read from one, rows)
     let cases = [
         (unscoped_stats, k.clone(), 2, 1),
@@ -371,20 +376,58 @@ async fn lock_names_find_their_partition() {
             .await
             .concat()
             .join("\n");
-        let meta = analyzed
-            .lines()
-            .find(|line| line.contains("table=sys_vqueue_meta"))
-            .unwrap_or_else(|| panic!("{analyzed}"));
-        let (_, read_rows) = meta
-            .split_once("read_rows=")
-            .unwrap_or_else(|| panic!("{meta}"));
-        let digits = read_rows
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(read_rows.len());
         assert_eq!(
-            read_rows[..digits].parse::<u64>().ok(),
+            read_rows(&analyzed, "sys_vqueue_meta"),
             Some(read),
-            "{sql}\n{meta}"
+            "{sql}\n{analyzed}"
         );
     }
+    // The semi-join of the oldest inboxed entry reads entries only where its
+    // queues are: in their partition, that partition's inboxed entries, one per
+    // object's queue, rather than every partition's.
+    for (sql, key) in oldest {
+        let plan = rows(split_session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        let entries = plan
+            .lines()
+            .find(|line| line.contains("table=sys_vqueue_entry_status"))
+            .unwrap_or_else(|| panic!("{plan}"));
+        assert!(
+            entries.contains(&format!("partitions={},", partitions(&[key]))),
+            "{sql}\n{plan}"
+        );
+        let (_, partition) = split
+            .iter()
+            .find(|(_, partition)| partition.key_range.contains(&key))
+            .unwrap();
+        let inboxed = queues
+            .iter()
+            .filter(|(scope, object, exclusive)| {
+                *exclusive && partition.key_range.contains(&hash(scope.unwrap_or(object)))
+            })
+            .count() as u64;
+        let analyzed = rows(split_session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert_eq!(
+            read_rows(&analyzed, "sys_vqueue_entry_status"),
+            Some(inboxed),
+            "{sql}\n{analyzed}"
+        );
+    }
+}
+
+/// The rows the read of `table` in `analyzed`, an EXPLAIN ANALYZE, read.
+fn read_rows(analyzed: &str, table: &str) -> Option<u64> {
+    let read = analyzed
+        .lines()
+        .find(|line| line.contains(&format!("table={table}")))?;
+    let (_, read_rows) = read.split_once("read_rows=")?;
+    let digits = read_rows
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(read_rows.len());
+    read_rows[..digits].parse().ok()
 }
