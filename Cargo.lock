@@ -7956,7 +7956,6 @@ dependencies = [
  "ahash",
  "anyhow",
  "arc-swap",
- "assert2",
  "async-trait",
  "axum",
  "bytes",

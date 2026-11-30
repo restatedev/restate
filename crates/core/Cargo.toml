@@ -42,7 +42,6 @@ restate-util-string = { workspace = true, features = ["metrics"] }
 ahash = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
-assert2 = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, default-features = false }
 bytes = { workspace = true }
