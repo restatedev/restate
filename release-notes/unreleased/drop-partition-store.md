@@ -41,6 +41,9 @@ To see what would happen without deleting anything, add `--dry-run`. The node ma
 checks and reports whether it would drop its copy and how much disk space that copy uses. The
 admin and the node log dry runs with a `[DRY RUN]` prefix.
 
+With `--json`, `drop-store` prints the outcome as a JSON object with `partition_id`, `node`,
+`dry_run`, `dropped` and `deleted_bytes`.
+
 #### Removing stale partition stores
 
 When a partition moves to other nodes, the nodes it left keep their copy of it on disk. The new

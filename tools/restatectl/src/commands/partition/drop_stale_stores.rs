@@ -219,17 +219,12 @@ async fn drop_stale_stores(
         }
         return Ok(());
     }
-    confirm_or_exit(&if opts.dry_run {
-        format!(
-            "[DRY RUN] Check which copies these nodes would drop ({total} requests, sent one at \
-            a time)?"
-        )
-    } else {
-        format!(
+    if !opts.dry_run {
+        confirm_or_exit(&format!(
             "This cannot be undone. Delete these nodes' local copies of partitions they are not \
             replicas of ({total} requests, sent one at a time)?"
-        )
-    })?;
+        ))?;
+    }
 
     let mut request_number = 0;
     let mut not_dropped = 0;
