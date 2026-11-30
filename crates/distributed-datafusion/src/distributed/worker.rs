@@ -399,6 +399,16 @@ impl DistributedQueryServer {
                                 None
                             });
                         }
+                        QueryTaskRequest::Filters(request) => {
+                            // Applied here, in arrival order, so that an earlier
+                            // version of a filter never replaces a later one. A task
+                            // that is gone reads no filters.
+                            let result = match tasks.get(&(peer, request.id)) {
+                                Some(task) => super::relay::apply_filters(&task.plan, &request.filters, &task.context),
+                                None => Ok(()),
+                            };
+                            reply.send(task_reply(result.map(|()| QueryTaskReplyBody::FiltersApplied(())), origin));
+                        }
                         QueryTaskRequest::Unknown => reply.send(task_reply(Err(protocol_error("unknown query task request")), origin)),
                     }
                 }

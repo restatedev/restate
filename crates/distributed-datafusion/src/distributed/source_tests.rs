@@ -1307,3 +1307,52 @@ fn copies_get_their_own_filters() {
     holds(read, false);
     holds(&topk, true);
 }
+
+/// A source's dynamic filters travel with its plan. A node leaves out one it
+/// can't decode, such as one of a later release, and keeps the others.
+#[restate_core::test]
+async fn sources_skip_dynamic_filters_they_cannot_decode() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::physical_expr::expressions::lit;
+
+    let core = TestCoreEnv::create_with_single_node(1, 1).await;
+    let context = super::super::tests::environment(1, 2)
+        .build_session_state()
+        .unwrap()
+        .task_ctx();
+    let converter = DefaultPhysicalProtoConverter {};
+    let codec = SourceCodec::default();
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let descriptor = SourceDescriptor {
+        table: StateTable::identity(),
+        owner: Some(core.metadata.my_node_id()),
+        ordering: vec![],
+        limit: None,
+        orders: Vec::new(),
+        work: SourceWork::TableScan(PartitionWork::from_reads(
+            Default::default(),
+            vec![PartitionScan {
+                partition: PartitionId::MIN,
+            }],
+        )),
+    };
+    let mut source = SourcePlan::new(descriptor, Arc::clone(&schema), None, None, None).unwrap();
+    let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![col("k", &schema).unwrap()],
+        lit(true),
+    ));
+    source.dynamic = vec![Arc::clone(&filter)];
+    let mut encoded = Vec::new();
+    codec
+        .try_encode(source.into_plan(), &mut encoded, &converter)
+        .unwrap();
+    let mut proto = SourceProto::decode(encoded.as_slice()).unwrap();
+    proto.dynamic.insert(0, PhysicalExprNode::default());
+    let decoded = codec
+        .try_decode(&proto.encode_to_vec(), &[], &context, &converter)
+        .unwrap();
+    let [kept] = &source_plan(decoded.as_ref()).unwrap().dynamic[..] else {
+        panic!("one filter kept");
+    };
+    assert_eq!(kept.expression_id(), filter.expression_id());
+}
