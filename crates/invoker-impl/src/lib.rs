@@ -61,17 +61,15 @@ use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
 use restate_util_time::DurationExt;
 use restate_worker_api::invoker::capacity::TokenBucket;
-use restate_worker_api::invoker::explicit_recovery::{
-    ErEffect, ErEffectKind, ErToInvoker, ExplicitRecoveryReader, FencedErEffect,
+use restate_worker_api::invoker::invocation_reader::InvocationReader;
+use restate_worker_api::invoker::{
+    Effect, EffectKind, FencedEffect, InvocationStatusReport, SuspensionDemand, SuspensionResource,
+    YieldReason,
 };
 
 use crate::explicit_recovery::{
-    EffectSink, ErInvocationStateMachine, ErTask, ErTaskEvent, ErTaskMessage, ErTaskOutput,
-};
-use restate_worker_api::invoker::invocation_reader::InvocationReader;
-use restate_worker_api::invoker::{
-    Effect, EffectKind, FencedEffect, InvocationStatusReport, InvokerProposal, SuspensionDemand,
-    SuspensionResource, YieldReason,
+    EffectSink, ErInvocationStateMachine, ErNotification, ErTask, ErTaskEvent, ErTaskMessage,
+    ErTaskOutput, FailureOutcome,
 };
 
 use crate::error::InvocationMemoryExhausted;
@@ -108,12 +106,12 @@ fn fence(
     token: FencingToken,
     received_at: Option<tokio::time::Instant>,
     effect: Effect,
-) -> InvokerProposal {
-    InvokerProposal::Durable(FencedEffect {
+) -> FencedEffect {
+    FencedEffect {
         fencing_token: token,
         effect: Box::new(effect),
         received_at,
-    })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,7 +283,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
         invoker_id: impl Into<InvokerId>,
         key_range: KeyRange,
         storage_reader: StorageReader,
-        sender: mpsc::Sender<InvokerProposal>,
+        sender: mpsc::Sender<FencedEffect>,
         schemas: Live<Schemas>,
         client: ServiceClient,
         action_token_bucket: Option<TokenBucket>,
@@ -340,7 +338,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
         invoker_id: impl Into<InvokerId>,
         key_range: KeyRange,
         storage_reader: StorageReader,
-        sender: mpsc::Sender<InvokerProposal>,
+        sender: mpsc::Sender<FencedEffect>,
         service_client_options: &ServiceClientOptions,
         schemas: Live<Schemas>,
         action_token_bucket: Option<TokenBucket>,
@@ -373,7 +371,7 @@ pub enum BuildError {
 
 impl<IR, Schemas> Service<IR, Schemas>
 where
-    IR: InvocationReader + ExplicitRecoveryReader + Clone + Send + Sync + 'static,
+    IR: InvocationReader + Clone + Send + Sync + 'static,
     Schemas: DeploymentResolver + InvocationTargetResolver + Clone + Send + Sync + 'static,
 {
     pub fn handle(&self) -> InvokerHandle {
@@ -447,7 +445,7 @@ struct ServiceInner<InvocationTaskRunner, Schemas, StorageReader> {
 impl<ITR, Schemas, IR> ServiceInner<ITR, Schemas, IR>
 where
     ITR: InvocationTaskRunner<IR>,
-    IR: InvocationReader + ExplicitRecoveryReader + Clone + Send + Sync + 'static,
+    IR: InvocationReader + Clone + Send + Sync + 'static,
     Schemas: DeploymentResolver + InvocationTargetResolver + Clone + Send + Sync + 'static,
 {
     // Returns true if we should execute another step, false if we should stop executing steps
@@ -493,8 +491,8 @@ where
                     InputCommand::CheckSuspensionDemand(resource) => {
                         self.handle_suspension_demand(options, &resource, EAGER_SUSPENSION_QUEUE_BLOCKED);
                     }
-                    InputCommand::ExplicitRecovery { invocation_id, message } => {
-                        self.handle_explicit_recovery_input(invocation_id, message);
+                    InputCommand::ErNotification { invocation_id, notification } => {
+                        self.handle_er_notification(invocation_id, notification);
                     }
                 }
             },
@@ -680,17 +678,18 @@ where
 
     // --- The explicit recovery protocol family
 
-    fn handle_explicit_recovery_input(
+    /// Forwards to the running attempt of the invocation. Dropped when none runs.
+    fn handle_er_notification(
         &mut self,
         invocation_id: InvocationId,
-        message: ErToInvoker,
+        notification: ErNotification,
     ) {
         match self.er_state_machines.get(&invocation_id) {
-            Some(sm) if sm.attempt == message.attempt() => {
-                let _ = sm.notifications_tx.send(message);
+            Some(sm) => {
+                let _ = sm.notifications_tx.send(notification);
             }
-            _ => {
-                trace!(restate.invocation.id = %invocation_id, ?message, "Dropping explicit recovery message: its attempt does not run");
+            None => {
+                trace!(restate.invocation.id = %invocation_id, ?notification, "Dropping explicit recovery notification: no attempt runs");
             }
         }
     }
@@ -698,7 +697,7 @@ where
     fn handle_er_invoke(
         &mut self,
         options: &InvokerOptions,
-        command: VQueueInvokeCommand,
+        mut command: VQueueInvokeCommand,
         attempt: NonZeroU32,
     ) {
         let invocation_id = command.invocation_id;
@@ -753,10 +752,13 @@ where
             .invocation_state_machine_manager
             .storage_reader()
             .clone();
+        // The scheduler supplies a pre-acquired lease, the initial memory of what the attempt
+        // reads from storage and sends to the SDK.
+        let budget = self.create_outbound_budget(options, command.permit.take_memory_budget());
         let abort_handle = spawn_invocation_task(
             &mut self.invocation_tasks,
             "explicit-recovery-task",
-            task.run(reader),
+            task.run(reader, budget),
         );
         debug!(
             restate.invocation.id = %invocation_id,
@@ -796,7 +798,7 @@ where
             fencing_token,
             event,
         } = message;
-        let Some(sm) = self.er_state_machines.get_mut(&invocation_id) else {
+        let Some(sm) = self.er_state_machines.get(&invocation_id) else {
             trace!(restate.invocation.id = %invocation_id, "Dropping output of an explicit recovery task without state machine");
             return;
         };
@@ -804,9 +806,8 @@ where
             trace!(restate.invocation.id = %invocation_id, "Dropping output of a stale explicit recovery task");
             return;
         }
-        let attempt = sm.attempt;
-        let (seq, kind) = match event {
-            ErTaskEvent::Effect { seq, kind } => (seq, kind),
+        let effect = match event {
+            ErTaskEvent::Effect { effect, .. } => effect,
             ErTaskEvent::Terminal(output) => {
                 let mut sm = self
                     .er_state_machines
@@ -814,61 +815,92 @@ where
                     .expect("checked above");
                 self.status_store.on_end(&invocation_id);
                 let kind = match output {
-                    ErTaskOutput::End(result) => ErEffectKind::End(result),
-                    ErTaskOutput::Restart(rule) => ErEffectKind::Restart {
-                        rule,
-                        idle_fallback: sm.idle_fallback(),
+                    ErTaskOutput::End(output) => EffectKind::ErEnd { output },
+                    // Not a failure: the invocation runs again, through the scheduler.
+                    ErTaskOutput::Restart { idle } => EffectKind::Yield {
+                        reason: YieldReason::ExplicitRecoveryRestart { idle },
+                        error_event: None,
+                        resume_at: None,
                     },
                     ErTaskOutput::Suspend {
                         received_notifications,
-                        outstanding,
-                    } => ErEffectKind::Suspend {
+                    } => EffectKind::ErSuspend {
                         received_notifications,
-                        idle_fallback: sm.idle_fallback(),
-                        outstanding,
                     },
                     ErTaskOutput::Failed(error) => {
-                        let outcome = sm.on_task_error(&error);
-                        warn_it!(
-                            error,
-                            restate.invocation.id = %invocation_id,
-                            restate.invocation.target = %sm.invocation_target,
-                            "Explicit recovery attempt {attempt} failed: {outcome:?}"
-                        );
-                        let report = error.into_invocation_error_report();
-                        let event = TransientErrorEvent {
-                            error_code: report.err.code(),
-                            error_message: report.err.message().to_owned(),
-                            error_stacktrace: report.err.stacktrace().map(|s| s.to_owned()),
-                            restate_doc_error_code: report
-                                .doc_error_code
-                                .map(|c| c.code().to_owned()),
-                            related_command_index: None,
-                            related_command_name: None,
-                            related_command_type: None,
-                        };
-                        ErEffectKind::Failed {
-                            error_event: Some(RawEvent::from(Event::TransientError(event))),
-                            outcome,
-                        }
+                        Self::er_failure_effect(&mut sm, invocation_id, error)
                     }
                 };
-                (u64::MAX, kind)
+                Box::new(Effect {
+                    invocation_id,
+                    kind,
+                })
             }
         };
         let _ = self
             .invocation_state_machine_manager
             .partition_sender()
-            .send(InvokerProposal::ExplicitRecovery(FencedErEffect {
+            .send(FencedEffect {
                 fencing_token,
-                effect: Box::new(ErEffect {
-                    invocation_id,
-                    attempt,
-                    seq,
-                    kind,
-                }),
-            }))
+                effect,
+                received_at: None,
+            })
             .await;
+    }
+
+    /// The effect of a failed attempt: the ones the durable execution family reports a failed
+    /// task with. Every retry goes through the scheduler.
+    fn er_failure_effect(
+        sm: &mut ErInvocationStateMachine,
+        invocation_id: InvocationId,
+        error: InvokerError,
+    ) -> EffectKind {
+        let outcome = sm.on_task_error(&error);
+        warn_it!(
+            error,
+            restate.invocation.id = %invocation_id,
+            restate.invocation.target = %sm.invocation_target,
+            "Explicit recovery attempt {} failed: {outcome:?}", sm.attempt
+        );
+        if let FailureOutcome::YieldForMemory { needed } = outcome {
+            return EffectKind::Yield {
+                reason: YieldReason::ExhaustedMemoryBudget {
+                    needed_memory: needed,
+                },
+                error_event: None,
+                resume_at: None,
+            };
+        }
+        let report = error.into_invocation_error_report();
+        let error_event = TransientErrorEvent {
+            error_code: report.err.code(),
+            error_message: report.err.message().to_owned(),
+            error_stacktrace: report.err.stacktrace().map(|s| s.to_owned()),
+            restate_doc_error_code: report.doc_error_code.map(|c| c.code().to_owned()),
+            related_command_index: None,
+            related_command_name: None,
+            related_command_type: None,
+        };
+        match outcome {
+            FailureOutcome::Retry {
+                resume_at,
+                retry_attempts,
+            } => EffectKind::Yield {
+                reason: YieldReason::TransientError {
+                    retry_attempts,
+                    retry_count_since_last_stored_command: 0,
+                },
+                error_event: Some(RawEvent::from(Event::TransientError(error_event))),
+                resume_at,
+            },
+            FailureOutcome::Pause => EffectKind::Paused {
+                paused_event: RawEvent::from(Event::Paused(PausedEvent {
+                    last_failure: Some(error_event),
+                })),
+            },
+            FailureOutcome::Fail(error) => EffectKind::Failed(error),
+            FailureOutcome::YieldForMemory { .. } => unreachable!("handled above"),
+        }
     }
 
     #[instrument(
@@ -2074,7 +2106,7 @@ mod tests {
 
     impl<ITR, Schemas, IR> ServiceInner<ITR, Schemas, IR>
     where
-        IR: InvocationReader + ExplicitRecoveryReader + Clone + Send + Sync + 'static,
+        IR: InvocationReader + Clone + Send + Sync + 'static,
         Schemas: DeploymentResolver + InvocationTargetResolver + Clone + Send + Sync + 'static,
     {
         #[allow(clippy::type_complexity)]
@@ -2087,7 +2119,7 @@ mod tests {
             mpsc::UnboundedSender<
                 restate_futures_util::command::Command<KeyRange, Vec<InvocationStatusReport>>,
             >,
-            mpsc::Receiver<InvokerProposal>,
+            mpsc::Receiver<FencedEffect>,
             Self,
         ) {
             let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -2633,8 +2665,6 @@ mod tests {
             *effects_rx
                 .try_recv()
                 .expect("expected a proposed transient error event")
-                .into_durable()
-                .unwrap()
                 .effect,
             pat!(Effect {
                 invocation_id: eq(invocation_id),
@@ -2691,8 +2721,6 @@ mod tests {
             *effects_rx
                 .try_recv()
                 .expect("expected a newly proposed transient error event for different content")
-                .into_durable()
-                .unwrap()
                 .effect,
             pat!(Effect {
                 invocation_id: eq(invocation_id),
@@ -2759,8 +2787,6 @@ mod tests {
             *effects_rx
                 .try_recv()
                 .expect("expected a proposed transient error event")
-                .into_durable()
-                .unwrap()
                 .effect,
             pat!(Effect {
                 invocation_id: eq(invocation_id),
@@ -2824,11 +2850,7 @@ mod tests {
             )
             .await;
         assert_that!(
-            effects_rx
-                .try_recv()
-                .expect("expected a Failed effect")
-                .into_durable()
-                .unwrap(),
+            effects_rx.try_recv().expect("expected a Failed effect"),
             pat!(FencedEffect {
                 effect: pat!(Effect {
                     invocation_id: eq(invocation_id),
@@ -2937,9 +2959,7 @@ mod tests {
 
         let effect = effects_rx
             .try_recv()
-            .expect("expected an effect to be emitted after pause")
-            .into_durable()
-            .unwrap();
+            .expect("expected an effect to be emitted after pause");
         assert_that!(
             *effect.effect,
             pat!(Effect {
@@ -3089,9 +3109,7 @@ mod tests {
 
         let effect = effects_rx
             .try_recv()
-            .expect("expected an effect to be emitted after kill")
-            .into_durable()
-            .unwrap();
+            .expect("expected an effect to be emitted after kill");
         assert_that!(
             *effect.effect,
             pat!(Effect {
@@ -3149,9 +3167,7 @@ mod tests {
         // Should emit Paused effect immediately with no last_failure
         let effect = effects_rx
             .try_recv()
-            .expect("expected Paused effect to be emitted")
-            .into_durable()
-            .unwrap();
+            .expect("expected Paused effect to be emitted");
         assert_that!(
             *effect.effect,
             pat!(Effect {
@@ -3216,9 +3232,7 @@ mod tests {
         // Should emit Paused effect (not Suspended) with no last_failure
         let effect = effects_rx
             .try_recv()
-            .expect("expected Paused effect to be emitted")
-            .into_durable()
-            .unwrap();
+            .expect("expected Paused effect to be emitted");
         assert_that!(
             *effect.effect,
             pat!(Effect {
@@ -3279,9 +3293,7 @@ mod tests {
         // Should emit Paused effect (not Kill or ScheduleRetry) with last_failure set
         let effect = effects_rx
             .try_recv()
-            .expect("expected Paused effect to be emitted")
-            .into_durable()
-            .unwrap();
+            .expect("expected Paused effect to be emitted");
         assert_that!(
             *effect.effect,
             pat!(Effect {
@@ -3344,9 +3356,7 @@ mod tests {
         // Should emit Paused effect immediately with last_failure populated from the error
         let effect = effects_rx
             .try_recv()
-            .expect("expected Paused effect to be emitted")
-            .into_durable()
-            .unwrap();
+            .expect("expected Paused effect to be emitted");
         assert_that!(
             *effect.effect,
             pat!(Effect {
@@ -3409,9 +3419,7 @@ mod tests {
         // Should emit EffectKind::Yield
         let effect = effects_rx
             .try_recv()
-            .expect("expected Yield effect to be emitted")
-            .into_durable()
-            .unwrap();
+            .expect("expected Yield effect to be emitted");
         assert_that!(
             *effect.effect,
             pat!(Effect {

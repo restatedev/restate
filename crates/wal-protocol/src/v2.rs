@@ -86,7 +86,6 @@ impl Header {
             | CommandKind::PauseInvocation
             | CommandKind::RestartAsNewInvocation
             | CommandKind::InvokerEffect
-            | CommandKind::ExplicitRecoveryEffect
             | CommandKind::Timer
             | CommandKind::ScheduleTimer
             | CommandKind::InvocationResponse
@@ -406,10 +405,6 @@ pub enum CommandKind {
     // * This command was _never_ produced by production code.
     //
     // __RESERVED__ PurgeVQueueMeta = 26,
-    /// An effect of an attempt of an invocation on the explicit recovery protocol family.
-    /// payload is flexbuffers encoded [`commands::ExplicitRecoveryEffectCommand`]
-    /// *Since v1.8.2
-    ExplicitRecoveryEffect = 27,
 }
 
 impl From<CommandKind> for u16 {
@@ -448,7 +443,6 @@ impl TryFrom<u16> for CommandKind {
             23 => Self::VQueuesPause,
             24 => Self::VQueuesResume,
             25 => Self::PauseInvocation,
-            27 => Self::ExplicitRecoveryEffect,
             other => {
                 return Err(ConversionError::unexpected_enum_variant(
                     "CommandKind",
@@ -759,6 +753,7 @@ mod test {
         assert_announce_leader_eq(&payload, &loaded_payload);
     }
 
+    /// The effects of the explicit recovery protocol family travel as invoker effects.
     #[test]
     fn explicit_recovery_effect_envelope_round_trip() {
         use std::num::NonZeroU32;
@@ -766,58 +761,39 @@ mod test {
         use bytes::Bytes;
 
         use restate_types::identifiers::{InvocationId, WithPartitionKey};
+        use restate_types::journal_events::RecordLevel;
         use restate_types::logs::HasRecordKeys;
-        use restate_worker_api::invoker::explicit_recovery::{
-            ErAction, ErEffect, ErEffectKind, ErStateScope,
-        };
+        use restate_worker_api::invoker::{Effect, EffectKind, ErAction, ErStateScope};
 
-        use restate_types::journal_events::{
-            ActionSummary, RecordLevel, RecordedAction, RecordedScope,
-        };
+        use crate::v2::commands::InvokerEffectCommand;
 
-        use crate::v2::commands::ExplicitRecoveryEffectCommand;
-
-        // The record, with absent fields (skipped when serialized) and a member.
-        let member = RecordedAction {
-            kind: "SetState".to_owned(),
-            name: String::new(),
-            parent_span_id: None,
-            result_id: None,
-            invocation_id_result_id: None,
-            level: RecordLevel::Full,
-            summary: ActionSummary {
-                scope: Some(RecordedScope::Invocation),
-                key: Some("k".to_owned()),
-                bytes: Some(1),
-                ..Default::default()
-            },
-            payload: Some("v".to_owned()),
-            members: vec![],
-        };
-        let record = RecordedAction {
-            kind: "AtomicGroup".to_owned(),
-            name: "commit".to_owned(),
-            parent_span_id: Some(3),
-            result_id: Some(5),
-            invocation_id_result_id: None,
-            level: RecordLevel::Summary,
-            summary: ActionSummary::default(),
-            payload: None,
-            members: vec![member],
-        };
         let invocation_id = InvocationId::mock_random();
-        let payload = ExplicitRecoveryEffectCommand::from(ErEffect {
+        let target = InvocationId::mock_random();
+        let payload = InvokerEffectCommand::from(Effect {
             invocation_id,
-            attempt: 2,
-            seq: 7,
-            kind: ErEffectKind::Action {
-                action: ErAction::Group(vec![ErAction::SetState {
-                    scope: ErStateScope::Invocation,
-                    key: Bytes::from_static(b"k"),
-                    value: Bytes::from_static(b"v"),
-                }]),
-                highest_result_id: NonZeroU32::new(5),
-                record: Some(Box::new(record.clone())),
+            kind: EffectKind::ErAction {
+                action: ErAction::Group {
+                    actions: vec![
+                        ErAction::SetState {
+                            scope: ErStateScope::Invocation,
+                            key: "k".into(),
+                            value: Bytes::from_static(b"v"),
+                            name: String::new(),
+                            parent_span_id: NonZeroU32::new(3),
+                            record: Some(RecordLevel::Full),
+                        },
+                        ErAction::Attach {
+                            target,
+                            result_id: NonZeroU32::new(5).unwrap(),
+                            name: "wait".to_owned(),
+                            parent_span_id: None,
+                            record: None,
+                        },
+                    ],
+                    name: "commit".to_owned(),
+                    parent_span_id: None,
+                    record: Some(RecordLevel::Summary),
+                },
             },
         });
         assert_eq!(
@@ -828,17 +804,34 @@ mod test {
         let mut buf = BytesMut::new();
         StorageCodec::encode(&Envelope::new(Dedup::None, payload), &mut buf).expect("to encode");
         let envelope: Envelope<Raw> = StorageCodec::decode(&mut buf).expect("to decode");
-        assert_eq!(envelope.kind(), CommandKind::ExplicitRecoveryEffect);
+        assert_eq!(envelope.kind(), CommandKind::InvokerEffect);
         let (_, decoded) = envelope
-            .into_typed::<ExplicitRecoveryEffectCommand>()
+            .into_typed::<InvokerEffectCommand>()
             .split()
             .expect("to decode");
         assert_eq!(decoded.invocation_id, invocation_id);
-        assert_eq!((decoded.attempt, decoded.seq), (2, 7));
+        let EffectKind::ErAction { action } = &decoded.kind else {
+            panic!("expected an action, got {:?}", decoded.kind);
+        };
+        assert_eq!(action.highest_result_id(), NonZeroU32::new(5));
         assert!(matches!(
-            &decoded.kind,
-            ErEffectKind::Action { action: ErAction::Group(members), highest_result_id, record: Some(decoded_record) }
-                if members.len() == 1 && *highest_result_id == NonZeroU32::new(5) && **decoded_record == record
+            action,
+            ErAction::Group { actions, name, record: Some(RecordLevel::Summary), .. }
+                if name == "commit" && matches!(
+                    actions.as_slice(),
+                    [
+                        ErAction::SetState {
+                            scope: ErStateScope::Invocation,
+                            key,
+                            value,
+                            parent_span_id,
+                            record: Some(RecordLevel::Full),
+                            ..
+                        },
+                        ErAction::Attach { target: attached, record: None, .. },
+                    ] if key == "k" && value.as_ref() == b"v"
+                        && *parent_span_id == NonZeroU32::new(3) && *attached == target
+                )
         ));
     }
 

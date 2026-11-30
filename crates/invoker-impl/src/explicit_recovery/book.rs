@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use bytestring::ByteString;
 
 use restate_service_protocol_explicit_recovery::proto::result_notification_message::Result as NotificationResult;
-use restate_types::journal_events::{OutstandingKind, OutstandingResult};
+use restate_types::journal_events::RecordLevel;
 
 /// A protocol violation by the SDK.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,21 +28,25 @@ impl Violation {
     }
 }
 
+/// A read of a signal that has not arrived yet: its result id, and how much of the signal the
+/// journal of the attempt keeps when it arrives.
+pub(crate) type SignalWaiter = (u32, Option<RecordLevel>);
+
 pub(crate) struct AttemptBook {
     /// `StartMessage.next_result_id`: no id of this attempt is below it.
     floor: u32,
     /// The highest result id used so far, 0 if none.
     last_result_id: u32,
-    /// The seq of the next proposed effect.
-    next_seq: u64,
-    /// Every effect up to this seq is applied.
-    applied_seq: u64,
-    /// Internal results owed once their effect is applied, by the effect's seq.
+    /// Actions proposed so far. The partition processor acks each of them, in order.
+    proposed: u64,
+    /// Acks received: the first `applied` actions are applied.
+    applied: u64,
+    /// Results owed once that many actions are applied.
     pending: BTreeMap<u64, Vec<(u32, NotificationResult)>>,
     /// Outstanding external results: call results and attaches.
     external: HashSet<u32>,
     /// Signal reads not satisfied yet.
-    signal_waiters: HashMap<(ByteString, u32), Vec<u32>>,
+    signal_waiters: HashMap<(ByteString, u32), Vec<SignalWaiter>>,
     /// Notifications written to the stream: results and the cancel signal.
     pub(crate) sent: u32,
     /// Forwards taken from the channel, whatever happened to them (D34).
@@ -51,20 +55,15 @@ pub(crate) struct AttemptBook {
     cancel_known: bool,
     /// Span ids started in this attempt.
     spans: HashSet<u32>,
-    /// What the record says of the external results not delivered yet, and whether their
-    /// action is recorded. Absent: the action is `RECORD_NONE`.
-    labels: HashMap<u32, (OutstandingResult, bool)>,
 }
 
 impl AttemptBook {
-    /// `first_seq` is the seq of the first effect the book proposes: effects proposed before
-    /// the book exists (the attempt start) took the seqs below it.
-    pub(crate) fn new(floor: u32, cancelled: bool, first_seq: u64) -> Self {
+    pub(crate) fn new(floor: u32, cancelled: bool) -> Self {
         Self {
             floor,
             last_result_id: 0,
-            next_seq: first_seq,
-            applied_seq: 0,
+            proposed: 0,
+            applied: 0,
             pending: Default::default(),
             external: Default::default(),
             signal_waiters: Default::default(),
@@ -72,49 +71,7 @@ impl AttemptBook {
             received_forwards: 0,
             cancel_known: cancelled,
             spans: Default::default(),
-            labels: Default::default(),
         }
-    }
-
-    /// Notes what a result the attempt may wait for is, for the record: `recorded` when its
-    /// action has a record, so that its delivery is recorded too.
-    pub(crate) fn label(
-        &mut self,
-        result_id: u32,
-        kind: OutstandingKind,
-        label: String,
-        recorded: bool,
-    ) {
-        self.labels.insert(
-            result_id,
-            (
-                OutstandingResult {
-                    result_id,
-                    kind,
-                    label,
-                },
-                recorded,
-            ),
-        );
-    }
-
-    /// A result reached the attempt: true if its delivery is recorded.
-    pub(crate) fn delivered(&mut self, result_id: u32) -> bool {
-        self.labels
-            .remove(&result_id)
-            .is_some_and(|(_, recorded)| recorded)
-    }
-
-    /// The external results the attempt waits for, in id order, but those of `RECORD_NONE`.
-    pub(crate) fn outstanding(&self) -> Vec<OutstandingResult> {
-        let mut outstanding: Vec<_> = self
-            .external
-            .iter()
-            .chain(self.signal_waiters.values().flatten())
-            .filter_map(|id| self.labels.get(id).map(|(o, _)| o.clone()))
-            .collect();
-        outstanding.sort_by_key(|o| o.result_id);
-        outstanding
     }
 
     /// Checks a result id used after every id before it, in the order of the wire. 0 is absent.
@@ -157,11 +114,6 @@ impl AttemptBook {
         Ok(())
     }
 
-    /// The highest result id used so far, if any.
-    pub(crate) fn last_result_id(&self) -> u32 {
-        self.last_result_id
-    }
-
     pub(crate) fn check_parent_span(&self, parent_span_id: u32) -> Result<(), Violation> {
         if parent_span_id != 0 && !self.spans.contains(&parent_span_id) {
             return Err(Violation::new(format!(
@@ -190,47 +142,81 @@ impl AttemptBook {
         Ok(())
     }
 
-    /// Proposes an effect: `internal` are owed once it is applied, `external` will arrive later.
+    /// Proposes an action: `internal` are owed once it is applied, `external` will arrive later.
     pub(crate) fn propose(
         &mut self,
         internal: Vec<(u32, NotificationResult)>,
         external: impl IntoIterator<Item = u32>,
-    ) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
+    ) {
+        self.proposed += 1;
         if !internal.is_empty() {
-            self.pending.insert(seq, internal);
+            self.pending
+                .entry(self.proposed)
+                .or_default()
+                .extend(internal);
         }
         self.external.extend(external);
-        seq
     }
 
-    /// Every effect up to `seq` is applied: returns the results now owed, in order.
-    pub(crate) fn applied(&mut self, seq: u64) -> Vec<(u32, NotificationResult)> {
-        self.applied_seq = self.applied_seq.max(seq);
-        let rest = self.pending.split_off(&(self.applied_seq + 1));
-        let due = std::mem::replace(&mut self.pending, rest);
-        due.into_values().flatten().collect()
+    /// Results of something that is not an action to apply: owed once every action proposed
+    /// before is applied. Returns them when that is now.
+    pub(crate) fn owe(
+        &mut self,
+        results: Vec<(u32, NotificationResult)>,
+    ) -> Vec<(u32, NotificationResult)> {
+        if self.all_applied() {
+            return results;
+        }
+        if !results.is_empty() {
+            self.pending
+                .entry(self.proposed)
+                .or_default()
+                .extend(results);
+        }
+        vec![]
+    }
+
+    /// One more action is applied, the next in the order proposed: returns the results now
+    /// owed, in order.
+    pub(crate) fn applied(&mut self) -> Vec<(u32, NotificationResult)> {
+        if self.all_applied() {
+            // An ack nothing waits for: nothing of this attempt is left to apply.
+            return vec![];
+        }
+        self.applied += 1;
+        self.pending.remove(&self.applied).unwrap_or_default()
     }
 
     pub(crate) fn all_applied(&self) -> bool {
-        self.applied_seq + 1 >= self.next_seq
+        self.applied >= self.proposed
     }
 
-    /// The runtime owes the attempt something: an action not applied, or a result not sent.
+    /// The runtime owes the attempt something: an action not applied, and the results that
+    /// wait for it.
     pub(crate) fn owes(&self) -> bool {
-        !self.all_applied() || !self.pending.is_empty()
+        !self.all_applied()
+    }
+
+    /// The attempt proposed an action.
+    pub(crate) fn proposed_any(&self) -> bool {
+        self.proposed > 0
     }
 
     pub(crate) fn has_external(&self) -> bool {
         !self.external.is_empty() || !self.signal_waiters.is_empty()
     }
 
-    pub(crate) fn wait_signal(&mut self, name: ByteString, index: u32, result_id: u32) {
+    pub(crate) fn wait_signal(
+        &mut self,
+        name: ByteString,
+        index: u32,
+        result_id: u32,
+        record: Option<RecordLevel>,
+    ) {
         self.signal_waiters
             .entry((name, index))
             .or_default()
-            .push(result_id);
+            .push((result_id, record));
     }
 
     /// A result forward: true if the attempt waits for it. A result for an id the attempt did
@@ -240,8 +226,8 @@ impl AttemptBook {
         self.external.remove(&result_id)
     }
 
-    /// A signal forward: the result ids of the reads it satisfies.
-    pub(crate) fn on_signal_forward(&mut self, name: &ByteString, index: u32) -> Vec<u32> {
+    /// A signal forward: the reads it satisfies.
+    pub(crate) fn on_signal_forward(&mut self, name: &ByteString, index: u32) -> Vec<SignalWaiter> {
         self.received_forwards += 1;
         self.signal_waiters
             .remove(&(name.clone(), index))
@@ -266,8 +252,8 @@ mod tests {
     }
 
     #[test]
-    fn result_ids() {
-        let mut book = AttemptBook::new(10, false, 2);
+    fn result_ids_and_spans() {
+        let mut book = AttemptBook::new(10, false);
         // Below the floor.
         assert!(book.use_id(9).is_err());
         // A call's ids in either order, then a group's members and its own id.
@@ -276,23 +262,34 @@ mod tests {
         book.use_id(13).unwrap();
         book.use_id(0).unwrap();
         book.use_id(15).unwrap();
-        assert_eq!(book.last_result_id(), 15);
         assert!(book.use_id_pair(16, 16).is_err());
+
+        assert!(book.start_span(0).is_err());
+        book.start_span(1).unwrap();
+        assert!(book.start_span(1).is_err());
+        book.check_parent_span(1).unwrap();
+        assert!(book.check_parent_span(2).is_err());
+        book.end_span(1).unwrap();
+        assert!(book.end_span(2).is_err());
     }
 
     #[test]
-    fn results_wait_for_applied_and_forwards_are_counted() {
-        // The attempt start took seq 1, and is not applied yet: the runtime owes it.
-        let mut book = AttemptBook::new(1, true, 2);
-        assert!(book.owes());
+    fn acks_are_counted_and_forwards_too() {
+        let mut book = AttemptBook::new(1, true);
+        // Nothing proposed: nothing is owed, and what waits for nothing is due at once.
+        assert!(!book.owes() && !book.proposed_any());
+        assert_eq!(book.owe(vec![(9, void())]), vec![(9, void())]);
+        assert!(book.applied().is_empty(), "an ack nobody waits for");
 
-        let seq_a = book.propose(vec![(1, void())], []);
-        let seq_b = book.propose(vec![(2, void())], [3]);
-        assert!(book.owes());
+        // Two actions; a result that is not an action's waits for both.
+        book.propose(vec![(1, void())], []);
+        book.propose(vec![(2, void())], [3]);
+        assert!(book.owe(vec![(4, void())]).is_empty());
+        assert!(book.owes() && book.proposed_any());
+        // The n-th ack is for the n-th action.
+        assert_eq!(book.applied(), vec![(1, void())]);
         assert!(!book.all_applied());
-        assert_eq!(book.applied(seq_a), vec![(1, void())]);
-        assert!(!book.all_applied());
-        assert_eq!(book.applied(seq_b), vec![(2, void())]);
+        assert_eq!(book.applied(), vec![(2, void()), (4, void())]);
         assert!(!book.owes());
         assert!(book.has_external());
 
@@ -305,22 +302,13 @@ mod tests {
         // Cancelled at the start: the cancel forward is counted, and not delivered.
         assert!(!book.on_cancel_forward());
 
-        book.wait_signal("s".into(), 0, 4);
+        book.wait_signal("s".into(), 0, 5, Some(RecordLevel::Full));
         assert!(book.has_external());
-        assert_eq!(book.on_signal_forward(&"s".into(), 1), Vec::<u32>::new());
-        assert_eq!(book.on_signal_forward(&"s".into(), 0), vec![4]);
+        assert!(book.on_signal_forward(&"s".into(), 1).is_empty());
+        assert_eq!(
+            book.on_signal_forward(&"s".into(), 0),
+            vec![(5, Some(RecordLevel::Full))]
+        );
         assert_eq!(book.received_forwards, 6);
-    }
-
-    #[test]
-    fn spans() {
-        let mut book = AttemptBook::new(1, false, 2);
-        assert!(book.start_span(0).is_err());
-        book.start_span(1).unwrap();
-        assert!(book.start_span(1).is_err());
-        book.check_parent_span(1).unwrap();
-        assert!(book.check_parent_span(2).is_err());
-        book.end_span(1).unwrap();
-        assert!(book.end_span(2).is_err());
     }
 }

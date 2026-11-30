@@ -19,6 +19,7 @@ pub mod default;
 mod header_name;
 pub mod header_value;
 mod map_as_vec;
+mod text_or_base64;
 mod version;
 
 pub use header_map::SerdeableHeaderHashMap;
@@ -27,4 +28,5 @@ pub use header_value::HeaderValueSerde;
 pub use map_as_vec::{MapAsVec, MapAsVecItem};
 #[cfg(feature = "proto")]
 pub use proto::ProtobufEncoded;
+pub use text_or_base64::TextOrBase64;
 pub use version::VersionSerde;

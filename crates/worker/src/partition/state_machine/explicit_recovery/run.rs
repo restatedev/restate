@@ -32,7 +32,7 @@ use restate_util_string::ReString;
 use restate_vqueues::VQueue;
 use restate_worker_api::processor::{FsmAccess, PartitionFeatures};
 
-use super::{AttemptEnd, er_of, record_attempt_ended};
+use super::{close_attempt, er_of};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
 
@@ -138,11 +138,11 @@ where
         // An attempt whose end was never recorded was lost: a failover, a crash.
         let previous = er_of(&mut metadata);
         if previous.attempt > 0 && !previous.attempt_ended {
-            record_attempt_ended(
+            close_attempt(
                 ctx,
                 &invocation_id,
                 &mut metadata,
-                AttemptEnd::new("lost", AttemptOutcome::Lost),
+                AttemptOutcome::Lost,
                 Some(AttemptCause::Restart),
             )?;
         }
@@ -154,6 +154,7 @@ where
         er.attempt += 1;
         er.forwarded_notifications = 0;
         er.action_applied = false;
+        er.awaited_recorded_results.clear();
         let attempt = er.attempt;
         metadata.timestamps.update(ctx.record_created_at);
         // Only the leader logs: followers, and a replay after a restart, apply the same Run.

@@ -66,7 +66,11 @@ pub enum YieldReason {
     /// An attempt of an invocation on the explicit recovery protocol family was shut down and
     /// restarts. Not a failure: the retry counters are reset.
     #[bilrost(tag(5), message)]
-    ExplicitRecoveryRestart,
+    ExplicitRecoveryRestart {
+        /// The attempt applied no action, and was not shut down for a reason of the deployment's
+        /// own: too many of these in a row end as a failure.
+        idle: bool,
+    },
     /// A yield reason not recognized by this node version or a yield that triggered
     /// through a path that doesn't expect yields (harmless).
     #[serde(other)]
@@ -85,7 +89,7 @@ impl std::fmt::Display for YieldReason {
             }
             YieldReason::TransientError { .. } => write!(f, "transient error"),
             YieldReason::InvokerLoadShedding => write!(f, "invoker load shedding"),
-            YieldReason::ExplicitRecoveryRestart => write!(f, "restart"),
+            YieldReason::ExplicitRecoveryRestart { .. } => write!(f, "restart"),
             YieldReason::PartitionLeaderChange => write!(f, "partition leader change"),
             YieldReason::Unknown => write!(f, "unknown"),
         }

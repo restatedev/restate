@@ -13,7 +13,7 @@ use std::pin::Pin;
 use bytes::Bytes;
 use bytestring::ByteString;
 use futures::future::Either;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt};
 
 use restate_memory::{
     ClaimedMemoryPool, LocalMemoryLease, LocalMemoryPool, NonZeroByteCount, OutOfMemory,
@@ -22,23 +22,16 @@ use restate_memory::{
 use restate_partition_store::{PartitionStore, PartitionStoreSnapshot};
 use restate_rocksdb::SinglePoolExecutor;
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
-use restate_storage_api::explicit_recovery_table::ReadExplicitRecoveryTable;
 use restate_storage_api::invocation_status_table::InvocationStatus;
-use restate_storage_api::state_table::ReadStateTable;
-use restate_storage_api::{
-    BudgetedReadError, StorageError, journal_table as journal_table_v1, journal_table_v2,
-};
+use restate_storage_api::{BudgetedReadError, StorageError, journal_table as journal_table_v1};
 use restate_types::identifiers::{InvocationId, ServiceId};
 use restate_types::invocation::Header;
 use restate_types::journal_v2::{InputCommand, SignalResult};
 use restate_types::schema::invocation_target::StatePreloadPolicy;
 use restate_worker_api::invoker::JournalMetadata;
-use restate_worker_api::invoker::explicit_recovery::{
-    ErAttemptMetadata, ExplicitRecoveryReader, ExplicitRecoveryReaderTransaction,
-};
 use restate_worker_api::invoker::invocation_reader::{
-    EagerState, InvocationReader, InvocationReaderError, InvocationReaderTransaction, JournalEntry,
-    JournalKind,
+    EagerState, ErAttemptMetadata, InvocationReader, InvocationReaderError,
+    InvocationReaderTransaction, JournalEntry, JournalKind,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -146,6 +139,61 @@ impl InvocationReader for InvokerStorageReader {
         Ok(self
             .storage
             .get_user_state_budgeted(service_id, key, budget, &self.executor)
+            .await?)
+    }
+
+    async fn read_er_object_state_keys_budgeted(
+        &mut self,
+        service_id: &ServiceId,
+        budget: &mut LocalMemoryPool,
+    ) -> Result<(Vec<Bytes>, LocalMemoryLease), InvokerStorageReaderError> {
+        // A snapshot: the keys are sized, then copied.
+        let snapshot = self
+            .storage
+            .snapshot()
+            .map_err(|_| InvokerStorageReaderError::Storage(StorageError::OperationalError))?;
+        Ok(snapshot
+            .get_user_state_keys_budgeted(service_id, budget)
+            .await?)
+    }
+
+    async fn read_er_invocation_state_entry_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        key: &ByteString,
+        budget: &mut LocalMemoryPool,
+    ) -> Result<Option<(Bytes, LocalMemoryLease)>, InvokerStorageReaderError> {
+        Ok(self
+            .storage
+            .get_invocation_state_budgeted(invocation_id, key, budget, &self.executor)
+            .await?)
+    }
+
+    async fn read_er_invocation_state_keys_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        budget: &mut LocalMemoryPool,
+    ) -> Result<(Vec<Bytes>, LocalMemoryLease), InvokerStorageReaderError> {
+        // A snapshot: the keys are sized, then copied.
+        let snapshot = self
+            .storage
+            .snapshot()
+            .map_err(|_| InvokerStorageReaderError::Storage(StorageError::OperationalError))?;
+        Ok(snapshot
+            .get_invocation_state_keys_budgeted(invocation_id, budget)
+            .await?)
+    }
+
+    async fn read_er_signal_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        name: &str,
+        index: u32,
+        budget: &mut LocalMemoryPool,
+    ) -> Result<Option<(SignalResult, LocalMemoryLease)>, InvokerStorageReaderError> {
+        Ok(self
+            .storage
+            .get_signal_budgeted(invocation_id, name, index, budget, &self.executor)
             .await?)
     }
 }
@@ -295,10 +343,6 @@ impl InvocationReaderTransaction for InvokerStorageReaderTransaction<'_> {
             EagerState::new_complete(stream)
         })
     }
-}
-
-impl ExplicitRecoveryReaderTransaction for InvokerStorageReaderTransaction<'_> {
-    type Error = InvokerStorageReaderError;
 
     async fn read_er_metadata(
         &mut self,
@@ -311,178 +355,68 @@ impl ExplicitRecoveryReaderTransaction for InvokerStorageReaderTransaction<'_> {
         let InvocationStatus::Invoked(metadata) = status else {
             return Ok(None);
         };
-        Ok(metadata.explicit_recovery.map(|status| ErAttemptMetadata {
-            status,
+        Ok(metadata.explicit_recovery.map(|er| ErAttemptMetadata {
+            attempt: er.attempt,
+            pinned_deployment_id: er.pinned_deployment_id,
+            next_result_id: er.next_result_id,
+            cancelled: er.cancelled,
+            idle_restart_streak: er.idle_restart_streak,
             span_context: metadata.journal_metadata.span_context,
-            journal_length: metadata.journal_metadata.length,
         }))
     }
 
-    async fn read_input(
+    async fn read_er_input_budgeted(
         &mut self,
         invocation_id: &InvocationId,
-    ) -> Result<Option<(Vec<Header>, Bytes)>, Self::Error> {
-        let Some(entry) = journal_table_v2::ReadJournalTable::get_journal_entry(
-            &mut self.snapshot,
-            *invocation_id,
-            0,
-        )
-        .await?
+        budget: &mut LocalMemoryPool,
+    ) -> Result<Option<(Vec<Header>, Bytes, LocalMemoryLease)>, Self::Error> {
+        // The input is entry 0 of the journal: the only journal entry the family writes before
+        // an invocation ends, and always in journal v2.
+        let Some((entry, lease)) = self
+            .snapshot
+            .get_journal_v2_entry_budgeted(*invocation_id, 0, budget, self.executor)
+            .await?
         else {
             return Ok(None);
         };
-        let entry =
-            journal_table_v2::ReadJournalTable::hydrate_journal_entry(&self.snapshot, entry)?;
         let input = entry
             .decode::<ServiceProtocolV4Codec, InputCommand>()
             .map_err(|e| StorageError::Conversion(e.into()))?;
-        Ok(Some((input.headers, input.payload)))
+        Ok(Some((input.headers, input.payload, lease)))
     }
 
-    async fn read_object_state_preload(
-        &mut self,
-        service_id: &ServiceId,
-        policy: &StatePreloadPolicy,
-        size_limit: usize,
-    ) -> Result<(Vec<(Bytes, Bytes)>, bool), Self::Error> {
-        let entries = match policy {
-            StatePreloadPolicy::All => {
-                ReadStateTable::get_all_user_states_for_service(&self.snapshot, service_id)?
-                    .try_collect()
-                    .await?
-            }
-            StatePreloadPolicy::Partial(keys) => {
-                let mut entries = Vec::with_capacity(keys.len());
-                for key in keys {
-                    let key = key.as_bytes().clone();
-                    if let Some(value) =
-                        ReadStateTable::get_user_state(&mut self.snapshot, service_id, &key).await?
-                    {
-                        entries.push((key, value));
-                    }
-                }
-                entries
-            }
-        };
-        Ok(preload_within(entries, policy, size_limit))
-    }
-
-    async fn read_invocation_state_preload(
-        &mut self,
+    fn read_er_invocation_state_budgeted<'a>(
+        &'a mut self,
         invocation_id: &InvocationId,
-        policy: &StatePreloadPolicy,
-        size_limit: usize,
-    ) -> Result<(Vec<(Bytes, Bytes)>, bool), Self::Error> {
-        let entries = match policy {
+        eager_state_config: &StatePreloadPolicy,
+        budget: ClaimedMemoryPool<'a>,
+    ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error> {
+        Ok(match eager_state_config {
             StatePreloadPolicy::All => {
-                ReadExplicitRecoveryTable::get_all_invocation_state(
-                    &mut self.snapshot,
+                let stream = self.snapshot.get_all_invocation_state_budgeted(
                     invocation_id,
-                )
-                .await?
+                    budget,
+                    self.executor,
+                )?;
+                EagerState::new_complete(Box::pin(PinnableMapErr::new(
+                    stream,
+                    InvokerStorageReaderError::from,
+                )))
             }
-            StatePreloadPolicy::Partial(keys) => {
-                let mut entries = Vec::with_capacity(keys.len());
-                for key in keys {
-                    let key = key.as_bytes().clone();
-                    if let Some(value) = ReadExplicitRecoveryTable::get_invocation_state(
-                        &mut self.snapshot,
-                        invocation_id,
-                        &key,
-                    )
-                    .await?
-                    {
-                        entries.push((key, value));
-                    }
-                }
-                entries
+            // Only the whitelisted keys, via point reads: the result is partial.
+            StatePreloadPolicy::Partial(eager_keys) => {
+                let stream = self.snapshot.get_invocation_states_budgeted(
+                    invocation_id,
+                    eager_keys.as_ref(),
+                    budget,
+                    self.executor,
+                )?;
+                EagerState::new_partial(Box::pin(PinnableMapErr::new(
+                    stream,
+                    InvokerStorageReaderError::from,
+                )))
             }
-        };
-        Ok(preload_within(entries, policy, size_limit))
-    }
-}
-
-/// The entries, in order, as long as they fit `size_limit` bytes. Complete only when the policy
-/// preloads everything and nothing was left out.
-fn preload_within(
-    entries: Vec<(Bytes, Bytes)>,
-    policy: &StatePreloadPolicy,
-    size_limit: usize,
-) -> (Vec<(Bytes, Bytes)>, bool) {
-    let mut size = 0usize;
-    let total = entries.len();
-    let kept: Vec<_> = entries
-        .into_iter()
-        .take_while(|(k, v)| {
-            size += k.len() + v.len();
-            size <= size_limit
         })
-        .collect();
-    let partial = kept.len() < total || !matches!(policy, StatePreloadPolicy::All);
-    (kept, partial)
-}
-
-impl ExplicitRecoveryReader for InvokerStorageReader {
-    type ErTransaction<'a> = InvokerStorageReaderTransaction<'a>;
-
-    fn er_transaction(&mut self) -> Result<Self::ErTransaction<'_>, Self::Error> {
-        self.transaction()
-    }
-
-    async fn read_object_state(
-        &mut self,
-        service_id: &ServiceId,
-        key: &Bytes,
-    ) -> Result<Option<Bytes>, Self::Error> {
-        Ok(ReadStateTable::get_user_state(&mut self.storage, service_id, key).await?)
-    }
-
-    async fn read_object_state_keys(
-        &mut self,
-        service_id: &ServiceId,
-    ) -> Result<Vec<Bytes>, Self::Error> {
-        Ok(
-            ReadStateTable::get_all_user_states_for_service(&self.storage, service_id)?
-                .map(|entry| entry.map(|(key, _)| key))
-                .try_collect()
-                .await?,
-        )
-    }
-
-    async fn read_invocation_state(
-        &mut self,
-        invocation_id: &InvocationId,
-        key: &Bytes,
-    ) -> Result<Option<Bytes>, Self::Error> {
-        Ok(
-            ReadExplicitRecoveryTable::get_invocation_state(&mut self.storage, invocation_id, key)
-                .await?,
-        )
-    }
-
-    async fn read_invocation_state_keys(
-        &mut self,
-        invocation_id: &InvocationId,
-    ) -> Result<Vec<Bytes>, Self::Error> {
-        Ok(
-            ReadExplicitRecoveryTable::get_all_invocation_state(&mut self.storage, invocation_id)
-                .await?
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect(),
-        )
-    }
-
-    async fn read_signal(
-        &mut self,
-        invocation_id: &InvocationId,
-        name: &str,
-        index: u32,
-    ) -> Result<Option<SignalResult>, Self::Error> {
-        Ok(
-            ReadExplicitRecoveryTable::get_signal(&mut self.storage, invocation_id, name, index)
-                .await?,
-        )
     }
 }
 
@@ -490,25 +424,31 @@ impl ExplicitRecoveryReader for InvokerStorageReader {
 mod tests {
     use bytes::Bytes;
     use bytestring::ByteString;
+    use futures::TryStreamExt;
 
     use super::InvokerStorageReader;
+    use restate_memory::{LendableMemoryPool, LocalMemoryPool};
     use restate_partition_store::PartitionStoreManager;
     use restate_rocksdb::RocksDbManager;
+    use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
     use restate_storage_api::Transaction;
     use restate_storage_api::explicit_recovery_table::WriteExplicitRecoveryTable;
     use restate_storage_api::invocation_status_table::{
         ExplicitRecoveryStatus, InFlightInvocationMetadata, InvocationStatus,
         WriteInvocationStatusTable,
     };
+    use restate_storage_api::journal_table_v2::WriteJournalTable;
     use restate_storage_api::state_table::WriteStateTable;
-    use restate_types::identifiers::{InvocationId, PartitionId};
-    use restate_types::invocation::InvocationTarget;
-    use restate_types::journal_v2::SignalResult;
+    use restate_types::identifiers::{DeploymentId, InvocationId, PartitionId};
+    use restate_types::invocation::{Header, InvocationTarget};
+    use restate_types::journal_v2::{Entry, InputCommand, SignalResult};
     use restate_types::partitions::Partition;
     use restate_types::schema::invocation_target::StatePreloadPolicy;
     use restate_types::sharding::KeyRange;
-    use restate_worker_api::invoker::explicit_recovery::{
-        ExplicitRecoveryReader, ExplicitRecoveryReaderTransaction,
+    use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
+    use restate_types::time::MillisSinceEpoch;
+    use restate_worker_api::invoker::invocation_reader::{
+        InvocationReader, InvocationReaderTransaction,
     };
 
     #[restate_core::test]
@@ -525,9 +465,13 @@ mod tests {
         let invocation_id = InvocationId::mock_generate(&target);
         let er = ExplicitRecoveryStatus {
             attempt: 2,
+            pinned_deployment_id: Some(DeploymentId::new()),
+            cancelled: true,
+            idle_restart_streak: 3,
             ..ExplicitRecoveryStatus::new()
         };
         let (a, b) = (Bytes::from_static(b"a"), Bytes::from_static(b"b"));
+        let headers = vec![Header::new("k", "v")];
         let mut txn = store.transaction();
         txn.put_invocation_status(
             &invocation_id,
@@ -536,6 +480,21 @@ mod tests {
                 explicit_recovery: Some(er.clone()),
                 ..InFlightInvocationMetadata::mock()
             }),
+        )
+        .unwrap();
+        txn.put_journal_entry(
+            &invocation_id,
+            0,
+            &StoredRawEntry::new(
+                StoredRawEntryHeader::new(MillisSinceEpoch::now()),
+                Entry::from(InputCommand {
+                    headers: headers.clone(),
+                    payload: Bytes::from_static(b"input"),
+                    name: Default::default(),
+                })
+                .encode::<ServiceProtocolV4Codec>(),
+            ),
+            &[],
         )
         .unwrap();
         txn.put_user_state(&service_id, &a, Bytes::from_static(b"object"))
@@ -550,83 +509,141 @@ mod tests {
 
         let executor = store.partition_db().rocksdb().executor().low_pri().clone();
         let mut reader = InvokerStorageReader::new(store, executor);
+        let mut budget = LendableMemoryPool::new(LocalMemoryPool::unlimited());
 
         // In the snapshot an attempt starts from.
         {
-            let mut txn = reader.er_transaction().unwrap();
+            let mut txn = reader.transaction().unwrap();
             let metadata = txn.read_er_metadata(&invocation_id).await.unwrap().unwrap();
-            assert_eq!(metadata.status, er);
             assert_eq!(
-                txn.read_invocation_state_preload(
+                (
+                    metadata.attempt,
+                    metadata.pinned_deployment_id,
+                    metadata.next_result_id,
+                    metadata.cancelled,
+                    metadata.idle_restart_streak
+                ),
+                (
+                    er.attempt,
+                    er.pinned_deployment_id,
+                    er.next_result_id,
+                    er.cancelled,
+                    er.idle_restart_streak
+                )
+            );
+
+            let (read_headers, input, lease) = txn
+                .read_er_input_budgeted(&invocation_id, budget.claim().await.into_mut())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (read_headers, input),
+                (headers, Bytes::from_static(b"input"))
+            );
+            assert!(lease.size() > 0);
+
+            // The whole invocation state: complete, with a lease for each entry.
+            let state = txn
+                .read_er_invocation_state_budgeted(
                     &invocation_id,
                     &StatePreloadPolicy::All,
-                    usize::MAX
+                    budget.claim().await,
                 )
-                .await
-                .unwrap(),
-                (
-                    vec![
-                        (a.clone(), Bytes::from_static(b"1")),
-                        (b.clone(), Bytes::from_static(b"2"))
-                    ],
-                    false
-                )
-            );
-            // Cut by the size limit: partial.
+                .unwrap();
+            assert!(!state.is_partial());
+            let entries: Vec<_> = state.into_inner().try_collect().await.unwrap();
             assert_eq!(
-                txn.read_invocation_state_preload(&invocation_id, &StatePreloadPolicy::All, 2)
-                    .await
-                    .unwrap(),
-                (vec![(a.clone(), Bytes::from_static(b"1"))], true)
+                entries
+                    .iter()
+                    .map(|(k, v, lease)| (k.clone(), v.clone(), lease.size() > 0))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (a.clone(), Bytes::from_static(b"1"), true),
+                    (b.clone(), Bytes::from_static(b"2"), true)
+                ]
             );
+            drop(entries);
+
             // A whitelist: only the keys with a value, and partial.
             let whitelist = StatePreloadPolicy::Partial(vec![
                 ByteString::from_static("b"),
                 ByteString::from_static("zzz"),
             ]);
+            let state = txn
+                .read_er_invocation_state_budgeted(&invocation_id, &whitelist, budget.claim().await)
+                .unwrap();
+            assert!(state.is_partial());
+            let entries: Vec<_> = state.into_inner().try_collect().await.unwrap();
             assert_eq!(
-                txn.read_invocation_state_preload(&invocation_id, &whitelist, usize::MAX)
-                    .await
-                    .unwrap(),
-                (vec![(b.clone(), Bytes::from_static(b"2"))], true)
-            );
-            assert_eq!(
-                txn.read_object_state_preload(&service_id, &StatePreloadPolicy::All, usize::MAX)
-                    .await
-                    .unwrap(),
-                (vec![(a.clone(), Bytes::from_static(b"object"))], false)
+                entries
+                    .iter()
+                    .map(|(k, v, _)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>(),
+                vec![(b.clone(), Bytes::from_static(b"2"))]
             );
         }
 
-        // While the attempt runs: the latest committed state.
-        assert_eq!(
-            reader.read_object_state(&service_id, &a).await.unwrap(),
-            Some(Bytes::from_static(b"object"))
-        );
-        assert_eq!(
-            reader.read_object_state_keys(&service_id).await.unwrap(),
-            vec![a.clone()]
-        );
-        assert_eq!(
+        // While the attempt runs: the latest committed state, with a lease for what is read.
+        let mut budget = LocalMemoryPool::unlimited();
+        let (keys, lease) = reader
+            .read_er_object_state_keys_budgeted(&service_id, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(keys, vec![a.clone()]);
+        assert!(lease.size() > 0);
+        let (keys, lease) = reader
+            .read_er_invocation_state_keys_budgeted(&invocation_id, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(keys, vec![a, b]);
+        assert!(lease.size() > 0);
+        let (value, lease) = reader
+            .read_er_invocation_state_entry_budgeted(
+                &invocation_id,
+                &ByteString::from_static("b"),
+                &mut budget,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, Bytes::from_static(b"2"));
+        assert_eq!(lease.size(), 2);
+        assert!(
             reader
-                .read_invocation_state_keys(&invocation_id)
+                .read_er_invocation_state_entry_budgeted(
+                    &invocation_id,
+                    &ByteString::from_static("zzz"),
+                    &mut budget,
+                )
                 .await
-                .unwrap(),
-            vec![a, b]
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(
+        let (signal, _lease) = reader
+            .read_er_signal_budgeted(&invocation_id, "approval", 0, &mut budget)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(signal, SignalResult::Void);
+        assert!(
             reader
-                .read_signal(&invocation_id, "approval", 0)
+                .read_er_signal_budgeted(&invocation_id, "approval", 1, &mut budget)
                 .await
-                .unwrap(),
-            Some(SignalResult::Void)
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(
+
+        // An invocation that is not on the family has no attempt to start.
+        let other = InvocationId::mock_random();
+        assert!(
             reader
-                .read_signal(&invocation_id, "approval", 1)
+                .transaction()
+                .unwrap()
+                .read_er_metadata(&other)
                 .await
-                .unwrap(),
-            None
+                .unwrap()
+                .is_none()
         );
     }
 }

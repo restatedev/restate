@@ -32,7 +32,7 @@ use restate_storage_api::{BudgetedReadError, StorageError};
 use crate::keys::KeyKind;
 use crate::offloaded_reads::OffloadedRead;
 use crate::scan::PhysicalScan;
-use crate::{PartitionReadSnapshot, TableScanIterationDecision};
+use crate::{PartitionReadSnapshot, StorageIterator, TableScanIterationDecision};
 
 /// How many rows a budgeted scan of an invocation's journal or state reads on
 /// its caller's task before it continues on a storage worker, so that a long
@@ -93,6 +93,40 @@ where
         // The value is dropped: it isn't kept in memory while waiting.
         reserved = Some(budget.reserve(cost).await?);
     }
+}
+
+/// The keys of the rows of a scan, each decoded from its stored key by
+/// `decode`, with one lease for all of them. The size of the stored keys is
+/// reserved from `budget` before any of them is copied.
+///
+/// `scan` is run twice, to size the keys and then to copy them, so it must
+/// scan a snapshot. Both scans read on the calling task.
+pub(crate) async fn budgeted_keys<I, B>(
+    mut scan: impl FnMut() -> Result<I, StorageError>,
+    budget: &mut B,
+    decode: impl Fn(&[u8]) -> Result<Bytes, StorageError>,
+) -> Row<(Vec<Bytes>, LocalMemoryLease)>
+where
+    I: StorageIterator,
+    B: ReserveMemory,
+{
+    let (mut count, mut cost) = (0usize, 0usize);
+    {
+        let mut rows = scan()?;
+        while let Some((key, _)) = rows.item()? {
+            count += 1;
+            cost += key.len();
+            rows.next();
+        }
+    }
+    let lease = budget.reserve(cost).await?;
+    let mut keys = Vec::with_capacity(count);
+    let mut rows = scan()?;
+    while let Some((key, _)) = rows.item()? {
+        keys.push(decode(key)?);
+        rows.next();
+    }
+    Ok((keys, lease))
 }
 
 /// A budgeted scan of a snapshot that has been prepared but hasn't read

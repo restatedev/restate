@@ -801,42 +801,66 @@ impl PartitionStore {
         executor: &(impl IoExecutor + Sync),
     ) -> std::result::Result<Option<(StoredRawEntry, LocalMemoryLease)>, BudgetedReadError> {
         self.assert_partition_key(&invocation_id)?;
-        let key = write_journal_entry_key(&invocation_id, journal_index);
-        let key = {
-            let key_buf = self.cleared_key_buffer_mut(key.serialized_length());
-            key.serialize_to(key_buf);
-            key_buf.split()
-        };
-        let storage: &Self = self;
-        let entry = budgeted_get(
-            storage,
-            "get-journal-entry-budgeted",
-            KeyKind::JournalV2,
-            &key,
-            budget,
-            executor,
-            |value| value.len(),
-            |mut value, lease| {
-                let entry =
-                    StoredEntry::decode(&mut value).map_err(|e| StorageError::Generic(e.into()))?;
-                Ok((entry.0, lease))
-            },
-        )
-        .await?;
-        let Some((entry, lease)) = entry else {
-            return Ok(None);
-        };
-        let entry = match entry.try_into_inline() {
-            Ok(entry) => return Ok(Some((entry, lease))),
-            Err(entry) => entry,
-        };
-        let blob = entry.content_blob().expect("the content is in a blob");
-        // The blob outlives the journal entries referencing it
-        let (content, lease) = get_blob_payload_budgeted(storage, blob.id, lease, budget, executor)
-            .await?
-            .ok_or(StorageError::DataIntegrityError)?;
-        Ok(Some((entry.hydrate_with(content), lease)))
+        get_journal_entry_budgeted(self, &invocation_id, journal_index, budget, executor).await
     }
+}
+
+impl PartitionStoreSnapshot<'_> {
+    /// Like [`PartitionStore::get_journal_v2_entry_budgeted`], in this snapshot.
+    pub async fn get_journal_v2_entry_budgeted(
+        &mut self,
+        invocation_id: InvocationId,
+        journal_index: u32,
+        budget: &mut LocalMemoryPool,
+        executor: &(impl IoExecutor + Sync),
+    ) -> std::result::Result<Option<(StoredRawEntry, LocalMemoryLease)>, BudgetedReadError> {
+        self.assert_partition_key(&invocation_id)?;
+        get_journal_entry_budgeted(self, &invocation_id, journal_index, budget, executor).await
+    }
+}
+
+async fn get_journal_entry_budgeted<S: OffloadedRead>(
+    storage: &mut S,
+    invocation_id: &InvocationId,
+    journal_index: u32,
+    budget: &mut LocalMemoryPool,
+    executor: &(impl IoExecutor + Sync),
+) -> std::result::Result<Option<(StoredRawEntry, LocalMemoryLease)>, BudgetedReadError> {
+    let key = write_journal_entry_key(invocation_id, journal_index);
+    let key = {
+        let key_buf = storage.cleared_key_buffer_mut(key.serialized_length());
+        key.serialize_to(key_buf);
+        key_buf.split()
+    };
+    let storage: &S = storage;
+    let entry = budgeted_get(
+        storage,
+        "get-journal-entry-budgeted",
+        KeyKind::JournalV2,
+        &key,
+        budget,
+        executor,
+        |value| value.len(),
+        |mut value, lease| {
+            let entry =
+                StoredEntry::decode(&mut value).map_err(|e| StorageError::Generic(e.into()))?;
+            Ok((entry.0, lease))
+        },
+    )
+    .await?;
+    let Some((entry, lease)) = entry else {
+        return Ok(None);
+    };
+    let entry = match entry.try_into_inline() {
+        Ok(entry) => return Ok(Some((entry, lease))),
+        Err(entry) => entry,
+    };
+    let blob = entry.content_blob().expect("the content is in a blob");
+    // The blob outlives the journal entries referencing it
+    let (content, lease) = get_blob_payload_budgeted(storage, blob.id, lease, budget, executor)
+        .await?
+        .ok_or(StorageError::DataIntegrityError)?;
+    Ok(Some((entry.hydrate_with(content), lease)))
 }
 
 impl PartitionStoreSnapshot<'_> {

@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 
 use bytes::Bytes;
 use bytestring::ByteString;
@@ -18,10 +19,11 @@ use restate_memory::{
     ClaimedMemoryPool, LocalMemoryLease, LocalMemoryPool, OutOfMemory, PinnableMemoryStream,
 };
 use restate_types::deployment::PinnedDeployment;
-use restate_types::identifiers::{EntryIndex, InvocationId, ServiceId};
-use restate_types::invocation::ServiceInvocationSpanContext;
+use restate_types::identifiers::{DeploymentId, EntryIndex, InvocationId, ServiceId};
+use restate_types::invocation::{Header, ServiceInvocationSpanContext};
 use restate_types::journal::CompletionResult;
 use restate_types::journal::raw::PlainRawEntry;
+use restate_types::journal_v2::SignalResult;
 use restate_types::schema::invocation_target::StatePreloadPolicy;
 use restate_types::storage::StoredRawEntry;
 use restate_types::time::MillisSinceEpoch;
@@ -78,6 +80,25 @@ pub enum JournalEntry {
     JournalV2(StoredRawEntry),
 }
 
+/// What an attempt of an explicit recovery invocation reads of the status when it starts.
+#[derive(Debug, Clone)]
+pub struct ErAttemptMetadata {
+    /// Number of the attempt the status is at. The attempt checks that it is its own.
+    pub attempt: u32,
+    /// The deployment pinned by the first attempt, if any.
+    pub pinned_deployment_id: Option<DeploymentId>,
+    /// The lowest result id the attempt may use.
+    pub next_result_id: NonZeroU32,
+    /// The invocation received the cancel signal.
+    pub cancelled: bool,
+    /// Restarts in a row of attempts that applied no action, before this attempt.
+    pub idle_restart_streak: u32,
+    pub span_context: ServiceInvocationSpanContext,
+}
+
+/// The headers and the input of an explicit recovery invocation, with the lease for their size.
+pub type ErInput = (Vec<Header>, Bytes, LocalMemoryLease);
+
 /// Error trait for invocation reader operations.
 ///
 /// Implementations should indicate when a failure is due to memory budget
@@ -121,7 +142,8 @@ pub trait InvocationReader {
     /// Budget-gated, non-transactional point read of a single state entry.
     ///
     /// Used during the bidi-stream phase to answer ephemeral state reads (service protocol V8+),
-    /// which are not recorded in the journal. The read reflects the latest committed state.
+    /// which are not recorded in the journal, and the object state reads of the explicit recovery
+    /// protocol family. The read reflects the latest committed state.
     ///
     /// A [`LocalMemoryLease`] is acquired from `budget` for the value size *before* copying it.
     fn read_state_entry_budgeted(
@@ -130,6 +152,40 @@ pub trait InvocationReader {
         key: &ByteString,
         budget: &mut LocalMemoryPool,
     ) -> impl Future<Output = Result<Option<(Bytes, LocalMemoryLease)>, Self::Error>> + Send;
+
+    // -- Explicit recovery protocol family: reads of the latest committed state, made while an
+    // attempt runs. Budget-gated like the reads above: a [`LocalMemoryLease`] is acquired from
+    // `budget` for the size of what is read *before* it is copied, and returned with it. A point
+    // read of object state is [`Self::read_state_entry_budgeted`].
+
+    /// One lease for all the keys.
+    fn read_er_object_state_keys_budgeted(
+        &mut self,
+        service_id: &ServiceId,
+        budget: &mut LocalMemoryPool,
+    ) -> impl Future<Output = Result<(Vec<Bytes>, LocalMemoryLease), Self::Error>> + Send;
+
+    fn read_er_invocation_state_entry_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        key: &ByteString,
+        budget: &mut LocalMemoryPool,
+    ) -> impl Future<Output = Result<Option<(Bytes, LocalMemoryLease)>, Self::Error>> + Send;
+
+    /// One lease for all the keys.
+    fn read_er_invocation_state_keys_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        budget: &mut LocalMemoryPool,
+    ) -> impl Future<Output = Result<(Vec<Bytes>, LocalMemoryLease), Self::Error>> + Send;
+
+    fn read_er_signal_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        name: &str,
+        index: u32,
+        budget: &mut LocalMemoryPool,
+    ) -> impl Future<Output = Result<Option<(SignalResult, LocalMemoryLease)>, Self::Error>> + Send;
 }
 
 /// Read transaction to read information about invocations from the underlying storage.
@@ -184,6 +240,32 @@ pub trait InvocationReaderTransaction {
     fn read_state_budgeted<'a>(
         &'a mut self,
         service_id: &ServiceId,
+        eager_state_config: &StatePreloadPolicy,
+        budget: ClaimedMemoryPool<'a>,
+    ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error>;
+
+    // -- Explicit recovery protocol family: the snapshot an attempt starts from. The object state
+    // to preload is read with [`Self::read_state_budgeted`].
+
+    /// `None` unless the invocation is `Invoked` and on the explicit recovery family.
+    fn read_er_metadata(
+        &mut self,
+        invocation_id: &InvocationId,
+    ) -> impl Future<Output = Result<Option<ErAttemptMetadata>, Self::Error>> + Send;
+
+    /// Budget-gated read of the headers and the input of the invocation. A [`LocalMemoryLease`]
+    /// is acquired from `budget` for their size *before* they are decoded.
+    fn read_er_input_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        budget: &mut LocalMemoryPool,
+    ) -> impl Future<Output = Result<Option<ErInput>, Self::Error>> + Send;
+
+    /// Budget-gated loading stream of the invocation state to preload. Like
+    /// [`Self::read_state_budgeted`], for the state of the invocation's own scope.
+    fn read_er_invocation_state_budgeted<'a>(
+        &'a mut self,
+        invocation_id: &InvocationId,
         eager_state_config: &StatePreloadPolicy,
         budget: ClaimedMemoryPool<'a>,
     ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error>;

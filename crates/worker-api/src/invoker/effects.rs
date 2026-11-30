@@ -9,20 +9,26 @@
 // by the Apache License, Version 2.0.
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
+
+use bytes::Bytes;
+use bytestring::ByteString;
 
 use restate_clock::RoughTimestamp;
 use restate_storage_api::vqueue_table::scheduler::YieldReason;
 use restate_types::deployment::PinnedDeployment;
 use restate_types::errors::InvocationError;
-use restate_types::identifiers::InvocationId;
-use restate_types::invocation::FencingToken;
+use restate_types::identifiers::{DeploymentId, InvocationId};
+use restate_types::invocation::{FencingToken, ResponseResult};
 use restate_types::journal::EntryIndex;
 use restate_types::journal::enriched::EnrichedRawEntry;
+use restate_types::journal_events::RecordLevel;
 use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_v2::CommandIndex;
 use restate_types::journal_v2::raw::RawEntry;
-use restate_types::journal_v2::{self, UnresolvedFuture};
+use restate_types::journal_v2::{self, CallRequest, SignalResult, UnresolvedFuture};
 use restate_types::storage::StoredRawEntry;
+use restate_types::time::MillisSinceEpoch;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -106,6 +112,55 @@ pub enum EffectKind {
         command_index_to_ack: Option<CommandIndex>,
         raw_entry: RawEntry,
     },
+
+    // -- Explicit recovery protocol family.
+    //
+    // Like the other effects, these carry no attempt number: the leader's fencing token and the
+    // leader epoch of the proposal keep the effects of an earlier attempt out.
+    //
+    // The family shares the effects above wherever they say the same thing:
+    // * `Yield` with `YieldReason::TransientError` for a failed attempt that is retried,
+    //   `Paused` for one that pauses the invocation, `Failed` for one that fails it.
+    // * `Yield` with `YieldReason::ExplicitRecoveryRestart` for an attempt that was shut down
+    //   and must run again. The invoker bounds the restarts of attempts that applied no action:
+    //   it reads how many came in a row when the attempt starts, and reports one too many as a
+    //   failure.
+    //
+    // Who generates the journal events of the family:
+    // * The partition processor: the start and the end of an attempt, the event of an action it
+    //   applies (from the `ErAction`), and the result of a recorded call or attach, when it
+    //   arrives while the attempt runs. It keeps the record level of those actions until then.
+    // * The invoker: the events of what the partition processor does not apply or see (recorded
+    //   reads, spans, a result the invoker answers itself), as `JournalEvent`; and, as for the
+    //   durable family, the error of a failed attempt (`Yield`, `Paused`).
+    //
+    // The partition processor acks each `ErAction`, and nothing else, with
+    // `InvokerHandle::notify_er_applied` once it is applied. They are proposed and applied in
+    // order, so the n-th ack is for the n-th of them. The attempt waits for that ack before it
+    // tells the SDK that the action is applied, and before it serves a read that came after it.
+    /// The attempt picked its deployment and negotiated its protocol version, and is about to
+    /// open the stream. Sent once per attempt, first. The partition processor pins the deployment
+    /// if the invocation has none pinned, and generates the event of the start of the attempt.
+    /// The version is only for that event: it is negotiated at every attempt, never pinned.
+    ErAttemptStarted {
+        deployment_id: DeploymentId,
+        protocol_version: u16,
+    },
+    /// An action to apply. The journal event of the action, if it is recorded, is derived from
+    /// the action itself when it is applied: nothing of it is carried twice.
+    ErAction {
+        action: ErAction,
+    },
+    /// The handler returned: complete the invocation with this output.
+    ErEnd {
+        output: ResponseResult,
+    },
+    /// The attempt was shut down while waiting: suspend. `received_notifications` is how many
+    /// notifications the attempt took: if the partition processor forwarded more, one is
+    /// missing and the invocation restarts instead (D34).
+    ErSuspend {
+        received_notifications: u32,
+    },
 }
 
 impl EffectKind {
@@ -132,36 +187,127 @@ impl EffectKind {
             | Self::Paused { .. }
             | Self::Yield { .. }
             | Self::End
-            | Self::Failed(_) => true,
+            | Self::Failed(_)
+            | Self::ErEnd { .. }
+            | Self::ErSuspend { .. } => true,
             Self::PinnedDeployment(_)
             | Self::JournalEntry { .. }
             | Self::JournalEntryV2 { .. }
             | Self::JournalEvent { .. }
-            | Self::JournalEntryV2RawEntry { .. } => false,
+            | Self::JournalEntryV2RawEntry { .. }
+            | Self::ErAttemptStarted { .. }
+            | Self::ErAction { .. } => false,
         }
     }
 }
 
-/// What the invoker proposes to the partition processor, in one ordered channel: an effect of
-/// the durable execution family, or one of the explicit recovery family.
-#[derive(Debug)]
-pub enum InvokerProposal {
-    Durable(FencedEffect),
-    ExplicitRecovery(super::explicit_recovery::FencedErEffect),
+// -- What the effects of the explicit recovery protocol family carry.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ErStateScope {
+    Object,
+    Invocation,
 }
 
-impl InvokerProposal {
-    /// The durable execution effect, if this is one.
-    pub fn into_durable(self) -> Option<FencedEffect> {
+/// An action of an attempt: what the partition processor applies, and what the journal of the
+/// attempt shows of it.
+///
+/// Every action has the three display fields of the wire (`ActionTemplate`): `name`, the name
+/// to show, may be empty; `parent_span_id`, the span the action is inside of; `record`, how much
+/// of the action the journal of the attempt keeps, `None` for nothing. The journal event is
+/// built from the action when it is applied, at that level: nothing is carried twice.
+///
+/// A result id is here only when its result can arrive after the action is applied. The ids
+/// that only say "applied" stay in the invoker.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ErAction {
+    SetState {
+        scope: ErStateScope,
+        key: ByteString,
+        value: Bytes,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+    ClearState {
+        scope: ErStateScope,
+        key: ByteString,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+    ClearAllState {
+        scope: ErStateScope,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+    /// A call, or a send when `result_id` is `None`.
+    Call {
+        request: Box<CallRequest>,
+        execution_time: Option<MillisSinceEpoch>,
+        /// The id of the callee's answer.
+        result_id: Option<NonZeroU32>,
+        /// The id of the result that carries the callee's invocation id, if the SDK asked.
+        invocation_id_result_id: Option<NonZeroU32>,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+    /// Attaches to an invocation.
+    Attach {
+        target: InvocationId,
+        result_id: NonZeroU32,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+    CancelInvocation {
+        target: InvocationId,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+    SendSignal {
+        target: InvocationId,
+        signal_name: ByteString,
+        result: SignalResult,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+    /// Applied all or none, in order. The display fields are the group's own; each member has
+    /// its own too.
+    Group {
+        actions: Vec<ErAction>,
+        name: String,
+        parent_span_id: Option<NonZeroU32>,
+        record: Option<RecordLevel>,
+    },
+}
+
+impl ErAction {
+    /// The highest result id the action carries, its members' included. The partition processor
+    /// keeps the invocation's next free result id above it, so that a late result of this
+    /// attempt is never taken for another action's.
+    pub fn highest_result_id(&self) -> Option<NonZeroU32> {
         match self {
-            InvokerProposal::Durable(effect) => Some(effect),
-            InvokerProposal::ExplicitRecovery(_) => None,
+            ErAction::Call {
+                result_id,
+                invocation_id_result_id,
+                ..
+            } => (*result_id).max(*invocation_id_result_id),
+            ErAction::Attach { result_id, .. } => Some(*result_id),
+            ErAction::Group { actions, .. } => {
+                actions.iter().filter_map(Self::highest_result_id).max()
+            }
+            ErAction::SetState { .. }
+            | ErAction::ClearState { .. }
+            | ErAction::ClearAllState { .. }
+            | ErAction::CancelInvocation { .. }
+            | ErAction::SendSignal { .. } => None,
         }
-    }
-}
-
-impl From<FencedEffect> for InvokerProposal {
-    fn from(value: FencedEffect) -> Self {
-        InvokerProposal::Durable(value)
     }
 }

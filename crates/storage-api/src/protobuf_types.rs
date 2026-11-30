@@ -485,14 +485,73 @@ pub mod v1 {
                     output,
                     hotfix_apply_cancellation_after_deployment_is_pinned,
                     explicit_recovery,
+                    er_attempt,
+                    er_next_result_id,
+                    er_cancelled,
+                    er_forwarded_notifications,
+                    er_idle_restart_streak,
+                    er_action_applied,
+                    er_attempt_cause,
+                    er_attempt_ended,
+                    er_run_at,
+                    er_awaited_recorded_results,
                 } = value;
 
                 let invocation_target = expect_or_fail!(invocation_target)?.try_into()?;
                 let vqueue_id = vqueue_id.map(|buf| VQueueId::from_raw_bytes(&mut buf.as_ref()));
                 let creation_seq = creation_seq.map(Seq::new);
-                let explicit_recovery = explicit_recovery
-                    .map(crate::invocation_status_table::ExplicitRecoveryStatus::try_from)
-                    .transpose()?;
+                // On the explicit recovery family, deployment_id is its pinned deployment, with
+                // no protocol version: take it, so it is not read as the regular pinned one.
+                let mut deployment_id = deployment_id;
+                let explicit_recovery = if explicit_recovery {
+                    let cause = er_attempt_cause.map(TryInto::try_into).transpose()?;
+                    let awaited_recorded_results = er_awaited_recorded_results
+                        .into_iter()
+                        .map(|(result_id, level)| {
+                            let result_id =
+                                std::num::NonZeroU32::new(result_id).ok_or_else(|| {
+                                    ConversionError::invalid_data_static(
+                                        "er_awaited_recorded_results",
+                                    )
+                                })?;
+                            let level = match invocation_status_v2::ErRecordLevel::try_from(level) {
+                                Ok(invocation_status_v2::ErRecordLevel::Summary) => {
+                                    restate_types::journal_events::RecordLevel::Summary
+                                }
+                                Ok(invocation_status_v2::ErRecordLevel::Full) => {
+                                    restate_types::journal_events::RecordLevel::Full
+                                }
+                                _ => {
+                                    return Err(ConversionError::invalid_data_static(
+                                        "er_awaited_recorded_results",
+                                    ));
+                                }
+                            };
+                            Ok((result_id, level))
+                        })
+                        .collect::<Result<_, ConversionError>>()?;
+                    Some(crate::invocation_status_table::ExplicitRecoveryStatus {
+                        pinned_deployment_id: deployment_id
+                            .take()
+                            .map(|id| id.parse())
+                            .transpose()
+                            .map_err(ConversionError::invalid_data)?,
+                        attempt: er_attempt,
+                        next_result_id: std::num::NonZeroU32::new(er_next_result_id).ok_or_else(
+                            || ConversionError::invalid_data_static("er_next_result_id"),
+                        )?,
+                        cancelled: er_cancelled,
+                        forwarded_notifications: er_forwarded_notifications,
+                        idle_restart_streak: er_idle_restart_streak,
+                        action_applied: er_action_applied,
+                        cause,
+                        attempt_ended: er_attempt_ended,
+                        run_at: er_run_at.map(MillisSinceEpoch::new),
+                        awaited_recorded_results,
+                    })
+                } else {
+                    None
+                };
 
                 let limit_key = LimitKey::from_str(&limit_key).expect("valid limit key format");
                 let created_using_restate_version =
@@ -798,7 +857,125 @@ pub mod v1 {
         }
 
         impl From<crate::invocation_status_table::InvocationStatus> for InvocationStatusV2 {
-            fn from(value: crate::invocation_status_table::InvocationStatus) -> Self {
+            fn from(mut value: crate::invocation_status_table::InvocationStatus) -> Self {
+                let explicit_recovery = value.explicit_recovery_mut().map(std::mem::take);
+                let mut status = Self::from_status_without_explicit_recovery(value);
+                if let Some(er) = explicit_recovery {
+                    status.set_explicit_recovery(er);
+                }
+                status
+            }
+        }
+
+        impl From<restate_types::journal_events::AttemptCause> for invocation_status_v2::ErAttemptCause {
+            fn from(value: restate_types::journal_events::AttemptCause) -> Self {
+                use invocation_status_v2::er_attempt_cause::{Cause, Empty};
+                use restate_types::journal_events::{AttemptCause, WokenBy};
+
+                Self {
+                    cause: Some(match value {
+                        AttemptCause::First => Cause::First(Empty {}),
+                        AttemptCause::Retry => Cause::Retry(Empty {}),
+                        AttemptCause::Restart => Cause::Restart(Empty {}),
+                        AttemptCause::Resume => Cause::Resume(Empty {}),
+                        AttemptCause::WakeUp { woken_by } => match woken_by {
+                            WokenBy::Result { result_id } => Cause::WokenByResultId(result_id),
+                            WokenBy::Signal { signal_name } => {
+                                Cause::WokenBySignalName(signal_name)
+                            }
+                            WokenBy::Cancel => Cause::WokenByCancel(Empty {}),
+                        },
+                    }),
+                }
+            }
+        }
+
+        impl TryFrom<invocation_status_v2::ErAttemptCause> for restate_types::journal_events::AttemptCause {
+            type Error = ConversionError;
+
+            fn try_from(
+                value: invocation_status_v2::ErAttemptCause,
+            ) -> Result<Self, ConversionError> {
+                use invocation_status_v2::er_attempt_cause::Cause;
+                use restate_types::journal_events::WokenBy;
+
+                Ok(
+                    match value
+                        .cause
+                        .ok_or_else(|| ConversionError::invalid_data_static("er_attempt_cause"))?
+                    {
+                        Cause::First(_) => Self::First,
+                        Cause::Retry(_) => Self::Retry,
+                        Cause::Restart(_) => Self::Restart,
+                        Cause::Resume(_) => Self::Resume,
+                        Cause::WokenByResultId(result_id) => Self::WakeUp {
+                            woken_by: WokenBy::Result { result_id },
+                        },
+                        Cause::WokenBySignalName(signal_name) => Self::WakeUp {
+                            woken_by: WokenBy::Signal { signal_name },
+                        },
+                        Cause::WokenByCancel(_) => Self::WakeUp {
+                            woken_by: WokenBy::Cancel,
+                        },
+                    },
+                )
+            }
+        }
+
+        impl InvocationStatusV2 {
+            /// Writes the explicit recovery only fields. Its pinned deployment goes in
+            /// deployment_id, which the regular pinned deployment never sets on this family.
+            fn set_explicit_recovery(
+                &mut self,
+                er: crate::invocation_status_table::ExplicitRecoveryStatus,
+            ) {
+                let crate::invocation_status_table::ExplicitRecoveryStatus {
+                    pinned_deployment_id,
+                    attempt,
+                    next_result_id,
+                    cancelled,
+                    forwarded_notifications,
+                    idle_restart_streak,
+                    action_applied,
+                    cause,
+                    attempt_ended,
+                    run_at,
+                    awaited_recorded_results,
+                } = er;
+                debug_assert!(
+                    self.deployment_id.is_none() && self.service_protocol_version.is_none(),
+                    "an explicit recovery invocation has no regular pinned deployment"
+                );
+                self.explicit_recovery = true;
+                self.deployment_id = pinned_deployment_id.map(|id| id.to_string());
+                self.er_attempt = attempt;
+                self.er_next_result_id = next_result_id.get();
+                self.er_cancelled = cancelled;
+                self.er_forwarded_notifications = forwarded_notifications;
+                self.er_idle_restart_streak = idle_restart_streak;
+                self.er_action_applied = action_applied;
+                self.er_attempt_cause = cause.map(Into::into);
+                self.er_attempt_ended = attempt_ended;
+                self.er_run_at = run_at.map(|t| t.as_u64());
+                self.er_awaited_recorded_results = awaited_recorded_results
+                    .into_iter()
+                    .map(|(result_id, level)| {
+                        let level = match level {
+                            restate_types::journal_events::RecordLevel::Summary => {
+                                invocation_status_v2::ErRecordLevel::Summary
+                            }
+                            restate_types::journal_events::RecordLevel::Full => {
+                                invocation_status_v2::ErRecordLevel::Full
+                            }
+                        };
+                        (result_id.get(), level.into())
+                    })
+                    .collect();
+            }
+
+            fn from_status_without_explicit_recovery(
+                value: crate::invocation_status_table::InvocationStatus,
+            ) -> Self {
                 match value {
                     crate::invocation_status_table::InvocationStatus::Scheduled(
                         crate::invocation_status_table::ScheduledInvocation {
@@ -817,7 +994,7 @@ pub mod v1 {
                                     idempotency_key,
                                     random_seed,
                                     creation_seq,
-                                    explicit_recovery,
+                                    explicit_recovery: _,
                                     input:
                                         PreFlightInvocationArgument::Input(PreFlightInvocationInput {
                                             argument,
@@ -872,7 +1049,7 @@ pub mod v1 {
                         output: None,
                         random_seed,
                         creation_seq: creation_seq.map(Seq::as_u64),
-                        explicit_recovery: explicit_recovery.map(Into::into),
+                        ..Default::default()
                     },
                     crate::invocation_status_table::InvocationStatus::Scheduled(
                         crate::invocation_status_table::ScheduledInvocation {
@@ -898,7 +1075,7 @@ pub mod v1 {
                                         ),
                                     random_seed,
                                     creation_seq,
-                                    explicit_recovery,
+                                    explicit_recovery: _,
                                 },
                         },
                     ) => {
@@ -960,7 +1137,7 @@ pub mod v1 {
                             output: None,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
-                            explicit_recovery: explicit_recovery.map(Into::into),
+                            ..Default::default()
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Inboxed(
@@ -980,7 +1157,7 @@ pub mod v1 {
                                     idempotency_key,
                                     random_seed,
                                     creation_seq,
-                                    explicit_recovery,
+                                    explicit_recovery: _,
                                     input:
                                         PreFlightInvocationArgument::Input(PreFlightInvocationInput {
                                             argument,
@@ -1036,7 +1213,7 @@ pub mod v1 {
                         output: None,
                         random_seed,
                         creation_seq: creation_seq.map(Seq::as_u64),
-                        explicit_recovery: explicit_recovery.map(Into::into),
+                        ..Default::default()
                     },
                     crate::invocation_status_table::InvocationStatus::Inboxed(
                         crate::invocation_status_table::InboxedInvocation {
@@ -1062,7 +1239,7 @@ pub mod v1 {
                                         ),
                                     random_seed,
                                     creation_seq,
-                                    explicit_recovery,
+                                    explicit_recovery: _,
                                 },
                             inbox_sequence_number,
                         },
@@ -1124,7 +1301,7 @@ pub mod v1 {
                             output: None,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
-                            explicit_recovery: explicit_recovery.map(Into::into),
+                            ..Default::default()
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Invoked(
@@ -1145,7 +1322,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq,
-                            explicit_recovery,
+                            explicit_recovery: _,
                         },
                     ) => {
                         let (deployment_id, service_protocol_version) = match pinned_deployment {
@@ -1206,7 +1383,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
-                            explicit_recovery: explicit_recovery.map(Into::into),
+                            ..Default::default()
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Suspended {
@@ -1228,7 +1405,7 @@ pub mod v1 {
                                 hotfix_apply_cancellation_after_deployment_is_pinned,
                                 random_seed,
                                 creation_seq,
-                                explicit_recovery,
+                                explicit_recovery: _,
                             },
                         awaiting_on,
                     } => {
@@ -1311,7 +1488,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
-                            explicit_recovery: explicit_recovery.map(Into::into),
+                            ..Default::default()
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Paused(
@@ -1332,7 +1509,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq,
-                            explicit_recovery,
+                            explicit_recovery: _,
                         },
                     ) => {
                         let (deployment_id, service_protocol_version) = match pinned_deployment {
@@ -1393,7 +1570,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
-                            explicit_recovery: explicit_recovery.map(Into::into),
+                            ..Default::default()
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Completed(
@@ -1413,7 +1590,7 @@ pub mod v1 {
                             pinned_deployment,
                             random_seed,
                             creation_seq,
-                            explicit_recovery,
+                            explicit_recovery: _,
                         },
                     ) => {
                         let (deployment_id, service_protocol_version) = match pinned_deployment {
@@ -1471,7 +1648,7 @@ pub mod v1 {
                             output: Some(response_result.into_output()),
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
-                            explicit_recovery: explicit_recovery.map(Into::into),
+                            ..Default::default()
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Free => {
@@ -1479,103 +1656,6 @@ pub mod v1 {
                             "Unexpected serialization of Free status. This is a bug of the invocation status table"
                         )
                     }
-                }
-            }
-        }
-
-        impl TryFrom<invocation_status_v2::ExplicitRecoveryStatus>
-            for crate::invocation_status_table::ExplicitRecoveryStatus
-        {
-            type Error = ConversionError;
-
-            fn try_from(
-                value: invocation_status_v2::ExplicitRecoveryStatus,
-            ) -> Result<Self, ConversionError> {
-                let invocation_status_v2::ExplicitRecoveryStatus {
-                    pinned_deployment_id,
-                    attempt,
-                    next_result_id,
-                    cancelled,
-                    forwarded_notifications,
-                    idle_restart_streak,
-                    action_applied,
-                    cause,
-                    woken_by_kind,
-                    woken_by_result_id,
-                    woken_by_signal_name,
-                    attempt_ended,
-                    run_at,
-                } = value;
-                let cause = cause
-                    .map(|cause| {
-                        let cause = cause
-                            .parse()
-                            .map_err(|_| ConversionError::invalid_data_static("cause"))?;
-                        let woken_by = woken_by_kind
-                            .map(|kind| {
-                                Ok::<_, ConversionError>(restate_types::journal_events::WokenBy {
-                                    kind: kind.parse().map_err(|_| {
-                                        ConversionError::invalid_data_static("woken_by_kind")
-                                    })?,
-                                    result_id: woken_by_result_id,
-                                    signal_name: woken_by_signal_name,
-                                })
-                            })
-                            .transpose()?;
-                        Ok::<_, ConversionError>((cause, woken_by))
-                    })
-                    .transpose()?;
-                Ok(Self {
-                    pinned_deployment_id: pinned_deployment_id
-                        .map(|id| id.parse())
-                        .transpose()
-                        .map_err(ConversionError::invalid_data)?,
-                    attempt,
-                    next_result_id: std::num::NonZeroU32::new(next_result_id)
-                        .ok_or_else(|| ConversionError::invalid_data_static("next_result_id"))?,
-                    cancelled,
-                    forwarded_notifications,
-                    idle_restart_streak,
-                    action_applied,
-                    cause,
-                    attempt_ended,
-                    run_at: run_at.map(MillisSinceEpoch::new),
-                })
-            }
-        }
-
-        impl From<crate::invocation_status_table::ExplicitRecoveryStatus>
-            for invocation_status_v2::ExplicitRecoveryStatus
-        {
-            fn from(value: crate::invocation_status_table::ExplicitRecoveryStatus) -> Self {
-                let crate::invocation_status_table::ExplicitRecoveryStatus {
-                    pinned_deployment_id,
-                    attempt,
-                    next_result_id,
-                    cancelled,
-                    forwarded_notifications,
-                    idle_restart_streak,
-                    action_applied,
-                    cause,
-                    attempt_ended,
-                    run_at,
-                } = value;
-                let (cause, woken_by) = cause.unzip();
-                let woken_by = woken_by.flatten();
-                Self {
-                    pinned_deployment_id: pinned_deployment_id.map(|id| id.to_string()),
-                    attempt,
-                    next_result_id: next_result_id.get(),
-                    cancelled,
-                    forwarded_notifications,
-                    idle_restart_streak,
-                    action_applied,
-                    cause: cause.map(|c| c.to_string()),
-                    woken_by_kind: woken_by.as_ref().map(|w| w.kind.to_string()),
-                    woken_by_result_id: woken_by.as_ref().and_then(|w| w.result_id),
-                    woken_by_signal_name: woken_by.and_then(|w| w.signal_name),
-                    attempt_ended,
-                    run_at: run_at.map(|t| t.as_u64()),
                 }
             }
         }
@@ -4663,8 +4743,6 @@ pub mod v1 {
             pub vqueue_id: Option<&'a [u8]>,
             // 35
             pub limit_key: &'a [u8],
-            // 37
-            pub explicit_recovery_lazy: Option<&'a [u8]>,
             // 39
             pub output_blob_lazy: Option<&'a [u8]>,
         }
@@ -4783,15 +4861,6 @@ pub mod v1 {
                             error.push(STRUCT_NAME, "limit_key");
                             error
                         })
-                    }
-                    37u32 => {
-                        let value = &mut self.explicit_recovery_lazy;
-                        merge_bytes_zerocopy(wire_type, value.get_or_insert_default(), buf).map_err(
-                            |mut error| {
-                                error.push(STRUCT_NAME, "explicit_recovery_lazy");
-                                error
-                            },
-                        )
                     }
                     39u32 => {
                         let value = &mut self.output_blob_lazy;
@@ -4952,27 +5021,6 @@ pub mod v1 {
                         .map(Some),
                     None => Ok(None),
                 }
-            }
-
-            /// The pinned deployment: the status' own, or, on the explicit recovery family,
-            /// the one its first attempt pinned.
-            pub fn pinned_deployment_id(
-                &self,
-            ) -> std::result::Result<Option<DeploymentId>, ConversionError> {
-                if self.deployment_id.is_some() {
-                    return self.deployment_id();
-                }
-                let Some(explicit_recovery) = self.explicit_recovery_lazy else {
-                    return Ok(None);
-                };
-                super::invocation_status_v2::ExplicitRecoveryStatus::decode(explicit_recovery)
-                    .map_err(|_| ConversionError::invalid_data_static("explicit_recovery"))?
-                    .pinned_deployment_id
-                    .map(|id| {
-                        id.parse()
-                            .map_err(|_| ConversionError::invalid_data_static("deployment_id"))
-                    })
-                    .transpose()
             }
 
             pub fn response_result(
@@ -5431,6 +5479,7 @@ pub mod v1 {
                 span_context: ServiceInvocationSpanContext::empty(),
                 completion_retention_duration: Duration::ZERO,
                 journal_retention_duration: Duration::ZERO,
+                protocol_family: Default::default(),
             };
             let mut stored = entry::CallOrSendCommandMetadata::from(call.clone());
             assert!(stored.span_context.is_some());
@@ -5539,18 +5588,26 @@ mod tests {
             forwarded_notifications: 2,
             idle_restart_streak: 1,
             action_applied: true,
-            cause: Some((
-                restate_types::journal_events::AttemptCause::WakeUp,
-                Some(restate_types::journal_events::WokenBy {
-                    kind: restate_types::journal_events::WakeUpKind::Signal,
-                    result_id: None,
-                    signal_name: Some("approved".to_owned()),
-                }),
-            )),
+            cause: Some(restate_types::journal_events::AttemptCause::WakeUp {
+                woken_by: restate_types::journal_events::WokenBy::Signal {
+                    signal_name: "approved".to_owned(),
+                },
+            }),
             attempt_ended: true,
             run_at: Some(restate_types::time::MillisSinceEpoch::new(
                 1_700_000_000_000,
             )),
+            awaited_recorded_results: [
+                (
+                    NonZeroU32::new(7).unwrap(),
+                    restate_types::journal_events::RecordLevel::Summary,
+                ),
+                (
+                    NonZeroU32::new(9).unwrap(),
+                    restate_types::journal_events::RecordLevel::Full,
+                ),
+            ]
+            .into(),
         };
         let metadata = InFlightInvocationMetadata {
             explicit_recovery: Some(er.clone()),
@@ -5577,10 +5634,31 @@ mod tests {
         });
         assert_eq!(roundtrip(completed.clone()), completed);
 
+        // Every cause of an attempt.
+        {
+            use restate_types::journal_events::{AttemptCause, WokenBy};
+
+            for cause in [
+                AttemptCause::First,
+                AttemptCause::Retry,
+                AttemptCause::Restart,
+                AttemptCause::Resume,
+                AttemptCause::WakeUp {
+                    woken_by: WokenBy::Result { result_id: 4 },
+                },
+                AttemptCause::WakeUp {
+                    woken_by: WokenBy::Cancel,
+                },
+            ] {
+                let pb = v1::invocation_status_v2::ErAttemptCause::from(cause.clone());
+                assert_eq!(AttemptCause::try_from(pb).unwrap(), cause);
+            }
+        }
+
         // An encoding without the field (any status written before it existed) is durable.
         let durable = InvocationStatus::Invoked(InFlightInvocationMetadata::mock());
         let pb = v1::InvocationStatusV2::from(durable.clone());
-        assert!(pb.explicit_recovery.is_none());
+        assert!(!pb.explicit_recovery);
         assert_eq!(roundtrip(durable).explicit_recovery(), None);
     }
 

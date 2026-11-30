@@ -208,6 +208,14 @@ pub(crate) enum InvokerError {
     #[error("the input of the invocation was not found")]
     #[code(unknown)]
     ErMissingInput,
+    #[error("the signal '{name}' with index {index} was not found")]
+    #[code(unknown)]
+    ErMissingSignal { name: String, index: u32 },
+    #[error(
+        "the handler was restarted {0} times in a row without applying any action. Handlers on the explicit recovery protocol must send heartbeats while they work"
+    )]
+    #[code(unknown)]
+    ErIdleRestartLoop(u32),
     #[error(
         "the handler {service}/{handler} is on the {expected:?} protocol family, but the invocation was created for the {actual:?} family. The family of an invocation is fixed at creation"
     )]

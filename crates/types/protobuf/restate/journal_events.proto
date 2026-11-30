@@ -43,106 +43,117 @@ message TransientErrorEvent {
   optional uint32 related_command_index = 5;
   optional string related_command_name = 6;
   optional CommandType related_command_type = 7;
-  reserved 8;
 }
 
 message PausedEvent {
   TransientErrorEvent last_failure = 1;
-  reserved 2;
 }
 
 message SuspendedEvent {
   Future awaiting_on = 1;
 }
 
-// -- The record of the attempts of an invocation on the explicit recovery protocol family.
-// Enumerations are stored as their snake_case names.
+// -- The journal of the attempts of an invocation on the explicit recovery protocol family.
+
+message Empty {}
+
+message InvocationError {
+  message Metadata {
+    string key = 1;
+    string value = 2;
+  }
+
+  uint32 code = 1;
+  string message = 2;
+  optional string stacktrace = 3;
+  repeated Metadata metadata = 4;
+}
+
+// Why an attempt started.
+message AttemptCause {
+  oneof cause {
+    Empty first = 1;
+    Empty retry = 2;
+    Empty restart = 3;
+    WokenBy wake_up = 4;
+    Empty resume = 5;
+  }
+}
+
+// What woke a suspended or paused invocation.
+message WokenBy {
+  oneof by {
+    uint32 result_id = 1;
+    string signal_name = 2;
+    Empty cancel = 3;
+  }
+}
 
 // An attempt started.
 message AttemptStartedEvent {
   uint32 attempt = 1;
   string deployment_id = 2;
   uint32 protocol_version = 3;
-  // "first", "retry", "restart", "wake_up", "resume".
-  optional string cause = 4;
-  // Only for "wake_up".
-  WokenBy woken_by = 5;
-  reserved 6;
+  AttemptCause cause = 4;
   // When the scheduler ran the attempt, in milliseconds since the UNIX epoch.
-  optional uint64 scheduled_at = 7;
+  uint64 scheduled_at = 5;
 }
 
-message WokenBy {
-  // "result", "signal", "cancel".
-  string kind = 1;
-  optional uint32 result_id = 2;
-  optional string signal_name = 3;
+// How an attempt ended.
+message AttemptOutcome {
+  message Returned {
+    InvocationError failure = 1;
+  }
+
+  message Failed {
+    InvocationError failure = 1;
+    // The next attempt runs not before then, in milliseconds since the UNIX epoch.
+    optional uint64 retry_at = 2;
+  }
+
+  message Paused {
+    InvocationError failure = 1;
+  }
+
+  oneof outcome {
+    Returned returned = 1;
+    Failed failed = 2;
+    Empty restarted = 3;
+    Empty suspended = 4;
+    Paused paused = 5;
+    Empty killed = 6;
+    Empty lost = 7;
+  }
 }
 
 // An attempt ended.
 message AttemptEndedEvent {
   uint32 attempt = 1;
-  // Why, as free text.
-  string reason = 2;
-  // "returned", "failed", "restarted", "suspended", "paused", "killed", "lost".
-  optional string outcome = 3;
-  // The restart or suspend rule, 1 to 6.
-  optional uint32 rule = 4;
-  EventFailure failure = 5;
-  // What a suspended attempt was waiting on.
-  repeated OutstandingResult outstanding = 6;
-  reserved 7;
-  // A failed attempt retried after a delay: not before then, in milliseconds since the UNIX epoch.
-  optional uint64 retry_at = 8;
+  AttemptOutcome outcome = 2;
 }
 
-message EventFailure {
-  uint32 code = 1;
-  string message = 2;
+// A payload, as the record level of its action asks.
+message Payload {
+  oneof payload {
+    // Summary: only the size, in bytes.
+    uint64 length = 1;
+    // Full: the payload itself, whole.
+    bytes full = 2;
+  }
 }
 
-message OutstandingResult {
-  uint32 result_id = 1;
-  // "call", "attach", "signal_read".
-  string kind = 2;
-  string label = 3;
+message RecordedResult {
+  oneof result {
+    Empty void = 1;
+    Payload value = 2;
+    InvocationError failure = 3;
+  }
 }
 
-// An action of an attempt, as its record level asks.
-message ActionRecordedEvent {
-  uint32 attempt = 1;
-  RecordedAction action = 2;
-  reserved 3;
-}
-
-message RecordedAction {
-  string kind = 1;
-  string name = 2;
-  optional uint32 parent_span_id = 3;
-  optional uint32 result_id = 4;
-  optional uint32 invocation_id_result_id = 5;
-  // "summary", "full".
-  string level = 6;
-  ActionSummary summary = 7;
-  // Only at "full": UTF-8 lossy, truncated.
-  optional string payload = 8;
-  // The members of an atomic group.
-  repeated RecordedAction members = 9;
-}
-
-message ActionSummary {
-  // "object", "invocation".
-  optional string scope = 1;
-  optional string key = 2;
-  RecordedTarget target = 3;
-  optional string invocation_id = 4;
-  optional string signal_name = 5;
-  optional uint32 signal_index = 6;
-  optional uint64 bytes = 7;
-  // A span started or ended inside an atomic group.
-  optional uint32 span_id = 8;
-  optional string outcome = 9;
-  EventFailure failure = 10;
+enum RecordedScope {
+  RECORDED_SCOPE_UNSPECIFIED = 0;
+  RECORDED_SCOPE_OBJECT = 1;
+  RECORDED_SCOPE_INVOCATION = 2;
 }
 
 message RecordedTarget {
@@ -151,30 +162,113 @@ message RecordedTarget {
   optional string key = 3;
 }
 
+// An action of an attempt, as its record level asks.
+message ActionRecordedEvent {
+  uint32 attempt = 1;
+  RecordedAction action = 2;
+}
+
+message RecordedAction {
+  message SetState {
+    RecordedScope scope = 1;
+    string key = 2;
+    Payload value = 3;
+  }
+
+  message ClearState {
+    RecordedScope scope = 1;
+    string key = 2;
+  }
+
+  message ClearAllState {
+    RecordedScope scope = 1;
+  }
+
+  // A send when it has no result_id.
+  message Call {
+    RecordedTarget target = 1;
+    string invocation_id = 2;
+    optional uint32 result_id = 3;
+    optional uint32 invocation_id_result_id = 4;
+    Payload parameter = 5;
+  }
+
+  message AttachInvocation {
+    string invocation_id = 1;
+    uint32 result_id = 2;
+  }
+
+  message CancelInvocation {
+    string invocation_id = 1;
+  }
+
+  message SendSignal {
+    string invocation_id = 1;
+    string signal_name = 2;
+    RecordedResult result = 3;
+  }
+
+  message AtomicGroup {
+    repeated RecordedAction members = 1;
+  }
+
+  message GetState {
+    RecordedScope scope = 1;
+    string key = 2;
+    uint32 result_id = 3;
+  }
+
+  message GetStateKeys {
+    RecordedScope scope = 1;
+    uint32 result_id = 2;
+  }
+
+  message ReadSignal {
+    string signal_name = 1;
+    uint32 signal_index = 2;
+    uint32 result_id = 3;
+  }
+
+  message Flush {
+    uint32 result_id = 1;
+  }
+
+  string name = 1;
+  optional uint32 parent_span_id = 2;
+  oneof action {
+    SetState set_state = 3;
+    ClearState clear_state = 4;
+    ClearAllState clear_all_state = 5;
+    Call call = 6;
+    AttachInvocation attach_invocation = 7;
+    CancelInvocation cancel_invocation = 8;
+    SendSignal send_signal = 9;
+    AtomicGroup atomic_group = 10;
+    GetState get_state = 11;
+    GetStateKeys get_state_keys = 12;
+    ReadSignal read_signal = 13;
+    Flush flush = 14;
+  }
+}
+
 message SpanStartedEvent {
   uint32 attempt = 1;
   uint32 span_id = 2;
   optional uint32 parent_span_id = 3;
   string name = 4;
-  reserved 5;
 }
 
 message SpanEndedEvent {
   uint32 attempt = 1;
   uint32 span_id = 2;
-  // "ok", "value", "failure".
-  string outcome = 3;
-  optional string value = 4;
-  EventFailure failure = 5;
-  reserved 6;
+  RecordedResult result = 3;
 }
 
-message ResultDeliveredEvent {
+// The result of a recorded action reached the invocation while the attempt ran.
+message ResultReceivedEvent {
   uint32 attempt = 1;
   uint32 result_id = 2;
-  // "value", "failure", "void".
-  string variant = 3;
-  reserved 4;
+  RecordedResult result = 3;
 }
 
 // Mirrors dev.restate.service.protocol.Future. Kept independent so this

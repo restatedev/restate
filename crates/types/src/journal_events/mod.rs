@@ -10,10 +10,14 @@
 
 //! This module contains the data model of journal events.
 
-use crate::errors::InvocationErrorCode;
-use crate::journal_v2::{CommandType, UnresolvedFuture};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use strum::EnumString;
+
+use crate::errors::{InvocationError, InvocationErrorCode};
+use crate::identifiers::InvocationId;
+use crate::journal_v2::{CommandType, UnresolvedFuture};
+use crate::time::MillisSinceEpoch;
 
 pub mod raw;
 
@@ -40,7 +44,7 @@ pub enum EventType {
     ActionRecorded = 6,
     SpanStarted = 7,
     SpanEnded = 8,
-    ResultDelivered = 9,
+    ResultReceived = 9,
 }
 
 #[derive(
@@ -62,7 +66,7 @@ pub enum Event {
     /// A span of an explicit recovery attempt ended.
     SpanEnded(SpanEndedEvent),
     /// An external result reached a running explicit recovery attempt.
-    ResultDelivered(ResultDeliveredEvent),
+    ResultReceived(ResultReceivedEvent),
     /// This is used when it's not possible to parse in this Restate version the event.
     Unknown,
 }
@@ -102,53 +106,69 @@ pub struct SuspendedEvent {
 // Events are ordered by the log position of the record that wrote them, kept in the storage
 // key and exposed as the `lsn` column of `sys_journal_events`.
 
-// The enumerations of the attempt record are serialized, in JSON and in storage, as snake_case
-// names.
+// In JSON, the unions of the attempt record carry their variant as a snake_case name in a tag
+// field (`kind`, `variant`, `level`), except [`RecordedAction`], whose `kind` is the name of the
+// action's message.
 
 /// Why an attempt started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AttemptCause {
+    /// The first attempt of the invocation.
     First,
+    /// The previous attempt failed.
     Retry,
+    /// The previous attempt was shut down, or was lost.
     Restart,
-    WakeUp,
+    /// The invocation was suspended, or paused, and something woke it.
+    WakeUp { woken_by: WokenBy },
+    /// The invocation was paused and was resumed.
     Resume,
 }
 
 /// What woke a suspended (or paused) invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum WakeUpKind {
-    Result,
-    Signal,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WokenBy {
+    /// The result of a call or of an attach arrived.
+    Result { result_id: u32 },
+    /// A signal by name arrived.
+    Signal { signal_name: String },
+    /// The cancel signal arrived.
     Cancel,
 }
 
 /// How an attempt ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AttemptOutcome {
-    Returned,
-    Failed,
+    /// The handler returned and the invocation completed: with a value, or with `failure`.
+    Returned {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<InvocationError>,
+    },
+    /// The attempt failed. `failure` is absent when it repeats the one of the previous attempt.
+    /// When the retry is delayed, the next attempt runs not before `retry_at`.
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<InvocationError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<MillisSinceEpoch>,
+    },
+    /// The attempt was shut down without an end and without anything to wait for: the
+    /// invocation runs again from the start of the handler. Not a failure.
     Restarted,
+    /// The attempt was shut down while it waited for a result or a signal.
     Suspended,
-    Paused,
+    /// The invocation was paused: by hand, or by a failure, then given.
+    Paused {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<InvocationError>,
+    },
+    /// The invocation was killed.
     Killed,
+    /// The end of the attempt was never reported: a crash, or a change of leader.
     Lost,
-}
-
-/// What a suspended attempt was waiting for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum OutstandingKind {
-    Call,
-    Attach,
-    SignalRead,
 }
 
 /// How much of an action is recorded.
@@ -169,152 +189,196 @@ pub enum RecordedScope {
     Invocation,
 }
 
-/// How a span ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum SpanOutcome {
-    Ok,
-    Value,
-    Failure,
-}
-
-/// What a delivered result carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum ResultVariant {
-    Value,
-    Failure,
-    Void,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptStartedEvent {
     pub attempt: u32,
     pub deployment_id: String,
     pub protocol_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cause: Option<AttemptCause>,
-    /// Only when `cause` is `wake_up`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub woken_by: Option<WokenBy>,
-    /// When the scheduler ran the attempt (gave it a slot), in milliseconds since the UNIX epoch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scheduled_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WokenBy {
-    pub kind: WakeUpKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_name: Option<String>,
+    pub cause: AttemptCause,
+    /// When the scheduler ran the attempt (gave it a slot).
+    pub scheduled_at: MillisSinceEpoch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptEndedEvent {
     pub attempt: u32,
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<AttemptOutcome>,
-    /// The restart or suspend rule of the spec, 1 to 6.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rule: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<EventFailure>,
-    /// What a suspended attempt was waiting on.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub outstanding: Vec<OutstandingResult>,
-    /// A failed attempt whose retry is delayed: the next one runs not before then, in
-    /// milliseconds since the UNIX epoch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_at: Option<u64>,
+    pub outcome: AttemptOutcome,
 }
 
+/// A payload as the journal of an attempt keeps it, by the record level of its action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EventFailure {
-    pub code: u32,
-    pub message: String,
+#[serde(tag = "level", rename_all = "snake_case")]
+pub enum Payload {
+    /// Only its size, in bytes.
+    Summary { length: u64 },
+    /// The payload itself, whole. In JSON it is `{"text": ..}` when it is valid UTF-8, and
+    /// `{"base64": ..}` otherwise.
+    Full {
+        #[serde(with = "serde_with::As::<restate_serde_util::TextOrBase64>")]
+        payload: Bytes,
+    },
 }
 
+impl Payload {
+    /// What `level` keeps of `payload`.
+    pub fn new(level: RecordLevel, payload: Bytes) -> Self {
+        match level {
+            RecordLevel::Summary => Payload::Summary {
+                length: payload.len() as u64,
+            },
+            RecordLevel::Full => Payload::Full { payload },
+        }
+    }
+}
+
+/// A result as the journal of an attempt keeps it: what a call or an attach returned, what a
+/// signal carried, how a span ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutstandingResult {
-    pub result_id: u32,
-    pub kind: OutstandingKind,
-    pub label: String,
+#[serde(tag = "variant", rename_all = "snake_case")]
+pub enum RecordedResult {
+    Void,
+    Value(Payload),
+    /// Kept whole at every record level.
+    Failure(InvocationError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRecordedEvent {
     pub attempt: u32,
     #[serde(flatten)]
-    pub action: Box<RecordedAction>,
+    pub action: RecordedAction,
 }
 
-/// An action as the record keeps it. A member of an atomic group is one of these too.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedAction {
-    /// The action's message name without `Action`: `SetState`, `Call`, `AtomicGroup`...
-    pub kind: String,
-    /// The action's display name, may be empty.
-    #[serde(default)]
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_span_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invocation_id_result_id: Option<u32>,
-    pub level: RecordLevel,
-    #[serde(default)]
-    pub summary: ActionSummary,
-    /// Only at [`RecordLevel::Full`]: UTF-8 lossy, truncated to [`RECORD_PAYLOAD_LIMIT`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<RecordedAction>,
+/// An action as the journal of an attempt keeps it. A member of an atomic group is one of these
+/// too.
+///
+/// `kind` is the name of the action's message without `Action`. Every action has `name`, its
+/// display name, which may be empty, and `parent_span_id`, the span it is inside of. A payload
+/// is kept as the record level of the action asks: see [`Payload`].
+///
+/// The first eight are generated by the partition processor from the action it applies; the
+/// last four by the invoker, which serves them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
+#[serde(tag = "kind")]
+pub enum RecordedAction {
+    SetState {
+        scope: RecordedScope,
+        key: String,
+        value: Payload,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    ClearState {
+        scope: RecordedScope,
+        key: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    ClearAllState {
+        scope: RecordedScope,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    /// A call, or a send when it has no `result_id`.
+    Call {
+        target: RecordedTarget,
+        /// The callee.
+        invocation_id: InvocationId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invocation_id_result_id: Option<u32>,
+        parameter: Payload,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    AttachInvocation {
+        invocation_id: InvocationId,
+        result_id: u32,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    CancelInvocation {
+        invocation_id: InvocationId,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    SendSignal {
+        invocation_id: InvocationId,
+        signal_name: String,
+        /// What the signal carries.
+        result: RecordedResult,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    /// The recorded members, in order.
+    AtomicGroup {
+        members: Vec<RecordedAction>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    GetState {
+        scope: RecordedScope,
+        key: String,
+        result_id: u32,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    GetStateKeys {
+        scope: RecordedScope,
+        result_id: u32,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    ReadSignal {
+        signal_name: String,
+        signal_index: u32,
+        result_id: u32,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
+    Flush {
+        result_id: u32,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_span_id: Option<u32>,
+    },
 }
 
-/// The largest payload, in bytes, the record keeps of an action or a span.
-pub const RECORD_PAYLOAD_LIMIT: usize = 4 * 1024;
-
-/// `bytes` as UTF-8 lossy, cut at [`RECORD_PAYLOAD_LIMIT`] bytes on a character boundary.
-pub fn record_payload(bytes: &[u8]) -> String {
-    let lossy = String::from_utf8_lossy(&bytes[..bytes.len().min(RECORD_PAYLOAD_LIMIT)]);
-    let mut end = lossy.len().min(RECORD_PAYLOAD_LIMIT);
-    while !lossy.is_char_boundary(end) {
-        end -= 1;
+impl RecordedAction {
+    /// The name of the action's message without `Action`, as in JSON.
+    pub fn kind(&self) -> &'static str {
+        self.into()
     }
-    lossy[..end].to_owned()
-}
 
-/// What applies of: the state key, the target, the callee, the signal, the payload size, and for
-/// a span inside an atomic group its id and how it ended.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionSummary {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scope: Option<RecordedScope>,
-    /// UTF-8 lossy.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<RecordedTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub invocation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_index: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub span_id: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<SpanOutcome>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<EventFailure>,
+    /// The display name of the action, which may be empty.
+    pub fn name(&self) -> &str {
+        match self {
+            RecordedAction::SetState { name, .. }
+            | RecordedAction::ClearState { name, .. }
+            | RecordedAction::ClearAllState { name, .. }
+            | RecordedAction::Call { name, .. }
+            | RecordedAction::AttachInvocation { name, .. }
+            | RecordedAction::CancelInvocation { name, .. }
+            | RecordedAction::SendSignal { name, .. }
+            | RecordedAction::AtomicGroup { name, .. }
+            | RecordedAction::GetState { name, .. }
+            | RecordedAction::GetStateKeys { name, .. }
+            | RecordedAction::ReadSignal { name, .. }
+            | RecordedAction::Flush { name, .. } => name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,21 +398,21 @@ pub struct SpanStartedEvent {
     pub name: String,
 }
 
+/// A span is always recorded whole: a value it ended with is a [`Payload::Full`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpanEndedEvent {
     pub attempt: u32,
     pub span_id: u32,
-    pub outcome: SpanOutcome,
-    /// Only at [`RecordLevel::Full`]: UTF-8 lossy, truncated to [`RECORD_PAYLOAD_LIMIT`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<EventFailure>,
+    /// How the span ended.
+    pub result: RecordedResult,
 }
 
+/// The result of a recorded action reached the invocation while the attempt ran. Nothing is
+/// written for an action that is not recorded; a value is kept as the record level of the
+/// action asks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResultDeliveredEvent {
+pub struct ResultReceivedEvent {
     pub attempt: u32,
     pub result_id: u32,
-    pub variant: ResultVariant,
+    pub result: RecordedResult,
 }
