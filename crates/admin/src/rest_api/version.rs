@@ -16,7 +16,6 @@ use restate_admin_rest_model::version::{
 };
 use restate_core::TaskCenter;
 use restate_core::network::TransportConnect;
-use restate_storage_query_api::QueryEngineVersion;
 use restate_types::config::Configuration;
 use restate_types::invocation::client::InvocationClient;
 use restate_types::schema::registry::{DiscoveryClient, MetadataService, TelemetryClient};
@@ -50,11 +49,7 @@ where
     Invocations: InvocationClient + Send + Sync + Clone + 'static,
     Transport: TransportConnect,
 {
-    let default_engine = if state.query_engine_v2_default {
-        QueryEngineVersion::V2
-    } else {
-        QueryEngineVersion::V1
-    };
+    let default_engine = state.query_engine.default_version();
     Json(VersionInformation {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         min_admin_api_version: MIN_ADMIN_API_VERSION.as_repr(),

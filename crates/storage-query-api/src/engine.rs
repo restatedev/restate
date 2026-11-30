@@ -154,6 +154,19 @@ impl QueryEngine {
         engine
     }
 
+    /// The engine for sessions that don't select one: this node's choice, which
+    /// admin `/query` requests, cluster queries and the node's own queries
+    /// follow alike.
+    pub fn default_version(&self) -> QueryEngineVersion {
+        self.default_version
+    }
+
+    /// Makes `version` the engine for sessions that don't select one.
+    pub fn with_default_version(mut self, version: QueryEngineVersion) -> Self {
+        self.default_version = version;
+        self
+    }
+
     /// Combines implementations at startup, retaining this engine's default version.
     /// Each version must be registered only once.
     pub fn with_engine(mut self, other: Self) -> Self {
@@ -227,3 +240,44 @@ pub struct NodeWarning {
 /// Each partition (node) stream that encounters an error will push a warning
 /// here instead of propagating the error through DataFusion.
 pub type NodeWarnings = Arc<Mutex<Vec<NodeWarning>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session that doesn't select an engine gets the default the node set,
+    /// whichever engine was registered first; a selection still wins.
+    #[test]
+    fn sessions_without_a_selection_get_the_default() {
+        let created = Arc::new(Mutex::new(Vec::new()));
+        let engine = |version| {
+            let created = Arc::clone(&created);
+            QueryEngine::new(version, move |opts: SessionOptions| {
+                created.lock().push(opts.engine_version);
+                Err(SessionError::EngineDisabled)
+            })
+        };
+        let both = |default| {
+            engine(QueryEngineVersion::V1)
+                .with_engine(engine(QueryEngineVersion::V2))
+                .with_default_version(default)
+        };
+        for (default, selection, expected) in [
+            (QueryEngineVersion::V1, None, QueryEngineVersion::V1),
+            (QueryEngineVersion::V2, None, QueryEngineVersion::V2),
+            (
+                QueryEngineVersion::V2,
+                Some(QueryEngineVersion::V1),
+                QueryEngineVersion::V1,
+            ),
+        ] {
+            let engine = both(default);
+            assert_eq!(engine.default_version(), default);
+            let _ = engine.create_session(SessionOptions {
+                engine_version: selection,
+                ..Default::default()
+            });
+            assert_eq!(created.lock().pop(), Some(Some(expected)));
+        }
+    }
+}
