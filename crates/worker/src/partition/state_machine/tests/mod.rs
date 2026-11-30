@@ -292,6 +292,19 @@ impl TestEnv {
 
     /// Returns journal events ordered by timestamps
     pub async fn read_journal_events(&mut self, invocation_id: &InvocationId) -> Vec<Event> {
+        self.read_journal_events_with_lsn(invocation_id)
+            .await
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect()
+    }
+
+    /// Returns journal events with the log position of their record, ordered by timestamps
+    /// and log positions.
+    pub async fn read_journal_events_with_lsn(
+        &mut self,
+        invocation_id: &InvocationId,
+    ) -> Vec<(u64, Event)> {
         let mut events =
             restate_storage_api::journal_events::ReadJournalEventsTable::get_journal_events(
                 self.storage(),
@@ -302,11 +315,11 @@ impl TestEnv {
             .await
             .expect("to be decodable");
 
-        events.sort_by_key(|x| x.append_time);
+        events.sort_by_key(|x| (x.append_time, x.lsn));
 
         events
             .into_iter()
-            .map(|e| e.event.into_event_or_unknown())
+            .map(|e| (e.lsn, e.event.into_event_or_unknown()))
             .collect()
     }
 

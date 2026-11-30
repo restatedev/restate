@@ -71,10 +71,7 @@ where
                     ctx,
                     &invocation_id,
                     metadata,
-                    RawEvent::from(Event::Paused(PausedEvent {
-                        last_failure: None,
-                        lsn: None,
-                    })),
+                    RawEvent::from(Event::Paused(PausedEvent { last_failure: None })),
                 )
                 .await?;
 
@@ -93,10 +90,7 @@ where
                     ctx,
                     &invocation_id,
                     metadata,
-                    RawEvent::from(Event::Paused(PausedEvent {
-                        last_failure: None,
-                        lsn: None,
-                    })),
+                    RawEvent::from(Event::Paused(PausedEvent { last_failure: None })),
                 )
                 .await?;
 

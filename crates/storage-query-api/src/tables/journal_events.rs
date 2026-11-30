@@ -34,6 +34,8 @@ define_schema! {
             after_journal_entry_index: u32 => DataType::UInt32,
             /// When the entry was appended to the journal.
             appended_at: MillisSinceEpoch => TimestampMillisecond,
+            /// The log position of the record that wrote the event. Order the events of an invocation by it: `appended_at` has millisecond precision, so events often share it.
+            lsn: u64 => DataType::UInt64,
             /// The event type.
             event_type: ReString => DataType::Utf8,
             /// The event serialized as a JSON string.

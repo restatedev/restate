@@ -43,15 +43,12 @@ message TransientErrorEvent {
   optional uint32 related_command_index = 5;
   optional string related_command_name = 6;
   optional CommandType related_command_type = 7;
-  // Set only for an invocation on the explicit recovery protocol family: the log position of
-  // the record that wrote the event, to order it among the attempt record.
-  optional uint64 lsn = 8;
+  reserved 8;
 }
 
 message PausedEvent {
   TransientErrorEvent last_failure = 1;
-  // As in TransientErrorEvent.
-  optional uint64 lsn = 2;
+  reserved 2;
 }
 
 message SuspendedEvent {
@@ -59,8 +56,7 @@ message SuspendedEvent {
 }
 
 // -- The record of the attempts of an invocation on the explicit recovery protocol family.
-// Enumerations are stored as their snake_case names. `lsn` is the log position of the record
-// that wrote the event.
+// Enumerations are stored as their snake_case names.
 
 // An attempt started.
 message AttemptStartedEvent {
@@ -71,7 +67,7 @@ message AttemptStartedEvent {
   optional string cause = 4;
   // Only for "wake_up".
   WokenBy woken_by = 5;
-  optional uint64 lsn = 6;
+  reserved 6;
   // When the scheduler ran the attempt, in milliseconds since the UNIX epoch.
   optional uint64 scheduled_at = 7;
 }
@@ -95,7 +91,7 @@ message AttemptEndedEvent {
   EventFailure failure = 5;
   // What a suspended attempt was waiting on.
   repeated OutstandingResult outstanding = 6;
-  optional uint64 lsn = 7;
+  reserved 7;
   // A failed attempt retried after a delay: not before then, in milliseconds since the UNIX epoch.
   optional uint64 retry_at = 8;
 }
@@ -116,7 +112,7 @@ message OutstandingResult {
 message ActionRecordedEvent {
   uint32 attempt = 1;
   RecordedAction action = 2;
-  optional uint64 lsn = 3;
+  reserved 3;
 }
 
 message RecordedAction {
@@ -160,7 +156,7 @@ message SpanStartedEvent {
   uint32 span_id = 2;
   optional uint32 parent_span_id = 3;
   string name = 4;
-  optional uint64 lsn = 5;
+  reserved 5;
 }
 
 message SpanEndedEvent {
@@ -170,7 +166,7 @@ message SpanEndedEvent {
   string outcome = 3;
   optional string value = 4;
   EventFailure failure = 5;
-  optional uint64 lsn = 6;
+  reserved 6;
 }
 
 message ResultDeliveredEvent {
@@ -178,7 +174,7 @@ message ResultDeliveredEvent {
   uint32 result_id = 2;
   // "value", "failure", "void".
   string variant = 3;
-  optional uint64 lsn = 4;
+  reserved 4;
 }
 
 // Mirrors dev.restate.service.protocol.Future. Kept independent so this
