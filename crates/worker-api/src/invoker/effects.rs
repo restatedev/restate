@@ -41,6 +41,9 @@ pub struct Effect {
 pub struct FencedEffect {
     pub fencing_token: FencingToken,
     pub effect: Box<Effect>,
+    /// When the invocation task produced the output behind this effect. Not persisted. `None` for
+    /// effects from the invoker's internal control or retry handling.
+    pub received_at: Option<tokio::time::Instant>,
 }
 
 #[derive(Debug, Clone)]

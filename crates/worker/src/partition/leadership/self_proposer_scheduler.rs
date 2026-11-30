@@ -17,7 +17,8 @@ use std::task::{Context, Wake, Waker};
 use enum_map::{Array, Enum, EnumMap};
 use futures::FutureExt;
 use futures::task::AtomicWaker;
-use metrics::gauge;
+use metrics::{gauge, histogram};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use restate_bifrost::{CommitToken, WrittenRecords};
@@ -26,7 +27,10 @@ use restate_types::logs::Lsn;
 use restate_types::sharding::PartitionId;
 
 use super::congestion_control::{CongestionControl, FlowClass};
-use crate::metric_definitions::{PARTITION_LABEL, SELF_PROPOSER_INFLIGHT};
+use crate::metric_definitions::{
+    PARTITION_LABEL, SELF_PROPOSER_INFLIGHT, SELF_PROPOSER_PENDING,
+    SELF_PROPOSER_RECEIVE_TO_PROPOSE,
+};
 
 // Every flow's credit per round, in records. Flows that propose a record at a time are served in
 // round robin, while a batch pays for every record it carries.
@@ -183,6 +187,13 @@ impl<'a> SchedulerDecision<'a> {
         self.inflight.add(self.flow, result);
     }
 
+    /// Records how long the work behind a proposal waited since this node received it.
+    pub(crate) fn record_receive_to_propose(&self, received_at: Instant) {
+        self.inflight.metrics[self.flow]
+            .receive_to_propose
+            .record(received_at.elapsed());
+    }
+
     /// Reports back that the flow was ready, but reported an error without proposing any records.
     /// Will be treated as an empty proposal (see [`SelfProposerScheduler::on_proposal_enqueued`]).
     pub(crate) fn on_error(self) {
@@ -236,11 +247,35 @@ impl Drop for SchedulerDecision<'_> {
 
 struct FlowMetrics {
     in_flight: metrics::Gauge,
+    receive_to_propose: metrics::Histogram,
 }
 
 impl Drop for FlowMetrics {
     fn drop(&mut self) {
         self.in_flight.set(0.0);
+    }
+}
+
+/// The messages waiting in the input queues of the flows that have one.
+struct PendingMetrics {
+    invoker: metrics::Gauge,
+    network_service: metrics::Gauge,
+}
+
+impl PendingMetrics {
+    fn new(partition_id: PartitionId) -> Self {
+        let gauge = |flow: SelfProposerSchedulerFlow| gauge!(SELF_PROPOSER_PENDING, PARTITION_LABEL => partition_id.to_string(), "flow" => <&'static str>::from(flow));
+        Self {
+            invoker: gauge(SelfProposerSchedulerFlow::Invoker),
+            network_service: gauge(SelfProposerSchedulerFlow::NetworkService),
+        }
+    }
+}
+
+impl Drop for PendingMetrics {
+    fn drop(&mut self) {
+        self.invoker.set(0.0);
+        self.network_service.set(0.0);
     }
 }
 
@@ -282,6 +317,7 @@ impl InflightTracker {
 
             metrics: EnumMap::from_fn(|flow: SelfProposerSchedulerFlow| FlowMetrics {
                 in_flight: gauge!(SELF_PROPOSER_INFLIGHT, PARTITION_LABEL => partition_id.to_string(), "flow" => <&'static str>::from(flow)),
+                receive_to_propose: histogram!(SELF_PROPOSER_RECEIVE_TO_PROPOSE, PARTITION_LABEL => partition_id.to_string(), "flow" => <&'static str>::from(flow)),
             }),
         }
     }
@@ -378,6 +414,8 @@ pub(crate) struct SelfProposerScheduler {
 
     // None when congestion control is disabled.
     congestion_control: Option<CongestionControl>,
+
+    pending: PendingMetrics,
 }
 
 impl SelfProposerScheduler {
@@ -415,7 +453,14 @@ impl SelfProposerScheduler {
                     .unwrap_or_default(),
             ),
             congestion_control,
+            pending: PendingMetrics::new(partition_id),
         }
+    }
+
+    /// Reports the messages waiting in the invoker's and the network service's input queues.
+    pub fn report_pending(&self, invoker: usize, network_service: usize) {
+        self.pending.invoker.set(invoker as f64);
+        self.pending.network_service.set(network_service as f64);
     }
 
     /// Moves the flows that got woken up since the last poll to the ready queue.
