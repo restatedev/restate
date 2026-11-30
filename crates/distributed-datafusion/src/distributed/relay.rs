@@ -90,21 +90,30 @@ impl RelayedFilters {
         let mut filters = Vec::with_capacity(self.0.len());
         for relayed in self.0.iter() {
             relayed.filter.wait_complete().await;
-            let Some(expression_id) = relayed.filter.expression_id() else {
-                return internal_err!("a dynamic filter without an id");
-            };
-            let filter: Arc<dyn PhysicalExpr> = Arc::clone(&relayed.filter) as _;
-            let expression = DefaultPhysicalProtoConverter {}
-                .physical_expr_to_proto(&filter, &DefaultPhysicalExtensionCodec {})?
-                .encode_to_vec();
-            filters.push(QueryTaskFilter {
-                expression_id,
-                expression: Bytes::from(expression),
-                schema: Bytes::from(encode_schema(&relayed.schema)),
-            });
+            filters.push(encode_filter(&relayed.filter, &relayed.schema)?);
         }
         Ok(filters)
     }
+}
+
+/// `filter`, as it is now, for a task's sources that read it: the operator's
+/// own filter, whose expression is in the operator's columns (`schema`).
+fn encode_filter(
+    filter: &Arc<DynamicFilterPhysicalExpr>,
+    schema: &SchemaRef,
+) -> Result<QueryTaskFilter> {
+    let Some(expression_id) = filter.expression_id() else {
+        return internal_err!("a dynamic filter without an id");
+    };
+    let expression: Arc<dyn PhysicalExpr> = Arc::clone(filter) as _;
+    let expression = DefaultPhysicalProtoConverter {}
+        .physical_expr_to_proto(&expression, &DefaultPhysicalExtensionCodec {})?
+        .encode_to_vec();
+    Ok(QueryTaskFilter {
+        expression_id,
+        expression: Bytes::from(expression),
+        schema: Bytes::from(encode_schema(schema)),
+    })
 }
 
 /// Runs a network boundary with the dynamic filters of the coordinator's joins
@@ -281,50 +290,46 @@ fn filters_read(
     Ok(read.into_values().collect())
 }
 
-/// Completes the task plan's dynamic filters that `filters` name with their
-/// final expressions, before the task starts. A filter no node of the plan
-/// reads is ignored.
+/// Updates the task plan's dynamic filters that `filters` name, before the
+/// task starts or while it runs. A filter no node of the plan reads is ignored.
 ///
 /// The readers of a filter share its state, but each may read the filter's
-/// columns at other positions, and maps the expression from the join's columns
-/// when it reads it. So the state takes the join's expression as the join left
-/// it ([`DynamicFilterPhysicalExpr::update_from`]), never a reader's mapping of
-/// it, which another reader would evaluate on the wrong columns.
+/// columns at other positions, and maps the expression from the publishing
+/// operator's columns when it reads it. So the state takes the operator's
+/// expression as the operator left it
+/// ([`DynamicFilterPhysicalExpr::update_from`]), never a reader's mapping of
+/// it, which another reader would evaluate on the wrong columns. A complete
+/// filter no longer changes.
+///
+/// A filter only drops rows its operator would drop: one this node can't
+/// decode, such as one a coordinator of a later release publishes, is skipped,
+/// and the task reads more rows for the same result.
 pub(super) fn apply_filters(
     plan: &Arc<dyn ExecutionPlan>,
     filters: &[QueryTaskFilter],
     context: &TaskContext,
 ) -> Result<()> {
-    if filters.is_empty() {
-        return Ok(());
-    }
-    let codec = DefaultPhysicalExtensionCodec {};
-    let mut expressions = BTreeMap::new();
+    let mut relayed = BTreeMap::new();
     for filter in filters {
-        let schema = decode_schema(&filter.schema).map_err(external)?;
-        let node = PhysicalExprNode::decode(filter.expression.as_ref())
-            .map_err(|err| external(err.into()))?;
-        let decoded = DefaultPhysicalProtoConverter {}.proto_to_physical_expr(
-            &node,
-            &schema,
-            &PhysicalPlanDecodeContext::new(context, &codec),
-        )?;
-        let Ok(relayed) = Arc::downcast::<DynamicFilterPhysicalExpr>(decoded) else {
-            return internal_err!("a relayed filter that isn't a dynamic filter");
-        };
-        if relayed.expression_id() != Some(filter.expression_id) || !relayed.is_complete() {
-            return internal_err!(
-                "relayed filter {} isn't its join's complete filter",
-                filter.expression_id
-            );
+        match decode_filter(filter, context) {
+            Ok(decoded) => {
+                relayed.insert(filter.expression_id, decoded);
+            }
+            Err(error) => tracing::debug!(
+                %error,
+                expression_id = filter.expression_id,
+                "Skipping a dynamic filter this node can't read"
+            ),
         }
-        expressions.insert(filter.expression_id, relayed);
+    }
+    if relayed.is_empty() {
+        return Ok(());
     }
     plan.apply(|node| {
         node.apply_expressions(&mut |expr| {
             expr.apply(|expr| {
                 if let Some(consumer) = expr.downcast_ref::<DynamicFilterPhysicalExpr>()
-                    && let Some(relayed) = expr.expression_id().and_then(|id| expressions.get(&id))
+                    && let Some(relayed) = expr.expression_id().and_then(|id| relayed.get(&id))
                 {
                     consumer.update_from(relayed)?;
                 }
@@ -335,6 +340,94 @@ pub(super) fn apply_filters(
     Ok(())
 }
 
+fn decode_filter(
+    filter: &QueryTaskFilter,
+    context: &TaskContext,
+) -> Result<Arc<DynamicFilterPhysicalExpr>> {
+    let schema = decode_schema(&filter.schema).map_err(external)?;
+    let node =
+        PhysicalExprNode::decode(filter.expression.as_ref()).map_err(|err| external(err.into()))?;
+    let decoded = DefaultPhysicalProtoConverter {}.proto_to_physical_expr(
+        &node,
+        &schema,
+        &PhysicalPlanDecodeContext::new(context, &DefaultPhysicalExtensionCodec {}),
+    )?;
+    match Arc::downcast::<DynamicFilterPhysicalExpr>(decoded) {
+        Ok(decoded) if decoded.expression_id() == Some(filter.expression_id) => Ok(decoded),
+        _ => internal_err!("filter {} isn't that dynamic filter", filter.expression_id),
+    }
+}
+
 fn external(error: anyhow::Error) -> DataFusionError {
     DataFusionError::External(error.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, col, lit};
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::filter::FilterExec;
+
+    use super::*;
+
+    /// Each version of a coordinator's filter reaches every reader of the task,
+    /// each in its own columns, and a complete one no longer changes. A filter
+    /// the task can't decode, such as one of a later release, is skipped.
+    #[test]
+    fn filter_versions_reach_every_reader_in_its_own_columns() {
+        let published = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let k = col("k", &published).unwrap();
+        let operator = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&k)],
+            lit(true),
+        ));
+        let context = TaskContext::default();
+        // The task's filter, decoded with its plan, read with `k` at position 1
+        // by one source and 2 by another.
+        let task_filter: Arc<dyn PhysicalExpr> =
+            decode_filter(&encode_filter(&operator, &published).unwrap(), &context).unwrap();
+        let reader = |position: usize| {
+            let mut fields: Vec<_> = (0..position)
+                .map(|i| Field::new(format!("c{i}"), DataType::Utf8, true))
+                .collect();
+            fields.push(Field::new("k", DataType::Int64, false));
+            let filter = Arc::clone(&task_filter)
+                .with_new_children(vec![Arc::new(Column::new("k", position))])
+                .unwrap();
+            let input = Arc::new(EmptyExec::new(Arc::new(Schema::new(fields))));
+            let plan: Arc<dyn ExecutionPlan> =
+                Arc::new(FilterExec::try_new(Arc::clone(&filter), input).unwrap());
+            (plan, filter)
+        };
+        let (first, first_reads) = reader(1);
+        let (second, second_reads) = reader(2);
+        let state = |reads: &Arc<dyn PhysicalExpr>| {
+            let filter = reads.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+            (filter.current().unwrap().to_string(), filter.is_complete())
+        };
+        let above = |value: i64| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(Arc::clone(&k), Operator::Gt, lit(value)))
+        };
+
+        operator.update(above(5)).unwrap();
+        let in_progress = encode_filter(&operator, &published).unwrap();
+        apply_filters(&first, std::slice::from_ref(&in_progress), &context).unwrap();
+        assert_eq!(state(&first_reads), ("k@1 > 5".to_owned(), false));
+        assert_eq!(state(&second_reads), ("k@2 > 5".to_owned(), false));
+
+        operator.update(above(7)).unwrap();
+        operator.mark_complete();
+        let complete = encode_filter(&operator, &published).unwrap();
+        apply_filters(&second, &[complete], &context).unwrap();
+        // An earlier version arriving late, and one this node can't decode.
+        let unreadable = QueryTaskFilter {
+            expression: Bytes::from_static(b"\xff\xff"),
+            ..in_progress.clone()
+        };
+        apply_filters(&first, &[in_progress, unreadable], &context).unwrap();
+        assert_eq!(state(&first_reads), ("k@1 > 7".to_owned(), true));
+        assert_eq!(state(&second_reads), ("k@2 > 7".to_owned(), true));
+    }
 }

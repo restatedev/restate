@@ -1652,7 +1652,19 @@ impl PhysicalExtensionCodec for SourceCodec {
             )
         };
         let predicate = proto.predicate.as_ref().map(decode).transpose()?;
-        let dynamic = proto.dynamic.iter().map(decode).collect::<Result<_>>()?;
+        // A dynamic filter only drops rows its operator would drop: one this
+        // node can't decode, from a coordinator of a later release, is left out.
+        let dynamic = proto
+            .dynamic
+            .iter()
+            .filter_map(|expr| {
+                decode(expr)
+                    .inspect_err(|error| {
+                        tracing::debug!(%error, "Skipping a dynamic filter this node can't read")
+                    })
+                    .ok()
+            })
+            .collect();
         let mut source =
             SourcePlan::new(descriptor, schema, predicate, self.manager.as_ref(), None)?;
         source.dynamic = dynamic;
