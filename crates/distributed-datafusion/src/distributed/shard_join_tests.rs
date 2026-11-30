@@ -1799,14 +1799,10 @@ async fn id_joins_merge_on_native_orders() {
         // Events of both new invocations.
         for uuid in [1, 256] {
             for lsn in 0..2 {
-                let event = RawEvent::from(Event::Paused(PausedEvent {
-                    last_failure: None,
-                    lsn: None,
-                }));
+                let event = RawEvent::from(Event::Paused(PausedEvent { last_failure: None }));
                 tx.put_journal_event(
                     &invocation(uuid),
-                    EventView::new(now, lsn as u32, event),
-                    lsn,
+                    EventView::new(now, lsn as u32, lsn, event),
                 )
                 .unwrap();
             }

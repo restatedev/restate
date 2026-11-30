@@ -35,13 +35,12 @@ async fn event() {
         related_command_index: None,
         related_command_name: Some("Input".to_string()),
         related_command_type: None,
-        lsn: None,
     })
     .into();
-    let event_view = EventView::new(MillisSinceEpoch::now(), 0, event);
+    let event_view = EventView::new(MillisSinceEpoch::now(), 0, 42, event);
 
     // Populate
-    txn.put_journal_event(&MOCK_INVOCATION_ID_1, event_view.clone(), 0)
+    txn.put_journal_event(&MOCK_INVOCATION_ID_1, event_view.clone())
         .unwrap();
 
     // Get all events

@@ -40,9 +40,9 @@ impl<'e, 'ctx: 'e, 's: 'ctx, S: WriteJournalEventsTable, P: Processor>
             EventView {
                 append_time: ctx.record_created_at,
                 after_journal_entry_index,
+                lsn: ctx.record_lsn.as_u64(),
                 event: self.event,
             },
-            ctx.record_lsn.as_u64(),
         )?;
 
         Ok(())
@@ -73,7 +73,6 @@ mod tests {
             related_command_index: None,
             related_command_name: Some("my command".to_string()),
             related_command_type: None,
-            lsn: None,
         };
 
         let _ = test_env

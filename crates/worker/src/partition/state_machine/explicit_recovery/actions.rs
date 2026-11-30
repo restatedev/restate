@@ -30,7 +30,7 @@ use restate_types::journal_v2::{BuiltInSignal, CallRequest, Signal, SignalId, Si
 use restate_wal_protocol::v2::commands;
 use restate_worker_api::invoker::explicit_recovery::{ErAction, ErRecord, ErStateScope};
 
-use super::{ErStorage, RESULT_ID_BLOCK, er_of, lsn, put_event};
+use super::{ErStorage, RESULT_ID_BLOCK, er_of, put_event};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{Error, StateMachineApplyContext};
 
@@ -110,13 +110,8 @@ where
         .as_ref()
         .expect("explicit recovery invocation")
         .attempt;
-    let lsn = lsn(ctx);
     let event = match record {
-        ErRecord::Action(action) => Event::ActionRecorded(ActionRecordedEvent {
-            attempt,
-            action,
-            lsn,
-        }),
+        ErRecord::Action(action) => Event::ActionRecorded(ActionRecordedEvent { attempt, action }),
         ErRecord::SpanStart {
             span_id,
             parent_span_id,
@@ -126,7 +121,6 @@ where
             span_id,
             parent_span_id,
             name,
-            lsn,
         }),
         ErRecord::SpanEnd {
             span_id,
@@ -139,14 +133,12 @@ where
             outcome,
             value,
             failure,
-            lsn,
         }),
         ErRecord::ResultDelivered { result_id, variant } => {
             Event::ResultDelivered(ResultDeliveredEvent {
                 attempt,
                 result_id,
                 variant,
-                lsn,
             })
         }
     };

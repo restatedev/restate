@@ -32,9 +32,7 @@ use restate_vqueues::VQueue;
 use restate_worker_api::invoker::explicit_recovery::{ErFailureOutcome, RestartRule};
 
 use super::end_invocation::end_invocation;
-use super::{
-    AttemptEnd, ErStorage, MAX_IDLE_RESTARTS, er_of, lsn, put_event, record_attempt_ended, with_lsn,
-};
+use super::{AttemptEnd, ErStorage, MAX_IDLE_RESTARTS, er_of, put_event, record_attempt_ended};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::lifecycle::{
     ApplyEventCommand, YieldInvocationCommand, pause_invocation,
@@ -94,7 +92,6 @@ where
         protocol_version: u32::from(protocol_version),
         cause: Some(cause),
         woken_by: woken_by.filter(|_| cause == AttemptCause::WakeUp),
-        lsn: lsn(ctx),
         scheduled_at,
     });
     put_event(ctx, &invocation_id, &metadata, event)?;
@@ -124,7 +121,7 @@ where
                 ApplyEventCommand {
                     invocation_id: &invocation_id,
                     invocation_status: &InvocationStatus::Invoked(metadata.clone()),
-                    event: with_lsn(ctx, event),
+                    event,
                 }
                 .apply(ctx)
                 .await?;
@@ -150,10 +147,7 @@ where
                 ctx,
                 &invocation_id,
                 metadata,
-                RawEvent::from(Event::Paused(PausedEvent {
-                    last_failure,
-                    lsn: lsn(ctx),
-                })),
+                RawEvent::from(Event::Paused(PausedEvent { last_failure })),
             )
             .await
         }
@@ -202,7 +196,6 @@ where
                 related_command_index: None,
                 related_command_name: None,
                 related_command_type: None,
-                lsn: None,
             };
             let failure = EventFailure {
                 code: u32::from(u16::from(event.error_code)),
