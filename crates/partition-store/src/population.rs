@@ -16,7 +16,7 @@
 //! invocation: the lifecycle creates and removes both in the same command. Reads
 //! that find invocations through the entries, such as through an entry index,
 //! depend on that. [`PartitionStore::invocation_entry_mismatches`] checks it for
-//! one store by reading both tables in full, for tests and diagnostics.
+//! one store by reading both tables in full, for tests (`test-util`).
 //!
 //! An invocation's public status is the one its entry's effective status tells,
 //! and the status index finds it through the lanes of that status

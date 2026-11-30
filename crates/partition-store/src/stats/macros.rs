@@ -103,12 +103,6 @@ macro_rules! define_aggregated_stat {
             fn serialized_length(&self) -> usize { crate::keys::KeyEncode::serialized_length(self) }
         }
 
-        impl crate::stats::DecodeStatKey<$stat> for $key {
-            fn decode(bytes: &mut &[u8]) -> crate::Result<Self> {
-                crate::keys::KeyDecode::decode(bytes)
-            }
-        }
-
         paste::paste! {
             impl crate::stats::EncodeStatKey<$stat> for [<$key Ref>]<'_> {
                 fn encode<B: bytes::BufMut>(&self, bytes: &mut B) {

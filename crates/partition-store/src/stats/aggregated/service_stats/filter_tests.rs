@@ -347,7 +347,7 @@ async fn scan_keys(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     read_stats::<ServiceStats, _, _>(store, filter, move |key, counts| {
         assert_eq!(counts.iter().map(|(_, count)| count).sum::<u64>(), 1);
-        let key = key.try_full_decode::<ServiceStats>().unwrap();
+        let key = key.decode_all().unwrap();
         let mut encoded = Vec::new();
         ServiceStats::encode_key(scope, key, &mut encoded);
         tx.send(encoded).unwrap();

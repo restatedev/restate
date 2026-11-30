@@ -19,9 +19,9 @@ use restate_types::sharding::PartitionId;
 use crate::index::SecondaryIndex;
 use crate::table::ReadMetadata;
 
+use super::KeyKind;
 use super::header::{HeaderBounds, KeyHeader};
 use super::key_decoder::KeyDecoder;
-use super::{KeyDecode, KeyKind};
 
 const KEY_KIND: KeyKind = KeyKind::SecondaryIndex;
 
@@ -144,15 +144,5 @@ impl<'a> KeyDecoder<'a, IndexKeyPrefix, 0> {
                 _marker: std::marker::PhantomData,
             },
         ))
-    }
-}
-
-impl<'a> KeyDecoder<'a, IndexKeyPrefix, 1> {
-    /// Selects the payload decoder after the caller has checked the index identity.
-    pub fn into_decoder<C: KeyDecode>(self) -> KeyDecoder<'a, C> {
-        KeyDecoder {
-            remaining: self.remaining,
-            _marker: std::marker::PhantomData,
-        }
     }
 }

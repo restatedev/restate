@@ -808,6 +808,18 @@ async fn single_owner_runtime_matches_independent_references() {
                     .execution
                     .enable_nlj_coordinated_fallback
             );
+            // Shard-local joins publish key lists up to the coordinator's caps.
+            let optimizer = &task.context.session_config().options().optimizer;
+            assert_eq!(
+                (
+                    optimizer.hash_join_inlist_pushdown_max_distinct_values,
+                    optimizer.hash_join_inlist_pushdown_max_size
+                ),
+                (
+                    crate::environment::JOIN_KEY_LIST_MAX_VALUES,
+                    crate::environment::JOIN_KEY_LIST_MAX_BYTES
+                )
+            );
         }
         // Both physical layouts share one owner task and one final count lane.
         assert_eq!(

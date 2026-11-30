@@ -58,6 +58,34 @@ impl QueryClock {
     }
 }
 
+/// How many distinct keys a hash join's build side may have, and how many bytes
+/// its key columns may take, for the join to publish them as an `IN` list
+/// ([`JOIN_KEY_LIST_MAX_BYTES`]). DataFusion's defaults are 150 keys and 128 KiB.
+///
+/// A hash join publishes its build side's keys to the scans of its probe side as
+/// a dynamic filter: an `IN` list up to these caps, past them a lookup into the
+/// join's hash table. Only the list does something for V2:
+/// - a table scan reads the listed keys by primary key instead of scanning
+///   (`DynamicLookup` in `distributed/source.rs`);
+/// - it can be relayed to the nodes that own the probe side, whose scans drop
+///   the other rows before sending them (`distributed/relay.rs`). A hash table
+///   can't be sent to another node.
+///
+/// For example, on a 3-node cluster with 87M invocations, the entries of the
+/// 2,000 newest invocations took 14 ms with the list and a 5 s scan without it:
+/// 2,000 keys are past DataFusion's 150, but within these caps.
+///
+/// The caps bound the list, a copy of the build side's keys that lives while the
+/// join runs and travels with each task the filter is relayed to. 10,000
+/// invocation IDs, 38-character `LargeUtf8` values of 46 bytes each with their
+/// offsets, take about 449 KiB. A build side past either cap uses the hash table,
+/// as before. Workers' tasks take both values from the coordinator (`TASK_OPTIONS`
+/// in `distributed/transport.rs`), and configured `datafusion-options` override
+/// them.
+pub(crate) const JOIN_KEY_LIST_MAX_VALUES: usize = 10_000;
+/// See [`JOIN_KEY_LIST_MAX_VALUES`].
+pub(crate) const JOIN_KEY_LIST_MAX_BYTES: usize = 512 * 1024;
+
 struct RegisteredTable {
     name: TableReference,
     provider: Arc<dyn TableProvider>,
@@ -131,10 +159,12 @@ impl DataFusionEnv {
     /// spill-file directory; `None` retains DataFusion's default policy. `default_parallelism`
     /// sets the target partition count, with `None` or zero retaining DataFusion's default.
     ///
-    /// Session defaults enable the information schema, use a batch size of 128, and resolve
-    /// unqualified tables in `restate.public`. `datafusion_options` are applied last and may
-    /// override these settings, including the target partition count, but not
-    /// `datafusion.execution.enable_nlj_coordinated_fallback`, which V2 keeps off.
+    /// Session defaults enable the information schema, use a batch size of 128, let a hash
+    /// join publish up to 10,000 keys (512 KiB) as an `IN` list (`JOIN_KEY_LIST_MAX_VALUES`,
+    /// `JOIN_KEY_LIST_MAX_BYTES`), and resolve unqualified tables in `restate.public`.
+    /// `datafusion_options` are applied last and may override these settings, including the
+    /// target partition count, but not `datafusion.execution.enable_nlj_coordinated_fallback`,
+    /// which V2 keeps off.
     /// Query execution requires the binary's [`restate_clock::ClockUpkeep`] to be running.
     ///
     /// # Errors
@@ -169,7 +199,11 @@ impl DataFusionEnv {
             .with_batch_size(128)
             .with_information_schema(true)
             .with_default_catalog_and_schema("restate", "public");
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.hash_join_inlist_pushdown_max_distinct_values = JOIN_KEY_LIST_MAX_VALUES;
+        optimizer.hash_join_inlist_pushdown_max_size = JOIN_KEY_LIST_MAX_BYTES;
 
+        // Configured options override the defaults above.
         for (k, v) in datafusion_options {
             config.options_mut().set(k, v)?;
         }
@@ -467,6 +501,35 @@ mod tests {
         }
     }
     crate::tables::table_adapter!(TestTable, InventoryTest);
+
+    /// V2's join key-list caps replace DataFusion's, and a configured option
+    /// still overrides each of them.
+    #[test]
+    fn join_key_lists_default_to_v2_caps_unless_configured() {
+        let optimizer = |options: &[(&str, &str)]| {
+            let options = options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let env = DataFusionEnv::new(64 * 1024 * 1024, None, Some(1), &options).unwrap();
+            let optimizer = &env.config.options().optimizer;
+            (
+                optimizer.hash_join_inlist_pushdown_max_distinct_values,
+                optimizer.hash_join_inlist_pushdown_max_size,
+            )
+        };
+        assert_eq!(
+            optimizer(&[]),
+            (JOIN_KEY_LIST_MAX_VALUES, JOIN_KEY_LIST_MAX_BYTES)
+        );
+        assert_eq!(
+            optimizer(&[(
+                "datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values",
+                "7"
+            )]),
+            (7, JOIN_KEY_LIST_MAX_BYTES)
+        );
+    }
 
     /// A filter pushed through a union keeps the session's batch size, which
     /// DataFusion's union pushdown alone replaces with its default, and keeps

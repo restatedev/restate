@@ -63,7 +63,7 @@ use crate::keys::KeyKind;
 use crate::registry::records::RecordKey;
 use crate::registry::{Index, IndexKind, IndexNotComplete, IndexStatus, Registry};
 use crate::scan::PhysicalScan;
-use crate::table::{IndexSource, ReadMetadata};
+use crate::table::ReadMetadata;
 use crate::{PartitionDb, PartitionReadSnapshot, PartitionSnapshotScan, Result};
 
 mod executor;
@@ -152,7 +152,7 @@ impl ReadSnapshot {
         ReadMetadata {
             partition: self.inner.snapshot.partition(),
             features: self.inner.features,
-            indexes: IndexSource::Snapshot(self),
+            snapshot: self,
         }
     }
 

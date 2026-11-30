@@ -107,7 +107,12 @@ fn apply_runs_by_service_handler(
                 canonical_id,
             )
         };
-        storage.update_secondary_index_with_id(id, old.map(key).as_ref(), new.map(key).as_ref());
+        let (old, new) = (old.map(key), new.map(key));
+        storage.update_secondary_index_entry_with_id(
+            id,
+            old.as_ref().map(|key| (key, ())),
+            new.as_ref().map(|key| (key, ())),
+        );
     }
 }
 

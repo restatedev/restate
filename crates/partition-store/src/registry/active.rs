@@ -313,6 +313,9 @@ impl PublishedRegistry {
     }
 
     /// The index ID of the Complete index of `definition`, or why there is none.
+    /// Tests only: reads resolve indexes in their snapshot
+    /// ([`ReadSnapshot::complete_index`](crate::ReadSnapshot::complete_index)).
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn complete_index(&self, definition: &str, kind: IndexKind) -> Result<u32, String> {
         let entry = self
             .entries
