@@ -259,18 +259,87 @@
 ///
 /// # Secondary index views
 ///
-/// An index form uses `primary: module::Schema, reference: column => lookup,` instead of
-/// `sharding`/`shard_keys` declarations. Its `columns { column => ArrowType, ... }` reuse
-/// native types from the primary, including internal columns. Explicitly typed
-/// `column: NativeType => ArrowType` columns belong only to the index and do not
-/// contribute to the primary's candidate shard keys. A trailing
-/// `key { column: asc nulls_last, other: desc nulls_first, ... }` describes key
-/// order; the complete reference is appended automatically. `lookup` maps a borrowed
-/// reference to the primary's native lookup key; callers must validate any additional
-/// incarnation identity after fetching the primary record. The index inherits
-/// the primary's sharding and hard serving requirements. SQL ordering still requires a
-/// binding's codec-specific proof, and primary-query substitution requires
-/// independent completeness evidence. This form exposes persisted-record inspection.
+/// A **view** is one table's reading of a stored secondary index. Its form uses
+/// `primary: module::Schema,` instead of `sharding`/`shard_keys` declarations, and
+/// inherits the primary's sharding and hard serving requirements. Its
+/// `columns { column => ArrowType, ... }` reuse native types from the primary,
+/// including internal columns. Explicitly typed `column: NativeType => ArrowType`
+/// columns belong only to the index and do not contribute to the primary's
+/// candidate shard keys. Two blocks follow, which say what the table sees of the
+/// stored index and generate its [`IndexView`](crate::schema::index::IndexView):
+///
+/// ```text
+/// define_schema! {
+///     /// Invocations by stage and status, creation hour and service.
+///     entry_by_status_created {
+///         name: "entry_by_status_created/1",       // the definition it reads
+///         primary: invocation_status::InvocationStatus,
+///         columns { stage => …, effective_status => …, status => …, … }
+///         // Every stored key field, in byte order, by storage's name for it:
+///         key {
+///             stage, status => lanes {              // two lane fields, restricted by
+///                 stage => lane::stage,             // what a lane shows in each
+///                 effective_status => lane::effective_status, // column
+///                 status => lane::invocation_status,
+///                 completion_result => lane::completion_result,
+///             },
+///             created_hour        => bucket(created_at), // derived from created_at
+///             target_service_name => asc,           // the column of the same name
+///             created_at          => desc,
+///             canonical_id        => ref,           // the row's identity, last
+///         }
+///         // Each stored value field that equals primary columns, with them:
+///         stored { handler => target_handler_name }
+///     }
+/// }
+/// ```
+///
+/// - `field => asc` or `desc`: the field holds the view's column of the same name,
+///   sorted that way; a condition on the column restricts the field.
+/// - `field => bucket(column)`: the field is derived from the column, such as its
+///   hour; a condition on the column restricts the buckets that can hold its
+///   values, and the column stays to be checked. Storage checks that it derives
+///   the field from the key field of the column's name.
+/// - `field => hidden`: no column of this table shows the field, like the service
+///   on entries; nothing restricts it.
+/// - `field, … => lanes { column => image, … }`: leading fields with few values,
+///   whose pairs are the index's lanes. A view never restricts them by name: the
+///   same stored status means different things to different tables. Each
+///   `column => image` names a [`lane`](crate::schema::index::lane) function that
+///   says what a row in a lane shows in the column. **The lane rule** picks the
+///   lanes a query reads: a lane is read if one of the query's Boolean
+///   alternatives admits it, where, for each lane column the alternative
+///   restricts, some value the lane shows satisfies all of that column's
+///   conditions; a condition every value of the column satisfies restricts nothing,
+///   so the lanes of the `unknown` sentinel stay and the residual decides. For
+///   example, `effective_status = 'failed'` reads the one lane (finished, failed)
+///   ([`LaneView`](crate::schema::index::LaneView)). The view keeps each column
+///   with whether a lane shows one value of it or any of several
+///   ([`LaneColumn`](crate::schema::index::LaneColumn)).
+/// - `field => ref`, last: the reference, the row's identity: the primary column
+///   of the field's name. `gives { column, … }` lists the primary columns it
+///   gives exactly. A view whose reference no field holds, which storage
+///   assembles from other fields, states it after the key instead:
+///   `reference: column gives { … },`. Either way, a view states one reference,
+///   a column of its primary, and storage checks that it serves that one.
+/// - `key kind => lanes { column => image, … },` after the key: lanes that no
+///   field holds, a table per value told apart by the key's kind, such as the
+///   scheduler's table per stage. The lane rule applies as for lane fields.
+/// - `stored { field => column, field => [column, …] }`: the stored value fields
+///   that hold exactly what the primary record holds, whenever it changes, each
+///   with the primary columns it gives. A field a change of the record doesn't
+///   rewrite is not listed.
+///
+/// The partition store binds each view to its stored key and checks, when it
+/// builds, that the view lists the same fields in the same order, each shown as
+/// its role allows (its `ViewBinding`). The view is named after the definition.
+/// For the binding, the view also gets two hooks that prepare its columns'
+/// conditions for the key's fields, `prepare_key_clause` and
+/// `prepare_key_bucket` (see [`schema::index`](crate::schema::index)).
+///
+/// SQL ordering still requires a binding's proof, and primary-query substitution
+/// requires independent completeness evidence. This form exposes persisted-record
+/// inspection.
 #[macro_export]
 macro_rules! define_schema {
     (
@@ -278,13 +347,15 @@ macro_rules! define_schema {
         $schema:ident {
             name: $name:literal,
             primary: $module:ident :: $primary:ident,
-            reference: $reference:ident => $lookup:expr,
             $(row: for<$row_lifetime:lifetime> $row_type:ty, append: $append:path,)?
             columns {
                 $($(#[doc = $column_doc:expr])* $(#[starts_with $($prefix:tt)*])?
                   $column:ident $(: $native:ty)? => $arrow:ident $(:: $variant:ident)?),+ $(,)?
             }
-            key { $($key:ident: $direction:ident $nulls:ident),* $(,)? }
+            key { $($key:tt)* }
+            $(key kind => lanes { $($kind_column:ident => $kind_image:path),* $(,)? },)?
+            $(reference: $assembled:ident gives { $($assembled_gives:ident),* $(,)? },)?
+            stored { $($stored:tt)* }
         }
     ) => {
         $crate::schema::__private::paste! {
@@ -313,35 +384,6 @@ macro_rules! define_schema {
 
             impl $crate::schema::index::IndexSchema for [<$schema:camel>] {
                 type Primary = $module::$primary;
-                type Reference = <Self as [<$schema:camel ColumnTypes>]>::[<$reference:camel>];
-                const REFERENCE_COLUMN: Self::Column = [<$schema:camel Column>]::[<$reference:camel>];
-                const KEY_COLUMNS: &'static [$crate::schema::index::IndexColumn<Self::Column>] = &[
-                    $($crate::schema::index::IndexColumn {
-                        column: [<$schema:camel Column>]::[<$key:camel>],
-                        options: $crate::schema::__private::datafusion::arrow::compute::SortOptions {
-                            descending: $crate::define_schema!(@descending $direction),
-                            nulls_first: $crate::define_schema!(@nulls_first $nulls),
-                        },
-                    },)*
-                    $crate::schema::index::IndexColumn {
-                        column: Self::REFERENCE_COLUMN,
-                        options: $crate::schema::__private::datafusion::arrow::compute::SortOptions {
-                            descending: false,
-                            nulls_first: false,
-                        },
-                    },
-                ];
-
-                fn primary_key(reference: &Self::Reference) -> <Self::Primary as $crate::schema::index::PrimarySchema>::PrimaryKey {
-                    let lookup: fn(&Self::Reference) -> <Self::Primary as $crate::schema::index::PrimarySchema>::PrimaryKey = $lookup;
-                    lookup(reference)
-                }
-
-                fn primary_column(column: Self::Column) -> Option<<Self::Primary as $crate::SelectionSchema>::Column> {
-                    match column {
-                        $([<$schema:camel Column>]::[<$column:camel>] => $crate::define_schema!(@index_column $module, $primary, $column $(, $native)?),)+
-                    }
-                }
 
                 fn from_primary_domains(
                     primary: &<Self::Primary as $crate::SelectionSchema>::Domains,
@@ -350,6 +392,226 @@ macro_rules! define_schema {
                     let mut domains = <Self as $crate::SelectionSchema>::Domains::default();
                     $($crate::define_schema!(@primary_domain domains, primary, $column $(, $native)?);)+
                     domains
+                }
+            }
+        }
+
+        $crate::define_schema!(@view_key
+            [$schema $module $primary $($assembled)?] { $($stored)* }
+            [] [$($($assembled_gives,)*)?] [$($(($kind_column $kind_image))*)?] [];
+            $($key)*
+        );
+    };
+
+    // The view's `key { … }` block, one entry at a time, accumulating
+    // `[key fields] [given columns] [lane images] [field kinds]`, in byte order.
+    // A field's kind says how the binding hooks treat it: `(column tag)` holds
+    // the column of its name, `(bucket tag column)` buckets a column, `(none)`
+    // is restricted by neither. The context, `[schema module primary]`, collects
+    // the reference: `reference:`'s column, then the `ref` field's; exactly one.
+    (@view_key $context:tt $stored:tt [$($fields:tt)*] [$($gives:tt)*] [$($lanes:tt)*] [$($kinds:tt)*];
+        $($lane:ident),+ => lanes { $($lane_column:ident => $image:path),* $(,)? } $(, $($rest:tt)*)?
+    ) => {
+        $crate::define_schema!(@view_key $context $stored
+            [$($fields)* $(($crate::schema::index::KeyField::lane(stringify!($lane))))+]
+            [$($gives)*]
+            [$($lanes)* $(($lane_column $image))*]
+            [$($kinds)* $((none $lane))+];
+            $($($rest)*)?
+        );
+    };
+    (@view_key [$schema:ident $($context:tt)*] $stored:tt [$($fields:tt)*] [$($gives:tt)*] [$($lanes:tt)*] [$($kinds:tt)*];
+        $field:ident => bucket($column:ident) $(, $($rest:tt)*)?
+    ) => {
+        $crate::define_schema!(@view_key [$schema $($context)*] $stored
+            [$($fields)* ($crate::schema::__private::paste! {
+                $crate::schema::index::KeyField::bucket(
+                    stringify!($field),
+                    [<$schema:camel Column>]::[<$column:camel>],
+                    stringify!($column),
+                )
+            })]
+            [$($gives)*] [$($lanes)*] [$($kinds)* (bucket $field $column)];
+            $($($rest)*)?
+        );
+    };
+    (@view_key $context:tt $stored:tt [$($fields:tt)*] [$($gives:tt)*] [$($lanes:tt)*] [$($kinds:tt)*];
+        $field:ident => hidden $(, $($rest:tt)*)?
+    ) => {
+        $crate::define_schema!(@view_key $context $stored
+            [$($fields)* ($crate::schema::index::KeyField::hidden(stringify!($field)))]
+            [$($gives)*] [$($lanes)*] [$($kinds)* (none $field)];
+            $($($rest)*)?
+        );
+    };
+    (@view_key [$($context:tt)*] $stored:tt [$($fields:tt)*] [$($gives:tt)*] [$($lanes:tt)*] [$($kinds:tt)*];
+        $field:ident => ref $(gives { $($given:ident),* $(,)? })? $(, $($rest:tt)*)?
+    ) => {
+        $crate::define_schema!(@view_key [$($context)* $field] $stored
+            [$($fields)* ($crate::schema::index::KeyField::reference(stringify!($field)))]
+            [$($gives)* $($($given,)*)?] [$($lanes)*] [$($kinds)* (none $field)];
+            $($($rest)*)?
+        );
+    };
+    (@view_key [$schema:ident $($context:tt)*] $stored:tt [$($fields:tt)*] [$($gives:tt)*] [$($lanes:tt)*] [$($kinds:tt)*];
+        $field:ident => $direction:ident $(, $($rest:tt)*)?
+    ) => {
+        $crate::define_schema!(@view_key [$schema $($context)*] $stored
+            [$($fields)* ($crate::schema::__private::paste! {
+                $crate::schema::index::KeyField::column(
+                    stringify!($field),
+                    [<$schema:camel Column>]::[<$field:camel>],
+                    $crate::define_schema!(@direction $direction),
+                )
+            })]
+            [$($gives)*] [$($lanes)*] [$($kinds)* (column $field)];
+            $($($rest)*)?
+        );
+    };
+    (@view_key [$schema:ident $module:ident $primary:ident $reference:ident] { $($stored:tt)* }
+        [$($fields:tt)*] [$($gives:ident,)*] [$(($lane_column:ident $image:path))*] [$($kinds:tt)*];
+    ) => {
+        $crate::schema::__private::paste! {
+            impl $crate::schema::index::IndexView for [<$schema:camel>] {
+                const KEY: &'static [$crate::schema::index::KeyField<Self::Column>] = &[$($fields,)*];
+                const STORED: &'static [$crate::schema::index::Stored<$crate::schema::index::PrimaryColumnOf<Self>>] =
+                    $crate::define_schema!(@stored $module $primary { $($stored)* });
+                const REFERENCE: $crate::schema::index::Reference<$crate::schema::index::PrimaryColumnOf<Self>> =
+                    $crate::schema::index::Reference::new(
+                        $module::[<$primary Column>]::[<$reference:camel>],
+                        stringify!($reference),
+                    );
+                const GIVES: &'static [$crate::schema::index::PrimaryColumnOf<Self>] =
+                    &[$($module::[<$primary Column>]::[<$gives:camel>],)*];
+            }
+
+            impl [<$schema:camel>] {
+                /// Prepares `clause` for the stored key field that holds its column,
+                /// with that field's preparer, if the view shows the column in a field;
+                /// `None` otherwise. Storage's binding passes one preparer per key
+                /// field, in byte order, each the field's codec, so a codec of another
+                /// type than the column's fails to compile.
+                #[doc(hidden)]
+                #[allow(unused_variables, clippy::ptr_arg)] // Preparers append literals.
+                pub fn prepare_key_clause<O, E>(
+                    clause: &[<$schema:camel Clause>],
+                    literals: &mut ::std::vec::Vec<u8>,
+                    ($($crate::define_schema!(@clause_pattern $kinds),)*): ($($crate::define_schema!(@clause_type [<$schema:camel>] $kinds),)*),
+                ) -> ::core::result::Result<::core::option::Option<O>, E> {
+                    $($crate::define_schema! { @clause_arm [<$schema:camel Clause>] clause literals $kinds })*
+                    Ok(None)
+                }
+
+                /// Prepares the buckets the key field `tag` may hold for `selection`'s
+                /// conditions on the column it buckets, if the view says it buckets
+                /// one; `None` otherwise. Storage's binding passes one preparer per key
+                /// field, in byte order.
+                #[doc(hidden)]
+                #[allow(unused_variables, clippy::ptr_arg)] // Preparers append literals.
+                pub fn prepare_key_bucket<O, E>(
+                    selection: &$crate::selection::Selection<Self>,
+                    tag: &str,
+                    literals: &mut ::std::vec::Vec<u8>,
+                    ($($crate::define_schema!(@bucket_pattern $kinds),)*): ($($crate::define_schema!(@bucket_type [<$schema:camel>] $kinds),)*),
+                ) -> ::core::result::Result<::core::option::Option<O>, E> {
+                    $($crate::define_schema! { @bucket_arm [<$schema:camel>] selection tag literals $kinds })*
+                    Ok(None)
+                }
+            }
+        }
+
+        $crate::define_schema!(@lane_view [$schema $module $primary] [$(($lane_column $image))*]);
+    };
+    (@view_key $context:tt $stored:tt $fields:tt $gives:tt $lanes:tt $kinds:tt;) => {
+        ::core::compile_error!(
+            "a view states one reference: a last `field => ref`, or `reference: column gives { … },` after the key"
+        );
+    };
+    (@direction asc) => { $crate::schema::index::Direction::Asc };
+    (@direction desc) => { $crate::schema::index::Direction::Desc };
+    (@stored $module:ident $primary:ident {
+        $($field:ident => $($column:ident)? $([$($columns:ident),* $(,)?])?),* $(,)?
+    }) => {
+        $crate::schema::__private::paste! {
+            &[$($crate::schema::index::Stored::new(stringify!($field), &[
+                $($module::[<$primary Column>]::[<$column:camel>],)?
+                $($($module::[<$primary Column>]::[<$columns:camel>],)*)?
+            ]),)*]
+        }
+    };
+    // The binding hooks' preparer of each field, by its kind.
+    (@clause_pattern (column $field:ident)) => { $field };
+    (@clause_pattern $kind:tt) => { _ };
+    (@clause_type $schema:ident (column $field:ident)) => {
+        $crate::schema::__private::paste! {
+            impl $crate::schema::index::PrepareKeyColumn<
+                <$schema as [<$schema ColumnTypes>]>::[<$field:camel>], Prepared = O, Error = E,
+            >
+        }
+    };
+    (@clause_type $schema:ident $kind:tt) => { impl ::core::marker::Sized };
+    (@clause_arm $clause:ident $value:ident $literals:ident (column $field:ident)) => {
+        $crate::schema::__private::paste! {
+            if let $clause::[<$field:camel>](predicate) = $value {
+                return $crate::schema::index::PrepareKeyColumn::prepare(&$field, predicate, $literals);
+            }
+        }
+    };
+    (@clause_arm $clause:ident $value:ident $literals:ident $kind:tt) => {};
+    (@bucket_pattern (bucket $field:ident $column:ident)) => { $field };
+    (@bucket_pattern $kind:tt) => { _ };
+    (@bucket_type $schema:ident (bucket $field:ident $column:ident)) => {
+        $crate::schema::__private::paste! {
+            impl $crate::schema::index::PrepareKeyBucket<
+                <$schema as [<$schema ColumnTypes>]>::[<$column:camel>], Prepared = O, Error = E,
+            >
+        }
+    };
+    (@bucket_type $schema:ident $kind:tt) => { impl ::core::marker::Sized };
+    (@bucket_arm $schema:ident $selection:ident $tag:ident $literals:ident (bucket $field:ident $column:ident)) => {
+        $crate::schema::__private::paste! {
+            if $tag == stringify!($field) {
+                let clauses = $crate::schema::index::column_clauses($selection, [<$schema Column>]::[<$column:camel>]);
+                #[allow(unreachable_patterns)]
+                let predicates = clauses.iter().filter_map(|clause| match clause {
+                    [<$schema Clause>]::[<$column:camel>](predicate) => Some(predicate),
+                    _ => None,
+                });
+                return $crate::schema::index::PrepareKeyBucket::prepare(&$field, predicates, $literals);
+            }
+        }
+    };
+    (@bucket_arm $schema:ident $selection:ident $tag:ident $literals:ident $kind:tt) => {};
+    // A view with lane fields says what each lane shows; one without, nothing.
+    (@lane_view $context:tt []) => {};
+    (@lane_view [$schema:ident $module:ident $primary:ident] [$(($lane_column:ident $image:path))+]) => {
+        $crate::schema::__private::paste! {
+            impl $crate::schema::index::LaneView for [<$schema:camel>] {
+                const LANE_COLUMNS: &'static [$crate::schema::index::LaneColumn<$crate::schema::index::PrimaryColumnOf<Self>>] = &[$(
+                    $crate::schema::index::LaneColumn {
+                        column: $module::[<$primary Column>]::[<$lane_column:camel>],
+                        one: |lane| $image(lane).is_one(),
+                    },
+                )+];
+
+                fn admitted(
+                    selection: &$crate::selection::Selection<Self>,
+                ) -> impl Fn($crate::schema::index::lane::Lane) -> bool {
+                    let empty = matches!(selection, $crate::selection::Selection::Empty);
+                    $(
+                        #[allow(unreachable_patterns)]
+                        let $lane_column = $crate::schema::index::lane::conditions(
+                            $crate::schema::index::column_clauses(selection, [<$schema:camel Column>]::[<$lane_column:camel>])
+                                .iter()
+                                .filter_map(|clause| match clause {
+                                    [<$schema:camel Clause>]::[<$lane_column:camel>](predicate) => Some(predicate),
+                                    _ => None,
+                                }),
+                        );
+                    )+
+                    move |lane| {
+                        !empty $(&& $crate::schema::index::lane::admits(&$lane_column, $image(lane)))+
+                    }
                 }
             }
         }
@@ -368,16 +630,6 @@ macro_rules! define_schema {
     (@primary_domain $domains:ident, $primary:ident, $column:ident) => {
         $domains.$column = $primary.$column.clone();
     };
-    (@index_column $module:ident, $primary:ident, $column:ident, $native:ty) => { None };
-    (@index_column $module:ident, $primary:ident, $column:ident) => {
-        $crate::schema::__private::paste! {
-            Some($module::[<$primary Column>]::[<$column:camel>])
-        }
-    };
-    (@descending asc) => { false };
-    (@descending desc) => { true };
-    (@nulls_first nulls_first) => { true };
-    (@nulls_first nulls_last) => { false };
     (@sharding Coordinator) => { $crate::schema::sharding::Unsharded };
     (@sharding Unsharded) => { $crate::schema::sharding::Unsharded };
     (@sharding ByNode) => { $crate::schema::sharding::NodeSharding };
@@ -684,6 +936,17 @@ macro_rules! define_schema {
                     match clause { $($prefix_views)* }
                 }
 
+                fn restriction(clause: &Self::Clause) -> $crate::selection::Restriction {
+                    #[allow(unreachable_patterns)] // A schema may have no prefix clauses.
+                    match clause {
+                        $([<$target Clause>]::[<$tags:camel>](predicate) => predicate.restriction(),)+
+                        prefix => $crate::selection::Restriction::Range {
+                            lower: true,
+                            upper: !Self::starts_with_prefix(prefix).unwrap_or_default().is_empty(),
+                        },
+                    }
+                }
+
                 fn analyze_branch(
                     filters: &[::std::sync::Arc<dyn $crate::schema::__private::PhysicalExpr>],
                 ) -> $crate::schema::__private::anyhow::Result<$crate::selection::BranchOutcome<Self::Domains>> {
@@ -708,6 +971,10 @@ macro_rules! define_schema {
 
                 fn union_domains(left: Self::Domains, right: Self::Domains) -> Self::Domains {
                     [<$target Domains>] { $($tags: left.$tags.union(right.$tags),)+ }
+                }
+
+                fn selection(domains: &Self::Domains) -> $crate::selection::Selection<Self> {
+                    domains.to_selection()
                 }
             }
         }

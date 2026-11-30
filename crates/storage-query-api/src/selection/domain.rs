@@ -24,7 +24,7 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::{
-    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal,
+    BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
 };
 
 use super::ValuePredicate;
@@ -549,6 +549,16 @@ pub fn analyze<T: Ord + Clone>(
         {
             return literal(col.name(), Operator::IsDistinctFrom, &ScalarValue::Null);
         }
+        // A Boolean column on its own is `col = true`, and `NOT col` is
+        // `col = false`: the forms DataFusion simplifies those comparisons to.
+        if let Some(col) = expr.downcast_ref::<Column>() {
+            return literal(col.name(), Operator::Eq, &ScalarValue::Boolean(Some(true)));
+        }
+        if let Some(not) = expr.downcast_ref::<NotExpr>()
+            && let Some(col) = not.arg().downcast_ref::<Column>()
+        {
+            return literal(col.name(), Operator::Eq, &ScalarValue::Boolean(Some(false)));
+        }
         if let Some(list) = expr.downcast_ref::<InListExpr>()
             && let Some(col) = list.expr().downcast_ref::<Column>()
         {
@@ -608,6 +618,7 @@ mod tests {
 
     use datafusion::arrow::array::{Array, BooleanArray, RecordBatch, UInt64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::Expr;
     use datafusion::physical_expr::planner::logical2physical;
     use datafusion::prelude::{col, lit};
 
@@ -869,6 +880,35 @@ mod tests {
             unsigned_domain(&[filter], "id").unwrap().into_values(),
             Some(vec![])
         );
+    }
+
+    /// A Boolean column is a condition of its own: SQL TRUE where it holds
+    /// `true`, negated where it holds `false`, neither where it is NULL. It
+    /// restricts no other column.
+    #[test]
+    fn boolean_columns_select_their_own_values() {
+        let schema = Schema::new(vec![
+            Field::new("done", DataType::Boolean, true),
+            Field::new("id", DataType::UInt64, false),
+        ]);
+        let done = |expr: Expr| {
+            column_domain(&[logical2physical(&expr, &schema)], "done", |op, value| {
+                Ok(comparison_domain::<Option<bool>>(op, value).unwrap_or_else(Domain::all))
+            })
+            .unwrap()
+            .into_values()
+        };
+        assert_eq!(done(col("done")), Some(vec![Some(true)]));
+        assert_eq!(done(!col("done")), Some(vec![Some(false)]));
+        assert_eq!(
+            done(col("done").or(!col("done"))),
+            Some(vec![Some(false), Some(true)])
+        );
+        assert_eq!(done(col("done").and(!col("done"))), Some(vec![]));
+        // The negation of anything but the column says nothing about it.
+        assert_eq!(done(!col("done").is_null()), None);
+        let id = unsigned_domain(&[logical2physical(&col("done"), &schema)], "id").unwrap();
+        assert!(id.is_all());
     }
 
     #[test]

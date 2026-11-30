@@ -35,7 +35,9 @@ use super::{FieldCodec, OrderedFieldCodec};
 
 pub enum VQueueIdCodec {}
 
-impl OrderedFieldCodec for VQueueIdCodec {}
+impl OrderedFieldCodec for VQueueIdCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for VQueueIdCodec {
     type Value = VQueueId;
@@ -68,7 +70,9 @@ impl FieldCodec for VQueueIdCodec {
 
 pub enum CanonicalEntryIdCodec {}
 
-impl OrderedFieldCodec for CanonicalEntryIdCodec {}
+impl OrderedFieldCodec for CanonicalEntryIdCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for CanonicalEntryIdCodec {
     type Value = CanonicalEntryId;
@@ -111,7 +115,9 @@ impl FieldCodec for CanonicalEntryIdCodec {
 
 pub enum SeqCodec {}
 
-impl OrderedFieldCodec for SeqCodec {}
+impl OrderedFieldCodec for SeqCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for SeqCodec {
     type Value = Seq;
@@ -140,7 +146,9 @@ impl FieldCodec for SeqCodec {
 
 pub enum RoughTimestampCodec {}
 
-impl OrderedFieldCodec for RoughTimestampCodec {}
+impl OrderedFieldCodec for RoughTimestampCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for RoughTimestampCodec {
     type Value = RoughTimestamp;
@@ -180,7 +188,9 @@ impl FieldCodec for RoughTimestampCodec {
 /// bounds must be reversed too before this codec can be used for selection binding.
 pub enum ReverseUniqueTimestampCodec {}
 
-impl OrderedFieldCodec for ReverseUniqueTimestampCodec {}
+impl OrderedFieldCodec for ReverseUniqueTimestampCodec {
+    const DESCENDING: bool = true;
+}
 
 impl FieldCodec for ReverseUniqueTimestampCodec {
     type Value = Reverse<UniqueTimestamp>;
@@ -209,9 +219,51 @@ impl FieldCodec for ReverseUniqueTimestampCodec {
     }
 }
 
+/// A [`RoughTimestamp`] in descending order: the bitwise complement of its
+/// seconds, big-endian. Used for time buckets that read newest first, such as
+/// a creation time floored to its hour.
+pub enum ReverseRoughTimestampCodec {}
+
+impl OrderedFieldCodec for ReverseRoughTimestampCodec {
+    const DESCENDING: bool = true;
+}
+
+impl FieldCodec for ReverseRoughTimestampCodec {
+    type Value = Reverse<RoughTimestamp>;
+    type Ref<'a> = &'a Reverse<RoughTimestamp>;
+    type Encoded<'a> = &'a [u8; size_of::<u32>()];
+
+    fn borrow(value: &Self::Value) -> Self::Ref<'_> {
+        value
+    }
+
+    fn encode_ref<B: BufMut>(value: Self::Ref<'_>, target: &mut B) {
+        target.put_u32(!value.0.as_u32());
+    }
+
+    fn serialized_length_ref(_: Self::Ref<'_>) -> usize {
+        size_of::<u32>()
+    }
+
+    fn decode_encoded(encoded: Self::Encoded<'_>) -> crate::Result<Self::Value> {
+        let seconds = !u32::from_be_bytes(*encoded);
+        // The constructor clamps; reject the unrepresentable value on disk instead.
+        if seconds > RoughTimestamp::MAX.as_u32() {
+            return Err(StorageError::DataIntegrityError);
+        }
+        Ok(Reverse(RoughTimestamp::new(seconds)))
+    }
+
+    fn take_encoded<'a>(source: &mut &'a [u8]) -> crate::Result<Self::Encoded<'a>> {
+        RoughTimestampCodec::take_encoded(source)
+    }
+}
+
 pub enum ReverseU64Codec {}
 
-impl OrderedFieldCodec for ReverseU64Codec {}
+impl OrderedFieldCodec for ReverseU64Codec {
+    const DESCENDING: bool = true;
+}
 
 impl FieldCodec for ReverseU64Codec {
     type Value = Reverse<u64>;
@@ -242,7 +294,9 @@ impl FieldCodec for ReverseU64Codec {
 // as_str() order, leaving gaps for future variants without renumbering stored keys.
 pub enum EntryKindCodec {}
 
-impl OrderedFieldCodec for EntryKindCodec {}
+impl OrderedFieldCodec for EntryKindCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for EntryKindCodec {
     type Value = EntryKind;
@@ -285,7 +339,9 @@ impl FieldCodec for EntryKindCodec {
 /// and lifecycle progression. Gaps are reserved; existing ranks must not change.
 pub enum StageRankCodec {}
 
-impl OrderedFieldCodec for StageRankCodec {}
+impl OrderedFieldCodec for StageRankCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for StageRankCodec {
     type Value = Stage;
@@ -332,7 +388,9 @@ impl FieldCodec for StageRankCodec {
 
 pub enum StatusCodec {}
 
-impl OrderedFieldCodec for StatusCodec {}
+impl OrderedFieldCodec for StatusCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for StatusCodec {
     type Value = Status;
@@ -390,7 +448,9 @@ impl FieldCodec for StatusCodec {
 /// (journal keys). Fixed width, so byte order is the stored order.
 pub enum InvocationUuidCodec {}
 
-impl OrderedFieldCodec for InvocationUuidCodec {}
+impl OrderedFieldCodec for InvocationUuidCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for InvocationUuidCodec {
     type Value = InvocationUuid;
@@ -448,7 +508,9 @@ impl VQueueIdSuffixCodec {
     }
 }
 
-impl OrderedFieldCodec for VQueueIdSuffixCodec {}
+impl OrderedFieldCodec for VQueueIdSuffixCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for VQueueIdSuffixCodec {
     type Value = [u8; VQUEUE_ID_SUFFIX_LEN];
@@ -487,7 +549,9 @@ pub enum EntryIdCodec {}
 
 const ENTRY_ID_LEN: usize = EntryId::serialized_length_fixed();
 
-impl OrderedFieldCodec for EntryIdCodec {}
+impl OrderedFieldCodec for EntryIdCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for EntryIdCodec {
     type Value = EntryId;
@@ -533,7 +597,9 @@ impl FieldCodec for EntryIdCodec {
 /// keys' `has_lock`, so lock holders sort first). Only those two bytes decode.
 pub enum ReverseBoolCodec {}
 
-impl OrderedFieldCodec for ReverseBoolCodec {}
+impl OrderedFieldCodec for ReverseBoolCodec {
+    const DESCENDING: bool = true;
+}
 
 impl FieldCodec for ReverseBoolCodec {
     type Value = bool;
@@ -576,7 +642,9 @@ impl FieldCodec for ReverseBoolCodec {
 /// predicates on it translate to the raw preimage (see the timestamp translator).
 pub enum RestateEpochMillisCodec {}
 
-impl OrderedFieldCodec for RestateEpochMillisCodec {}
+impl OrderedFieldCodec for RestateEpochMillisCodec {
+    const DESCENDING: bool = false;
+}
 
 impl FieldCodec for RestateEpochMillisCodec {
     type Value = u64;

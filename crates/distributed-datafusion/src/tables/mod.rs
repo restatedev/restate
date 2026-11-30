@@ -31,7 +31,6 @@ pub(crate) use table_adapter;
 pub mod bifrost_read_stream;
 pub mod config;
 pub(crate) mod deployment;
-pub(crate) mod index;
 pub(crate) mod invocation_state;
 pub(crate) mod invocation_status;
 pub(crate) mod journal;
@@ -40,6 +39,8 @@ pub(crate) mod locks;
 pub mod loglet_workers;
 pub(crate) mod logs;
 pub(crate) mod migration_records;
+#[cfg(test)]
+mod native_order_tests;
 pub(crate) mod nodes;
 pub(crate) mod partition_replica_set;
 pub(crate) mod partition_state;

@@ -31,6 +31,7 @@ use crate::partition::processor::leadership::LeaderPromotion;
 use crate::partition::processor::{
     FsmAccess, FsmMut, HasFsm, HasFsmMut, Processor, ProcessorRawContext,
 };
+use crate::partition::state_machine::StateMachine;
 use crate::partition::{NodeContext, ProcessorError};
 
 pub struct VersionBarrierContext<'a, 'b, L> {
@@ -183,6 +184,12 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                             );
                             PartitionFeatureChange::EnableVqueues.apply_to(&mut updated);
                         }
+                        // Fully migrated: the indexes over the vqueue entries can register. The
+                        // background walk driver registers them once this batch is committed,
+                        // so that its walk covers every entry the batch wrote.
+                        if updated.vqueues {
+                            self.partition_db.request_vqueue_indexes();
+                        }
                     }
                     PartitionFeatureChange::EnableJournalV2 => {}
                     // Flipping unique-random-seeds on only affects invocations created after the apply
@@ -195,6 +202,45 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                     // The byte offsets count the records after this one.
                     PartitionFeatureChange::EnableByteOffsets => {
                         self.processor.start_byte_offsets(self.txn, lsn)?;
+                    }
+                    // Only affects transitions applied after this point; entries keep what they
+                    // recorded before.
+                    PartitionFeatureChange::EnableVqLifecycleRefined => {}
+                    // Kills the invocations whose journal is stored in journal v1 and deletes the
+                    // journal v1 table.
+                    PartitionFeatureChange::RetireJournalV1 => {
+                        // The retirement runs the regular kill path, which depends on the
+                        // features this barrier enabled before, such as vqueues. Their migrations
+                        // are complete, so they can be stored already. Journal v1 itself only
+                        // counts as retired once the retirement is complete: it commits in parts,
+                        // and if it doesn't finish, the barrier is applied again and retires the
+                        // rest.
+                        let mut enabled_before = updated;
+                        enabled_before.journal_v1_retired = false;
+                        // Killing an invocation can start the next one in its inbox. With journal
+                        // v2 as the default, that invocation stores its input in journal v2, so the
+                        // retirement writes no journal v1 data that its scan could miss.
+                        assert!(
+                            enabled_before.journal_v2,
+                            "retiring journal v1 requires journal v2 to be enabled"
+                        );
+                        self.processor
+                            .fsm_mut()
+                            .set_enabled_features(self.txn, enabled_before);
+                        let retirement = StateMachine::retire_journal_v1(
+                            &mut *self.processor,
+                            self.txn,
+                            &self.partition_db,
+                            created_at.into(),
+                            lsn,
+                        )
+                        .await?;
+                        info!(
+                            partition_id = %self.processor.partition_id(),
+                            killed = retirement.killed,
+                            journals_dropped = retirement.journals_dropped,
+                            "Retired journal v1",
+                        );
                     }
                     // Replicas could store state mutations enqueued before v1.8.0 under different
                     // ids (#5416). Removing all pending ones at this log position leaves every
@@ -219,6 +265,7 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                             "Removed {removed} pending state mutations",
                         );
                     }
+                    PartitionFeatureChange::EnableInvocationStatusOutputBlob => {}
                 }
             }
         }
@@ -802,6 +849,124 @@ mod tests {
             assert!(mismatches.is_empty(), "{mismatches:?}");
             assert!(fully);
         }
+    }
+
+    /// The indexes over the vqueue entries register only after the full vqueues
+    /// migration. A partition opened with indexes enabled before it registers
+    /// nothing, and a migration that skipped completed invocations doesn't ask
+    /// for them. The full migration asks the walk driver, whose next step
+    /// registers them; the walk then covers the migrated entries to its end.
+    #[restate_core::test(start_paused = true)]
+    async fn full_vqueues_migration_registers_the_entry_indexes() {
+        use restate_partition_store::registry::IndexKind;
+        use restate_partition_store::stats::Stat;
+        use restate_partition_store::stats::aggregated::ServiceStats;
+        use restate_storage_query_api::schema::LogicalSchema;
+        use restate_storage_query_api::tables::index::EntryByCreated;
+
+        let mut config = Configuration::pinned().as_ref().clone();
+        config.common.experimental.set_indexes(true);
+        Configuration::set(config.clone());
+        let env = TestCoreEnv::create_with_single_node(1, 0).await;
+        let bifrost = Bifrost::init_in_memory(env.metadata_writer).await;
+        let mut node_ctx = NodeContext::new(
+            GenerationalNodeId::new(1, 0),
+            Configuration::live(),
+            PartitionReplicaSetStates::default(),
+            RuleBookCacheHandle::detached(),
+            bifrost,
+            InvokerCapacity::new_unlimited(),
+            PartitionLeaderHandlesRegistry::default(),
+        );
+        let mut storage = open_store().await;
+        storage
+            .verify_and_run_migrations(CancellationToken::new(), &config)
+            .await
+            .unwrap();
+        let mut processor = processor(PersistedFeatures::default());
+        // Invocations to migrate, one of them completed, which a skip-completed
+        // migration leaves out.
+        let mut txn = storage.transaction();
+        for (key, status) in [
+            (
+                "a",
+                InvocationStatus::Invoked(InFlightInvocationMetadata::mock()),
+            ),
+            (
+                "b",
+                InvocationStatus::Invoked(InFlightInvocationMetadata::mock()),
+            ),
+            (
+                "c",
+                InvocationStatus::Completed(CompletedInvocation::mock_neo()),
+            ),
+        ] {
+            let target = InvocationTarget::virtual_object(
+                "svc",
+                key,
+                "run",
+                VirtualObjectHandlerType::Exclusive,
+            );
+            let status = match status {
+                InvocationStatus::Invoked(metadata) => {
+                    InvocationStatus::Invoked(InFlightInvocationMetadata {
+                        invocation_target: target.clone(),
+                        ..metadata
+                    })
+                }
+                InvocationStatus::Completed(completed) => {
+                    InvocationStatus::Completed(CompletedInvocation {
+                        invocation_target: target.clone(),
+                        ..completed
+                    })
+                }
+                other => other,
+            };
+            txn.put_invocation_status(&InvocationId::generate(&target, None), &status)
+                .unwrap();
+        }
+        txn.commit().await.unwrap();
+
+        let mut writer = storage.clone();
+        let mut tx = writer.transaction();
+        let mut walks = storage.walk_driver(&config.worker.storage);
+        let complete = |storage: &PartitionStore| {
+            let (snapshot, _closed) = storage.query_read(CancellationToken::new()).unwrap();
+            [
+                (ServiceStats::DEFINITION, IndexKind::Aggregate),
+                (EntryByCreated::NAME, IndexKind::Secondary),
+            ]
+            .map(|(definition, kind)| snapshot.complete_index(definition, kind).is_ok())
+        };
+        for (change, registers) in [
+            (PartitionFeatureChange::EnableVqueuesSkipCompleted, false),
+            (PartitionFeatureChange::EnableVqueues, true),
+        ] {
+            apply_barrier(
+                &mut node_ctx,
+                &mut processor,
+                &mut storage,
+                barrier(SemanticRestateVersion::current().clone(), vec![change.id()]),
+            )
+            .await
+            .unwrap();
+            if !registers {
+                // Nothing asked for: the driver has nothing to do.
+                walks.step(&mut tx, usize::MAX).await.unwrap();
+                assert_eq!(complete(&storage), [false, false], "{change:?}");
+                continue;
+            }
+            // Asked for: due at once, and the walk then runs to its end.
+            for _ in 0..16 {
+                walks.ready().await;
+                walks.step(&mut tx, usize::MAX).await.unwrap();
+                if complete(&storage) == [true, true] {
+                    break;
+                }
+            }
+            assert_eq!(complete(&storage), [true, true], "{change:?}");
+        }
+        assert!(storage.invocation_entry_mismatches().unwrap().is_empty());
     }
 
     #[restate_core::test]

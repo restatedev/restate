@@ -12,7 +12,7 @@
 //!
 //! **Coverage.** An index reflects an entry when its keys or counts match that
 //! entry's contribution, including an empty contribution outside its membership.
-//! A Ready index reflects every entry. A Backfilling index reflects exactly the
+//! A Complete index reflects every entry. A Backfilling index reflects exactly the
 //! entries that list its build job's token (the job has the index's ID): the
 //! token is the only proof. A walk's cursor only records the walk's progress;
 //! no write consults it.
@@ -23,9 +23,9 @@
 //! token for every Backfilling index, so the list it stores is always the same:
 //! the Backfilling indexes' IDs.
 //!
-//! For example, with index 64 Ready and 70 Backfilling, an entry stored with no
+//! For example, with index 64 Complete and 70 Backfilling, an entry stored with no
 //! list is reflected by 64 only. Updating it removes its old key from 64, adds
-//! its new keys to both, and stores the list `[70]`. Once 70 is Ready too, its
+//! its new keys to both, and stores the list `[70]`. Once 70 is Complete too, its
 //! next write stores no list at all.
 //!
 //! Inserts have no before-image. A backfill establishes coverage the same way: it
@@ -39,7 +39,6 @@ use restate_storage_api::StorageError;
 use restate_storage_api::migration_job::MigrationJobIds;
 use restate_storage_api::vqueue_table::{EntryChange, EntryContext, EntryStateRef};
 use restate_types::SemanticRestateVersion;
-use restate_types::config::Configuration;
 
 use crate::PartitionStoreTransaction;
 use crate::job::{MigrationJobRecords, MigrationJobs};
@@ -58,13 +57,32 @@ pub(crate) type ApplyEntryChange = fn(
     Option<&EntryStateRef<'_>>,
 );
 
-/// Definitions released together, switched on by the same configuration options.
+/// Definitions released together. A family is maintained while
+/// `experimental-enable-indexes` is on, and, if it reads the vqueue entries, once
+/// the partition has fully migrated to vqueues; otherwise it is dropped.
 pub(crate) struct Family {
     pub(crate) definitions: &'static [&'static IndexDefinition],
-    /// Register and maintain the definitions.
-    pub(crate) maintain: fn(&Configuration) -> bool,
-    /// Disable their indexes, overriding the other requests.
-    pub(crate) reset: fn(&Configuration) -> bool,
+    /// Whether the definitions are computed from the vqueue entries, which hold
+    /// every invocation only once the partition has fully migrated to vqueues
+    /// (the `vqueues` state-machine feature; a migration that skipped completed
+    /// invocations isn't enough). Until then the family isn't registered, so no
+    /// walk starts and no query reads an index that misses invocations.
+    pub(crate) requires_vqueues: bool,
+}
+
+impl Family {
+    /// Whether the family lists the definition `name`: a declaration's
+    /// `family:` checks it when the crate builds.
+    pub(crate) const fn lists(&self, name: &str) -> bool {
+        let mut at = 0;
+        while at < self.definitions.len() {
+            if crate::index::binding::same(self.definitions[at].name, name) {
+                return true;
+            }
+            at += 1;
+        }
+        false
+    }
 }
 
 /// An entry-scoped index or statistic known to this binary.
@@ -96,14 +114,14 @@ pub(crate) const INDEX_DEFINITIONS: &[&IndexDefinition] = &[
     &crate::vqueue_table::SERVICE_STATS,
     &crate::vqueue_table::DEPLOYMENT_STATS,
     &crate::vqueue_table::VIRTUAL_OBJECT_STATS,
-    &crate::vqueue_table::ENTRY_BY_SERVICE_CREATED,
-    &crate::vqueue_table::FINISHED_ENTRY_BY_OUTCOME,
-    &crate::vqueue_table::ACTIVE_ENTRY_BY_STAGE,
+    &crate::vqueue_table::ENTRY_BY_CREATED,
+    &crate::vqueue_table::ENTRY_BY_STATUS_CREATED,
+    &crate::vqueue_table::ENTRY_BY_STATUS_TRANSITIONED,
 ];
 
 struct Active {
     id: u32,
-    ready: bool,
+    complete: bool,
     definition: &'static IndexDefinition,
     /// The walk backfilling this Backfilling index, once started.
     walk: Option<u64>,
@@ -111,7 +129,7 @@ struct Active {
 
 /// The committed registry, walks and unfinished jobs, published to every
 /// transaction and handle after each commit that changes them, together with
-/// the indexes writes maintain, the Backfilling and Ready indexes of known
+/// the indexes writes maintain, the Backfilling and Complete indexes of known
 /// definitions, and the migrations this binary knows, whose walks it runs.
 /// Finished jobs are never published: they stay on disk only.
 #[derive(Default)]
@@ -119,7 +137,7 @@ pub(crate) struct PublishedRegistry {
     /// The indexes writes maintain, sorted by ID.
     entries: Vec<Active>,
     /// The list every written entry stores: the Backfilling IDs as sorted
-    /// big-endian `u32`s. Empty when every index is Ready.
+    /// big-endian `u32`s. Empty when every index is Complete.
     maintaining: Vec<u8>,
     /// The committed registry and walks, from which `entries` is derived. The
     /// registry is shared with the successors of commits that don't change it.
@@ -138,7 +156,7 @@ impl std::fmt::Debug for PublishedRegistry {
             .entries(
                 self.entries
                     .iter()
-                    .map(|entry| (entry.id, entry.definition.name, entry.ready)),
+                    .map(|entry| (entry.id, entry.definition.name, entry.complete)),
             )
             .finish()
     }
@@ -175,6 +193,23 @@ impl PublishedRegistry {
         self
     }
 
+    /// The IDs of the migrations in `registry` that this binary doesn't know, a
+    /// later release's: no walk of theirs runs here, so their jobs can't
+    /// progress.
+    pub(crate) fn unknown_migrations(&self, registry: &Registry) -> Vec<u32> {
+        registry
+            .migrations()
+            .iter()
+            .filter(|migration| {
+                !self
+                    .migrations
+                    .iter()
+                    .any(|known| migration.definition == known.name)
+            })
+            .map(|migration| migration.id)
+            .collect()
+    }
+
     /// What to publish once a commit changed the walks or the jobs to `walks`
     /// and `jobs`, and the registry to `registry` if it changed it, for the same
     /// known definitions and retention.
@@ -204,7 +239,7 @@ impl PublishedRegistry {
                     })
                     .map(|definition| Active {
                         id: index.id,
-                        ready: index.state == super::IndexStatus::Ready,
+                        complete: index.state == super::IndexStatus::Complete,
                         definition,
                         walk: index.walk,
                     })
@@ -213,7 +248,7 @@ impl PublishedRegistry {
         entries.sort_unstable_by_key(|entry| entry.id);
         let maintaining = entries
             .iter()
-            .filter(|entry| !entry.ready)
+            .filter(|entry| !entry.complete)
             .flat_map(|entry| entry.id.to_be_bytes())
             .collect();
         Self {
@@ -277,20 +312,21 @@ impl PublishedRegistry {
         Some((definition, entry.id))
     }
 
-    /// The index ID of the Ready index of `definition`, or why there is none.
-    pub(crate) fn ready_index(&self, definition: &str, kind: IndexKind) -> Result<u32, String> {
+    /// The index ID of the Complete index of `definition`, or why there is none.
+    pub(crate) fn complete_index(&self, definition: &str, kind: IndexKind) -> Result<u32, String> {
         let entry = self
             .entries
             .iter()
             .find(|entry| entry.definition.name == definition && entry.definition.kind == kind)
             .ok_or_else(|| "no maintained index".to_owned())?;
-        if !entry.ready {
+        if !entry.complete {
             return Err(format!("index {} is still being completed", entry.id));
         }
         Ok(entry.id)
     }
 
-    /// The token list every entry written now stores.
+    /// The token list every entry written now stores: the Backfilling indexes'
+    /// IDs. A backfill keeps only these of a filled entry's earlier tokens.
     pub(crate) fn touched_by_on_write(&self) -> &[u8] {
         &self.maintaining
     }
@@ -309,7 +345,7 @@ impl PublishedRegistry {
         for entry in &self.entries {
             let before = change
                 .before()
-                .filter(|_| entry.ready || touched_by.contains(entry.id));
+                .filter(|_| entry.complete || touched_by.contains(entry.id));
             (entry.definition.apply)(storage, entry.id, context, before, change.after());
         }
     }
@@ -320,7 +356,7 @@ mod tests {
     use crate::index::RegisteredIndex;
     use crate::stats::Stat;
     use crate::stats::aggregated::{DeploymentStats, ServiceStats, VirtualObjectStats};
-    use crate::vqueue_table::{ActiveEntryByStage, EntryByServiceCreated, FinishedEntryByOutcome};
+    use crate::vqueue_table::{EntryByCreated, EntryByStatusCreated, EntryByStatusTransitioned};
 
     use super::*;
 
@@ -336,17 +372,14 @@ mod tests {
                 VirtualObjectStats::DEFINITION,
                 VirtualObjectStats::INTRODUCED,
             ),
+            (EntryByCreated::DEFINITION, EntryByCreated::INTRODUCED),
             (
-                EntryByServiceCreated::DEFINITION,
-                EntryByServiceCreated::INTRODUCED,
+                EntryByStatusCreated::DEFINITION,
+                EntryByStatusCreated::INTRODUCED,
             ),
             (
-                FinishedEntryByOutcome::DEFINITION,
-                FinishedEntryByOutcome::INTRODUCED,
-            ),
-            (
-                ActiveEntryByStage::DEFINITION,
-                ActiveEntryByStage::INTRODUCED,
+                EntryByStatusTransitioned::DEFINITION,
+                EntryByStatusTransitioned::INTRODUCED,
             ),
         ];
         let carried = INDEX_DEFINITIONS

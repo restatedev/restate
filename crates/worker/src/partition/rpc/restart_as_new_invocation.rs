@@ -28,7 +28,7 @@ use restate_types::invocation::{
     ServiceInvocationSpanContext, ServiceType, SpanRelation,
 };
 use restate_types::journal as journal_v1;
-use restate_types::journal_v2::{CommandMetadata, EntryMetadata, EntryType};
+use restate_types::journal_v2::{CommandMetadata, CommandType, EntryMetadata, EntryType};
 use restate_types::net::partition_processor::{
     RestartAsNewInvocationRpcRequest, RestartAsNewInvocationRpcResponse,
 };
@@ -310,6 +310,10 @@ where
             )
             .await
             {
+                // The Output ends the invocation, there's nothing to resume after it
+                Ok(Some(entry)) if entry.ty() == EntryType::Command(CommandType::Output) => {
+                    bail!(JournalCopyRangeInvalid);
+                }
                 Ok(Some(entry)) if matches!(entry.ty(), EntryType::Command(_)) => {
                     let entry = match self.storage.hydrate_journal_entry(entry) {
                         Ok(entry) => entry,
@@ -411,13 +415,12 @@ mod tests {
     use std::future::ready;
 
     use bytes::Bytes;
-    use futures::{Stream, StreamExt, stream};
+    use futures::{Stream, stream};
     use googletest::prelude::*;
     use rstest::rstest;
     use test_log::test;
 
     use journal_v2::{InputCommand, SleepCommand};
-    use restate_storage_api::BudgetedReadError;
     use restate_storage_api::invocation_status_table::{
         CompletedInvocation, InFlightInvocationMetadata, InboxedInvocation, JournalMetadata,
         PreFlightInvocationMetadata, ScheduledInvocation,
@@ -430,7 +433,9 @@ mod tests {
     use restate_types::identifiers::{DeploymentId, EntryIndex};
     use restate_types::invocation::{Header, InvocationTarget};
     use restate_types::journal::raw::RawEntryCodec;
-    use restate_types::journal_v2::{CompletionId, Entry, NotificationId, UnresolvedFuture};
+    use restate_types::journal_v2::{
+        CompletionId, Entry, NotificationId, OutputCommand, OutputResult, UnresolvedFuture,
+    };
     use restate_types::schema::deployment::Deployment;
     use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
     use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
@@ -576,57 +581,6 @@ mod tests {
             assert_eq!(self.expected_invocation_id, invocation_id);
             ready(Ok(self.has_completion))
         }
-
-        fn get_journal_entry_budgeted(
-            &mut self,
-            invocation_id: InvocationId,
-            journal_index: u32,
-            budget: &mut restate_memory::LocalMemoryPool,
-        ) -> impl Future<
-            Output = std::result::Result<
-                Option<(StoredRawEntry, restate_memory::LocalMemoryLease)>,
-                BudgetedReadError,
-            >,
-        > + Send {
-            assert_eq!(self.expected_invocation_id, invocation_id);
-            let res = self
-                .entries
-                .get(journal_index as usize)
-                .cloned()
-                .map(|e| (e, budget.empty_lease()));
-            ready(Ok(res))
-        }
-
-        fn get_journal_budgeted<'a>(
-            &'a self,
-            invocation_id: InvocationId,
-            entry_index: EntryIndex,
-            budget: &'a mut restate_memory::LocalMemoryPool,
-        ) -> restate_storage_api::Result<
-            impl Stream<
-                Item = std::result::Result<
-                    (EntryIndex, StoredRawEntry, restate_memory::LocalMemoryLease),
-                    restate_storage_api::BudgetedReadError,
-                >,
-            > + Send
-            + 'a,
-        > {
-            journal_table_v2::ReadJournalTable::get_journal(self, invocation_id, entry_index).map(
-                |stream| {
-                    stream.map(|result| {
-                        result
-                            .and_then(|(index, entry)| {
-                                Ok((
-                                    index,
-                                    self.hydrate_journal_entry(entry)?,
-                                    budget.empty_lease(),
-                                ))
-                            })
-                            .map_err(BudgetedReadError::from)
-                    })
-                },
-            )
-        }
     }
 
     // Implement journal v1 table as workaround source for tests
@@ -673,64 +627,6 @@ mod tests {
                 vec![]
             };
             Ok(stream::iter(items.into_iter().map(Ok)))
-        }
-
-        fn get_journal_entry_budgeted(
-            &mut self,
-            _invocation_id: &InvocationId,
-            journal_index: u32,
-            budget: &mut restate_memory::LocalMemoryPool,
-        ) -> impl Future<
-            Output = std::result::Result<
-                Option<(
-                    journal_table_v1::JournalEntry,
-                    restate_memory::LocalMemoryLease,
-                )>,
-                BudgetedReadError,
-            >,
-        > + Send {
-            let entry = if journal_index == 0
-                && let (Some(payload), Some(headers)) =
-                    (self.v1_input_payload.clone(), self.v1_input_headers.clone())
-            {
-                let enr = OldProtocolEntryCodec::serialize_as_input_entry(headers, payload);
-                Some((
-                    journal_table_v1::JournalEntry::Entry(enr),
-                    budget.empty_lease(),
-                ))
-            } else {
-                None
-            };
-            ready(Ok(entry))
-        }
-
-        fn get_journal_budgeted<'a>(
-            &'a self,
-            invocation_id: &InvocationId,
-            entry_index: EntryIndex,
-            budget: &'a mut restate_memory::LocalMemoryPool,
-        ) -> restate_storage_api::Result<
-            impl Stream<
-                Item = std::result::Result<
-                    (
-                        EntryIndex,
-                        journal_table_v1::JournalEntry,
-                        restate_memory::LocalMemoryLease,
-                    ),
-                    restate_storage_api::BudgetedReadError,
-                >,
-            > + Send
-            + 'a,
-        > {
-            journal_table_v1::ReadJournalTable::get_journal(self, invocation_id, entry_index).map(
-                |stream| {
-                    stream.map(|result| {
-                        result
-                            .map(|(index, entry)| (index, entry, budget.empty_lease()))
-                            .map_err(BudgetedReadError::from)
-                    })
-                },
-            )
         }
     }
 
@@ -1429,37 +1325,45 @@ mod tests {
     }
 
     #[test(restate_core::test)]
-    async fn prefix_journal_copy_range_invalid_missing_completion() {
+    async fn prefix_journal_copy_range_invalid() {
         let invocation_id = InvocationId::mock_random();
         let target = InvocationTarget::mock_virtual_object();
         let completed = mock_completed_invocation(target.clone(), ServiceProtocolVersion::V6, 2);
+        let output: Entry = OutputCommand {
+            result: OutputResult::Success(Default::default()),
+            name: Default::default(),
+        }
+        .into();
 
-        let mut storage = MockStorage::new_with_journal_v2(
-            invocation_id,
-            InvocationStatus::Completed(completed.clone()),
-            vec![input_command(), sleep_command(1)],
-            /* has completion */ false,
-        );
-
-        let decision = handle(
-            true,
-            &MockDeploymentMetadataRegistry::default(),
-            &mut storage,
-            RestartAsNewInvocationRpcRequest {
-                header: PartitionProcessorRpcRequestHeader::new(Default::default()),
+        // A command missing its completion, and the Output which ends the invocation
+        for last_command in [sleep_command(1), output] {
+            let mut storage = MockStorage::new_with_journal_v2(
                 invocation_id,
-                copy_prefix_up_to_index_included: 1,
-                patch_deployment_id: PatchDeploymentId::KeepPinned.into(),
-            },
-        )
-        .await;
-        assert_matches!(
-            decision,
-            Decision::Reply(Ok(response))
-                if response == PartitionProcessorRpcResponse::from(
-                    RestartAsNewInvocationRpcResponse::JournalCopyRangeInvalid
-                )
-        );
+                InvocationStatus::Completed(completed.clone()),
+                vec![input_command(), last_command],
+                /* has completion */ false,
+            );
+
+            let decision = handle(
+                true,
+                &MockDeploymentMetadataRegistry::default(),
+                &mut storage,
+                RestartAsNewInvocationRpcRequest {
+                    header: PartitionProcessorRpcRequestHeader::new(Default::default()),
+                    invocation_id,
+                    copy_prefix_up_to_index_included: 1,
+                    patch_deployment_id: PatchDeploymentId::KeepPinned.into(),
+                },
+            )
+            .await;
+            assert_matches!(
+                decision,
+                Decision::Reply(Ok(response))
+                    if response == PartitionProcessorRpcResponse::from(
+                        RestartAsNewInvocationRpcResponse::JournalCopyRangeInvalid
+                    )
+            );
+        }
     }
 
     #[test(restate_core::test)]

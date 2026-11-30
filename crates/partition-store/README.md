@@ -43,6 +43,12 @@ what to store for each of them. There are two kinds:
   RocksDB a signed delta, which RocksDB adds to the stored value later; this
   avoids reading the counter on every write.
 
+A secondary index's key, field by field, and the views tables read it through
+are declared with `define_secondary_index!`: its rustdoc (`src/index/macros.rs`)
+and the `index::binding` module docs explain the declaration and what the build
+and the generated tests check. How the V2 planner chooses among indexes is in
+the `access` module docs of `restate-distributed-datafusion`.
+
 **Index.** One concrete build of a definition inside one partition store. The
 store gives it an **index ID**, a number that prefixes all of its keys, so a
 build's keys are one key range. Rebuilding a definition creates a new index with
@@ -51,7 +57,7 @@ a new ID; IDs are never reused.
 **Keeping an index up to date.** Two mechanisms do this.
 - **Writes.** Whenever the processor changes a row of the source table, it also
   updates every **maintained** index over that table, the ones being built or
-  Ready: remove what the row's old state
+  Complete: remove what the row's old state
   contributed, add what the new state contributes. If the index doesn't contain
   the old state yet, because the index is newer than the row, the write only
   adds. We call that *adopting* the row.
@@ -64,20 +70,22 @@ a new ID; IDs are never reused.
 
 **Status.** An index is `Backfilling` until a walk finds it complete: writes keep
 it up to date, but it is incomplete, so queries must not read it. It becomes
-`Ready` once a full pass of a walk finds every row covered; queries may read it.
+`Complete` once a full pass of a walk finds every row covered; queries may read it.
 A definition that can't fill rows from the row alone (a *passive* one) relies on
 writes and deletions to cover them: between passes it stays `Backfilling`
 without a walk, and its job waits for the next pass. It is `Dropped` when its
-keys have been deleted; its ID stays reserved forever.
+keys have been deleted; its ID stays reserved forever, and its registry entry is
+listed for the same retention as a finished job (below), then removed.
 
 **Token.** For a write to know whether an index already contains a row's old
 state, the source row keeps a small list, `touched_by`: the IDs of the indexes
 still being built that already contain this row. (The list names the index's
 *build job*, which for now has the same ID as the index.) Writes and walks are
 the only ways a row gets a token, and the token is the only proof that an index
-being built contains the row. A row carries a token until that index is Ready or
-dropped; the next write then drops it. Each source table stores its tokens in
-its own rows; for the example, that is the `entry_status` header.
+being built contains the row. A row carries a token until that index is Complete or
+dropped; the next write, or the next fill by another build, then drops it. Each
+source table stores its tokens in its own rows; for the example, that is the
+`entry_status` header.
 
 **Registry.** The per-store record of which indexes exist, with their
 definition name, ID and status, and of the one-time migrations the store runs
@@ -91,17 +99,29 @@ key kind (`src/registry/records.rs`), so a slice writes only the records it
 changes.
 
 **Definition families.** Definitions released together are grouped in a
-*family*, switched on by the same configuration options.
+*family*, switched on by the same configuration options. A family over the
+virtual queues' entries registers only once the partition has fully migrated
+to vqueues: the `vqueues` state-machine feature, applied by the processor at a
+log position; a migration that skipped completed invocations is not enough.
+Until then the entries don't hold every invocation, so no walk starts and no
+index exists to read. The store registers such a family at the open after the
+migration, or when the processor applies the migration: the version barrier
+asks for it (`PartitionDb::request_vqueue_indexes`), which wakes the walk
+driver, and the driver's next step, after the barrier's batch is committed,
+registers the family and starts its walk.
 
 **Migration job.** The general unit of maintenance work: building an index or
 running a one-time migration. Each index and each migration in progress has a
 job with the same ID, recorded next to the registry (`src/job.rs`): its
 status, when it started and finished, and what its slices did, and when a
-waiting job may start its next pass. The registry decides whether an index is
-Ready or a migration Complete, and the walk holds where its work resumes and
+waiting job may start its next pass. The registry decides whether an index or a
+migration is Complete, and the walk holds where its work resumes and
 the evidence for completing it; a job record can be rebuilt from the registry.
 Finished jobs are kept for `worker.storage.finished-migration-jobs-retention`,
-24 hours by default, then hidden and removed by compaction.
+24 hours by default, then hidden and removed by compaction. A dropped index's
+registry entry is kept for the same time after the drop, then hidden and
+removed by the next open, which rewrites the registry anyway; the registry's
+counter keeps its ID reserved. Completed migrations are never removed.
 
 ## The rules
 
@@ -113,10 +133,11 @@ are their foundation.
 1. **A definition's meaning never changes under its name.** Different membership,
    key fields, value encoding or key derivation means a new versioned name. At
    open, a store retires indexes whose definition the binary doesn't know.
-2. **Index IDs are never reused**, so a stale token or a not-yet-deleted key can
-   never be mistaken for a new build.
+2. **Index IDs are never reused**, not even once a dropped index's entry has
+   left the registry, so a stale token or a not-yet-deleted key can never be
+   mistaken for a new build.
 3. **One decision per index per row change.** The index contains the row's old
-   state if the index is Ready or the row holds the index's token. Then remove
+   state if the index is Complete or the row holds the index's token. Then remove
    old and add new; otherwise only add. Never apply a change twice; never skip an
    index that is being maintained.
 4. **Read the stored row in the same transaction before changing it.** A row
@@ -127,27 +148,32 @@ are their foundation.
    together with the row's old state for this reason; it does not prove the row
    is current.
 5. **A slice commits its index writes, the tokens it adds to the rows it
-   filled, its cursor and, at the end, `Ready` together.** A crash loses them
+   filled, its cursor and, at the end, `Complete` together.** A crash loses them
    together, which is why the store needs no write-ahead log for this. The same
    holds for a write: the row change, its index effects and its token change are
-   one commit. A fill keeps the tokens the row already holds.
-6. **Only a full pass with no gap makes an index Ready.** A walk's indexes join
+   one commit. A fill keeps the row's tokens of indexes still Backfilling, as a
+   write does, and drops only the others: a Complete or dropped index never
+   reads a token again (rule 3), and its ID never returns (rule 2). Dropping the
+   token of an index still Backfilling would make its walk fill the row twice.
+6. **Only a full pass with no gap makes an index Complete.** A walk's indexes join
    it when it starts, at the beginning of its source, and every definition today
    can fill a row, so each row the walk passes holds the token or gets it before
    the cursor moves on. An index that joins a walk late, or a definition that
-   can't fill, needs its own full pass before it is Ready.
-7. **Queries read only Ready indexes, resolved in their own snapshot.** A read
-   finds the Ready index of a definition in the registry as it was when the read
-   was admitted, or fails with `IndexNotReady`.
+   can't fill, needs its own full pass before it is Complete.
+7. **Queries read only Complete indexes, resolved in their own snapshot.** A read
+   finds the Complete index of a definition in the registry as it was when the read
+   was admitted, or fails with `IndexNotComplete`.
 8. **Persisted formats are append-only.** Bilrost tags and enum numbers never
    change meaning. The registry, walks and jobs are stored under `rg` keys
    (`src/registry/records.rs`); their key layout and record kinds are
    append-only too. Rename in code freely; never renumber.
-9. **The `registry` storage feature fences older binaries.** It is set with
-   the first index registration and records a minimum Restate version, so an
+9. **The `registry` storage feature fences older binaries.** It is set at
+   open whenever indexes are enabled, even before any family registers, or with
+   the first index registration, and records a minimum Restate version, so an
    older binary, which doesn't know tokens and index keys, refuses to open the
-   store because of that version floor rather than ignoring them. Migrations
-   register only on a store that has it, and never set it.
+   store because of that version floor rather than ignoring them. A fenced store
+   always has a registry record. Migrations register only on a store that has
+   it, and never set it.
 10. **Every definition declares the Restate version that introduced it**
     (`introduced:` next to `definition:`). A node of an older version can't
     maintain or read the definition's indexes, so a query coordinator must
@@ -155,11 +181,18 @@ are their foundation.
     that version. The V2 planner checks this, against the versions the worker
     nodes recorded, before it reads an index in place of its primary. The version is code,
     not stored data: it is never persisted.
-11. **A migration's name is never reused.** A store runs each `name/N` once and
+11. **A migration's name is never reused.** A store registers each `name/N` once and
     keeps its entry forever, so a migration that changes in any way is a new
     version, `name/N+1`, which runs again on every store. From the release that
     adds it, foreground writes must already produce the migrated form: the walk
-    never visits rows written behind its cursor or after its end.
+    never visits rows written behind its cursor or after its end. Each replica
+    migrates at its own pace, so what a command does must never depend on
+    whether a row is migrated yet.
+12. **Indexes over the vqueue entries wait for the full vqueues migration.**
+    Their families register only on a partition whose `vqueues` feature is
+    applied, and a read of invocations through them also checks it in its own
+    snapshot (`ReadSnapshot::fully_migrated_to_vqueues`): before the migration,
+    an invocation has no entry, and an index would silently miss it.
 
 ## Don'ts
 

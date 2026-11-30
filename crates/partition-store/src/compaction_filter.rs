@@ -159,8 +159,7 @@ mod tests {
         }
 
         // A retired statistics key with pending operands must not fail compaction:
-        // its merge keeps whatever is stored, nothing here, and the key stays until
-        // a later commit's open-time delete removes it.
+        // its merge keeps whatever is stored, nothing here, and the key stays.
         #[allow(deprecated)]
         let mut retired = KeyKind::LegacyStats.as_bytes().to_vec();
         retired.extend_from_slice(&[0, 0, 0, 8, 0, 12, 3, 0]);

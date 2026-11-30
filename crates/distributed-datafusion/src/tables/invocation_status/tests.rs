@@ -23,16 +23,22 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::fsm_table::WriteFsmTable;
 use restate_storage_api::invocation_status_table::{
-    CompletedInvocation, InFlightInvocationMetadata, InboxedInvocation, InvocationStatus,
-    PreFlightInvocationMetadata, ScheduledInvocation, StatusTimestamps, WriteInvocationStatusTable,
+    CompletedInvocation, CompletedResult, CompletionStatus, InFlightInvocationMetadata,
+    InboxedInvocation, InvocationStatus, PreFlightInvocationMetadata, ResponseResultRef,
+    ScheduledInvocation, StatusTimestamps, WriteInvocationStatusTable,
 };
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, Stage, Status, WriteVQueueTable,
 };
+use restate_storage_query_api::QuerySession;
 use restate_storage_query_api::tables::invocation_status::InvocationStatus as InvocationStatusSchema;
+use restate_types::blob::BlobId;
 use restate_types::config::Configuration;
-use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionId, WithPartitionKey};
+use restate_types::errors::{KILLED_INVOCATION_ERROR, codes};
+use restate_types::identifiers::{
+    InvocationId, InvocationUuid, PartitionId, ServiceId, WithPartitionKey,
+};
 use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType, WorkflowHandlerType};
 use restate_types::partition_table::Partition;
 use restate_types::partitions::features::PersistedFeatures;
@@ -59,24 +65,61 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
     let ids: Vec<_> = (0..32)
         .map(|index| InvocationId::from_parts(index, InvocationUuid::from_u128(index.into())))
         .collect();
+    // Every invocation was sent with a delay, so each status has a start time.
+    let due = MillisSinceEpoch::new(1_800_000_000_000);
+    let in_flight = || {
+        let mut metadata = InFlightInvocationMetadata::mock();
+        metadata.execution_time = Some(due);
+        metadata
+    };
+    let pre_flight = || {
+        let mut metadata = PreFlightInvocationMetadata::mock();
+        metadata.execution_time = Some(due);
+        metadata
+    };
     for (index, id) in ids.iter().enumerate() {
-        let status = match index % 6 {
-            0 => InvocationStatus::Invoked(InFlightInvocationMetadata::mock()),
-            1 => InvocationStatus::Completed(CompletedInvocation::mock_neo()),
-            2 => InvocationStatus::Paused(InFlightInvocationMetadata::mock()),
+        // Completed with the result stored in the output blob, or a kill
+        let completed = |response_result| {
+            InvocationStatus::Completed(CompletedInvocation {
+                response_result,
+                execution_time: Some(due),
+                ..CompletedInvocation::mock_neo()
+            })
+        };
+        let blob_id = BlobId::generate_journal_entry_blob_id(MillisSinceEpoch::new(0), 1, id);
+        let status = match index % 9 {
+            0 => InvocationStatus::Invoked(in_flight()),
+            1 => {
+                let mut completed = CompletedInvocation::mock_neo();
+                completed.execution_time = Some(due);
+                InvocationStatus::Completed(completed)
+            }
+            6 => completed(ResponseResultRef::Failure(KILLED_INVOCATION_ERROR)),
+            7 => completed(ResponseResultRef::Completed(CompletedResult {
+                blob_id,
+                status: CompletionStatus::Failure {
+                    code: codes::INTERNAL,
+                    message: "boom".into(),
+                },
+            })),
+            8 => completed(ResponseResultRef::Completed(CompletedResult {
+                blob_id,
+                status: CompletionStatus::Success,
+            })),
+            2 => InvocationStatus::Paused(in_flight()),
             3 => InvocationStatus::Suspended {
-                metadata: InFlightInvocationMetadata::mock(),
+                metadata: in_flight(),
                 awaiting_on: restate_types::journal_v2::UnresolvedFuture::unknown_from_iter([
                     restate_types::journal_v2::NotificationId::for_completion(1),
                     restate_types::journal_v2::NotificationId::SignalIndex(10),
                 ]),
             },
             4 => InvocationStatus::Scheduled(ScheduledInvocation {
-                metadata: PreFlightInvocationMetadata::mock(),
+                metadata: pre_flight(),
             }),
             _ => InvocationStatus::Inboxed(InboxedInvocation {
                 inbox_sequence_number: 1,
-                metadata: PreFlightInvocationMetadata::mock(),
+                metadata: pre_flight(),
             }),
         };
         tx.put_invocation_status(id, &status).unwrap();
@@ -103,6 +146,41 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
     }
     assert_eq!(
         rows(new.as_ref(), "SELECT COUNT(*) FROM sys_invocation_status").await,
+        [["32"]]
+    );
+    // `scheduled_start_at` shows whenever it is selected, without `scheduled_at`
+    // beside it: alone, in a filter, and through `sys_invocation`.
+    for engine in [new.as_ref(), old.as_ref()] {
+        for sql in [
+            "SELECT COUNT(scheduled_start_at) FROM sys_invocation_status",
+            "SELECT COUNT(scheduled_start_at) FROM sys_invocation",
+            "SELECT COUNT(*) FROM sys_invocation_status \
+             WHERE scheduled_start_at = to_timestamp_millis(1800000000000)",
+        ] {
+            assert_eq!(rows(engine, sql).await, [["32"]], "{sql}");
+        }
+    }
+    // Without entries, no invocation has a stage or effective status, and
+    // whether it `completed` comes from its status: 13 of the 32 did. V1 agrees.
+    for engine in [new.as_ref(), old.as_ref()] {
+        assert_eq!(
+            rows(
+                engine,
+                "SELECT stage, effective_status, completed, COUNT(*) FROM sys_invocation \
+                 GROUP BY stage, effective_status, completed ORDER BY completed"
+            )
+            .await,
+            [["", "", "false", "19"], ["", "", "true", "13"]]
+        );
+    }
+    // `sys_invocation` shows each invocation's `canonical_id` as its status does.
+    assert_eq!(
+        rows(
+            new.as_ref(),
+            "SELECT COUNT(*) FROM sys_invocation i JOIN sys_invocation_status s ON i.id = s.id \
+             WHERE i.canonical_id IS NOT DISTINCT FROM s.canonical_id"
+        )
+        .await,
         [["32"]]
     );
     assert_eq!(
@@ -170,10 +248,11 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
 /// An invocation the index lacks (impossible once migrated) shows which path
 /// a read took.
 ///
-/// The planner reads the index only for the newest rows of named services,
-/// under conditions from the index's allowlist. The UI's other queries
-/// scan, and match V1 too: the oldest invocations of a service, and its newest
-/// scheduled ones, none at first and then two behind 300 others.
+/// The planner reads the index for the newest or oldest rows of named
+/// services, whatever the other conditions; each returned row is checked
+/// against all of them. The UI's other queries scan, and match V1 too. A
+/// service's newest scheduled invocations come none at first, then two behind
+/// 300 others.
 #[restate_core::test]
 async fn invocations_read_through_the_entry_index_match_v1() {
     RocksDbManager::init();
@@ -183,11 +262,20 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         .await
         .unwrap();
     let mut config = Configuration::default();
-    config.common.experimental.set_track_entry_indexes(true);
+    config.common.experimental.set_indexes(true);
+    // The indexes register on a migrated partition; the read checks the
+    // migration again in its own snapshot, which the test then takes back to
+    // show the scan.
+    store.mark_fully_migrated_to_vqueues().await;
     store
         .verify_and_run_migrations(CancellationToken::new(), &config)
         .await
         .unwrap();
+    let mut tx = store.transaction();
+    tx.put_state_machine_features(&PersistedFeatures::default())
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
     // The planner reads the index only where it's maintained.
     Configuration::set(config.clone());
 
@@ -231,21 +319,37 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             stats: &EntryStatistics::new(mutation, mutation_key.run_at()),
         },
     );
+    // Every third invocation completed, every ninth killed; the others are
+    // running. Their entries are in the stage and status that goes with that.
     let mut put = |index: u64, created: u64, target: &InvocationTarget, entry: bool| {
         let id = InvocationId::from_parts(index * 997, InvocationUuid::from_u128(index.into()));
         let created = MillisSinceEpoch::new(created);
-        let status = if index.is_multiple_of(3) {
+        let (status, stage, entry_status) = if index.is_multiple_of(3) {
             let mut completed = CompletedInvocation::mock_neo();
             completed.invocation_target = target.clone();
             completed.timestamps = StatusTimestamps::init(created);
             completed.creation_seq = Some(Seq::new(index));
-            InvocationStatus::Completed(completed)
+            let outcome = if index.is_multiple_of(9) {
+                completed.response_result = ResponseResultRef::Failure(KILLED_INVOCATION_ERROR);
+                Status::Killed
+            } else {
+                Status::Succeeded
+            };
+            (
+                InvocationStatus::Completed(completed),
+                Stage::Finished,
+                outcome,
+            )
         } else {
             let mut invoked = InFlightInvocationMetadata::mock();
             invoked.invocation_target = target.clone();
             invoked.timestamps = StatusTimestamps::init(created);
             invoked.creation_seq = Some(Seq::new(index));
-            InvocationStatus::Invoked(invoked)
+            (
+                InvocationStatus::Invoked(invoked),
+                Stage::Running,
+                Status::Started,
+            )
         };
         tx.put_invocation_status(&id, &status).unwrap();
         if entry {
@@ -259,8 +363,8 @@ async fn invocations_read_through_the_entry_index_match_v1() {
                     target: &target.entry_target_ref(),
                 },
                 EntryStateRef {
-                    stage: Stage::Finished,
-                    status: Status::Succeeded,
+                    stage,
+                    status: entry_status,
                     entry_key: &key,
                     metadata: &EntryMetadata::default(),
                     stats: &EntryStatistics::new(created, key.run_at()),
@@ -274,11 +378,22 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         let target = &targets[index as usize % targets.len()];
         put(index, BASE + (index / 2) * 7, target, true);
     }
-    // More handlers than one read merges, stored oldest first: the read scans.
-    for handler in 0..257 {
-        let target = InvocationTarget::service("Many", format!("h{handler}"));
-        put(2000 + handler, BASE + 10_000 + handler * 7, &target, true);
+    // More services in one hour than one read merges, stored oldest first: a
+    // read of that hour scans.
+    for service in 0..257 {
+        let target = InvocationTarget::service(format!("Many{service}"), "h");
+        put(2000 + service, BASE + 10_000 + service * 7, &target, true);
     }
+    let many = |order: &str| {
+        format!(
+            "SELECT id, created_at FROM sys_invocation_status \
+             WHERE created_at >= to_timestamp_millis({}) \
+             AND created_at < to_timestamp_millis({}) \
+             ORDER BY created_at {order} LIMIT 3",
+            BASE + 10_000,
+            BASE + 12_000
+        )
+    };
     // A service with many invocations, none of them scheduled yet, created in
     // pairs at the same time.
     let counter = |key: String| {
@@ -311,6 +426,10 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     let page = include_str!("../../ui_queries/workflow_page.sql");
     let oldest = include_str!("../../ui_queries/service_oldest.sql");
     let scheduled = include_str!("../../ui_queries/service_scheduled_newest.sql");
+    // Every completed invocation of a service, by outcome: Utils' succeeded and
+    // killed ones, through the Finished lanes.
+    let outcomes =
+        include_str!("../../ui_queries/service_outcomes_newest.sql").replace("'State'", "'Utils'");
     // Diagnostic: the same service, newest first, through the index.
     let newest_counter = oldest.replace("ASC", "DESC");
     // Every invocation of a service, newest first: the orphan is the oldest.
@@ -332,12 +451,45 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             BASE + 400
         )
     };
+    // A page of invocations of some statuses. Rows that share a creation time
+    // and a status are equal.
+    let status_page = |condition: &str, order: &str, limit: u32| {
+        format!(
+            "SELECT created_at, status, completion_result FROM sys_invocation_status \
+             WHERE {condition} ORDER BY created_at {order} NULLS LAST LIMIT {limit}"
+        )
+    };
+    // The queries the assertions below name.
+    let offset_page = page.replace("LIMIT 51", "LIMIT 9 OFFSET 40");
+    let many_newest = many("DESC NULLS LAST");
+    let window_oldest = window("ASC");
+    let many_oldest = many("ASC");
+    let failed_page = status_page("completion_result = 'failure'", "DESC", 10);
+    let not_completed = status_page("status != 'completed'", "DESC", 20);
+    let not_completed_or_paused = status_page("status NOT IN ('completed', 'paused')", "DESC", 10);
+    // Statuses whose entries can be in every lane: the creation index,
+    // checking them. Only the creation times: rows of several statuses share
+    // them.
+    let every_lane = "SELECT created_at FROM sys_invocation_status \
+        WHERE status IN ('inboxed', 'scheduled', 'invoked', 'suspended', 'paused', 'completed') \
+        ORDER BY created_at DESC NULLS LAST LIMIT 20";
+    // A range of handlers, checked on the index's values.
+    let handler_range = page.replace(
+        "target_handler_name = 'promise'",
+        "target_handler_name >= 'p' AND target_handler_name < 'q'",
+    );
+    let view_status_page = "SELECT id, status, target FROM sys_invocation \
+        WHERE target_service_name = 'Promises' AND target_handler_name = 'promise' \
+        ORDER BY created_at DESC NULLS LAST LIMIT 9";
+    // The view passes the entry's stage and effective status through to the
+    // table's read as they are: conditions the status index's lanes narrow by.
+    let view_page = "SELECT id, stage, effective_status FROM sys_invocation \
+        WHERE stage = 'finished' AND effective_status = 'killed' \
+        AND target_service_name = 'Promises' ORDER BY created_at DESC NULLS LAST LIMIT 9";
     let indexed = [
         page.to_owned(),
-        page.replace("LIMIT 51", "LIMIT 9 OFFSET 40"),
-        "SELECT id, created_at FROM sys_invocation_status WHERE target_service_name = 'Many' \
-         ORDER BY created_at DESC NULLS LAST LIMIT 3"
-            .into(),
+        offset_page.clone(),
+        many_newest.clone(),
         window("DESC"),
         newest_counter.clone(),
         page.replace("DESC NULLS LAST", "DESC NULLS FIRST"),
@@ -347,23 +499,50 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         // too many runs, which scan and sort oldest first.
         oldest.to_owned(),
         oldest.replace("LIMIT 250", "LIMIT 9 OFFSET 240"),
-        window("ASC"),
-        "SELECT id, created_at FROM sys_invocation_status WHERE target_service_name = 'Many' \
-         ORDER BY created_at ASC LIMIT 3"
-            .into(),
-    ];
-    // Scanned: another order, a tie-breaker, a condition outside the
-    // allowlist, no LIMIT, or a view above the table.
-    let scans = [
+        window_oldest.clone(),
+        many_oldest.clone(),
+        // Through the status index: the service's scheduled invocations, the
+        // running ones, the failed ones and the completed ones, newest or
+        // oldest first.
         scheduled.to_owned(),
+        status_page("status = 'invoked'", "DESC", 20),
+        failed_page.clone(),
+        status_page(
+            "status = 'completed' AND completion_result = 'failure' \
+             AND target_service_name = 'Promises'",
+            "ASC",
+            10,
+        ),
+        status_page("status = 'completed'", "DESC", 20),
+        // The status's values are complete: excluding some selects the others'
+        // lanes, here those of invocations that haven't completed.
+        not_completed.clone(),
+        not_completed_or_paused.clone(),
+        // 40 of the workflow page's invocations are running: the newest 20
+        // leave out the oldest, which has no entry.
+        page.replace("target_service_key IS NOT NULL", "status = 'invoked'")
+            .replace("LIMIT 51", "LIMIT 20"),
+        // Any other condition is checked on each candidate: a column the
+        // index doesn't hold, a function, the UI's outcome alternatives.
+        page.replace("target_service_key IS NOT NULL", "idempotency_key IS NULL"),
+        page.replace(
+            "target_service_key IS NOT NULL",
+            "LOWER(target_handler_name) = 'promise'",
+        ),
+        outcomes.clone(),
+        every_lane.into(),
+        handler_range.clone(),
+        // Pages of the view: its sort and LIMIT reach the table through the
+        // view's outer join to the invoker's state.
+        view_status_page.to_owned(),
+        view_page.to_owned(),
+    ];
+    // Scanned: another order, a tie-breaker, or no LIMIT.
+    let scans = [
         page.replace("NULLS LAST", "NULLS LAST, id"),
-        page.replace("target_service_key IS NOT NULL", "status = 'invoked'"),
         "SELECT target_service_name, COUNT(*) FROM sys_invocation_status \
          WHERE target_service_name IN ('Promises', 'Utils', 'Missing') \
          GROUP BY target_service_name ORDER BY target_service_name"
-            .into(),
-        "SELECT id, status, target FROM sys_invocation WHERE target_service_name = 'Promises' \
-         AND target_handler_name = 'promise' ORDER BY created_at DESC NULLS LAST LIMIT 9"
             .into(),
     ];
     let sorted = |mut rows: Vec<Vec<String>>| {
@@ -434,20 +613,43 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         let plan = explained(sql).await;
         assert!(plan.contains("IndexScanExec"), "{sql}: {plan}");
     }
+    // The outcome alternatives all fix the status to `completed`: the Finished
+    // lanes of the status index. Exclusions select the other statuses' lanes.
+    for sql in [&outcomes, &not_completed, &not_completed_or_paused] {
+        let plan = explained(sql).await;
+        assert!(
+            plan.contains("index=entry_by_status_created/1"),
+            "{sql}: {plan}"
+        );
+    }
+    let plan = explained(every_lane).await;
+    assert!(
+        plan.contains("index=entry_by_created/1"),
+        "{every_lane}: {plan}"
+    );
     for sql in &scans {
         let plan = explained(sql).await;
         assert!(
             plan.contains("TableScanExec") && !plan.contains("IndexScanExec"),
             "{sql}: {plan}"
         );
-        // No invocation is scheduled yet.
-        let found = rows(new.as_ref(), sql).await;
-        assert_eq!(found.is_empty(), sql == scheduled, "{sql}");
+        assert!(!rows(new.as_ref(), sql).await.is_empty(), "{sql}");
     }
+    let plan = explained(view_page).await;
+    let read = plan
+        .lines()
+        .find(|line| line.contains("IndexScanExec: table=sys_invocation_status"))
+        .unwrap();
+    assert!(
+        read.contains("index=entry_by_status_created/1")
+            && read.contains("stage@")
+            && read.contains("effective_status@"),
+        "{plan}"
+    );
     // A partition that can't keep the index's order keeps the newest rows that
     // meet the query's conditions, OFFSET included.
     assert!(explained(page).await.contains("fallback_fetch=51"));
-    assert!(explained(&indexed[1]).await.contains("fallback_fetch=49"));
+    assert!(explained(&offset_page).await.contains("fallback_fetch=49"));
 
     // Not migrated: the index path scans, and finds the invocation without an entry.
     for sql in indexed.iter().chain(&scans) {
@@ -484,23 +686,289 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         matches_v1(sql, false).await;
     }
     assert!(!orphaned().await);
-    // The scan-routed page reads the partition's every status, without the
-    // index, and emits only those meeting the scan's predicate: none of
-    // Counter's are scheduled.
-    let statuses: u64 = rows(old.as_ref(), "SELECT COUNT(*) FROM sys_invocation_status").await[0]
-        [0]
-    .parse()
-    .unwrap();
-    for (sql, emitted) in [(scheduled, 0)] {
-        let plan = analyzed(sql).await;
-        let source = plan
-            .lines()
-            .find(|line| line.contains("TableScanExec"))
-            .unwrap();
-        assert_eq!(metric(source, "read_rows"), Some(statuses), "{source}");
-        assert_eq!(metric(source, "output_rows"), Some(emitted), "{source}");
-        assert_eq!(metric(source, "entry_index_statuses"), Some(0), "{source}");
+
+    // Each invocation shows its entry's stage and effective status, whether a
+    // scan reads the entries in step, lookups fetch them, an index window
+    // fetches them, or a status lane's keys tell them. The orphan has none, so
+    // neither, and whether it `completed` comes from its status.
+    let columns = "SELECT id, stage, effective_status, completed FROM sys_invocation_status";
+    let promises_by = |condition: &str, order: &str| {
+        format!(
+            "{columns} WHERE target_service_name = 'Promises' {condition} \
+             ORDER BY created_at DESC NULLS LAST{order} LIMIT 1000"
+        )
+    };
+    let scanned = sorted(rows(new.as_ref(), &promises_by("", ", id")).await);
+    let orphan_row = vec![
+        orphan.to_string(),
+        String::new(),
+        String::new(),
+        "false".into(),
+    ];
+    assert!(scanned.contains(&orphan_row), "{scanned:?}");
+    // V1 reads the entries through the same cursor.
+    assert_eq!(
+        sorted(rows(old.as_ref(), &promises_by("", ", id")).await),
+        scanned,
+        "v1 scan"
+    );
+    // The entry's stage and effective status narrow the status index's lanes
+    // as the public status does, and `completed` either way. Promises has no
+    // failed or scheduled invocations: those pages are empty.
+    for (condition, index, found) in [
+        ("", "entry_by_created/1", true),
+        (
+            "AND status = 'completed'",
+            "entry_by_status_created/1",
+            true,
+        ),
+        ("AND completed", "entry_by_status_created/1", true),
+        ("AND NOT completed", "entry_by_status_created/1", true),
+        (
+            "AND effective_status = 'killed'",
+            "entry_by_status_created/1",
+            true,
+        ),
+        (
+            "AND effective_status = 'failed'",
+            "entry_by_status_created/1",
+            false,
+        ),
+        (
+            "AND effective_status IN ('running', 'suspended')",
+            "entry_by_status_created/1",
+            true,
+        ),
+        (
+            "AND effective_status <> 'succeeded'",
+            "entry_by_status_created/1",
+            true,
+        ),
+        ("AND stage = 'finished'", "entry_by_status_created/1", true),
+        (
+            "AND stage = 'inbox' AND effective_status = 'scheduled'",
+            "entry_by_status_created/1",
+            false,
+        ),
+    ] {
+        let sql = promises_by(condition, "");
+        let plan = explained(&sql).await;
+        assert!(plan.contains(&format!("index={index}")), "{sql}: {plan}");
+        let mut expected = sorted(rows(new.as_ref(), &promises_by(condition, ", id")).await);
+        expected.retain(|row| *row != orphan_row);
+        assert_eq!(!expected.is_empty(), found, "{sql}");
+        assert_eq!(sorted(rows(new.as_ref(), &sql).await), expected, "{sql}");
     }
+    let some: Vec<_> = scanned.iter().step_by(7).collect();
+    let listed = some
+        .iter()
+        .map(|row| format!("'{}'", row[0]))
+        .collect::<Vec<_>>();
+    let lookups = format!("{columns} WHERE id IN ({})", listed.join(","));
+    let some: Vec<_> = some.into_iter().cloned().collect();
+    for engine in [new.as_ref(), old.as_ref()] {
+        assert_eq!(sorted(rows(engine, &lookups).await), some, "lookups");
+    }
+    // Entries agree with statuses: completed invocations are finished, killed
+    // ones failed and running ones invoked, apart from the orphan. The same
+    // conditions select the same invocations through the view, in both engines.
+    let count = async |engine: &dyn QuerySession, table: &str, condition: &str| -> u64 {
+        rows(
+            engine,
+            &format!("SELECT COUNT(*) FROM {table} WHERE {condition}"),
+        )
+        .await[0][0]
+            .parse()
+            .unwrap()
+    };
+    let killed = count(
+        old.as_ref(),
+        "sys_invocation_status",
+        "completion_result = 'failure'",
+    )
+    .await;
+    let running = count(old.as_ref(), "sys_invocation_status", "status = 'invoked'").await - 1;
+    assert!(killed > 0 && running > 0);
+    for (engine, v1, table) in [(new.as_ref(), false), (old.as_ref(), true)]
+        .into_iter()
+        .flat_map(|(engine, v1)| {
+            ["sys_invocation_status", "sys_invocation"].map(|table| (engine, v1, table))
+        })
+    {
+        assert_eq!(
+            count(engine, table, "effective_status = 'killed'").await,
+            killed,
+            "{table}"
+        );
+        assert_eq!(
+            count(engine, table, "effective_status = 'running'").await,
+            running,
+            "{table}"
+        );
+        assert_eq!(
+            count(engine, table, "completed <> (status = 'completed')").await,
+            0,
+            "{table}"
+        );
+        // The orphan shows NULLs. In V2, as for a stage this version doesn't
+        // know, the logical columns are never NULL, so `IS NULL` selects nothing;
+        // V1 evaluates it on the rows and selects the orphan.
+        assert_eq!(
+            rows(
+                engine,
+                &format!(
+                    "SELECT stage, effective_status, completed FROM {table} WHERE id = '{orphan}'"
+                )
+            )
+            .await,
+            [["", "", "false"]],
+            "{table}"
+        );
+        assert_eq!(
+            count(engine, table, "stage IS NULL OR effective_status IS NULL").await,
+            u64::from(v1),
+            "{table}"
+        );
+    }
+    // A LIMIT without an ORDER BY, as the UI's lists send, reads an index and
+    // stops: any rows meeting the conditions will do, so each page holds the
+    // LIMIT's count of them, all matches.
+    // The UI's outcome list as it sends it, byte for byte, without an order:
+    // any 250 of Utils' completed invocations, through the Finished lanes.
+    let original = include_str!("../../ui_queries/service_outcomes_any.sql");
+    let original_all = original.replace("\n      LIMIT 250", "");
+    assert_ne!(original_all, original);
+    let unordered = [
+        (original, "entry_by_status_created/1", original_all.as_str()),
+        (
+            "SELECT ss.id AS id FROM sys_invocation_status ss \
+             WHERE ss.target_service_name IN ('Utils') LIMIT 25",
+            "entry_by_created/1",
+            "SELECT id FROM sys_invocation_status WHERE target_service_name = 'Utils'",
+        ),
+        (
+            "SELECT ss.id AS id FROM sys_invocation_status ss \
+             WHERE ss.status = 'invoked' AND ss.target_service_name IN ('Promises') \
+             AND ss.partition_key BETWEEN 0 AND 18446744073709551615 LIMIT 10",
+            "entry_by_status_created/1",
+            "SELECT id FROM sys_invocation_status \
+             WHERE status = 'invoked' AND target_service_name = 'Promises'",
+        ),
+        // The status's values are complete: excluding some selects the
+        // others' lanes, here those of invocations that haven't completed.
+        (
+            "SELECT ss.id AS id FROM sys_invocation_status ss \
+             WHERE ss.status != 'completed' AND ss.target_service_name IN ('Utils') LIMIT 10",
+            "entry_by_status_created/1",
+            "SELECT id FROM sys_invocation_status \
+             WHERE status <> 'completed' AND target_service_name = 'Utils'",
+        ),
+        (
+            "SELECT ss.id AS id FROM sys_invocation_status ss \
+             WHERE ss.status NOT IN ('completed', 'paused') \
+             AND ss.target_service_name IN ('Utils') LIMIT 10",
+            "entry_by_status_created/1",
+            "SELECT id FROM sys_invocation_status \
+             WHERE status NOT IN ('completed', 'paused') AND target_service_name = 'Utils'",
+        ),
+        (
+            "SELECT id FROM sys_invocation_status \
+             WHERE target_service_name IN ('Utils') AND idempotency_key IS NULL LIMIT 25",
+            "entry_by_created/1",
+            "SELECT id FROM sys_invocation_status \
+             WHERE target_service_name = 'Utils' AND idempotency_key IS NULL",
+        ),
+    ];
+    for (sql, index, all) in unordered {
+        let plan = explained(sql).await;
+        assert!(
+            plan.contains("IndexScanExec") && plan.contains(&format!("index={index}")),
+            "{sql}: {plan}"
+        );
+        let page = rows(new.as_ref(), sql).await;
+        let all: HashSet<_> = rows(old.as_ref(), all).await.into_iter().collect();
+        assert!(!all.is_empty(), "{sql}");
+        let limit: usize = sql.rsplit(' ').next().unwrap().parse().unwrap();
+        assert_eq!(page.len(), limit.min(all.len()), "{sql}");
+        assert!(page.iter().all(|row| all.contains(row)), "{sql}");
+        assert_eq!(
+            page.iter().collect::<HashSet<_>>().len(),
+            page.len(),
+            "{sql}"
+        );
+    }
+    // Without a condition the index narrows by, it scans: the scan stops at
+    // the LIMIT too.
+    for sql in [
+        "SELECT id FROM sys_invocation_status LIMIT 25",
+        "SELECT id FROM sys_invocation_status WHERE idempotency_key IS NOT NULL LIMIT 25",
+    ] {
+        let plan = explained(sql).await;
+        assert!(!plan.contains("IndexScanExec"), "{sql}: {plan}");
+    }
+    // The service's scheduled invocations, none yet, through the status index:
+    // the scheduled lanes hold none of Counter's running invocations, so it
+    // fetches no status. Its invoked ones are all of its active invocations,
+    // and the read fetches their statuses only, not the partition's every
+    // status. The newest failures read only failed keys.
+    let count = async |condition: &str| -> u64 {
+        rows(
+            old.as_ref(),
+            &format!("SELECT COUNT(*) FROM sys_invocation_status {condition}"),
+        )
+        .await[0][0]
+            .parse()
+            .unwrap()
+    };
+    let statuses = count("").await;
+    let counter_active =
+        count("WHERE target_service_name = 'Counter' AND status <> 'completed'").await;
+    let status_source = |plan: &str| {
+        plan.lines()
+            .find(|line| line.contains("index=entry_by_status_created/1"))
+            .unwrap()
+            .to_owned()
+    };
+    // With a column the indexes' keys don't hold, the read fetches each status.
+    // The UI's scheduled and oldest pages read only what the keys hold, and
+    // fetch none (below).
+    let fetching = |sql: &str| sql.replacen("SELECT", "SELECT modified_at,", 1);
+    let source = status_source(&analyzed(&fetching(scheduled)).await);
+    assert_eq!(metric(&source, "output_rows"), Some(0), "{source}");
+    assert_eq!(metric(&source, "entry_index_statuses"), Some(0), "{source}");
+    let invoked = scheduled.replace("'scheduled'", "'invoked'");
+    let source = status_source(&analyzed(&fetching(&invoked)).await);
+    assert_eq!(
+        metric(&source, "entry_index_statuses"),
+        Some(counter_active),
+        "{source}"
+    );
+    let source = status_source(&analyzed(&invoked).await);
+    assert_eq!(
+        [
+            metric(&source, "output_rows"),
+            metric(&source, "entry_index_statuses")
+        ],
+        [Some(counter_active), Some(0)],
+        "{source}"
+    );
+    assert!(
+        counter_active < statuses / 3,
+        "{counter_active} of {statuses}"
+    );
+    // Ten failures: one window of statuses, and fewer keys than the succeeded
+    // invocations the read never visits.
+    let succeeded = count("WHERE completion_result = 'success'").await;
+    let failures = status_source(&analyzed(&fetching(&failed_page)).await);
+    assert_eq!(
+        metric(&failures, "entry_index_statuses"),
+        Some(25),
+        "{failures}"
+    );
+    assert!(
+        metric(&failures, "entry_index_keys_examined").unwrap() < succeeded,
+        "{failures}"
+    );
     let expected = rows(old.as_ref(), promises).await;
     assert!(expected.concat().contains(&orphan.to_string()));
     assert_eq!(
@@ -512,14 +980,18 @@ async fn invocations_read_through_the_entry_index_match_v1() {
                 .collect()
         )
     );
-    // The page fetches the statuses of its runs' entries, a fraction of the
-    // partition's: the Promises "promise" runs hold 120.
+    // The page fetches only the "promise" handler's 120 statuses of the 175
+    // its runs hold: the index keeps the handler in its value, and the read
+    // checks it there before fetching.
     let plan = analyzed(page).await;
     assert!(
         plan.contains("entry_index_reads=1") && !plan.contains("entry_index_scans=1"),
         "{plan}"
     );
     assert_eq!(metric(&plan, "entry_index_statuses"), Some(120), "{plan}");
+    // As does a range of handlers.
+    let range = analyzed(&handler_range).await;
+    assert_eq!(metric(&range, "entry_index_statuses"), Some(120), "{range}");
     // One run, ("Promises", "promise"), whatever the service's type; every one
     // of its keys examined at least once.
     assert_eq!(metric(&plan, "entry_index_runs"), Some(1), "{plan}");
@@ -532,12 +1004,12 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     // statuses of the windows it needed rather than all 300.
     let plan = explained(oldest).await;
     assert!(
-        plan.contains("index=_idx_entry_by_service_created")
+        plan.contains("index=entry_by_created/1")
             && plan.contains("SortPreservingMergeExec")
             && !plan.contains("SortExec:"),
         "{plan}"
     );
-    let plan = analyzed(oldest).await;
+    let plan = analyzed(&fetching(oldest)).await;
     assert!(plan.contains("entry_index_reads=1"), "{plan}");
     assert_eq!(metric(&plan, "entry_index_runs"), Some(1), "{plan}");
     assert_eq!(metric(&plan, "entry_index_statuses"), Some(275), "{plan}");
@@ -545,10 +1017,17 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         metric(&plan, "entry_index_keys_examined") < Some(300),
         "{plan}"
     );
-    // The time window's two runs, backwards: each reads back from the
-    // window's end, examining none of the three keys older than it, and one
-    // window of statuses holds its 7 rows.
-    let plan = analyzed(&indexed[9]).await;
+    // The UI's query reads the keys alone, as far.
+    let plan = analyzed(oldest).await;
+    assert_eq!(metric(&plan, "entry_index_statuses"), Some(0), "{plan}");
+    assert!(
+        metric(&plan, "entry_index_keys_examined") < Some(300),
+        "{plan}"
+    );
+    // The time window's one run, the service in its hour, backwards: it reads
+    // back from the window's end, examining none of the keys older than it, and
+    // one window of statuses, of the window's two handlers, holds its 7 rows.
+    let plan = analyzed(&fetching(&window_oldest)).await;
     assert_eq!(
         [
             "entry_index_runs",
@@ -556,19 +1035,32 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             "entry_index_statuses"
         ]
         .map(|name| metric(&plan, name)),
-        [Some(2), Some(43), Some(25)],
+        [Some(1), Some(33), Some(25)],
+        "{plan}"
+    );
+    // The window's own query needs only what the keys hold, which the status
+    // index's hold too, but it sorts: the creation index's keys alone, read in
+    // order with its bound, not every status lane since the window's start.
+    let plan = analyzed(&window_oldest).await;
+    assert!(
+        plan.contains("index=entry_by_created/1, fallback_fetch=7"),
+        "{plan}"
+    );
+    assert_eq!(
+        ["entry_index_runs", "entry_index_statuses"].map(|name| metric(&plan, name)),
+        [Some(1), Some(0)],
         "{plan}"
     );
     // Too many runs: the read scans and sorts, before returning anything,
     // oldest first too.
-    let plan = analyzed(&indexed[10]).await;
+    let plan = analyzed(&many_oldest).await;
     assert_eq!(
         metric(&plan, "entry_index_scans_too_many_runs"),
         Some(1),
         "{plan}"
     );
     // Too many runs: the read scans and sorts, before returning anything.
-    let plan = analyzed(&indexed[2]).await;
+    let plan = analyzed(&many_newest).await;
     assert!(plan.contains("entry_index_scans=1"), "{plan}");
     assert_eq!(
         metric(&plan, "entry_index_scans_too_many_runs"),
@@ -585,7 +1077,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     let plan = explained(page).await;
     assert!(
         plan.contains("IndexScanExec")
-            && plan.contains("index=_idx_entry_by_service_created")
+            && plan.contains("index=entry_by_created/1")
             && plan.contains("SortPreservingMergeExec")
             && !plan.contains("SortExec:"),
         "{plan}"
@@ -632,13 +1124,19 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         sorted(rows(new.as_ref(), scheduled).await),
         sorted([0, 1].map(|n| vec![scheduled_id(n).to_string()]).into())
     );
-    // Without a service, the index has no runs to read.
-    let plan = explained(
-        "SELECT id FROM sys_invocation_status WHERE target_handler_name = 'promise' \
-        ORDER BY created_at DESC NULLS LAST LIMIT 5",
-    )
-    .await;
-    assert!(!plan.contains("IndexScanExec"), "{plan}");
+    // Without a service, the index reads each hour's runs, one per service,
+    // and returns V1's rows.
+    let all_services = "SELECT id FROM sys_invocation_status WHERE target_handler_name = 'promise' \
+        ORDER BY created_at DESC NULLS LAST LIMIT 5";
+    let plan = explained(all_services).await;
+    assert!(
+        plan.contains("IndexScanExec") && plan.contains("index=entry_by_created/1"),
+        "{plan}"
+    );
+    assert_eq!(
+        rows(new.as_ref(), all_services).await,
+        rows(old.as_ref(), all_services).await
+    );
     // Where the index isn't maintained, the planner scans, with the same page.
     Configuration::set(Configuration::default());
     let plan = explained(page).await;
@@ -652,10 +1150,10 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     // Broken correspondence fails the read instead of returning wrong rows: an
     // entry of another incarnation at the same time, an entry created at another
     // time than its invocation, or one without an invocation.
-    let error = |sql: &'static str| {
+    let error = |sql: String| {
         let new = Arc::clone(&new);
         async move {
-            match new.execute(sql, Default::default()).await {
+            match new.execute(&sql, Default::default()).await {
                 Ok(response) => response.stream.try_collect::<Vec<_>>().await.err(),
                 Err(error) => panic!("planning fails: {error}"),
             }
@@ -663,6 +1161,10 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             .to_string()
         }
     };
+    // A keys-only read fetches no status, so it checks none of this: it reads
+    // only a Complete index of a migrated partition, whose invocations and
+    // entries are created and deleted together.
+    let promises_fetched = fetching(promises);
     // Each newer than the last, so the read meets it first.
     for (index, seq, created, expected) in [
         (
@@ -694,9 +1196,588 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         );
         tx.commit().await.unwrap();
         drop(tx);
-        let message = error(promises).await;
+        let message = error(promises_fetched.clone()).await;
         assert!(message.contains(expected), "{message}");
     }
+}
+
+/// A query of only what the entry indexes' keys hold reads the keys alone, and
+/// returns V1's rows: through either index, newest or oldest first, and in no
+/// order, as counts since a time do. The keys hold an invocation's ID,
+/// partition key, service, handler, scope and creation time, and in the status
+/// index its stage, effective status, `completed`, status and result. Such a
+/// read fetches no status, and a state mutation the index holds is never a row.
+/// `canonical_id`, which an old invocation's status lacks, is fetched. Until the
+/// partition has fully migrated to vqueues, the same reads scan instead.
+#[restate_core::test]
+async fn covered_queries_read_the_entry_indexes_keys_alone() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    Configuration::set(config);
+
+    const BASE: u64 = 1_744_030_000_000;
+    let scope = restate_types::Scope::try_non_interned("tenant").unwrap();
+    let mut tx = store.transaction();
+    // Succeeded, killed, running and new invocations of a service, its scoped
+    // handler and an object's, created 10 ms apart. One status predates
+    // `creation_seq`.
+    for n in 0..40u64 {
+        let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
+        let target = match n % 3 {
+            0 => InvocationTarget::service("Greeter", "greet"),
+            1 => InvocationTarget::scoped_service("Greeter", "hi", scope.clone()),
+            _ => InvocationTarget::virtual_object(
+                "Counter",
+                format!("k{n}"),
+                "add",
+                VirtualObjectHandlerType::Exclusive,
+            ),
+        };
+        let created = MillisSinceEpoch::new(BASE + n * 10);
+        let creation_seq = (n != 5).then(|| Seq::new(n));
+        let (status, stage, entry_status) = match n % 4 {
+            0 | 1 => {
+                let mut completed = CompletedInvocation::mock_neo();
+                completed.invocation_target = target.clone();
+                completed.timestamps = StatusTimestamps::init(created);
+                completed.creation_seq = creation_seq;
+                let outcome = if n % 4 == 1 {
+                    completed.response_result = ResponseResultRef::Failure(KILLED_INVOCATION_ERROR);
+                    Status::Killed
+                } else {
+                    Status::Succeeded
+                };
+                (
+                    InvocationStatus::Completed(completed),
+                    Stage::Finished,
+                    outcome,
+                )
+            }
+            2 => {
+                let mut invoked = InFlightInvocationMetadata::mock();
+                invoked.invocation_target = target.clone();
+                invoked.timestamps = StatusTimestamps::init(created);
+                invoked.creation_seq = creation_seq;
+                (
+                    InvocationStatus::Invoked(invoked),
+                    Stage::Running,
+                    Status::Started,
+                )
+            }
+            _ => {
+                let mut metadata = PreFlightInvocationMetadata::mock();
+                metadata.invocation_target = target.clone();
+                metadata.timestamps = StatusTimestamps::init(created);
+                metadata.creation_seq = creation_seq;
+                (
+                    InvocationStatus::Inboxed(InboxedInvocation {
+                        inbox_sequence_number: n,
+                        metadata,
+                    }),
+                    Stage::Inbox,
+                    Status::New,
+                )
+            }
+        };
+        tx.put_invocation_status(&id, &status).unwrap();
+        let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+        let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+        tx.create_vqueue_entry_status(
+            &EntryContext {
+                qid: &VQueueId::custom(id.partition_key(), "q"),
+                target: &target.entry_target_ref(),
+            },
+            EntryStateRef {
+                stage,
+                status: entry_status,
+                entry_key: &key,
+                metadata: &EntryMetadata::default(),
+                stats: &EntryStatistics::new(created, key.run_at()),
+            },
+        );
+    }
+    // In Counter's run and the new entries' lane, but no invocation.
+    let mutation = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(BASE + 15));
+    let mutation_key = EntryKey::new(
+        false,
+        mutation.to_unix_millis(),
+        1,
+        EntryId::new(restate_types::vqueues::EntryKind::StateMutation, [9; 16]),
+    );
+    tx.create_vqueue_entry_status(
+        &EntryContext {
+            qid: &VQueueId::custom(7, "q"),
+            target: &EntryTargetRef::VirtualObject {
+                scope: None,
+                service: "Counter",
+                key: "k2",
+                handler: HandlerRef::StateMutation,
+            },
+        },
+        EntryStateRef {
+            stage: Stage::Inbox,
+            status: Status::New,
+            entry_key: &mutation_key,
+            metadata: &EntryMetadata::default(),
+            stats: &EntryStatistics::new(mutation, mutation_key.run_at()),
+        },
+    );
+    // The indexes registered on a migrated partition; the read checks the
+    // migration again in its own snapshot, which the test takes back first.
+    tx.put_state_machine_features(&PersistedFeatures::default())
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let [old, new] = differential_sessions(&manager).await;
+
+    let since = |at: u64| format!("created_at >= to_timestamp_millis({})", BASE + at);
+    let by_created = |order: &str| {
+        format!(
+            "SELECT id, partition_key, target_service_name, target_handler_name, scope, \
+             created_at FROM sys_invocation_status ORDER BY created_at {order} NULLS LAST LIMIT 100"
+        )
+    };
+    let by_status = |order: &str| {
+        format!(
+            "SELECT id, stage, effective_status, completed, status, completion_result, \
+             created_at FROM sys_invocation_status WHERE stage IN ('finished', 'inbox') \
+             ORDER BY created_at {order} NULLS LAST LIMIT 100"
+        )
+    };
+    // (query, the index read first)
+    let covered = [
+        (by_created("DESC"), "entry_by_created/1"),
+        (by_created("ASC"), "entry_by_created/1"),
+        (by_status("DESC"), "entry_by_status_created/1"),
+        (by_status("ASC"), "entry_by_status_created/1"),
+        (
+            format!(
+                "SELECT count(*) FROM sys_invocation_status \
+                 WHERE effective_status = 'killed' AND {}",
+                since(100)
+            ),
+            "entry_by_status_created/1",
+        ),
+        (
+            format!(
+                "SELECT target_service_name, target_handler_name, scope, count(*) \
+                 FROM sys_invocation_status WHERE {} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
+                since(0)
+            ),
+            "entry_by_status_created/1",
+        ),
+    ];
+    let source = async |sql: &str| {
+        rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n")
+            .lines()
+            .find(|line| line.contains("IndexScanExec"))
+            .unwrap_or_else(|| panic!("an index read: {sql}"))
+            .to_owned()
+    };
+    let canonical = "SELECT id, canonical_id FROM sys_invocation_status ORDER BY created_at DESC NULLS LAST \
+         LIMIT 100";
+    for migrated in [false, true] {
+        if migrated {
+            let mut tx = store.transaction();
+            tx.put_state_machine_features(&PersistedFeatures {
+                vqueues: true,
+                ..Default::default()
+            })
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        for (sql, index) in &covered {
+            let expected = rows(old.as_ref(), sql).await;
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(rows(new.as_ref(), sql).await, expected, "{sql}");
+            let read = source(sql).await;
+            assert!(read.contains(&format!("index={index}")), "{read}");
+            // The keys alone, or, not migrated, the scan.
+            let path = if migrated {
+                "entry_index_reads"
+            } else {
+                "entry_index_scans_not_migrated"
+            };
+            assert_eq!(metric(&read, path), Some(1), "{read}");
+            assert_eq!(metric(&read, "entry_index_statuses"), Some(0), "{read}");
+        }
+        // `canonical_id` is fetched: the old status shows none.
+        let expected = rows(old.as_ref(), canonical).await;
+        assert_eq!(rows(new.as_ref(), canonical).await, expected);
+        assert_eq!(expected.iter().filter(|row| row[1].is_empty()).count(), 1);
+        let read = source(canonical).await;
+        assert_eq!(
+            metric(&read, "entry_index_statuses"),
+            Some(if migrated { 40 } else { 0 }),
+            "{read}"
+        );
+    }
+    // Every invocation once, newest first, and the state mutation's key read
+    // but never a row.
+    let read = source(&by_created("DESC")).await;
+    assert_eq!(metric(&read, "output_rows"), Some(40), "{read}");
+    assert!(
+        metric(&read, "entry_index_keys_examined") >= Some(41),
+        "{read}"
+    );
+}
+
+/// The entry tells an invocation's `status` and `completion_result`, in the
+/// table and in the view, whatever the invocation stored: each effective
+/// status maps to one of each. Without an entry, or with a stored pair that
+/// makes no effective status, the stored ones show, `inboxed` as `pending`
+/// and `invoked` as `ready` in the view's status. V1 shows the same. Reads of
+/// the status index return exactly the invocations a scan finds with that
+/// status, result or `completed`.
+#[restate_core::test]
+async fn status_follows_the_entry() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    Configuration::set(config.clone());
+
+    const BASE: u64 = 1_744_020_000_000;
+    let inboxed = || {
+        InvocationStatus::Inboxed(InboxedInvocation {
+            inbox_sequence_number: 1,
+            metadata: PreFlightInvocationMetadata::mock(),
+        })
+    };
+    let invoked = || InvocationStatus::Invoked(InFlightInvocationMetadata::mock());
+    let completed = || InvocationStatus::Completed(CompletedInvocation::mock_neo());
+    // (entry, stored status, [status, view's status, stage, effective status,
+    // completion result]); the stored completed invocations succeeded.
+    let cases = vec![
+        (
+            Some((Stage::Inbox, Status::New)),
+            inboxed(),
+            ["inboxed", "pending", "inbox", "new", ""],
+        ),
+        (
+            Some((Stage::Inbox, Status::Scheduled)),
+            InvocationStatus::Scheduled(ScheduledInvocation {
+                metadata: PreFlightInvocationMetadata::mock(),
+            }),
+            ["scheduled", "scheduled", "inbox", "scheduled", ""],
+        ),
+        (
+            Some((Stage::Inbox, Status::Started)),
+            invoked(),
+            ["invoked", "ready", "inbox", "ready", ""],
+        ),
+        (
+            Some((Stage::Inbox, Status::Yielded)),
+            invoked(),
+            ["invoked", "ready", "inbox", "yielded", ""],
+        ),
+        (
+            Some((Stage::Inbox, Status::BackingOff)),
+            invoked(),
+            ["invoked", "backing-off", "inbox", "backing-off", ""],
+        ),
+        (
+            Some((Stage::Running, Status::BackingOff)),
+            invoked(),
+            ["invoked", "running", "running", "running", ""],
+        ),
+        (
+            Some((Stage::Suspended, Status::Started)),
+            InvocationStatus::Suspended {
+                metadata: InFlightInvocationMetadata::mock(),
+                awaiting_on: restate_types::journal_v2::UnresolvedFuture::unknown_from_iter([
+                    restate_types::journal_v2::NotificationId::for_completion(1),
+                ]),
+            },
+            ["suspended", "suspended", "suspended", "suspended", ""],
+        ),
+        (
+            Some((Stage::Paused, Status::BackingOff)),
+            InvocationStatus::Paused(InFlightInvocationMetadata::mock()),
+            ["paused", "paused", "paused", "paused", ""],
+        ),
+        (
+            Some((Stage::Finished, Status::Succeeded)),
+            completed(),
+            ["completed", "completed", "finished", "succeeded", "success"],
+        ),
+        (
+            Some((Stage::Finished, Status::Failed)),
+            completed(),
+            ["completed", "completed", "finished", "failed", "failure"],
+        ),
+        (
+            Some((Stage::Finished, Status::Killed)),
+            completed(),
+            ["completed", "completed", "finished", "killed", "failure"],
+        ),
+        (
+            Some((Stage::Finished, Status::Cancelled)),
+            completed(),
+            ["completed", "completed", "finished", "cancelled", "failure"],
+        ),
+        // The entry wins over a stored status that says otherwise.
+        (
+            Some((Stage::Inbox, Status::New)),
+            invoked(),
+            ["inboxed", "pending", "inbox", "new", ""],
+        ),
+        (
+            Some((Stage::Running, Status::Started)),
+            inboxed(),
+            ["invoked", "running", "running", "running", ""],
+        ),
+        // A stored success shows as nothing while the entry runs.
+        (
+            Some((Stage::Running, Status::Started)),
+            completed(),
+            ["invoked", "running", "running", "running", ""],
+        ),
+        // A pair no code path writes: the stored status shows.
+        (
+            Some((Stage::Inbox, Status::Succeeded)),
+            invoked(),
+            ["invoked", "ready", "inbox", "", ""],
+        ),
+        // No entry: the stored status shows.
+        (None, inboxed(), ["inboxed", "pending", "", "", ""]),
+        (None, invoked(), ["invoked", "ready", "", "", ""]),
+        (
+            None,
+            completed(),
+            ["completed", "completed", "", "", "success"],
+        ),
+    ];
+    let mut expected = Vec::new();
+    let mut orphans = HashSet::new();
+    // Entries in a pair that makes no effective status, the `unknown` sentinel.
+    let mut sentinels = HashSet::new();
+    let mut tx = store.transaction();
+    for (index, (entry, status, shown)) in cases.into_iter().enumerate() {
+        let index = index as u64;
+        let id = InvocationId::from_parts(index * 997, InvocationUuid::from_u128(index.into()));
+        let created = MillisSinceEpoch::new(BASE + index * 1000);
+        let mut status = status;
+        match &mut status {
+            InvocationStatus::Inboxed(inboxed) => {
+                inboxed.metadata.timestamps = StatusTimestamps::init(created)
+            }
+            InvocationStatus::Scheduled(scheduled) => {
+                scheduled.metadata.timestamps = StatusTimestamps::init(created)
+            }
+            InvocationStatus::Invoked(metadata)
+            | InvocationStatus::Paused(metadata)
+            | InvocationStatus::Suspended { metadata, .. } => {
+                metadata.timestamps = StatusTimestamps::init(created)
+            }
+            InvocationStatus::Completed(completed) => {
+                completed.timestamps = StatusTimestamps::init(created)
+            }
+            InvocationStatus::Free => unreachable!(),
+        }
+        let target = status.invocation_target().unwrap().clone();
+        tx.put_invocation_status(&id, &status).unwrap();
+        match entry {
+            Some((stage, entry_status)) => {
+                let qid = VQueueId::custom(id.partition_key(), "q");
+                let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+                let key = EntryKey::new(false, created.to_unix_millis(), index, EntryId::from(id));
+                tx.create_vqueue_entry_status(
+                    &EntryContext {
+                        qid: &qid,
+                        target: &target.entry_target_ref(),
+                    },
+                    EntryStateRef {
+                        stage,
+                        status: entry_status,
+                        entry_key: &key,
+                        metadata: &EntryMetadata::default(),
+                        stats: &EntryStatistics::new(created, key.run_at()),
+                    },
+                );
+            }
+            None => {
+                orphans.insert(id.to_string());
+            }
+        }
+        let [table, view, stage, effective, result] = shown;
+        if entry.is_some() && effective.is_empty() {
+            sentinels.insert(id.to_string());
+        }
+        expected.push((
+            id.to_string(),
+            table,
+            view,
+            stage,
+            effective,
+            result,
+            table == "completed",
+        ));
+    }
+    tx.put_state_machine_features(&PersistedFeatures {
+        vqueues: true,
+        ..Default::default()
+    })
+    .unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    let [old, new] = differential_sessions(&manager).await;
+
+    let shown = |view: bool| {
+        let mut rows: Vec<Vec<String>> = expected
+            .iter()
+            .map(
+                |(id, table, in_view, stage, effective, result, completed)| {
+                    vec![
+                        id.clone(),
+                        if view { in_view } else { table }.to_string(),
+                        result.to_string(),
+                        stage.to_string(),
+                        effective.to_string(),
+                        completed.to_string(),
+                    ]
+                },
+            )
+            .collect();
+        rows.sort();
+        rows
+    };
+    for (table, view) in [("sys_invocation_status", false), ("sys_invocation", true)] {
+        let sql = format!(
+            "SELECT id, status, completion_result, stage, effective_status, completed \
+             FROM {table} ORDER BY id"
+        );
+        assert_eq!(rows(new.as_ref(), &sql).await, shown(view), "{sql}");
+        assert_eq!(rows(old.as_ref(), &sql).await, shown(view), "V1: {sql}");
+    }
+    // `status` or `completion_result` alone reads the entries too.
+    let sql = "SELECT id, status, completion_result FROM sys_invocation_status ORDER BY id";
+    let statuses: Vec<_> = shown(false)
+        .into_iter()
+        .map(|row| row[..3].to_vec())
+        .collect();
+    assert_eq!(rows(new.as_ref(), sql).await, statuses, "{sql}");
+    assert_eq!(rows(old.as_ref(), sql).await, statuses, "V1: {sql}");
+
+    // Each status, result and `completed` through the status index: the
+    // invocations a scan finds with it, but the orphans, which the index can't
+    // find.
+    let conditions = [
+        "inboxed",
+        "scheduled",
+        "invoked",
+        "suspended",
+        "paused",
+        "completed",
+    ]
+    .map(|status| format!("status = '{status}'"))
+    .into_iter()
+    .chain([
+        "completion_result = 'success'".to_owned(),
+        "completion_result = 'failure'".to_owned(),
+        "completion_result IS NULL AND status = 'invoked'".to_owned(),
+        "completed".to_owned(),
+        "NOT completed".to_owned(),
+    ]);
+    // Read for the IDs alone, the keys answer; with `modified_at`, which they
+    // don't hold, each status is fetched.
+    let without = |rows: Vec<Vec<String>>, skipped: &HashSet<String>| {
+        let mut ids: Vec<_> = rows
+            .into_iter()
+            .map(|row| row[0].clone())
+            .filter(|id| !skipped.contains(id))
+            .collect();
+        ids.sort();
+        ids
+    };
+    for condition in conditions {
+        let page = |columns: &str| {
+            format!(
+                "SELECT {columns} FROM sys_invocation_status WHERE {condition} \
+                 ORDER BY created_at DESC NULLS LAST LIMIT 100"
+            )
+        };
+        let (keys, fetched) = (page("id"), page("id, modified_at"));
+        for page in [&keys, &fetched] {
+            let plan = rows(new.as_ref(), &format!("EXPLAIN {page}"))
+                .await
+                .concat()
+                .join("\n");
+            assert!(
+                plan.contains("index=entry_by_status_created/1"),
+                "{page}: {plan}"
+            );
+        }
+        let scanned = rows(
+            new.as_ref(),
+            &format!(
+                "SELECT id FROM sys_invocation_status WHERE {condition} \
+                 ORDER BY created_at DESC NULLS LAST, id"
+            ),
+        )
+        .await;
+        let read = without(rows(new.as_ref(), &fetched).await, &orphans);
+        assert!(!read.is_empty(), "{fetched}");
+        assert_eq!(read, without(scanned.clone(), &orphans), "{fetched}");
+        // The keys alone show NULL where the sentinel's fetched row shows its
+        // stored status and result (below): there, a condition on them selects
+        // the sentinel's invocation only when fetched.
+        let skipped = orphans.union(&sentinels).cloned().collect();
+        assert_eq!(
+            without(rows(new.as_ref(), &keys).await, &skipped),
+            without(scanned, &skipped),
+            "{keys}"
+        );
+    }
+    // The sentinel's row from the keys alone: its lane's stage and `completed`,
+    // NULL in what the stored status tells a fetched row, as in its effective
+    // status, for a pair outside supported operation.
+    let [sentinel] = sentinels.iter().collect::<Vec<_>>()[..] else {
+        panic!("one sentinel: {sentinels:?}");
+    };
+    let inbox = async |columns: &str| {
+        rows(
+            new.as_ref(),
+            &format!(
+                "SELECT {columns} FROM sys_invocation_status WHERE stage = 'inbox' \
+                 ORDER BY created_at DESC NULLS LAST LIMIT 100"
+            ),
+        )
+        .await
+        .into_iter()
+        .find(|row| &row[0] == sentinel)
+        .unwrap()
+    };
+    let columns = "id, status, completion_result, stage, effective_status, completed";
+    let fetched = inbox(&format!("{columns}, modified_at")).await;
+    assert_eq!(fetched[1..6], ["invoked", "", "inbox", "", "false"]);
+    assert_eq!(
+        inbox(columns).await,
+        [sentinel.as_str(), "", "", "inbox", "", "false"]
+    );
 }
 
 /// Two partitions behind the workflow page, read in one lane or in two. One
@@ -704,12 +1785,16 @@ async fn invocations_read_through_the_entry_index_match_v1() {
 /// matches that the query may need, 51 (55 with `OFFSET 45`). The other reads
 /// the index, emitting its 30 candidates. With one lane the plan sorts what the
 /// lane concatenates; either way the page is the newest of both partitions.
+///
+/// The migrated partition also holds one virtual object's page: its newest
+/// invocations, read through its service's run, fetch only the statuses of its
+/// own partition key.
 #[restate_core::test]
 async fn partitions_sharing_a_lane_bound_their_fallback() {
     RocksDbManager::init();
     let manager = PartitionStoreManager::create(true).await.unwrap();
     let mut config = Configuration::default();
-    config.common.experimental.set_track_entry_indexes(true);
+    config.common.experimental.set_indexes(true);
     Configuration::set(config.clone());
 
     const BASE: u64 = 1_744_010_000_000;
@@ -727,29 +1812,22 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
     let mut page = Vec::new();
     for ((_, partition), (count, migrated)) in partitions.iter().zip([(61u64, false), (30, true)]) {
         let mut store = manager.open(partition, None).await.unwrap();
+        store.mark_fully_migrated_to_vqueues().await;
         store
             .verify_and_run_migrations(CancellationToken::new(), &config)
             .await
             .unwrap();
         let start = partition.key_range.start();
         let mut tx = store.transaction();
-        for n in 0..count {
-            let id = InvocationId::from_parts(start + n, InvocationUuid::from_u128(n.into()));
-            let created = MillisSinceEpoch::new(BASE + 2 * n + u64::from(migrated));
-            let target = InvocationTarget::workflow(
-                "Promises",
-                format!("w{start}-{n}"),
-                "promise",
-                WorkflowHandlerType::Shared,
-            );
+        let mut put = |id: InvocationId, target: &InvocationTarget, created, seq| {
             let mut invoked = InFlightInvocationMetadata::mock();
             invoked.invocation_target = target.clone();
             invoked.timestamps = StatusTimestamps::init(created);
-            invoked.creation_seq = Some(Seq::new(n + 1));
+            invoked.creation_seq = Some(Seq::new(seq));
             tx.put_invocation_status(&id, &InvocationStatus::Invoked(invoked))
                 .unwrap();
             let unique = UniqueTimestamp::from_unix_millis_unchecked(created);
-            let key = EntryKey::new(false, unique.to_unix_millis(), n + 1, EntryId::from(id));
+            let key = EntryKey::new(false, unique.to_unix_millis(), seq, EntryId::from(id));
             tx.create_vqueue_entry_status(
                 &EntryContext {
                     qid: &VQueueId::custom(id.partition_key(), "q"),
@@ -763,7 +1841,45 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
                     stats: &EntryStatistics::new(unique, key.run_at()),
                 },
             );
+        };
+        for n in 0..count {
+            let id = InvocationId::from_parts(start + n, InvocationUuid::from_u128(n.into()));
+            let created = MillisSinceEpoch::new(BASE + 2 * n + u64::from(migrated));
+            let target = InvocationTarget::workflow(
+                "Promises",
+                format!("w{start}-{n}"),
+                "promise",
+                WorkflowHandlerType::Shared,
+            );
+            put(id, &target, created, n + 1);
             page.push((created, id.to_string()));
+        }
+        if migrated {
+            // Counter's run: 3 invocations of the object "k", under its own
+            // partition key, and 40 of other objects under other keys.
+            for n in 0..43u64 {
+                let key = if n < 3 {
+                    "k".to_owned()
+                } else {
+                    format!("o{n}")
+                };
+                let partition_key = if n < 3 {
+                    ServiceId::new(None, "Counter", key.as_str()).partition_key()
+                } else {
+                    start + 100 + n
+                };
+                let id = InvocationId::from_parts(
+                    partition_key,
+                    InvocationUuid::from_u128((1000 + n).into()),
+                );
+                let target = InvocationTarget::virtual_object(
+                    "Counter",
+                    key,
+                    "add",
+                    VirtualObjectHandlerType::Exclusive,
+                );
+                put(id, &target, MillisSinceEpoch::new(BASE + n), 1000 + n);
+            }
         }
         tx.put_state_machine_features(&PersistedFeatures {
             vqueues: migrated,
@@ -805,6 +1921,26 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
             // its first rows.
             assert_eq!(metric(source, "read_rows"), Some(61 + 30), "{source}");
         }
+        // The object's page reads Counter's run, and fetches only the statuses
+        // under the object's partition key: its 3, not the other 40.
+        let object = "SELECT id FROM sys_invocation_status \
+            WHERE target_service_name = 'Counter' AND target_service_key = 'k' \
+            AND scope IS NULL ORDER BY created_at DESC NULLS LAST LIMIT 51";
+        assert_eq!(rows(session.as_ref(), object).await.len(), 3);
+        let plan = rows(session.as_ref(), &format!("EXPLAIN ANALYZE {object}"))
+            .await
+            .concat()
+            .join("\n");
+        let source = plan
+            .lines()
+            .find(|line| line.contains("IndexScanExec"))
+            .unwrap();
+        assert!(source.contains("entry_index_reads=1"), "{source}");
+        assert_eq!(metric(source, "entry_index_statuses"), Some(3), "{source}");
+        assert!(
+            metric(source, "entry_index_keys_examined") >= Some(43),
+            "{source}"
+        );
     }
 }
 

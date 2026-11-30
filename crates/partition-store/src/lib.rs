@@ -11,6 +11,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod blob_table;
+mod budgeted_reads;
 mod compaction_filter;
 pub mod deduplication_table;
 mod durable_lsn_tracking;
@@ -32,6 +33,7 @@ pub mod lookup;
 mod memory;
 mod metric_definitions;
 pub mod migrations;
+mod offloaded_reads;
 pub mod ordered_runs;
 pub mod outbox_table;
 mod owned_iter;
@@ -49,6 +51,7 @@ pub mod service_status_table;
 pub mod snapshots;
 pub mod state_table;
 pub mod stats;
+mod status_lanes;
 pub mod table;
 pub mod timer_table;
 pub mod vqueue_table;

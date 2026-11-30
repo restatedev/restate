@@ -18,7 +18,7 @@ use std::sync::Arc;
 use bilrost::{Message as _, OwnedMessage};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::cast::as_boolean_array;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -50,19 +50,26 @@ use datafusion_proto::protobuf::PhysicalExprNode;
 use futures::{TryStreamExt, stream};
 use prost::Message;
 
+use restate_storage_query_api::ordering::OrderFunction;
 use restate_types::GenerationalNodeId;
 use restate_types::identifiers::PartitionId;
 use restate_types::partition_table::Partition;
 use restate_util_string::ReString;
 
-use crate::access::{Access, IndexRead, PrimaryKeys, PrimaryRead, SortedColumn, select_access};
+use crate::access::{
+    Access, IndexCandidate, IndexRead, PrimaryKeys, PrimaryRead, SortedColumn, select_access,
+};
+use crate::order_key::order_key;
 use crate::placement::PartitionPlacement;
-use crate::source_registry::{PartitionLocation, PartitionSourceDescriptor, SourceRegistry};
+use crate::source_registry::{
+    PartitionLocation, PartitionSourceDescriptor, SourceOrder, SourceOrders, SourceRegistry,
+    SourceTerm,
+};
 use crate::statistics::estimate_source_statistics;
 use crate::table_providers::{
-    PartitionReadContext, PreparedPartitionRead, ProjectedColumns, ReadMetrics, Scan,
+    IndexCandidates, PartitionReadContext, PreparedPartitionRead, ProjectedColumns, ReadMetrics,
+    Scan, ScanInstead, ScanPartition,
 };
-use crate::table_util::{find_sort_columns, make_ordering};
 use crate::{decode_schema, encode_schema};
 
 use super::demand::Demands;
@@ -80,7 +87,8 @@ mod partition_read_tests;
 mod partition_reads;
 #[path = "shard_joins.rs"]
 mod shard_joins;
-use partition_reads::{PartitionReadExec, PartitionReadsProto};
+pub(crate) use partition_reads::PartitionReadExec;
+use partition_reads::PartitionReadsProto;
 
 #[derive(Debug, Clone, Copy, bilrost::Message)]
 struct PartitionScan {
@@ -134,26 +142,47 @@ impl<T> PartitionWork<T> {
     }
 }
 
-/// Partition reads through a complete index of the source, chosen by the planner.
-/// Workers derive the index restriction from the shipped predicate.
+/// Partition reads through one of the source's complete indexes. Workers derive
+/// each index's restriction from the shipped predicate.
+///
+/// The contract, for every worker version that reads this:
+/// - every candidate can answer the query: its restriction holds every row the
+///   predicate can match, and the predicate is checked on every row it returns;
+/// - every candidate returns each partition's rows in the order of the first,
+///   the order the plan above relies on, or the first has none;
+/// - a partition may read any candidate usable on its snapshot, or scan, keeping
+///   that order by sorting under `bound`;
+/// - the list is the planner's preference, most preferred first.
+///
+/// A worker of this version reads the first candidate it knows that is usable on
+/// its snapshot (`IndexCandidates`); a later one may choose by its own estimates
+/// instead.
 #[derive(Debug, Clone, bilrost::Message)]
 struct IndexWork {
-    #[bilrost(1)]
-    index: ReString,
     #[bilrost(2)]
     work: PartitionWork<PartitionScan>,
-    /// The order of each partition's rows: the index's declared order, or its
-    /// exact reverse for a read backwards, except that a never-NULL column's
-    /// null placement follows the query
-    /// ([`IndexOrder::never_null`](crate::access::IndexOrder::never_null)). The
-    /// worker reads in the direction this order says ([`IndexRead::direction`]).
-    #[bilrost(3)]
-    ordering: Vec<SortedColumn>,
     /// How many rows a partition that can't keep the order keeps, sorted: the
     /// query's bound, proven where the partition's predicate is every condition
     /// above it. Unbounded otherwise.
     #[bilrost(4)]
     bound: Option<u64>,
+    /// The candidate indexes, each with the order of its read: the index's
+    /// declared order, or its exact reverse for a read backwards, except that a
+    /// never-NULL column's null placement follows the query
+    /// ([`Delivered::never_null`](crate::access::Delivered::never_null)). The
+    /// worker reads in the direction this order says ([`IndexRead::direction`]).
+    /// Never empty.
+    #[bilrost(5)]
+    candidates: Vec<IndexCandidate>,
+}
+
+impl IndexWork {
+    /// The order every partition's rows come in: the first candidate's.
+    fn ordering(&self) -> &[SortedColumn] {
+        self.candidates
+            .first()
+            .map_or(&[], |candidate| candidate.ordering.as_slice())
+    }
 }
 
 /// Workers that predate a variant decode it as `Unknown` and fail the query.
@@ -188,10 +217,33 @@ struct SourceDescriptor {
     owner: Option<GenerationalNodeId>,
     #[bilrost(3)]
     work: SourceWork,
+    /// A primary-key scan's columns, in order, for workers that predate
+    /// `orders` ([`SourceOrders::columns`]).
     #[bilrost(4)]
     ordering: Vec<String>,
     #[bilrost(5)]
     limit: Option<u64>,
+    /// The orders of key-ordered reads ([`SourceOrders`]). A worker that predates
+    /// them ignores them; rows come in key order either way.
+    #[bilrost(6)]
+    orders: Vec<SourceOrder>,
+}
+
+impl SourceDescriptor {
+    /// The orders of key-ordered reads; from a coordinator that predates them, the
+    /// plain column order it sent.
+    fn orders(&self) -> SourceOrders {
+        if self.orders.is_empty() && !self.ordering.is_empty() {
+            let terms = self.ordering.iter().map(|column| SourceTerm {
+                column: column.clone(),
+                function: None,
+            });
+            return SourceOrders(vec![SourceOrder {
+                terms: terms.collect(),
+            }]);
+        }
+        SourceOrders(self.orders.clone())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -263,7 +315,7 @@ impl TableScanExec {
         placement: PartitionPlacement,
         schema: SchemaRef,
         statistics: Arc<Statistics>,
-        ordering: Vec<String>,
+        orders: SourceOrders,
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
         local: bool,
@@ -283,8 +335,9 @@ impl TableScanExec {
             table: source.table.clone(),
             owner: None,
             work: SourceWork::TableScan(work),
-            ordering,
+            ordering: orders.columns(),
             limit: limit.map(|l| l as u64),
+            orders: orders.0,
         };
         let mut plan = SourcePlan::new(descriptor, schema, predicate, None, Some(statistics))?;
         plan.planning = Some(ScanPlanning {
@@ -321,7 +374,7 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
         // While the planner's bounded sorts still sit above their sources.
         let demands = Demands::of(&plan);
         plan.transform_up(|plan| {
-            let demand = demands.on(&plan);
+            let demand = demands.on(plan.as_ref());
             let Some(scan) = plan.downcast_ref::<TableScanExec>() else {
                 return Ok(Transformed::no(plan));
             };
@@ -331,8 +384,13 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
             let SourceWork::TableScan(work) = &scan.0.descriptor.work else {
                 unreachable!("table scan planning")
             };
-            let access = select_access(&planning.source, scan.0.predicate.as_ref(), demand)
-                .map_err(external)?;
+            let access = select_access(
+                &planning.source,
+                scan.0.predicate.as_ref(),
+                demand,
+                &scan.0.schema,
+            )
+            .map_err(external)?;
             Ok(Transformed::yes(plan_partition_access(
                 planning.source.table.clone(),
                 &planning.source.manager,
@@ -340,7 +398,7 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
                 work.placement,
                 Arc::clone(&scan.0.schema),
                 Arc::clone(&scan.0.statistics),
-                scan.0.descriptor.ordering.clone(),
+                scan.0.descriptor.orders(),
                 scan.0.predicate.clone(),
                 scan.0.descriptor.limit.map(|l| l as usize),
                 access,
@@ -367,7 +425,7 @@ pub(crate) fn plan_partition_access(
     placement: PartitionPlacement,
     schema: SchemaRef,
     statistics: Arc<Statistics>,
-    ordering: Vec<String>,
+    orders: SourceOrders,
     predicate: Option<Arc<dyn PhysicalExpr>>,
     limit: Option<usize>,
     access: Access,
@@ -435,23 +493,19 @@ pub(crate) fn plan_partition_access(
                         .collect(),
                 )),
                 Access::Scan => SourceWork::TableScan(scans(reads)),
-                Access::Index {
-                    index,
-                    ordering,
-                    bound,
-                } => SourceWork::IndexScan(IndexWork {
-                    index: index.clone(),
+                Access::Index { candidates, bound } => SourceWork::IndexScan(IndexWork {
                     work: scans(reads),
-                    ordering: ordering.clone(),
                     bound: bound.map(|bound| bound as u64),
+                    candidates: candidates.clone(),
                 }),
             };
             let descriptor = SourceDescriptor {
                 table: table.clone(),
                 owner,
                 work,
-                ordering: ordering.clone(),
+                ordering: orders.columns(),
                 limit: limit.map(|l| l as u64),
+                orders: orders.0.clone(),
             };
             let source = SourcePlan::new(
                 descriptor,
@@ -489,8 +543,9 @@ impl NodeScanExec {
                 table,
                 owner: Some(owner),
                 work: SourceWork::Node(()),
-                ordering: vec![],
+                ordering: Vec::new(),
                 limit: limit.map(|l| l as u64),
+                orders: Vec::new(),
             },
             schema,
             None,
@@ -564,30 +619,35 @@ impl SourcePlan {
                 }
             })
             .transpose()?;
-        // Point lookups do not automatically inherit the table iterator's SQL
-        // ordering (notably string IDs versus their physical key representation).
-        let ordering = match &descriptor.work {
-            SourceWork::TableScan(_) => {
-                make_ordering(find_sort_columns(&descriptor.ordering, &schema))
+        // Key-ordered reads (scans and lookups) declare every order they deliver;
+        // they always keep them, so they never need the fallback sort below, which
+        // sorts by the first order only. Index reads declare their single index
+        // order.
+        let orderings = match &descriptor.work {
+            SourceWork::TableScan(_) | SourceWork::MultiGet(_) => {
+                key_orderings(&descriptor.orders(), &schema)
             }
             // An index read's order is its own, up to the first unprojected column.
-            SourceWork::IndexScan(IndexWork { ordering, .. }) => ordering
-                .iter()
-                .map_while(|column| {
-                    Some(PhysicalSortExpr {
-                        expr: col(&column.name, &schema).ok()?,
-                        options: SortOptions {
-                            descending: column.descending,
-                            nulls_first: column.nulls_first,
-                        },
+            SourceWork::IndexScan(index) => vec![
+                index
+                    .ordering()
+                    .iter()
+                    .map_while(|column| {
+                        Some(PhysicalSortExpr {
+                            expr: col(&column.name, &schema).ok()?,
+                            options: SortOptions {
+                                descending: column.descending,
+                                nulls_first: column.nulls_first,
+                            },
+                        })
                     })
-                })
-                .collect(),
-            _ => make_ordering(vec![]),
+                    .collect(),
+            ],
+            _ => vec![],
         };
         let properties = Arc::new(
             PlanProperties::new(
-                EquivalenceProperties::new_with_orderings(Arc::clone(&schema), [ordering]),
+                EquivalenceProperties::new_with_orderings(Arc::clone(&schema), orderings),
                 // Concrete sources are single-partition templates. The enclosing
                 // PartitionReadExec supplies partition identity and resources.
                 Partitioning::UnknownPartitioning(1),
@@ -612,6 +672,32 @@ impl SourcePlan {
         })
     }
 
+    /// The read of `work`'s candidates this worker knows, prepared once:
+    /// [`IndexCandidates`] chooses among several per partition. A worker that
+    /// knows none of them scans, and the engine sorts the rows ([`ScanInstead`]).
+    fn prepare_candidates(
+        reader: &Arc<dyn ScanPartition>,
+        work: &IndexWork,
+        prepare: impl Fn(PrimaryRead) -> Result<Arc<dyn PreparedPartitionRead>>,
+    ) -> Result<Arc<dyn PreparedPartitionRead>> {
+        let mut reads = work
+            .candidates
+            .iter()
+            .filter(|candidate| reader.supports_index(&candidate.index))
+            .map(|candidate| {
+                prepare(PrimaryRead::Index(IndexRead::new(
+                    candidate.index.clone(),
+                    candidate.ordering.as_slice().into(),
+                )))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(match reads.len() {
+            0 => Arc::new(ScanInstead(prepare(PrimaryRead::Scan)?)),
+            1 => reads.pop().expect("one read"),
+            _ => Arc::new(IndexCandidates(reads)),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bind_partition(
         manager: &SourceRegistry,
@@ -631,83 +717,55 @@ impl SourcePlan {
         if matches!(work, SourceWork::MultiGet(_)) && !reader.supports_primary_lookup() {
             return exec_err!("local query source has incompatible primary lookup capability");
         }
-        if let SourceWork::IndexScan(IndexWork { index, .. }) = work
-            && !reader.supports_index(index)
-        {
-            return exec_err!("local query source '{table}' cannot read index '{index}'");
-        }
-        // An index read, with the order it is planned for.
-        let index_read = |IndexWork {
-                              index, ordering, ..
-                          }: &IndexWork| {
-            IndexRead::new(index.clone(), ordering.as_slice().into())
+        let prepare = |access| {
+            Arc::clone(&reader)
+                .prepare_read(
+                    access,
+                    Arc::clone(schema),
+                    predicate.clone(),
+                    limit.map(|l| l as usize),
+                )
+                .map_err(external)
         };
-        let mut requests: Vec<_> = match work {
-            SourceWork::TableScan(work) => work
-                .reads
-                .iter()
-                .map(|read| (read.partition, PrimaryRead::Scan))
-                .collect(),
-            SourceWork::IndexScan(index) => {
-                let read = index_read(index);
+        // Scans prepare once from the predicate and share it across partitions;
+        // lookups prepare each partition's keys.
+        let (shared, mut requests): (Option<Arc<dyn PreparedPartitionRead>>, Vec<_>) = match work {
+            SourceWork::TableScan(work) => (
+                Some(prepare(PrimaryRead::Scan)?),
+                work.reads
+                    .iter()
+                    .map(|read| (read.partition, None))
+                    .collect(),
+            ),
+            SourceWork::IndexScan(index) => (
+                Some(Self::prepare_candidates(&reader, index, prepare)?),
                 index
                     .work
                     .reads
                     .iter()
-                    .map(|partition| (partition.partition, PrimaryRead::Index(read.clone())))
-                    .collect()
-            }
-            SourceWork::MultiGet(work) => work
-                .reads
-                .iter()
-                .map(|lookup| {
-                    (
-                        lookup.partition,
-                        PrimaryRead::MultiGet(Arc::clone(&lookup.keys)),
-                    )
-                })
-                .collect(),
+                    .map(|read| (read.partition, None))
+                    .collect(),
+            ),
+            SourceWork::MultiGet(work) => (
+                None,
+                work.reads
+                    .iter()
+                    .map(|lookup| (lookup.partition, Some(Arc::clone(&lookup.keys))))
+                    .collect(),
+            ),
             _ => return plan_err!("partition binding requires partition work"),
         };
         requests.sort_unstable_by_key(|(partition, _)| *partition);
-        // Scans prepare once from the predicate and share it across partitions.
-        let shared = match work {
-            SourceWork::TableScan(_) => Some(PrimaryRead::Scan),
-            SourceWork::IndexScan(index) => Some(PrimaryRead::Index(index_read(index))),
-            _ => None,
-        };
-        let scan = shared
-            .map(|access| {
-                Arc::clone(&reader)
-                    .prepare_read(
-                        access,
-                        Arc::clone(schema),
-                        predicate.clone(),
-                        limit.map(|l| l as usize),
-                    )
-                    .map_err(external)
-            })
-            .transpose()?;
         let reads = requests
             .into_iter()
-            .map(|(partition, access)| {
-                let requested_keys = match &access {
-                    PrimaryRead::MultiGet(keys) => keys.len(),
-                    _ => 0,
-                };
+            .map(|(partition, keys)| {
                 Ok(BoundPartitionRead {
                     partition,
-                    requested_keys,
-                    read: match &scan {
-                        Some(scan) => Arc::clone(scan),
-                        None => Arc::clone(&reader)
-                            .prepare_read(
-                                access,
-                                Arc::clone(schema),
-                                predicate.clone(),
-                                limit.map(|l| l as usize),
-                            )
-                            .map_err(external)?,
+                    requested_keys: keys.as_ref().map_or(0, |keys| keys.len()),
+                    read: match (&shared, keys) {
+                        (Some(shared), _) => Arc::clone(shared),
+                        (None, Some(keys)) => prepare(PrimaryRead::MultiGet(keys))?,
+                        (None, None) => return plan_err!("a lookup without keys"),
                     },
                 })
             })
@@ -839,6 +897,8 @@ impl SourcePlan {
         let requests = MetricBuilder::new(&self.metrics).counter("storage_requests", lane);
         let requested_keys = MetricBuilder::new(&self.metrics).counter("requested_keys", lane);
         let ordering = self.properties.output_ordering().cloned();
+        // The fallback sort below restores the first order only.
+        let orders = self.properties.equivalence_properties().oeq_class().len();
         let predicate = self.predicate.clone();
         let emission = self.emission_filter();
         let read_rows = MetricBuilder::new(&self.metrics).counter("read_rows", lane);
@@ -874,8 +934,12 @@ impl SourcePlan {
             let rows = counted(rows, read_rows);
             // A read that can't keep its declared order on this snapshot, such as
             // an index read that scans instead, is sorted before it's emitted.
+            // Sorting restores one order: a read that declares several must keep
+            // them, or the plan would trust the others wrongly.
             if in_order.await {
                 Ok(rows)
+            } else if orders > 1 {
+                exec_err!("a read declaring several orders came out of order")
             } else {
                 sorted(rows, predicate, ordering, bound, context)
             }
@@ -930,6 +994,51 @@ fn filtered(
         std::future::ready(kept)
     });
     Box::pin(RecordBatchStreamAdapter::new(schema, kept))
+}
+
+/// The orders of a key-ordered read, a primary-key scan or a lookup: each of its
+/// source's orders, up to the first term it doesn't project (or whose function it
+/// doesn't know). A function of the ID is declared on its key field where the read
+/// emits it, for a JOIN that merges on it, and otherwise on the function of the ID
+/// where the read projects the ID. Never both: an order that ties neither, such as
+/// the key field's then the function's, would make a merge evaluate the function.
+fn key_orderings(orders: &SourceOrders, schema: &Schema) -> Vec<Vec<PhysicalSortExpr>> {
+    let ordering = |order: &SourceOrder, key_fields: bool| -> Vec<PhysicalSortExpr> {
+        order
+            .terms
+            .iter()
+            .map_while(|term| {
+                let expr = match &term.function {
+                    None => col(&term.column, schema).ok()?,
+                    Some(name) => {
+                        let function = OrderFunction::from_name(name)?;
+                        if key_fields {
+                            col(&function.key_field(&term.column), schema).ok()?
+                        } else {
+                            order_key(function, col(&term.column, schema).ok()?, schema).ok()?
+                        }
+                    }
+                };
+                Some(PhysicalSortExpr::new_default(expr))
+            })
+            .collect()
+    };
+    orders
+        .0
+        .iter()
+        .map(|order| {
+            let key_fields = order.terms.iter().any(|term| {
+                term.function
+                    .as_deref()
+                    .and_then(OrderFunction::from_name)
+                    .is_some_and(|function| {
+                        schema.index_of(&function.key_field(&term.column)).is_ok()
+                    })
+            });
+            ordering(order, key_fields)
+        })
+        .filter(|ordering| !ordering.is_empty())
+        .collect()
 }
 
 /// Sorts the `rows` that match `predicate` with the query's memory pool. The
@@ -1018,9 +1127,22 @@ macro_rules! impl_access_exec {
                         Some(work.placement)
                     }
                     SourceWork::IndexScan(IndexWork {
-                        index, work, bound, ..
+                        candidates,
+                        work,
+                        bound,
                     }) => {
-                        write!(f, ", index={index}")?;
+                        // The preferred index, then those a partition reads
+                        // where it can't read the ones before.
+                        if let [first, rest @ ..] = candidates.as_slice() {
+                            write!(f, ", index={}", first.index)?;
+                            if !rest.is_empty() {
+                                let rest: Vec<String> = rest
+                                    .iter()
+                                    .map(|candidate| candidate.index.to_string())
+                                    .collect();
+                                write!(f, ", alternatives=[{}]", rest.join(", "))?;
+                            }
+                        }
                         if let Some(bound) = bound {
                             write!(f, ", fallback_fetch={bound}")?;
                         }

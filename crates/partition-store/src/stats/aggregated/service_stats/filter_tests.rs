@@ -14,7 +14,7 @@ use std::ops::ControlFlow;
 use bytes::{Bytes, BytesMut};
 use rocksdb::ReadOptions;
 
-use restate_rocksdb::{Priority, RocksDbManager};
+use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{Stage, Status};
 use restate_storage_query_api::selection::{Selection, ValuePredicate};
@@ -32,7 +32,7 @@ use crate::keys::selection::KeyMatch;
 use crate::scan::PhysicalScan;
 use crate::stats::aggregated::test_util::read_stats;
 use crate::stats::aggregated::{
-    AggregatedStatsMut, StageStatus, complete_gauges, ready_index_scope,
+    AggregatedStatsMut, StageStatus, complete_gauges, complete_index_scope,
 };
 use crate::stats::{Stat, encode_header};
 use crate::{PartitionStore, PartitionStoreManager};
@@ -369,7 +369,7 @@ async fn service_stats_filters_run_before_value_materialization() {
         .await
         .unwrap();
     complete_gauges(&mut store).await;
-    let scope = ready_index_scope::<ServiceStats>(&store);
+    let scope = complete_index_scope::<ServiceStats>(&store);
     let mut tx = store.transaction();
     for row in ROWS {
         AggregatedStatsMut::new(&mut tx, scope.index).increment_stage_status::<ServiceStats, _>(
@@ -411,24 +411,12 @@ async fn service_stats_filters_run_before_value_materialization() {
     ) {
         let prepared = ServiceStatsKey::prepare_selection(&filter).unwrap();
         let scan = prepared.scan(&prefix(scope)).unwrap().unwrap();
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        store
-            .iterator_for_each_physical(
-                "test-stat-bounds",
-                Priority::Low,
-                ReadOptions::default(),
-                scan,
-                move |(key, _)| {
-                    sender.send(key.to_vec()).unwrap();
-                    ControlFlow::Continue(())
-                },
-            )
-            .unwrap()
-            .await
-            .unwrap();
+        let snapshot = store.partition_db().read_snapshot().unwrap();
+        let mut rows = snapshot.scan(scan, ReadOptions::default());
         let mut visited = Vec::new();
-        while let Some(key) = receiver.recv().await {
-            visited.push(key);
+        while let Some((key, _)) = rows.item().unwrap() {
+            visited.push(key.to_vec());
+            rows.next();
         }
         assert_eq!(visited, scan_keys(&store, scope, &filter).await.unwrap());
     }

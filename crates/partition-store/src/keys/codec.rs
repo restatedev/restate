@@ -172,8 +172,18 @@ pub trait TerminalFieldCodec: FieldCodec {}
 /// assert!(encode::<ReverseU64Codec>(&Reverse(9)) < encode::<ReverseU64Codec>(&Reverse(2)));
 /// assert!(encode::<Option<ReverseU64Codec>>(None)
 ///     < encode::<Option<ReverseU64Codec>>(Some(&Reverse(u64::MAX))));
+/// assert!(ReverseU64Codec::DESCENDING && !Option::<StringCodec>::DESCENDING);
 /// ```
-pub trait OrderedFieldCodec: FieldCodec {}
+pub trait OrderedFieldCodec: FieldCodec {
+    /// Whether the bytes sort the values largest first, such as the newest time
+    /// or a lock holder first; otherwise smallest first, in the codec's own order
+    /// (enum codecs use name order). `Option<C>` keeps `C`'s, NULL aside.
+    ///
+    /// An index binding states each key field's direction; the build fails where
+    /// it differs from the codec's (`index::check_view`), and a test encodes two
+    /// values to check this constant against the bytes.
+    const DESCENDING: bool;
+}
 
 /// A zero-copy view over exactly one field in codec `C`'s representation.
 ///
@@ -316,7 +326,9 @@ impl<C: FieldCodec> FieldCodec for Option<C> {
     }
 }
 
-impl<C: OrderedFieldCodec> OrderedFieldCodec for Option<C> {}
+impl<C: OrderedFieldCodec> OrderedFieldCodec for Option<C> {
+    const DESCENDING: bool = C::DESCENDING;
+}
 
 /// A borrowed optional field, retaining both the presence-tagged bytes and the parsed
 /// inner view so accessing or decoding it does not repeat structural parsing.

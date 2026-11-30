@@ -77,6 +77,48 @@ impl FieldPredicateCodec for RestateEpochMillisCodec {
     }
 }
 
+/// The buckets that may hold a time matching `predicate`, for a field codec `C`
+/// that keys each time by its bucket, such as its hour, as `entry_by_created/1`
+/// does. `buckets` gives the first and last bucket, in `C`'s byte order, that
+/// can hold a time of an interval. Unlike the other translations this one
+/// widens: a bucket holds the whole hour, so an interval's end hours are
+/// included even where the interval covers only part of them, and the time
+/// itself stays to be checked.
+pub(crate) fn prepare_time_buckets<C: OrderedFieldCodec>(
+    predicate: &ValuePredicate<MillisSinceEpoch>,
+    literals: &mut Vec<u8>,
+    buckets: impl Fn(Bound<&MillisSinceEpoch>, Bound<&MillisSinceEpoch>) -> Option<(C::Value, C::Value)>,
+) -> PreparedFieldPredicate {
+    prepare_timestamp_predicate::<C>(predicate, literals, buckets)
+}
+
+/// The hours of a logical millisecond interval, newest first: the hour of each
+/// end, computed like the index computes an entry's, with times outside a
+/// `RoughTimestamp`'s range clamped to its ends as the index clamps them.
+pub(crate) fn hour_bucket_range(
+    lower: Bound<&MillisSinceEpoch>,
+    upper: Bound<&MillisSinceEpoch>,
+) -> Option<(Reverse<RoughTimestamp>, Reverse<RoughTimestamp>)> {
+    let first = match lower {
+        Included(millis) => millis.as_u64(),
+        Excluded(millis) => millis.as_u64().checked_add(1)?,
+        Unbounded => 0,
+    };
+    let last = match upper {
+        Included(millis) => millis.as_u64(),
+        Excluded(millis) => millis.as_u64().checked_sub(1)?,
+        Unbounded => u64::MAX,
+    };
+    if first > last {
+        return None;
+    }
+    let hour = |millis| {
+        RoughTimestamp::from_unix_millis_clamped(MillisSinceEpoch::new(millis)).floor_to_hour()
+    };
+    // Descending: the newest hour sorts first.
+    Some((Reverse(hour(last)), Reverse(hour(first))))
+}
+
 fn prepare_timestamp_predicate<C: OrderedFieldCodec>(
     predicate: &ValuePredicate<MillisSinceEpoch>,
     literals: &mut Vec<u8>,

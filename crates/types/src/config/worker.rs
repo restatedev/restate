@@ -30,7 +30,7 @@ use crate::config::{
     HttpOptions, IngestionOptions,
 };
 use crate::identifiers::PartitionId;
-use crate::net::connect_opts::MESSAGE_SIZE_OVERHEAD;
+use crate::net::connect_opts::RECORD_SIZE_OVERHEAD;
 use crate::retries::RetryPolicy;
 
 /// Object stores require parts of a multipart upload to be at least this large, except the last.
@@ -42,6 +42,14 @@ const MAX_OBJECT_STORE_SINGLE_PUT_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 
 const MIN_ROCKSDB_MEMORY: NonZeroByteCount =
     NonZeroByteCount::new(NonZeroUsize::new(32 * 1024 * 1024).unwrap());
+
+/// Room the invoker accepts on top of the configured message size limit for the service
+/// protocol framing around a payload, so that a payload of the configured size still fits.
+///
+/// Carved out of [`RECORD_SIZE_OVERHEAD`]: the rest of it is left for the envelope that turns an
+/// accepted message into a Bifrost record, so that the record stays within the record size limit.
+const SERVICE_PROTOCOL_FRAMING_OVERHEAD: usize = RECORD_SIZE_OVERHEAD.div_ceil(2);
+const _: () = assert!(SERVICE_PROTOCOL_FRAMING_OVERHEAD < RECORD_SIZE_OVERHEAD);
 
 const X_RESTATE_CLUSTER_NAME: http::HeaderName =
     http::HeaderName::from_static("x-restate-cluster-name");
@@ -274,23 +282,6 @@ pub struct WorkerOptions {
         skip_serializing_if = "serde_helpers::is_vqueue_inbox_cache_initial_capacity_default"
     )]
     vqueue_inbox_cache_initial_capacity: u32,
-
-    /// # Inline journal entry threshold
-    ///
-    /// On partition stores that enabled `experimental-enable-write-blob-table`, journal entries
-    /// up to this size are stored inline. Larger ones are stored separately. Set to `0` to always
-    /// store them separately.
-    ///
-    /// Changes take effect after a restart.
-    ///
-    /// Default: 4 KiB
-    ///
-    /// Since v1.8.2
-    #[serde(
-        default = "serde_helpers::inline_journal_entry_threshold_default",
-        skip_serializing_if = "serde_helpers::is_inline_journal_entry_threshold_default"
-    )]
-    pub inline_journal_entry_threshold: ByteCount,
 }
 
 impl WorkerOptions {
@@ -380,7 +371,6 @@ impl Default for WorkerOptions {
             vqueue_inbox_cache_initial_capacity:
                 serde_helpers::vqueue_inbox_cache_initial_capacity_default(),
             self_proposer_congestion_control: SelfProposerCongestionControl::default(),
-            inline_journal_entry_threshold: serde_helpers::inline_journal_entry_threshold_default(),
         }
     }
 }
@@ -533,6 +523,27 @@ pub struct InvokerOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     eager_state_size_limit: Option<ByteCount>,
 
+    /// # Disable eager suspension
+    ///
+    /// By default, when invocations wait for a free slot of the node's concurrent invocations
+    /// limit or of a concurrency rule, Restate suspends one running invocation that holds such a
+    /// slot and is idle, waiting on an await point (for example a call, a sleep or an awakeable).
+    /// The slot is freed right away instead of after the inactivity timeout. Invocations resume as
+    /// usual when what they wait for completes. Services and handlers can opt out of this in the
+    /// SDK by declaring themselves as not preemptable.
+    ///
+    /// Set this to `true` to never suspend invocations eagerly: idle invocations then keep their
+    /// slots until the inactivity timeout fires.
+    ///
+    /// Eager suspension needs services that use service protocol V7 or newer. Invocations of
+    /// older services are never suspended eagerly.
+    ///
+    /// Changes take effect without a restart.
+    ///
+    /// Since v1.8.2
+    #[serde(default)]
+    pub disable_eager_suspension: bool,
+
     // -- Private config options (not exposed in the schema)
     /// Deprecated since v1.7.0: Use `eager_state_size_limit` with a value of `0` instead.
     /// When true, treated as `eager_state_size_limit = 0` (no eager state).
@@ -583,8 +594,13 @@ pub struct InvokerOptions {
     /// outbound). Once an invocation's directional budget reaches this ceiling it must
     /// wait for in-flight data to be consumed or yield back to the scheduler.
     ///
-    /// If unset, defaults to `message-size-limit`. If set, it will be clamped at
-    /// the value of `message-size-limit`.
+    /// A single journal entry or state value larger than this limit cannot be sent to the
+    /// service, and the invocation is paused or killed according to its retry policy.
+    ///
+    /// Defaults to, and is never smaller than, the largest journal entry Restate stores
+    /// (`message-size-limit` plus room for internal framing and envelopes). It can be
+    /// raised independently of `message-size-limit`; values above `memory-limit` have no
+    /// additional effect.
     ///
     /// Since v1.7.0
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -594,6 +610,8 @@ pub struct InvokerOptions {
     ///
     /// Memory (in bytes) reserved from the global memory pool before an invocation
     /// starts. Used for the outbound budget and acts as the minimum reserved floor.
+    /// Also bounds how many bytes of output an invocation queues for the invoker
+    /// before it stops reading from the deployment.
     ///
     /// Smaller values allow more concurrent invocations but may cause frequent
     /// round-trips to the global pool. Larger values reduce contention but limit
@@ -637,28 +655,43 @@ impl InvokerOptions {
         self.concurrent_invocations_limit
     }
 
-    pub fn message_size_limit(&self) -> NonZeroUsize {
-        let limit = self
-            .message_size_limit
+    fn configured_message_size_limit(&self) -> NonZeroUsize {
+        self.message_size_limit
             .map(|v| v.as_non_zero_usize())
-            .unwrap_or(DEFAULT_MESSAGE_SIZE_LIMIT);
+            .unwrap_or(DEFAULT_MESSAGE_SIZE_LIMIT)
+    }
+
+    /// Maximum size of a message the invoker accepts from a service deployment.
+    pub fn message_size_limit(&self) -> NonZeroUsize {
+        let limit = self.configured_message_size_limit();
 
         if cfg!(any(test, feature = "test-util")) {
             // In tests, we don't want to leave overhead
             limit
         } else {
-            // We only add 1/4 of the overhead to leave room for outer envelope/messages
-            limit.saturating_add(MESSAGE_SIZE_OVERHEAD.div_ceil(4))
+            limit.saturating_add(SERVICE_PROTOCOL_FRAMING_OVERHEAD)
         }
     }
 
     /// Resolved per-invocation per-direction memory upper bound.
-    /// Falls back to `message_size_limit()` when unset.
+    ///
+    /// Never smaller than [`Self::min_per_invocation_memory_limit`], so that every journal
+    /// entry and state value the invoker accepted can be read back.
     pub fn per_invocation_memory_limit(&self) -> NonZeroByteCount {
-        self.per_invocation_memory_limit
-            .and_then(|v| NonZeroUsize::new(v.as_usize()))
-            .map(NonZeroByteCount::new)
-            .unwrap_or_else(|| NonZeroByteCount::new(self.message_size_limit()))
+        let min = self.min_per_invocation_memory_limit();
+        NonZeroByteCount::new(
+            self.per_invocation_memory_limit
+                .and_then(|limit| NonZeroUsize::new(limit.as_usize()))
+                .map_or(min, |limit| min.max(limit)),
+        )
+    }
+
+    /// The largest record Bifrost accepts for the configured message size limit (see
+    /// `BifrostOptions::record_size_limit`). It bounds every journal entry an invocation writes,
+    /// so the read budget covers whatever the write path stored, including the envelope.
+    fn min_per_invocation_memory_limit(&self) -> NonZeroUsize {
+        self.configured_message_size_limit()
+            .saturating_add(RECORD_SIZE_OVERHEAD)
     }
 
     /// Resolved eager state size limit in bytes. After `merge()`, this is guaranteed
@@ -697,12 +730,17 @@ impl InvokerOptions {
                 .unwrap_or(opts.message_size_limit),
         );
 
-        // Resolve per_invocation_memory_limit, clamped to message_size_limit
-        self.per_invocation_memory_limit = Some(
-            self.per_invocation_memory_limit
-                .map(|limit| limit.min(opts.message_size_limit.into()))
-                .unwrap_or_else(|| opts.message_size_limit.into()),
-        );
+        let min_per_invocation_memory_limit = self.min_per_invocation_memory_limit();
+        if let Some(limit) = self.per_invocation_memory_limit
+            && limit.as_usize() < min_per_invocation_memory_limit.get()
+        {
+            warn!(
+                "'worker.invoker.per-invocation-memory-limit' ({limit}) is smaller than the \
+                 largest journal entry or state value the invoker accepts; raising it to {}.",
+                ByteCount::from(min_per_invocation_memory_limit.get())
+            );
+        }
+        self.per_invocation_memory_limit = Some(self.per_invocation_memory_limit().into());
 
         // Fuse deprecated disable_eager_state into eager_state_size_limit
         if self.disable_eager_state {
@@ -727,7 +765,7 @@ impl InvokerOptions {
         .map(|limit| {
             limit
                 .min(opts.message_size_limit.into())
-                .min(self.per_invocation_memory_limit.unwrap_or(ByteCount::MAX))
+                .min(self.per_invocation_memory_limit().into())
         });
     }
 }
@@ -744,6 +782,7 @@ impl Default for InvokerOptions {
             concurrent_invocations_limit: Some(NonZeroUsize::new(24000).expect("is non zero")),
             eager_state_size_limit: None,
             disable_eager_state: false,
+            disable_eager_suspension: false,
             invocation_throttling: None,
             action_throttling: None,
             memory_limit: NonZeroByteCount::new(
@@ -1177,6 +1216,17 @@ pub struct StorageOptions {
     )]
     pub vqueue_meta_full_write_probability: f64,
 
+    /// # Disable journal entry blobs
+    ///
+    /// Stops storing journal entries in the blob table, even on partition stores that enabled
+    /// `experimental-enable-write-blob-table`. Entries already stored there stay readable.
+    /// Takes effect for transactions started after the change.
+    ///
+    /// Since v1.8.2
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub disable_journal_entry_blobs: bool,
+
     /// # Disable background migrations
     ///
     /// Stops partitions from running background migrations while they process commands,
@@ -1229,10 +1279,12 @@ pub struct StorageOptions {
     /// # Finished migration jobs retention
     ///
     /// How long each partition replica keeps the record of a finished background
-    /// migration, such as an index or statistic build, for inspection. A record
-    /// expires this long after its migration finished, with the retention
-    /// configured then, and is then no longer shown and later deleted. Unfinished
-    /// migrations are always recorded. `0` keeps no finished migrations.
+    /// migration, such as an index or statistic build, and the entry of a dropped
+    /// index or statistic, for inspection. A record expires this long after its
+    /// migration finished, and an entry this long after its index was dropped,
+    /// with the retention configured then; either is then no longer shown and
+    /// later deleted. Unfinished migrations, and indexes that aren't dropped, are
+    /// always recorded. `0` keeps no finished migrations and no dropped indexes.
     ///
     /// Takes effect when partitions open.
     ///
@@ -1349,6 +1401,7 @@ impl Default for StorageOptions {
             rocksdb_max_successive_merges: DEFAULT_MAX_SUCCESSIVE_MERGES,
             vqueue_meta_full_write_probability:
                 serde_helpers::default_vqueue_meta_full_write_probability(),
+            disable_journal_entry_blobs: false,
             disable_background_migrations: false,
             background_migrations_throttling: None,
             background_migrations_max_slice_entries:
@@ -1664,14 +1717,6 @@ mod serde_helpers {
     use restate_util_bytecount::ByteCount;
     use restate_util_time::FriendlyDuration;
 
-    pub const fn inline_journal_entry_threshold_default() -> ByteCount {
-        ByteCount::<true>::new(4 * 1024)
-    }
-
-    pub fn is_inline_journal_entry_threshold_default(value: &ByteCount) -> bool {
-        *value == inline_journal_entry_threshold_default()
-    }
-
     pub const fn cleanup_max_in_flight_purges_default() -> NonZeroU32 {
         NonZeroU32::new(32).unwrap()
     }
@@ -1935,7 +1980,55 @@ mod tests {
         );
     }
     #[test]
+    fn per_invocation_memory_limit_covers_message_size_limit() {
+        const MIB: usize = 1024 * 1024;
+        let mut networking = NetworkingOptions::default();
+        networking.message_size_limit = NonZeroByteCount::new(NonZeroUsize::new(32 * MIB).unwrap());
+        let merged = |message_size_limit: Option<usize>, per_invocation: Option<usize>| {
+            let mut options = InvokerOptions {
+                message_size_limit: message_size_limit
+                    .map(|v| NonZeroByteCount::new(NonZeroUsize::new(v).unwrap())),
+                per_invocation_memory_limit: per_invocation.map(ByteCount::from),
+                ..Default::default()
+            };
+            options.merge(&CommonOptions::default(), &networking);
+            options
+        };
+        // Tests run without the protocol framing overhead, so the floor is the configured limit
+        // plus the record envelope, i.e. the largest record Bifrost accepts in production.
+        let floor =
+            |options: &InvokerOptions| options.message_size_limit().get() + RECORD_SIZE_OVERHEAD;
 
+        // Default and too small values resolve to the floor above the accepted message size.
+        for per_invocation in [None, Some(MIB), Some(32 * MIB)] {
+            let options = merged(None, per_invocation);
+            assert_eq!(options.message_size_limit().get(), 32 * MIB);
+            assert_eq!(
+                options.per_invocation_memory_limit().as_usize(),
+                floor(&options)
+            );
+        }
+
+        // It can be raised beyond the networking message size limit.
+        let options = merged(None, Some(128 * MIB));
+        assert_eq!(options.per_invocation_memory_limit().as_usize(), 128 * MIB);
+        assert_eq!(options.eager_state_size_limit(), 32 * MIB);
+
+        // The floor follows a lower invoker message size limit, and merging is idempotent.
+        let mut options = merged(Some(8 * MIB), None);
+        assert_eq!(options.message_size_limit().get(), 8 * MIB);
+        assert_eq!(
+            options.per_invocation_memory_limit().as_usize(),
+            floor(&options)
+        );
+        options.merge(&CommonOptions::default(), &networking);
+        assert_eq!(
+            options.per_invocation_memory_limit().as_usize(),
+            floor(&options)
+        );
+    }
+
+    #[test]
     fn sanitize_rocksdb_max_sub_compactions() {
         let mut options = StorageOptions::default();
         assert_eq!(options.rocksdb_max_sub_compactions(), 1);

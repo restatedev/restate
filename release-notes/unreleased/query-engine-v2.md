@@ -32,8 +32,11 @@ New options, all off by default:
 - `experimental-enable-query-operator-tables` lets requests with
   `X-Restate-Query-Level: operator` query the cluster tables, except
   `config`, in both engines;
-- `experimental-enable-query-index-tables` shows the index tables in V2, such
-  as `_idx_entry_by_queue`, so you can inspect them with SQL.
+- `admin.query-engine.batch-compression` compresses the rows V2 sends from
+  one node to another with `lz4` or `zstd`. Use it when the network between
+  your nodes is slow or billed by volume. Nodes with different settings work
+  together. It has no effect while `networking.disable-compression` is
+  `false`, because the connections compress everything already.
 
 ### Why This Matters
 V2 is for comparing the two engines on staging clusters: the same query, sent
@@ -45,9 +48,23 @@ once with `v1` and once with `v2`, should return the same rows.
   operator-level cluster tables
   have their own option, `experimental-enable-query-operator-tables`, which
   also works with V1 alone.
-- V2 uses indexes on its own, with or without
-  `experimental-enable-query-index-tables`: for example, `sys_vqueues` filtered
-  by a queue reads only that queue's entries.
+- V2 uses the scheduler's queue stages on its own, with no option to set: for
+  example, `sys_vqueues` filtered by a queue reads only that queue's entries.
+  The entry indexes need `experimental-enable-indexes`;
+  `admin.query-engine.disable-index-reads` stops queries from reading them
+  without dropping them. Indexes aren't tables you can query; `EXPLAIN` shows
+  which one a query reads.
+- With `experimental-enable-indexes`, a page of the newest or oldest entries
+  of `sys_vqueues` or `sys_vqueue_entry_status`, of every stage or of some,
+  such as the UI's `ORDER BY created_at DESC LIMIT 250`, reads the entries in
+  that order and stops once the page is full, instead of reading every entry
+  of every partition.
+- With `experimental-enable-indexes`, a page of the newest or oldest
+  invocations of `sys_invocation_status` filtered by `stage` or
+  `effective_status`, such as
+  `WHERE effective_status = 'failed' ORDER BY created_at DESC LIMIT 50`, reads
+  only the invocations of those stages and statuses, as it does for `status`,
+  instead of checking invocations of every status until the page is full.
 - A query that names specific queues, such as
   `SELECT * FROM sys_vqueue_meta WHERE id IN (…)`, makes V2 read those queues'
   metadata directly instead of scanning the metadata stored between them.

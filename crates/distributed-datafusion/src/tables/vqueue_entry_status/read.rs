@@ -13,54 +13,59 @@ use std::ops::{ControlFlow, RangeBounds};
 use std::sync::Arc;
 
 use bilrost::{Message, OwnedMessage};
-use datafusion::arrow::compute::SortOptions;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column, InListExpr, Literal};
+use datafusion::physical_expr::conjunction_opt;
+use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::metrics::Count;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 
 use restate_partition_store::ReadSnapshot;
-use restate_partition_store::index::RegisteredIndex;
 use restate_partition_store::invocation_status_table::{
     EntryIndexExecution, EntryIndexPath, ScanReason,
 };
 use restate_partition_store::keys::selection::KeySelection;
 use restate_partition_store::vqueue_table::{
-    ActiveEntryByStage as StoredActiveIndex, ActiveRead, EntryStatusCursor, EntryStatusKey,
-    EntryStatusKeys, EntryStatusRecords, EntryStatusScan,
-    FinishedEntryByOutcome as StoredFinishedIndex, FinishedRead, StageReads,
+    CreatedRead, EntryKeyRecords, EntryKeyScan, EntryStatusCursor, EntryStatusKey, EntryStatusKeys,
+    EntryStatusRecords, EntryStatusScan, StagePrefilter, StageReads, StageRowRecords, StageRowScan,
+    StageRowsCursor, StatusCreatedRead, StatusTransitionedRead,
 };
-use restate_storage_api::vqueue_table::Stage;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_query_api::scan::{CursorScan, CursorStep, ReadCursor, Table};
 use restate_storage_query_api::schema::index::index_restriction;
+use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::selection::domain::Domain;
-use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_storage_query_api::tables::index::{
-    ActiveEntryByStage, ActiveEntryByStageDomains, EntryByQueue, EntryByQueueDomains,
-    FinishedEntryByOutcome, FinishedEntryByOutcomeDomains,
+    EntryByQueue, EntryStatusByCreated, EntryStatusByStatusCreated, EntryStatusByStatusTransitioned,
 };
 use restate_storage_query_api::tables::vqueue_entry_status::{
-    VqueueEntryStatus, VqueueEntryStatusColumn, VqueueEntryStatusDomains,
+    VqueueEntryStatus, VqueueEntryStatusColumn,
 };
 use restate_storage_query_api::{LogicalSchema, RowSink, SelectionSchema};
-use restate_types::SemanticRestateVersion;
-use restate_types::config::Configuration;
 use restate_types::identifiers::{BaseEntryId, PartitionKey};
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::{EntryId, EntryKind};
 
-use crate::access::{CompleteIndex, IndexOrder, PrimaryKeys, PrimaryRead, PrimarySelection};
+use crate::access::{
+    PrimaryKeys, PrimaryRead, PrimarySelection, ViewReader, check_reader, covered_columns, covers,
+};
 use crate::batches::{BatchSink, Batches, scan_rows_into};
+use crate::distributed::emission::emission_filter;
 use crate::schema_scan::compile_selection;
+use crate::sharding::PartitionSource;
 use crate::table_providers::{
     InOrder, PartitionReadContext, PreparedPartitionRead, ReadMetrics, ScanPartition,
 };
 
-use super::row::append_vqueue_entry_status_row;
+use super::row::{
+    EntryPlace, EntryState, append_entry_row, append_index_key_row, append_vqueue_entry_status_row,
+    covered_row,
+};
+use super::schema::{
+    CreatedIndex, StageIndex, StatusCreatedIndex, StatusTransitionedIndex,
+    SysVqueueEntryStatusTable,
+};
 
 /// Complete physical locators, independently of the SQL string representation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, bilrost::Message)]
@@ -82,235 +87,88 @@ struct EntryKeys {
 #[derive(Debug)]
 pub(crate) struct EntrySelection(pub(crate) Vec<BaseEntryId>);
 
-/// The scheduler's stage tables, read as `_idx_entry_by_queue` for a finite set
-/// of queues. They hold exactly one key per current entry status, maintained
-/// unconditionally by the scheduler. A conservative policy: a queue's entries
-/// are taken to be few, which is not a measurement.
-pub(crate) struct QueueIndex;
+/// Of the columns the stage tables cover, those of the stage key: a covered
+/// read of only these decodes no stage value.
+const STAGE_KEY_COLUMNS: &[VqueueEntryStatusColumn] = &[
+    VqueueEntryStatusColumn::PartitionKey,
+    VqueueEntryStatusColumn::EntryId,
+    VqueueEntryStatusColumn::VqueueId,
+    VqueueEntryStatusColumn::Stage,
+    VqueueEntryStatusColumn::HasLock,
+    VqueueEntryStatusColumn::NextAt,
+    VqueueEntryStatusColumn::SequenceNumber,
+    VqueueEntryStatusColumn::EntryKind,
+    VqueueEntryStatusColumn::CanonicalId,
+];
 
-impl CompleteIndex for QueueIndex {
-    type Index = EntryByQueue;
-    /// The stage tables are always maintained; V2 reads them as an index from
-    /// v1.8.2, its first release.
-    const INTRODUCED: SemanticRestateVersion = SemanticRestateVersion::new(1, 8, 2);
-
-    fn useful(restriction: &EntryByQueueDomains) -> bool {
-        matches!(
-            restriction.vqueue_id.to_predicate(),
-            Some(ValuePredicate::In(_))
-        )
-    }
-}
-
-/// The stage tables again, for a finite set of stages without `finished`, when
-/// no other index fits ([`ActiveIndex`] reads such stages in creation order).
-/// The finished stage retains most entries, so reading it through the stage
-/// tables would fetch most statuses by random lookups.
-pub(crate) struct StageIndex;
-
-impl CompleteIndex for StageIndex {
-    type Index = EntryByQueue;
-    const INTRODUCED: SemanticRestateVersion = QueueIndex::INTRODUCED;
-
-    fn useful(restriction: &EntryByQueueDomains) -> bool {
-        matches!(
-            restriction.stage.to_predicate(),
-            Some(ValuePredicate::In(stages)) if !stages.is_empty() && !stages.contains(&Stage::Finished)
-        )
-    }
-}
-
-/// Finished entries through `finished_entry_by_outcome/1`, newest finished
-/// first, or oldest finished first, for a query that asks for exactly that
-/// order under a LIMIT:
-///
-/// ```sql
-/// SELECT … FROM sys_vqueue_entry_status
-/// WHERE stage = 'finished' [AND status IN ('failed', 'killed')]
-/// ORDER BY transitioned_at DESC [NULLS FIRST | NULLS LAST]
-/// LIMIT 50
-/// ```
-///
-/// The index holds only Finished entries, so every alternative of the query
-/// must fix the stage to `finished` ([`Self::admits`]); a status condition
-/// narrows the runs it reads but proves nothing alone. Ascending, the index is
-/// read backwards. Another order, or a condition outside the allowlist below,
-/// reads as before.
-pub(crate) struct FinishedIndex;
-
-impl CompleteIndex for FinishedIndex {
-    type Index = FinishedEntryByOutcome;
-    const INTRODUCED: SemanticRestateVersion = <StoredFinishedIndex as RegisteredIndex>::INTRODUCED;
-
-    /// The read merges its runs by the time each entry entered Finished, newest
-    /// first. The index keeps the full timestamp, whose millisecond is the
-    /// entry's `transitioned_at`: the read checks that for every row.
-    ///
-    /// `transitioned_at` is never NULL: every entry has a transition time from
-    /// its creation on, and the row writer always sets it (`row.rs`).
-    const ORDERING: &'static [IndexOrder<VqueueEntryStatusColumn>] = &[IndexOrder {
-        column: VqueueEntryStatusColumn::TransitionedAt,
-        options: SortOptions {
-            descending: true,
-            nulls_first: false,
-        },
-        never_null: true,
-    }];
-
-    /// Where the index isn't maintained, every partition would scan and sort
-    /// instead, so the planner then scans.
-    fn useful(_: &FinishedEntryByOutcomeDomains) -> bool {
-        Configuration::pinned()
-            .common
-            .experimental
-            .is_track_entry_indexes_enabled()
-    }
-
-    /// Every alternative fixes the stage to `finished` and nothing else.
-    fn admits(alternatives: &[VqueueEntryStatusDomains]) -> bool {
-        !alternatives.is_empty()
-            && alternatives
-                .iter()
-                .all(|alternative| match alternative.stage.to_predicate() {
-                    Some(ValuePredicate::Equal(stage)) => stage == Stage::Finished,
-                    Some(ValuePredicate::In(stages)) => {
-                        !stages.is_empty() && stages.iter().all(|stage| *stage == Stage::Finished)
-                    }
-                    _ => false,
-                })
-    }
-
-    const NEEDS_ORDERED_DEMAND: bool = true;
-
-    /// The allowlist: the stage, the status, and the transition time. A
-    /// syntactic choice, not a selectivity proof: a status condition can still
-    /// reject every candidate.
-    fn residual_allowed(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
-        ordered_condition(conjunct, VqueueEntryStatusColumn::TransitionedAt, true)
-    }
-}
-
-/// Active entries, those in Inbox, Running, Suspended or Paused, through
-/// `active_entry_by_stage/1`, newest created first, or oldest created first,
-/// for a query that asks for exactly that order under a LIMIT:
-///
-/// ```sql
-/// SELECT … FROM sys_vqueue_entry_status
-/// WHERE stage IN ('inbox', 'paused') [AND status = 'backing-off']
-/// ORDER BY created_at DESC [NULLS FIRST | NULLS LAST]
-/// LIMIT 50
-/// ```
-///
-/// The index holds only active entries, so every alternative of the query must
-/// fix the stage to some of those stages ([`Self::admits`]); a status condition
-/// is checked on each row and proves nothing. Ascending, the index is read
-/// backwards. Another order, or a condition outside the allowlist below, reads
-/// as before.
-pub(crate) struct ActiveIndex;
-
-impl CompleteIndex for ActiveIndex {
-    type Index = ActiveEntryByStage;
-    const INTRODUCED: SemanticRestateVersion = <StoredActiveIndex as RegisteredIndex>::INTRODUCED;
-
-    /// The read merges its runs by creation time, newest first. The index
-    /// keeps the full timestamp, whose millisecond is the entry's `created_at`:
-    /// the read checks that for every row.
-    ///
-    /// `created_at` is never NULL: every entry has a creation time, and the row
-    /// writer always sets it (`row.rs`).
-    const ORDERING: &'static [IndexOrder<VqueueEntryStatusColumn>] = &[IndexOrder {
-        column: VqueueEntryStatusColumn::CreatedAt,
-        options: SortOptions {
-            descending: true,
-            nulls_first: false,
-        },
-        never_null: true,
-    }];
-
-    /// Where the index isn't maintained, every partition would scan and sort
-    /// instead, so the planner then scans.
-    fn useful(_: &ActiveEntryByStageDomains) -> bool {
-        Configuration::pinned()
-            .common
-            .experimental
-            .is_track_entry_indexes_enabled()
-    }
-
-    /// Every alternative fixes the stage to a non-empty set of the stages the
-    /// index holds, as the partition store defines them. A domain of points,
-    /// even one, is an `IN` set.
-    fn admits(alternatives: &[VqueueEntryStatusDomains]) -> bool {
-        !alternatives.is_empty()
-            && alternatives.iter().all(|alternative| {
-                matches!(
-                    alternative.stage.to_predicate(),
-                    Some(ValuePredicate::In(stages))
-                        if !stages.is_empty()
-                            && stages.iter().all(|stage| StoredActiveIndex::holds(*stage))
-                )
-            })
-    }
-
-    const NEEDS_ORDERED_DEMAND: bool = true;
-
-    /// The allowlist: the stage, the status, and the creation time.
-    fn residual_allowed(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
-        ordered_condition(conjunct, VqueueEntryStatusColumn::CreatedAt, true)
-    }
-}
-
-/// Whether `condition` is on the stage or status by `=` or `IN`, or compares
-/// `time`, the column an ordered entry index sorts by. `times` admits the time
-/// comparisons; not inside alternatives, which would leave gaps to visit. See
-/// [`FinishedIndex::residual_allowed`].
-fn ordered_condition(
-    condition: &Arc<dyn PhysicalExpr>,
-    time: VqueueEntryStatusColumn,
-    times: bool,
-) -> bool {
-    use VqueueEntryStatusColumn::{Stage as StageColumn, Status};
-    let column = |expr: &Arc<dyn PhysicalExpr>| {
-        let name = expr.downcast_ref::<Column>()?.name();
-        [StageColumn, Status, time]
-            .into_iter()
-            .find(|column| VqueueEntryStatus::sql_name(*column) == Some(name))
+/// The query's conditions on columns a stage record holds exactly (those the
+/// stage tables cover, [`covered_columns`]), as a check of the record before
+/// its status is fetched:
+/// only the conjuncts that read no other column are checked, which every row
+/// the query keeps passes. `None` without such conditions, or if any part of
+/// the predicate, over `schema`, could fail: a rejected record must still reach
+/// a failing condition, as it does when every status is fetched (see
+/// [`emission`](crate::distributed::emission)). `None` too if none of them
+/// reads the record's value: navigation applies most conditions on the key
+/// (queue, stage, lock, run time, sequence, IDs), so such a check would decode
+/// every value to reject little more. One navigation doesn't apply, such as on
+/// the entry kind, is then left to the fetched statuses.
+pub(super) fn covered_prefilter(
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+    schema: &Schema,
+) -> anyhow::Result<Option<StagePrefilter>> {
+    let Some(predicate) =
+        predicate.filter(|predicate| emission_filter(predicate, schema).is_some())
+    else {
+        return Ok(None);
     };
-    let literal = |expr: &Arc<dyn PhysicalExpr>| expr.downcast_ref::<Literal>().is_some();
-    if let Some(binary) = condition.downcast_ref::<BinaryExpr>() {
-        if *binary.op() == Operator::Or {
-            // A small IN list arrives as alternatives.
-            return ordered_condition(binary.left(), time, false)
-                && ordered_condition(binary.right(), time, false);
-        }
-        let (column, op) = if literal(binary.right()) {
-            (column(binary.left()), Some(*binary.op()))
-        } else if literal(binary.left()) {
-            (column(binary.right()), binary.op().swap())
-        } else {
-            return false;
-        };
-        return match (column, op) {
-            (Some(StageColumn | Status), Some(op)) => op == Operator::Eq,
-            (Some(_), Some(op)) => {
-                times
-                    && matches!(
-                        op,
-                        Operator::Eq
-                            | Operator::Lt
-                            | Operator::LtEq
-                            | Operator::Gt
-                            | Operator::GtEq
-                    )
-            }
-            _ => false,
-        };
+    let names = |columns: &[VqueueEntryStatusColumn]| -> Vec<&str> {
+        columns
+            .iter()
+            .filter_map(|&column| VqueueEntryStatus::sql_name(column))
+            .collect()
+    };
+    let (covered, keys) = (covered_columns::<StageIndex>(), names(STAGE_KEY_COLUMNS));
+    let conjuncts: Vec<_> = split_conjunction(predicate)
+        .into_iter()
+        .filter(|conjunct| {
+            collect_columns(conjunct)
+                .iter()
+                .all(|column| covered.contains(&column.name()))
+        })
+        .cloned()
+        .collect();
+    let reads_values = conjuncts.iter().any(|conjunct| {
+        collect_columns(conjunct)
+            .iter()
+            .any(|column| !keys.contains(&column.name()))
+    });
+    let Some(conjuncts) = conjunction_opt(conjuncts).filter(|_| reads_values) else {
+        return Ok(None);
+    };
+    let selection = compile_selection::<VqueueEntryStatus>(Some(&conjuncts))?;
+    if matches!(selection, Selection::All) {
+        return Ok(None);
     }
-    if let Some(list) = condition.downcast_ref::<InListExpr>() {
-        return !list.negated()
-            && matches!(column(list.expr()), Some(StageColumn | Status))
-            && list.list().iter().all(literal);
-    }
-    false
+    Ok(Some(Arc::new(move |id, row| {
+        // Prefiltered reads always decode the value.
+        let Some(value) = &row.value else {
+            return true;
+        };
+        let place = EntryPlace {
+            qid: &row.qid,
+            stage: row.stage,
+            has_lock: row.has_lock,
+            next_run_at: row.run_at,
+            seq: row.seq,
+        };
+        let state = EntryState {
+            status: value.status,
+            metadata: &value.metadata,
+            stats: &value.stats,
+        };
+        covered_row(id, &place, &state).matches(&selection)
+    })))
 }
 
 pub(crate) fn select_primary(
@@ -378,6 +236,47 @@ pub(crate) fn decode_keys(keys: &PrimaryKeys) -> anyhow::Result<Vec<BaseEntryId>
         .collect())
 }
 
+/// `entry_by_created/1`'s reader merges each creation hour's runs, one per
+/// service, into creation order, and writes a covered query's rows from the keys
+/// alone (`Keys::Created`). It skips no entry of its own.
+impl ViewReader<EntryStatusByCreated> for CreatedRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryStatusByCreated, CreatedRead>();
+
+/// `entry_by_status_created/1`'s reader merges the lanes it opens, and each
+/// lane's hours and runs, into creation order, and writes a covered query's
+/// rows from the keys alone (`Keys::StatusCreated`). It skips no entry of its
+/// own.
+impl ViewReader<EntryStatusByStatusCreated> for StatusCreatedRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryStatusByStatusCreated, StatusCreatedRead>();
+
+/// `entry_by_status_transitioned/1`'s reader, as the creation-time one, by
+/// transition time (`Keys::StatusTransitioned`).
+impl ViewReader<EntryStatusByStatusTransitioned> for StatusTransitionedRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryStatusByStatusTransitioned, StatusTransitionedRead>();
+
+/// The stage tables' reader takes each stage in key order and merges nothing:
+/// the tables deliver no order. A covered query reads the stage records alone
+/// (`EntryStatusAccess::Covered`), of exact copies only: the view declares no
+/// metadata stored. It skips no entry of its own.
+impl ViewReader<EntryByQueue> for StageReads {
+    const MERGES: bool = false;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = false;
+}
+const _: () = check_reader::<EntryByQueue, StageReads>();
+
 #[derive(derive_more::Debug)]
 pub(crate) struct EntryStatusScanner;
 
@@ -387,9 +286,7 @@ impl ScanPartition for EntryStatusScanner {
     }
 
     fn supports_index(&self, index: &str) -> bool {
-        index == EntryByQueue::NAME
-            || index == FinishedEntryByOutcome::NAME
-            || index == ActiveEntryByStage::NAME
+        SysVqueueEntryStatusTable::declares_index(index)
     }
 
     fn prepare_read(
@@ -399,42 +296,82 @@ impl ScanPartition for EntryStatusScanner {
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        // The partition keys the predicate allows, such as those of the entry or
+        // queue IDs it names.
+        let partition_keys = VqueueEntryStatus::candidate_shard_keys(predicate.as_slice())?;
         // The scan of the predicate's keys: a scan's access, and an index read's
         // fallback, which reads the same rows.
         let scan = || -> anyhow::Result<_> {
             Ok(Arc::new(EntryStatusKeys::prepare(
                 &compile_selection::<VqueueEntryStatus>(predicate.as_ref())?,
-                crate::selection::key_range(&VqueueEntryStatus::candidate_shard_keys(
-                    predicate.as_slice(),
-                )?),
+                &partition_keys,
             )?))
         };
         let access = match access {
             PrimaryRead::Scan => EntryStatusAccess::Scan(scan()?),
-            PrimaryRead::Index(index) if index.name() == FinishedEntryByOutcome::NAME => {
+            PrimaryRead::Index(index) if index.name() == EntryStatusByStatusCreated::NAME => {
                 // The planner's choice is fixed; the restriction is derived again
                 // from the shipped predicate, and the predicate stays residual. A
                 // partition that can't read the index scans with the same one.
-                let selection = index_restriction::<FinishedEntryByOutcome>(predicate.as_slice())?
-                    .map_or(Selection::Empty, |domains| domains.to_selection());
-                EntryStatusAccess::Finished {
-                    read: Arc::new(FinishedRead::prepare(
-                        &selection,
-                        index.direction::<FinishedIndex>()?,
-                    )?),
-                    fallback: scan()?,
+                // The lanes are those of its alternatives, which the coordinator
+                // counted.
+                let restriction =
+                    index_restriction::<EntryStatusByStatusCreated>(predicate.as_slice())?
+                        .unwrap_or_else(|| Selection::Empty.into());
+                // An index key of another partition key is skipped before its
+                // entry status is fetched.
+                let read = Arc::new(
+                    StatusCreatedRead::prepare(
+                        &restriction,
+                        index.direction::<StatusCreatedIndex>()?,
+                    )?
+                    .with_partition_keys(crate::selection::partition_key_filter(&partition_keys)),
+                );
+                let fallback = scan()?;
+                // The coordinator and the worker read the same projection, so
+                // they agree on a keys-only read.
+                if covers::<StatusCreatedIndex>(&projection) {
+                    EntryStatusAccess::Keys(Keys::StatusCreated { read, fallback })
+                } else {
+                    EntryStatusAccess::StatusCreated { read, fallback }
                 }
             }
-            PrimaryRead::Index(index) if index.name() == ActiveEntryByStage::NAME => {
-                // As for finished entries.
-                let selection = index_restriction::<ActiveEntryByStage>(predicate.as_slice())?
-                    .map_or(Selection::Empty, |domains| domains.to_selection());
-                EntryStatusAccess::Active {
-                    read: Arc::new(ActiveRead::prepare(
-                        &selection,
-                        index.direction::<ActiveIndex>()?,
-                    )?),
-                    fallback: scan()?,
+            PrimaryRead::Index(index) if index.name() == EntryStatusByStatusTransitioned::NAME => {
+                // As for the creation index.
+                let restriction =
+                    index_restriction::<EntryStatusByStatusTransitioned>(predicate.as_slice())?
+                        .unwrap_or_else(|| Selection::Empty.into());
+                // An index key of another partition key is skipped before its
+                // entry status is fetched.
+                let read = Arc::new(
+                    StatusTransitionedRead::prepare(
+                        &restriction,
+                        index.direction::<StatusTransitionedIndex>()?,
+                    )?
+                    .with_partition_keys(crate::selection::partition_key_filter(&partition_keys)),
+                );
+                let fallback = scan()?;
+                if covers::<StatusTransitionedIndex>(&projection) {
+                    EntryStatusAccess::Keys(Keys::StatusTransitioned { read, fallback })
+                } else {
+                    EntryStatusAccess::StatusTransitioned { read, fallback }
+                }
+            }
+            PrimaryRead::Index(index) if index.name() == EntryStatusByCreated::NAME => {
+                // As for the status indexes, without lanes.
+                let restriction = index_restriction::<EntryStatusByCreated>(predicate.as_slice())?
+                    .unwrap_or_else(|| Selection::Empty.into());
+                let read = Arc::new(
+                    CreatedRead::prepare(restriction.union(), index.direction::<CreatedIndex>()?)?
+                        .with_partition_keys(crate::selection::partition_key_filter(
+                            &partition_keys,
+                        )),
+                );
+                let fallback = scan()?;
+                if covers::<CreatedIndex>(&projection) {
+                    EntryStatusAccess::Keys(Keys::Created { read, fallback })
+                } else {
+                    EntryStatusAccess::Created { read, fallback }
                 }
             }
             PrimaryRead::Index(index) => {
@@ -445,9 +382,32 @@ impl ScanPartition for EntryStatusScanner {
                 );
                 // The planner's choice is fixed; the restriction is derived again
                 // from the shipped predicate, and the predicate stays residual.
-                let selection = index_restriction::<EntryByQueue>(predicate.as_slice())?
-                    .map_or(Selection::Empty, |domains| domains.to_selection());
-                EntryStatusAccess::Stages(Arc::new(StageReads::prepare(&selection)?))
+                // The lane, the stage, is the only lane column: the union's
+                // stages are those its alternatives admit.
+                let restriction = index_restriction::<EntryByQueue>(predicate.as_slice())?
+                    .unwrap_or_else(|| Selection::Empty.into());
+                let reads = StageReads::prepare(restriction.union())?;
+                if covers::<StageIndex>(&projection) {
+                    // The stage records alone, values only for columns beyond
+                    // their keys.
+                    let values = projection.fields().iter().any(|field| {
+                        !STAGE_KEY_COLUMNS.iter().any(|&column| {
+                            VqueueEntryStatus::sql_name(column) == Some(field.name())
+                        })
+                    });
+                    EntryStatusAccess::Covered(StageRowScan {
+                        reads: Arc::new(reads),
+                        values,
+                    })
+                } else {
+                    // Fetched, after a check of the conditions the records
+                    // answer themselves.
+                    let reads = match covered_prefilter(predicate.as_ref(), &projection)? {
+                        Some(prefilter) => reads.with_prefilter(prefilter),
+                        None => reads,
+                    };
+                    EntryStatusAccess::Stages(Arc::new(reads))
+                }
             }
             PrimaryRead::MultiGet(keys) => EntryStatusAccess::MultiGet(decode_keys(&keys)?.into()),
         };
@@ -470,28 +430,94 @@ struct EntryStatusRead {
 enum EntryStatusAccess {
     Scan(#[debug(skip)] Arc<KeySelection<EntryStatusKey>>),
     MultiGet(Arc<[BaseEntryId]>),
+    /// Statuses referenced by the stage tables, fetched.
     Stages(#[debug(skip)] Arc<StageReads>),
-    /// Finished entries through their index, or the fallback scan where a
-    /// partition can't read it.
-    Finished {
+    /// The stage tables alone, for a query they cover ([`covers`]).
+    Covered(#[debug(skip)] StageRowScan),
+    /// Entries of some stages and statuses through `entry_by_status_created/1`,
+    /// or the fallback scan.
+    StatusCreated {
         #[debug(skip)]
-        read: Arc<FinishedRead>,
+        read: Arc<StatusCreatedRead>,
         #[debug(skip)]
         fallback: Arc<KeySelection<EntryStatusKey>>,
     },
-    /// Active entries through their index, or the fallback scan.
-    Active {
+    /// Entries of some stages and statuses through
+    /// `entry_by_status_transitioned/1`, or the fallback scan.
+    StatusTransitioned {
         #[debug(skip)]
-        read: Arc<ActiveRead>,
+        read: Arc<StatusTransitionedRead>,
+        #[debug(skip)]
+        fallback: Arc<KeySelection<EntryStatusKey>>,
+    },
+    /// Entries of every stage through `entry_by_created/1`, or the fallback
+    /// scan.
+    Created {
+        #[debug(skip)]
+        read: Arc<CreatedRead>,
+        #[debug(skip)]
+        fallback: Arc<KeySelection<EntryStatusKey>>,
+    },
+    /// An entry index's keys alone, for a query they cover, or the fallback
+    /// scan.
+    Keys(Keys),
+}
+
+/// A keys-only read of one of the entry indexes.
+#[derive(derive_more::Debug, Clone)]
+enum Keys {
+    StatusCreated {
+        #[debug(skip)]
+        read: Arc<StatusCreatedRead>,
+        #[debug(skip)]
+        fallback: Arc<KeySelection<EntryStatusKey>>,
+    },
+    StatusTransitioned {
+        #[debug(skip)]
+        read: Arc<StatusTransitionedRead>,
+        #[debug(skip)]
+        fallback: Arc<KeySelection<EntryStatusKey>>,
+    },
+    Created {
+        #[debug(skip)]
+        read: Arc<CreatedRead>,
         #[debug(skip)]
         fallback: Arc<KeySelection<EntryStatusKey>>,
     },
 }
 
+impl Keys {
+    fn scan(self, execution: Arc<EntryIndexExecution>) -> EntryKeyScan {
+        match self {
+            Self::StatusCreated { read, fallback } => EntryKeyScan::StatusCreated {
+                read,
+                fallback,
+                execution,
+            },
+            Self::StatusTransitioned { read, fallback } => EntryKeyScan::StatusTransitioned {
+                read,
+                fallback,
+                execution,
+            },
+            Self::Created { read, fallback } => EntryKeyScan::Created {
+                read,
+                fallback,
+                execution,
+            },
+        }
+    }
+}
+
 impl EntryStatusAccess {
     /// An entry index read in index order, which a partition may scan instead.
     fn ordered(&self) -> bool {
-        matches!(self, Self::Finished { .. } | Self::Active { .. })
+        matches!(
+            self,
+            Self::StatusCreated { .. }
+                | Self::StatusTransitioned { .. }
+                | Self::Created { .. }
+                | Self::Keys(_)
+        )
     }
 }
 
@@ -538,6 +564,30 @@ impl PreparedPartitionRead for EntryStatusRead {
     ) -> anyhow::Result<SendableRecordBatchStream> {
         self.read(context, batch_size, metrics, None)
     }
+
+    /// An entry index read can't where the index isn't Complete on the
+    /// snapshot. The stage tables are always there.
+    fn usable(&self, context: &PartitionReadContext) -> anyhow::Result<bool> {
+        let unusable = match &self.access {
+            EntryStatusAccess::StatusCreated { read, .. }
+            | EntryStatusAccess::Keys(Keys::StatusCreated { read, .. }) => {
+                read.unusable(context.storage()?)?
+            }
+            EntryStatusAccess::StatusTransitioned { read, .. }
+            | EntryStatusAccess::Keys(Keys::StatusTransitioned { read, .. }) => {
+                read.unusable(context.storage()?)?
+            }
+            EntryStatusAccess::Created { read, .. }
+            | EntryStatusAccess::Keys(Keys::Created { read, .. }) => {
+                read.unusable(context.storage()?)?
+            }
+            EntryStatusAccess::Scan(_)
+            | EntryStatusAccess::MultiGet(_)
+            | EntryStatusAccess::Stages(_)
+            | EntryStatusAccess::Covered(_) => None,
+        };
+        Ok(unusable.is_none())
+    }
 }
 
 impl EntryStatusRead {
@@ -549,9 +599,21 @@ impl EntryStatusRead {
         metrics: ReadMetrics,
         chosen: Option<tokio::sync::oneshot::Sender<EntryIndexPath>>,
     ) -> anyhow::Result<SendableRecordBatchStream> {
-        anyhow::ensure!(batch_size > 0, "batch size must be positive");
-        let index_metrics = matches!(self.access, EntryStatusAccess::Stages(_))
-            .then(|| IndexMetrics::new(&metrics));
+        // Each multi-get fetches at most one batch of rows' statuses, the batch
+        // already lowered to a LIMIT the read is given: a bound per call, not
+        // on all the read fetches.
+        let Some(window) = NonZeroUsize::new(batch_size) else {
+            anyhow::bail!("batch size must be positive");
+        };
+        let index_metrics = match &self.access {
+            EntryStatusAccess::Stages(reads) if reads.prefiltered() => {
+                Some(IndexMetrics::new(&metrics).with_rejections(&metrics))
+            }
+            EntryStatusAccess::Stages(_) => Some(IndexMetrics::new(&metrics)),
+            _ => None,
+        };
+        let stage_metrics = matches!(self.access, EntryStatusAccess::Covered(_))
+            .then(|| StageRowMetrics::new(&metrics));
         // What an entry index read did: its path and why, the runs it merged,
         // the index keys it went through, the statuses it fetched and the stale
         // references it skipped.
@@ -559,7 +621,7 @@ impl EntryStatusRead {
             let memory = context.retained_memory("entry index read");
             let reads = metrics.counter("entry_index_reads");
             let scans = metrics.counter("entry_index_scans");
-            let not_ready = metrics.counter("entry_index_scans_not_ready");
+            let not_complete = metrics.counter("entry_index_scans_not_complete");
             let too_many_runs = metrics.counter("entry_index_scans_too_many_runs");
             let runs = metrics.counter("entry_index_runs");
             let examined = metrics.counter("entry_index_keys_examined");
@@ -577,8 +639,8 @@ impl EntryStatusRead {
                             EntryIndexPath::Scan(reason) => {
                                 scans.add(1);
                                 match reason {
-                                    ScanReason::NotReady | ScanReason::NotMigrated => {
-                                        not_ready.add(1)
+                                    ScanReason::NotComplete | ScanReason::NotMigrated => {
+                                        not_complete.add(1)
                                     }
                                     ScanReason::TooManyRuns => too_many_runs.add(1),
                                 }
@@ -610,6 +672,81 @@ impl EntryStatusRead {
                 return Ok(());
             }
             let filter = match access {
+                EntryStatusAccess::Keys(keys) => {
+                    let Some(execution) = ordered else {
+                        return datafusion::common::internal_err!(
+                            "an entry index read has no execution"
+                        );
+                    };
+                    return scan_rows_into::<EntryKeyRecords, VqueueEntryStatus, _>(
+                        store,
+                        &executor,
+                        Arc::new(keys.scan(execution)),
+                        BatchSink::new(
+                            Batches::<VqueueEntryStatus>::new(
+                                projection,
+                                batch_size,
+                                limit,
+                                metrics.elapsed_compute,
+                            ),
+                            tx.clone(),
+                        ),
+                        move |row, batches: &mut Batches<VqueueEntryStatus>| {
+                            if let ControlFlow::Break(result) = batches.append_with(|builder| {
+                                append_index_key_row(builder, &row);
+                                Ok(())
+                            }) {
+                                result?;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await;
+                }
+                EntryStatusAccess::Covered(scan) => {
+                    let Some(counters) = stage_metrics else {
+                        return datafusion::common::internal_err!("a covered read has no metrics");
+                    };
+                    return scan_rows_into::<CountedStageRowRecords, VqueueEntryStatus, _>(
+                        store,
+                        &executor,
+                        Arc::new(CountedStageRowScan {
+                            scan,
+                            metrics: counters,
+                        }),
+                        BatchSink::new(
+                            Batches::<VqueueEntryStatus>::new(
+                                projection,
+                                batch_size,
+                                limit,
+                                metrics.elapsed_compute,
+                            ),
+                            tx.clone(),
+                        ),
+                        move |(id, row), batches: &mut Batches<VqueueEntryStatus>| {
+                            let state = row.value.as_ref().map(|value| EntryState {
+                                status: value.status,
+                                metadata: &value.metadata,
+                                stats: &value.stats,
+                            });
+                            let place = EntryPlace {
+                                qid: &row.qid,
+                                stage: row.stage,
+                                has_lock: row.has_lock,
+                                next_run_at: row.run_at,
+                                seq: row.seq,
+                            };
+                            if let ControlFlow::Break(result) = batches.append_with(|builder| {
+                                append_entry_row(builder, &id, &place, state.as_ref());
+                                Ok(())
+                            }) {
+                                result?;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await;
+                }
                 EntryStatusAccess::MultiGet(keys) => {
                     let ownership = store.partition_key_range();
                     if keys
@@ -627,25 +764,37 @@ impl EntryStatusRead {
                 // The cursor intersects the selection with the snapshot's ownership.
                 EntryStatusAccess::Scan(request) => EntryStatusScan::Keys(request),
                 EntryStatusAccess::Stages(reads) => EntryStatusScan::Stages(reads),
-                EntryStatusAccess::Finished { read, fallback } => {
+                EntryStatusAccess::StatusCreated { read, fallback } => {
                     let Some(execution) = ordered else {
                         return datafusion::common::internal_err!(
                             "an entry index read has no execution"
                         );
                     };
-                    EntryStatusScan::Finished {
+                    EntryStatusScan::StatusCreated {
                         read,
                         fallback,
                         execution,
                     }
                 }
-                EntryStatusAccess::Active { read, fallback } => {
+                EntryStatusAccess::StatusTransitioned { read, fallback } => {
                     let Some(execution) = ordered else {
                         return datafusion::common::internal_err!(
                             "an entry index read has no execution"
                         );
                     };
-                    EntryStatusScan::Active {
+                    EntryStatusScan::StatusTransitioned {
+                        read,
+                        fallback,
+                        execution,
+                    }
+                }
+                EntryStatusAccess::Created { read, fallback } => {
+                    let Some(execution) = ordered else {
+                        return datafusion::common::internal_err!(
+                            "an entry index read has no execution"
+                        );
+                    };
+                    EntryStatusScan::Created {
                         read,
                         fallback,
                         execution,
@@ -658,6 +807,7 @@ impl EntryStatusRead {
                 Arc::new(CountedEntryStatusScan {
                     scan: filter,
                     metrics: index_metrics,
+                    window,
                 }),
                 BatchSink::new(
                     Batches::<VqueueEntryStatus>::new(
@@ -669,6 +819,7 @@ impl EntryStatusRead {
                     tx.clone(),
                 ),
                 move |(id, header), batches: &mut Batches<VqueueEntryStatus>| {
+                    batches.set_record(&id);
                     if let ControlFlow::Break(result) = batches.append_with(|builder| {
                         append_vqueue_entry_status_row(builder, &id, &header);
                         Ok(())
@@ -697,6 +848,9 @@ pub(crate) struct IndexMetrics {
     primary_missing: Count,
     /// References whose primary record names another tuple or incarnation.
     primary_mismatched: Count,
+    /// Index keys a prefilter rejected before their primary records were
+    /// fetched, for reads with one.
+    rejected: Option<Count>,
 }
 
 impl IndexMetrics {
@@ -707,6 +861,15 @@ impl IndexMetrics {
             primary_fetched: metrics.counter("primary_keys_fetched"),
             primary_missing: metrics.counter("primary_missing"),
             primary_mismatched: metrics.counter("primary_mismatched"),
+            rejected: None,
+        }
+    }
+
+    /// Also counts the keys a prefilter rejects.
+    fn with_rejections(self, metrics: &ReadMetrics) -> Self {
+        Self {
+            rejected: Some(metrics.counter("index_keys_rejected")),
+            ..self
         }
     }
 }
@@ -726,6 +889,9 @@ impl Drop for CountedCursor {
             metrics.primary_fetched.add(counters.fetched as usize);
             metrics.primary_missing.add(counters.missing as usize);
             metrics.primary_mismatched.add(counters.mismatched as usize);
+            if let Some(rejected) = &metrics.rejected {
+                rejected.add(counters.rejected as usize);
+            }
         }
     }
 }
@@ -755,6 +921,8 @@ impl Table for CountedEntryStatusRecords {
 pub(crate) struct CountedEntryStatusScan {
     scan: EntryStatusScan,
     metrics: Option<IndexMetrics>,
+    /// The most statuses one multi-get fetches: the query's row batch size.
+    window: NonZeroUsize,
 }
 
 impl CursorScan<CountedEntryStatusRecords> for ReadSnapshot {
@@ -764,10 +932,92 @@ impl CursorScan<CountedEntryStatusRecords> for ReadSnapshot {
         &self,
         request: Arc<CountedEntryStatusScan>,
     ) -> restate_storage_api::Result<CountedCursor> {
-        let CountedEntryStatusScan { scan, metrics } = Arc::unwrap_or_clone(request);
-        Ok(CountedCursor {
-            cursor: self.entry_status_cursor(scan)?,
+        let CountedEntryStatusScan {
+            scan,
             metrics,
+            window,
+        } = Arc::unwrap_or_clone(request);
+        Ok(CountedCursor {
+            cursor: self.entry_status_cursor_with_window(scan, window)?,
+            metrics,
+        })
+    }
+}
+
+/// Leaf metrics of a covered read of the stage tables. Rows produced are the
+/// leaf's `output_rows`.
+#[derive(Clone)]
+pub(crate) struct StageRowMetrics {
+    /// Stage keys evaluated by navigation, including rejected keys.
+    keys_visited: Count,
+    /// Stage values decoded.
+    values_decoded: Count,
+}
+
+impl StageRowMetrics {
+    fn new(metrics: &ReadMetrics) -> Self {
+        Self {
+            keys_visited: metrics.counter("stage_keys_visited"),
+            values_decoded: metrics.counter("stage_values_decoded"),
+        }
+    }
+}
+
+/// Records a covered read's work when the cursor is dropped, which also covers
+/// reads stopped early by a limit, a closed consumer or cancellation.
+pub(crate) struct CountedStageRows {
+    cursor: StageRowsCursor,
+    metrics: StageRowMetrics,
+}
+
+impl Drop for CountedStageRows {
+    fn drop(&mut self) {
+        let counters = self.cursor.counters();
+        let count = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+        self.metrics.keys_visited.add(count(counters.visited));
+        self.metrics.values_decoded.add(count(counters.values));
+    }
+}
+
+impl ReadCursor<CountedStageRowRecords> for CountedStageRows {
+    fn advance(&mut self) -> restate_storage_api::Result<CursorStep> {
+        self.cursor.advance()
+    }
+
+    fn current(&self) -> restate_storage_api::Result<<StageRowRecords as Table>::Record<'_>> {
+        self.cursor.current()
+    }
+}
+
+/// Stage records read through [`CountedStageRows`], so that the query IO pool's
+/// worker, which opens and drives the cursor, records the read's counters when
+/// it drops it.
+pub(crate) struct CountedStageRowRecords;
+
+impl Table for CountedStageRowRecords {
+    type Record<'a> = <StageRowRecords as Table>::Record<'a>;
+    type Scan = CountedStageRowScan;
+}
+
+/// A covered stage-record request, with the metrics its cursor records.
+pub(crate) struct CountedStageRowScan {
+    scan: StageRowScan,
+    metrics: StageRowMetrics,
+}
+
+impl CursorScan<CountedStageRowRecords> for ReadSnapshot {
+    type Cursor = CountedStageRows;
+
+    fn scan_cursor(
+        &self,
+        request: Arc<CountedStageRowScan>,
+    ) -> restate_storage_api::Result<CountedStageRows> {
+        Ok(CountedStageRows {
+            cursor: <Self as CursorScan<StageRowRecords>>::scan_cursor(
+                self,
+                Arc::new(request.scan.clone()),
+            )?,
+            metrics: request.metrics.clone(),
         })
     }
 }

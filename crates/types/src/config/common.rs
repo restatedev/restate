@@ -1210,6 +1210,46 @@ experimental! {
     /// Since v1.8.2
     byte_offsets,
 
+    /// # Record vqueue entries' lifecycle more precisely
+    ///
+    /// When enabled, every run of a vqueue entry records `started`, so that a paused or suspended
+    /// entry comes back with its latest attempt's status instead of an earlier one such as
+    /// `backing-off`, and an invocation's entry enters Finished at the invocation's completion
+    /// time instead of the completing record's time. A partition turns this on when it next
+    /// elects a leader with this option enabled. Any leader turns it on regardless of this option
+    /// once the partition requires v1.8.2 anyway, for example for byte offsets, and leaders
+    /// running v1.9.0 or newer once every worker node in the cluster runs v1.9.0 or newer.
+    ///
+    /// Only enable once all nodes run v1.8.2 or newer. Once a partition has enabled it, it stays
+    /// enabled even if this option is removed.
+    ///
+    /// Once enabled, you **cannot** roll back to a Restate-server version older than v1.8.2.
+    ///
+    /// TODO(v1.9): Remove this option. From v1.9.0, leaders turn the feature on by themselves once
+    /// every worker node runs v1.9.0 or newer.
+    ///
+    /// Since v1.8.2
+    vq_lifecycle_refined,
+
+    /// # Retire journal v1
+    ///
+    /// When enabled, partitions remove all data stored in journal v1, the journal format of
+    /// deployments that use a service protocol version older than V4. Invocations that haven't
+    /// completed yet are **killed** if they are pinned to such a deployment, or if they still
+    /// store their input in journal v1 because they were started before v1.7.0 and haven't run on
+    /// a deployment since. Completed invocations keep their result but lose their journal. A
+    /// partition retires journal v1 the next time a leader is elected on a node with this option.
+    /// Leaders running v1.9.0 or newer retire it regardless of this option, once every worker
+    /// node in the cluster runs v1.9.0 or newer.
+    ///
+    /// Only enable once all nodes run v1.8.2 or newer. Once a partition has retired journal v1,
+    /// it stays retired even if this option is removed.
+    ///
+    /// Once enabled, you **cannot** roll back to a Restate-server version older than v1.8.2.
+    ///
+    /// Since v1.8.2
+    retire_journal_v1,
+
     /// # Evenly spaced partition-key buckets for unscoped services
     ///
     /// When enabled while the cluster is provisioned, idempotent invocations of unscoped
@@ -1240,112 +1280,33 @@ experimental! {
     /// Since v1.8.2
     vqueue_orphaned_active_marker_removal,
 
-    /// # Status Gauges For VQueue Entries
+    /// # Indexes
     ///
-    /// Maintains current stage/status counts for VQueue entries by service,
-    /// deployment, and virtual object. Counts include invocations and state
-    /// mutations, retaining completed entries until deletion. Each partition
-    /// counts the entries written from then on and backfills the entries that
-    /// existed before in the background; until that backfill completes, queries
-    /// of the statistics tables fail on that partition.
+    /// Builds and maintains the indexes and statistics of each partition, and lets
+    /// queries read them:
     ///
-    /// Maintenance persists across restarts even if this flag is removed, unless
-    /// status gauges are explicitly reset. Statistics-table visibility is controlled
-    /// separately on the query coordinator.
+    /// - **On workers**, each partition maintains the VQueue entry indexes (such as
+    ///   entries newest created first, or by status) and the status gauges behind
+    ///   the statistics tables, once it has fully migrated its invocations to
+    ///   VQueues. It then counts and indexes the entries written from then on, and
+    ///   backfills the entries that existed before in the background;
+    ///   `restate.cluster.registry` shows each one's progress. Turning the option
+    ///   off drops all of them when each partition next starts, and turning it on
+    ///   again builds them from scratch. Invocation and VQueue entry data are never
+    ///   affected.
+    /// - **On a query coordinator**, the V2 planner reads the entry indexes where
+    ///   they are complete, unless `admin.query-engine.disable-index-reads` is set,
+    ///   and both engines show the statistics tables (`sys_service_stats`,
+    ///   `sys_deployment_stats`, `sys_virtual_object_stats`). Their queries fail
+    ///   until the statistics are complete on every partition. Only new query
+    ///   sessions see a change.
     ///
-    /// Enabling this option registers the statistics in the partition's registry
-    /// and raises the partition's minimum Restate version to v1.8.2.
-    /// That stays, also after the option is removed or the gauges are reset: a
-    /// node that has ever run with it cannot be rolled back to an older version.
-    ///
-    /// Since v1.8.2
-    track_status_gauges,
-
-    /// # Statistics query tables
-    ///
-    /// Shows the `sys_service_stats`, `sys_deployment_stats` and
-    /// `sys_virtual_object_stats` tables in SQL queries, in both query engines
-    /// (V1 and V2). Off by default. Only new query sessions see a change;
-    /// sessions already open keep the tables they started with.
-    ///
-    /// To build these statistics, first enable
-    /// `experimental-enable-track-status-gauges` on workers, and wait until the
-    /// statistics are Ready on every partition (see `restate.cluster.registry`);
-    /// this option doesn't start that or wait for it. A query fails if a partition
-    /// it reads has missing or incomplete statistics, instead of returning a
-    /// partial total. Enable this only once all nodes are upgraded: an older node
-    /// can't serve the tables.
+    /// Enabling this option raises the partition's minimum Restate version to
+    /// v1.8.2. That stays after the option is turned off: a node that has ever run
+    /// with it cannot be rolled back to an older version.
     ///
     /// Since v1.8.2
-    query_stats_tables,
-
-    /// # Reset status gauges
-    ///
-    /// Deletes the local service, deployment, and virtual-object status gauges and
-    /// stops maintaining them when each partition starts. While enabled, this takes
-    /// precedence over the other status-gauge options, and statistics queries fail
-    /// on the partition. Statistics-table visibility is controlled independently
-    /// on the query coordinator.
-    ///
-    /// To rebuild the counts from retained VQueue entries, turn this option off,
-    /// turn `experimental-enable-track-status-gauges` on, and restart the nodes:
-    /// the gauges are registered again and backfilled in the background.
-    /// Invocation and VQueue entry data are preserved during reset. A reset does
-    /// not lift the partition's minimum Restate version of v1.8.2 that enabling
-    /// the gauges set.
-    ///
-    /// Since v1.8.2
-    status_gauges_reset,
-
-    /// # Entry indexes
-    ///
-    /// Maintains secondary indexes over VQueue entries, such as entries by service
-    /// and handler, newest created first. Each partition indexes the entries
-    /// written from then on and backfills the entries that existed before in the
-    /// background. Queries don't read these indexes yet.
-    ///
-    /// Maintenance persists across restarts even if this flag is removed, unless
-    /// the entry indexes are explicitly reset.
-    ///
-    /// Enabling this option registers the indexes in the partition's registry and
-    /// raises the partition's minimum Restate version to v1.8.2.
-    /// That stays, also after the option is removed or the indexes are reset: a
-    /// node that has ever run with it cannot be rolled back to an older version.
-    ///
-    /// Since v1.8.2
-    track_entry_indexes,
-
-    /// # Reset entry indexes
-    ///
-    /// Deletes the local entry indexes and stops maintaining them when each
-    /// partition starts. While enabled, this takes precedence over
-    /// `experimental-enable-track-entry-indexes`, and queries read as they do
-    /// without the indexes.
-    ///
-    /// To rebuild them, turn this option off, turn
-    /// `experimental-enable-track-entry-indexes` on, and restart the nodes: the
-    /// indexes are registered again and backfilled in the background. VQueue entry
-    /// data is preserved. A reset does not lift the partition's minimum Restate
-    /// version of v1.8.2 that enabling the indexes set.
-    ///
-    /// Since v1.8.2
-    entry_indexes_reset,
-
-    /// # Index query tables in V2
-    ///
-    /// Shows the index tables, such as the entry-by-queue index, in query sessions
-    /// of the V2 engine, for inspecting them with SQL. Off by default; evaluated for
-    /// each new session on the query coordinator. Tables of indexes whose
-    /// definitions aren't available yet, such as the entry-by-service index, stay
-    /// hidden.
-    ///
-    /// This option only controls what SQL can see. V2 reads a table through a
-    /// complete index whenever a query restricts the indexed columns, with or
-    /// without it: for example `sys_vqueues` and `sys_vqueue_entry_status` through
-    /// the scheduler's queue stages when filtering by queue or by active stages.
-    ///
-    /// Since v1.8.2
-    query_index_tables,
+    indexes,
 
     /// # Enables service protocol v8
     ///
@@ -1360,8 +1321,8 @@ experimental! {
 
     /// # Write large journal entries into the blob table
     ///
-    /// Journal entries larger than `worker.inline-journal-entry-threshold` are stored in the
-    /// blob table instead of the journal.
+    /// Large invocation outputs (the journal's `Output` entry) are stored in the blob table
+    /// instead of the journal.
     ///
     /// It only affects local storage, so nodes can enable it independently. However, partition
     /// snapshots taken where it's enabled can only be restored by v1.8.2 or newer, so only enable

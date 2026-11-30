@@ -7,11 +7,12 @@ The experimental distributed query engine (V2). It shares
 executed by `datafusion-distributed` over Restate RPC. Register
 `DistributedQueryServer` on each participating owner.
 
-The planner reads a table through a complete index when a query restricts the
-indexed columns. For example, `sys_vqueues` filtered by queue reads the
-scheduler's queue stages, the `_idx_entry_by_queue` index. This needs no option:
-`experimental-enable-query-index-tables` only shows the index tables in SQL, for
-inspecting them.
+The planner may read a table through a complete index instead of scanning it;
+how it chooses, with examples, is in the `access` module docs
+(`src/access.rs`). The scheduler's `vqueue_stages` need no option; the entry
+indexes, such as invocations by creation time, are built and read only with
+`experimental-enable-indexes`. Indexes aren't tables in SQL: `EXPLAIN` shows
+which index a query reads.
 
 Distributed query tasks require network protocol V7 or later. The network fabric
 negotiates compatibility; the coordinator rejects an unsupported node before
@@ -53,10 +54,10 @@ cargo nextest run -p restate-distributed-datafusion --all-features distributed::
 
 The [sparse MIN/MAX regression comparison](src/query_correctness/sparse_min_max.rs)
 runs the same sparse `sys_vqueue_entry_status` data through v1 and distributed v2, with aggregate
-dynamic-filter pushdown enabled and disabled. It is ignored by default while
-#5214 is unresolved; run it explicitly with:
+dynamic-filter pushdown enabled and disabled. It guards against #5214, wrong MIN/MAX results
+from the aggregate's dynamic filter, which DataFusion 56 fixed (apache/datafusion#25579):
 
 ```sh
 cargo nextest run -p restate-distributed-datafusion --all-features issue_5214 \
-  --run-ignored ignored-only --success-output immediate
+  --success-output immediate
 ```

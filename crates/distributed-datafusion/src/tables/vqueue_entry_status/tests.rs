@@ -314,7 +314,7 @@ async fn get_vqueue_entry_status_header_fields() {
                 "canonical_id" => LargeStringArray: eq(key.to_canonical_entry_id(qid.partition_key()).to_string()),
                 "vqueue_id" => LargeStringArray: eq(qid.to_string()),
                 "stage" => LargeStringArray: eq("running"),
-                "status" => LargeStringArray: eq("started"),
+                "status" => LargeStringArray: eq("running"),
                 "has_lock" => BooleanArray: eq(true),
                 "next_at" => TimestampMillisecondArray: eq(key.run_at().as_unix_millis().as_u64() as i64),
                 "sequence_number" => UInt64Array: eq(42),
@@ -421,8 +421,7 @@ async fn vqueues_view_matches_v1_stage_reads() {
     tx.commit().await.unwrap();
     drop(tx);
     // V2 reads queue- and active-stage-restricted queries through the stage
-    // tables, whether or not SQL can see the index tables: showing them only adds
-    // the inspection table. Either way, results match V1.
+    // tables, and the results match V1.
     let plan = |session: Arc<dyn QuerySession>, filter: String| async move {
         rows(
             session.as_ref(),
@@ -432,123 +431,112 @@ async fn vqueues_view_matches_v1_stage_reads() {
         .concat()
         .join("\n")
     };
-    // The stage tables, read as an index, carry the same key-derived columns.
-    let columns = "stage, vqueue_id, has_lock, next_at, sequence_number, canonical_id, \
-                   entry_id, partition_key";
-    let inspect = |table: &str, filter: &str| {
-        format!("SELECT {columns} FROM {table} WHERE {filter} ORDER BY canonical_id")
-    };
-    for index_tables in [false, true] {
-        let mut config = Configuration::pinned().clone();
-        config
-            .common
-            .experimental
-            .set_query_index_tables(index_tables);
-        Configuration::set(config);
-        let [old, new] = differential_sessions(&manager).await;
-        for sql in [
-            "SELECT * FROM sys_vqueues ORDER BY canonical_id".to_owned(),
-            "SELECT id, stage, run_at FROM sys_vqueues WHERE stage = 'inbox' ORDER BY id".into(),
-            format!(
-                "SELECT * FROM sys_vqueues WHERE id = '{}' ORDER BY sequence_number",
-                queues[1]
-            ),
-            format!(
-                "SELECT id, stage, status, has_lock FROM sys_vqueues WHERE entry_id IN ('{}', '{}') \
-                 ORDER BY entry_id",
-                entries[2], entries[8]
-            ),
-            "SELECT stage, COUNT(*), COUNT(run_at) FROM sys_vqueues GROUP BY stage ORDER BY stage"
-                .into(),
-            "SELECT id, sequence_number FROM sys_vqueues WHERE has_lock \
-             ORDER BY id, sequence_number LIMIT 2 OFFSET 1"
-                .into(),
-            format!(
-                "SELECT * FROM sys_vqueues WHERE id IN ('{}', '{}') ORDER BY canonical_id",
-                queues[0], queues[1]
-            ),
-            format!(
-                "SELECT id, stage, entry_id FROM sys_vqueues WHERE (id = '{}' AND has_lock) \
-                 OR (id = '{}' AND stage = 'inbox') ORDER BY entry_id",
-                queues[0], queues[1]
-            ),
-            "SELECT id, stage, status FROM sys_vqueues WHERE stage IN ('running', 'paused') \
-             ORDER BY entry_id"
-                .into(),
-            format!(
-                "SELECT entry_id FROM sys_vqueues WHERE id = '{}' AND num_attempts > 0 \
-                 AND deployment = 'dp_1' ORDER BY sequence_number LIMIT 2 OFFSET 1",
-                queues[1]
-            ),
-        ] {
-            assert_eq!(
-                rows(new.as_ref(), &sql).await,
-                rows(old.as_ref(), &sql).await,
-                "index_tables={index_tables}: {sql}"
-            );
-        }
+    let [old, new] = differential_sessions(&manager).await;
+    for sql in [
+        "SELECT * FROM sys_vqueues ORDER BY canonical_id".to_owned(),
+        "SELECT id, stage, run_at FROM sys_vqueues WHERE stage = 'inbox' ORDER BY id".into(),
+        format!(
+            "SELECT * FROM sys_vqueues WHERE id = '{}' ORDER BY sequence_number",
+            queues[1]
+        ),
+        format!(
+            "SELECT id, stage, status, has_lock FROM sys_vqueues WHERE entry_id IN ('{}', '{}') \
+             ORDER BY entry_id",
+            entries[2], entries[8]
+        ),
+        "SELECT stage, COUNT(*), COUNT(run_at) FROM sys_vqueues GROUP BY stage ORDER BY stage"
+            .into(),
+        "SELECT id, sequence_number FROM sys_vqueues WHERE has_lock \
+         ORDER BY id, sequence_number LIMIT 2 OFFSET 1"
+            .into(),
+        format!(
+            "SELECT * FROM sys_vqueues WHERE id IN ('{}', '{}') ORDER BY canonical_id",
+            queues[0], queues[1]
+        ),
+        format!(
+            "SELECT id, stage, entry_id FROM sys_vqueues WHERE (id = '{}' AND has_lock) \
+             OR (id = '{}' AND stage = 'inbox') ORDER BY entry_id",
+            queues[0], queues[1]
+        ),
+        "SELECT id, stage, status FROM sys_vqueues WHERE stage IN ('running', 'paused') \
+         ORDER BY entry_id"
+            .into(),
+        format!(
+            "SELECT entry_id FROM sys_vqueues WHERE id = '{}' AND num_attempts > 0 \
+             AND deployment = 'dp_1' ORDER BY sequence_number LIMIT 2 OFFSET 1",
+            queues[1]
+        ),
+    ] {
+        assert_eq!(
+            rows(new.as_ref(), &sql).await,
+            rows(old.as_ref(), &sql).await,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        rows(
+            new.as_ref(),
+            "SELECT COUNT(*), COUNT(run_at) FROM sys_vqueues"
+        )
+        .await,
+        [["10", "2"]],
+        "run_at_is_present_only_for_inbox_entries"
+    );
+    // Each row shows its effective status, in both engines: the stage's own
+    // for running, suspended and paused entries whatever they stored, and
+    // NULL for a Finished entry without an outcome, the `unknown` sentinel,
+    // which no status name selects; a status condition selects by the rest.
+    for session in [&old, &new] {
         assert_eq!(
             rows(
-                new.as_ref(),
-                "SELECT COUNT(*), COUNT(run_at) FROM sys_vqueues"
+                session.as_ref(),
+                "SELECT DISTINCT stage, COALESCE(status, 'NULL') FROM sys_vqueues \
+                 ORDER BY stage"
             )
             .await,
-            [["10", "2"]],
-            "run_at_is_present_only_for_inbox_entries"
+            [
+                ["finished", "NULL"],
+                ["inbox", "new"],
+                ["paused", "paused"],
+                ["running", "running"],
+                ["suspended", "suspended"],
+            ],
+            "effective_status"
         );
+        assert_eq!(
+            rows(
+                session.as_ref(),
+                "SELECT COUNT(*) FROM sys_vqueue_entry_status \
+                 WHERE status IN ('paused', 'yielded', 'unknown')"
+            )
+            .await,
+            [["2"]],
+            "status_conditions_select_effective_statuses"
+        );
+    }
 
-        // Queue and active-stage restrictions read the stage tables; finished-only,
-        // unrestricted and entry-ID reads keep their access paths.
-        for (filter, access) in [
-            (format!("id = '{}'", queues[1]), "index=_idx_entry_by_queue"),
-            (
-                "stage IN ('inbox', 'suspended')".to_owned(),
-                "index=_idx_entry_by_queue",
-            ),
-            ("stage = 'finished'".into(), "TableScanExec"),
-            (
-                format!("id = '{}' OR num_attempts > 1", queues[1]),
-                "TableScanExec",
-            ),
-            (format!("entry_id = '{}'", entries[2]), "MultiGetExec"),
-        ] {
-            let plan = plan(Arc::clone(&new), filter.clone()).await;
-            assert!(
-                plan.contains(access),
-                "index_tables={index_tables}: {filter}: {plan}"
-            );
-            assert_eq!(
-                plan.contains("IndexScanExec"),
-                access.starts_with("index"),
-                "{plan}"
-            );
-        }
-
-        for filter in [
-            "TRUE".to_owned(),
-            format!("vqueue_id = '{}'", queues[1]),
-            "stage IN ('inbox', 'finished') AND has_lock".into(),
-        ] {
-            let sql = inspect("_idx_entry_by_queue", &filter);
-            if index_tables {
-                assert_eq!(
-                    rows(new.as_ref(), &sql).await,
-                    rows(new.as_ref(), &inspect("sys_vqueue_entry_status", &filter)).await,
-                    "stage_index_matches_entry_status: {filter}"
-                );
-            } else {
-                let error = new
-                    .execute(&sql, restate_storage_query_api::QueryOptions {})
-                    .await
-                    .err()
-                    .expect("hidden index tables can't be queried")
-                    .to_string();
-                assert!(
-                    error.contains("_idx_entry_by_queue") && error.contains("not found"),
-                    "hidden_index_table: {error}"
-                );
-            }
-        }
+    // Queue and active-stage restrictions read the stage tables; finished-only,
+    // unrestricted and entry-ID reads keep their access paths.
+    for (filter, access) in [
+        (format!("id = '{}'", queues[1]), "index=vqueue_stages"),
+        (
+            "stage IN ('inbox', 'suspended')".to_owned(),
+            "index=vqueue_stages",
+        ),
+        ("stage = 'finished'".into(), "TableScanExec"),
+        (
+            format!("id = '{}' OR num_attempts > 1", queues[1]),
+            "TableScanExec",
+        ),
+        (format!("entry_id = '{}'", entries[2]), "MultiGetExec"),
+    ] {
+        let plan = plan(Arc::clone(&new), filter.clone()).await;
+        assert!(plan.contains(access), "{filter}: {plan}");
+        assert_eq!(
+            plan.contains("IndexScanExec"),
+            access.starts_with("index"),
+            "{plan}"
+        );
     }
 
     // The UI's finished page: more terminal entries than it shows, newest
@@ -619,18 +607,24 @@ async fn vqueues_view_matches_v1_stage_reads() {
         assert_eq!(times, terminal[..250]);
         assert_eq!(found.iter().collect::<HashSet<_>>().len(), 250);
     }
-    // No index holds finished entries in creation order: V2 scans them. The
-    // read checks the page's predicate before emitting: of the 330 statuses
-    // (10 earlier fixture entries, 300 terminal, 20 running), it emits the 300.
+    // The page needs only columns the stage records hold, so V2 reads the
+    // Finished stage records alone, as V1 does, and fetches no status. The read
+    // checks the page's predicate before emitting: of the 302 records (2 of the
+    // earlier fixture, 300 terminal), it emits the 300.
     let plan = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {finished}"))
         .await
         .concat()
         .join("\n");
     let source = plan
         .lines()
-        .find(|line| line.contains("TableScanExec"))
+        .find(|line| line.contains("IndexScanExec"))
         .unwrap_or_else(|| panic!("{plan}"));
-    assert!(!plan.contains("IndexScanExec"), "{plan}");
+    assert!(
+        source.contains("index=vqueue_stages")
+            && source.contains("stage_values_decoded=302")
+            && !source.contains("primary_keys_fetched"),
+        "{plan}"
+    );
     let metric = |name: &str| {
         let (_, value) = source.split_once(&format!("{name}="))?;
         let digits = value
@@ -640,18 +634,18 @@ async fn vqueues_view_matches_v1_stage_reads() {
     };
     assert_eq!(
         (metric("read_rows"), metric("output_rows")),
-        (Some(330), Some(300)),
+        (Some(302), Some(300)),
         "{source}"
     );
 }
 
-/// Finished entries newest finished first, through `finished_entry_by_outcome/1`
-/// when every alternative fixes the stage to `finished`: the same rows as the
-/// current-status scan, ties included, with the read's path and work shown. A
-/// query that doesn't prove its rows are Finished, or wants another order,
-/// reads as before.
+/// Finished entries newest finished first, through the Finished lanes of
+/// `entry_by_status_transitioned/1` when every alternative fixes the stage to
+/// stages the index holds: the same rows as the current-status scan, ties
+/// included, with the read's path and work shown. A query that doesn't fix its
+/// stages, or wants another order, reads another way.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finished_entries_read_through_their_index_match_the_scan() {
+async fn finished_entries_read_through_the_transition_index_match_the_scan() {
     use restate_types::vqueues::HandlerRef;
 
     RocksDbManager::init();
@@ -661,7 +655,8 @@ async fn finished_entries_read_through_their_index_match_the_scan() {
         .await
         .unwrap();
     let mut config = Configuration::default();
-    config.common.experimental.set_track_entry_indexes(true);
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
     store
         .verify_and_run_migrations(CancellationToken::new(), &config)
         .await
@@ -681,14 +676,621 @@ async fn finished_entries_read_through_their_index_match_the_scan() {
         (Stage::Running, Status::Started),
         (Stage::Inbox, Status::New),
     ];
+    // The same entries in a partition that doesn't maintain the indexes.
+    let mut unready = manager
+        .open(&Partition::new(PartitionId::from(1), KeyRange::FULL), None)
+        .await
+        .unwrap();
+    for store in [&mut store, &mut unready] {
+        let mut tx = store.transaction();
+        for n in 0..140u64 {
+            let (stage, status) = statuses[(n % 7) as usize];
+            let created =
+                UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(BASE + n));
+            // Pairs share their transition time: ties for the LIMIT to split.
+            let transitioned = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(
+                BASE + 10_000 + (n / 2) * 10,
+            ));
+            let kind = if n % 5 == 0 {
+                EntryKind::StateMutation
+            } else {
+                EntryKind::Invocation
+            };
+            let key = EntryKey::new(
+                false,
+                created.to_unix_millis(),
+                n + 1,
+                EntryId::new(kind, [n as u8; 16]),
+            );
+            let mut stats = EntryStatistics::new(created, key.run_at());
+            stats.transitioned_at = transitioned;
+            let service = ["Utils", "Promises", "Counter"][(n % 3) as usize];
+            let handler = if kind == EntryKind::StateMutation {
+                HandlerRef::StateMutation
+            } else {
+                HandlerRef::UserHandler(["call", "run"][(n % 2) as usize])
+            };
+            // As in production, the entry's stage table holds it too.
+            tx.put_vqueue_inbox(
+                &qid,
+                stage,
+                &key,
+                &EntryValue {
+                    status,
+                    metadata: EntryMetadata::default(),
+                    stats: stats.clone(),
+                },
+            );
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &qid,
+                    target: &EntryTargetRef::VirtualObject {
+                        scope: None,
+                        service,
+                        key: "k",
+                        handler,
+                    },
+                },
+                EntryStateRef {
+                    stage,
+                    status,
+                    entry_key: &key,
+                    metadata: &EntryMetadata::default(),
+                    stats: &stats,
+                },
+            );
+        }
+        tx.commit().await.unwrap();
+        drop(tx);
+    }
+
+    let session = crate::mocks::v2_session(
+        &manager,
+        vec![(
+            PartitionId::MIN,
+            Partition::new(PartitionId::MIN, KeyRange::FULL),
+        )],
+        2,
+    )
+    .await;
+    let rows = async |sql: &str| crate::mocks::rows(session.as_ref(), sql).await;
+    let plan = async |sql: &str, analyze: bool| {
+        let mode = if analyze {
+            "EXPLAIN ANALYZE"
+        } else {
+            "EXPLAIN"
+        };
+        rows(&format!("{mode} {sql}")).await.concat().join("\n")
+    };
+    // The same query over a scan the index can't serve.
+    let scanned = async |sql: &str| {
+        rows(&sql.replacen(
+            "FROM sys_vqueue_entry_status",
+            "FROM (SELECT * FROM sys_vqueue_entry_status LIMIT 1000000) AS sys_vqueue_entry_status",
+            1,
+        ))
+        .await
+    };
+    const INDEX: &str = "entry_by_status_transitioned/1";
+    let select = "SELECT entry_id, status, transitioned_at FROM sys_vqueue_entry_status";
+    let indexed = [
+        format!(
+            "{select} WHERE stage = 'finished' ORDER BY transitioned_at DESC NULLS LAST LIMIT 7"
+        ),
+        format!(
+            "{select} WHERE stage = 'finished' AND status IN ('failed', 'killed') \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5 OFFSET 2"
+        ),
+        format!(
+            "{select} WHERE stage = 'finished' AND transitioned_at < to_timestamp_millis({}) \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 4",
+            BASE + 10_300
+        ),
+        // Renamed above the source, the column is still never NULL.
+        "SELECT entry_id, status, transitioned_at AS finished FROM sys_vqueue_entry_status \
+         WHERE stage = 'finished' ORDER BY finished DESC NULLS LAST LIMIT 6"
+            .into(),
+        // Any other condition is checked on each candidate: a column the
+        // index doesn't hold, arithmetic.
+        format!(
+            "{select} WHERE stage = 'finished' AND num_attempts = 0 \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
+        format!(
+            "{select} WHERE stage = 'finished' AND num_attempts + 1 = 1 \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
+        // A status alone: the entries the index doesn't hold, those in a stage
+        // this binary doesn't know, show no status and match none.
+        format!(
+            "{select} WHERE status = 'failed' ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
+        // Two stages: both stages' lanes, merged.
+        format!(
+            "{select} WHERE stage IN ('finished', 'running') \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
+        // Alternatives of a stage and a status: each one's lanes, Finished's
+        // and (inbox, new), merged, though their union restricts neither
+        // column.
+        format!(
+            "{select} WHERE stage = 'finished' OR status = 'new' \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
+    ];
+    let scans = [
+        // An alternative that restricts no lane column: every lane.
+        format!(
+            "{select} WHERE stage = 'finished' OR num_attempts = 0 \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
+        // `unknown` names no status: the query selects nothing before any read.
+        format!(
+            "{select} WHERE stage = 'finished' AND status = 'unknown' \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 3"
+        ),
+        // Another order reads the creation index instead.
+        format!("{select} WHERE stage = 'finished' ORDER BY created_at DESC NULLS LAST LIMIT 5"),
+        // An outer join can add NULLs: nothing is asked of the source.
+        "SELECT e.entry_id, e.status, e.transitioned_at FROM (SELECT 1 AS one) AS o \
+         LEFT JOIN sys_vqueue_entry_status AS e ON e.stage = 'finished' \
+         ORDER BY e.transitioned_at DESC LIMIT 5"
+            .into(),
+    ];
+    // Tie-aware: the transition times in order, and every row a qualifying one.
+    let same =
+        |actual: &[Vec<String>], expected: &[Vec<String>], all: &[Vec<String>], sql: &str| {
+            let times =
+                |rows: &[Vec<String>]| rows.iter().map(|row| row[2].clone()).collect::<Vec<_>>();
+            assert_eq!(times(actual), times(expected), "{sql}");
+            assert!(actual.iter().all(|row| all.contains(row)), "{sql}");
+            assert_eq!(
+                actual.iter().collect::<HashSet<_>>().len(),
+                actual.len(),
+                "{sql}"
+            );
+        };
+    // The ordered column is never NULL: wherever the query puts NULLs, by
+    // default first for DESC, it reads the index in the same plan, but for the
+    // spelling, and gets the same rows. Ascending, it reads the index
+    // backwards, in one plan for every spelling too.
+    let unspelled = |plan: String| plan.replace(" NULLS FIRST", "").replace(" NULLS LAST", "");
+    for sql in &indexed {
+        let all = scanned(&sql.replace(" LIMIT", " LIMIT 1000000 --")).await;
+        for spellings in [SPELLINGS, REVERSED] {
+            let first = sql.replace("DESC NULLS LAST", spellings[0]);
+            let explained = plan(&first, false).await;
+            assert!(explained.contains(INDEX), "{first}: {explained}");
+            for spelling in spellings {
+                let sql = sql.replace("DESC NULLS LAST", spelling);
+                assert_eq!(
+                    unspelled(plan(&sql, false).await),
+                    unspelled(explained.clone()),
+                    "{sql}"
+                );
+                same(&rows(&sql).await, &scanned(&sql).await, &all, &sql);
+            }
+        }
+    }
+    for sql in &scans {
+        let explained = plan(sql, false).await;
+        assert!(!explained.contains(INDEX), "{sql}: {explained}");
+    }
+    // Entries of some stages and statuses by creation time, as the UI's
+    // invocation list asks, read the status index: one lane per stage and
+    // status, merged into creation order. By transition time, a running page
+    // reads the transition index, as finished pages do above.
+    // Creation times are distinct here, as are running entries' transition
+    // times, so the rows equal the scan's in order.
+    let by_created = "SELECT entry_id, status, created_at FROM sys_vqueue_entry_status \
+        WHERE stage = 'finished' AND status IN ('succeeded', 'failed', 'cancelled', 'killed') \
+        ORDER BY created_at DESC NULLS LAST LIMIT 9";
+    let running = "SELECT entry_id, status, transitioned_at FROM sys_vqueue_entry_status \
+        WHERE stage = 'running' ORDER BY transitioned_at DESC NULLS LAST LIMIT 5";
+    // A status alone, without a stage, reads the status index too: no entry is
+    // in a stage this binary doesn't know (`status_indexes_hold`), so the lanes
+    // the status leaves hold every match. An exclusion reads the other lanes,
+    // through the `sys_vqueues` view as well.
+    let failed_only = "SELECT entry_id, status, created_at FROM sys_vqueue_entry_status \
+        WHERE status = 'failed' ORDER BY created_at DESC NULLS LAST LIMIT 9";
+    let not_succeeded = "SELECT entry_id, status, created_at FROM sys_vqueues \
+        WHERE status <> 'succeeded' ORDER BY created_at DESC NULLS LAST LIMIT 9";
+    for (sql, index) in [
+        (by_created, "entry_by_status_created/1"),
+        (running, "entry_by_status_transitioned/1"),
+        (failed_only, "entry_by_status_created/1"),
+        (not_succeeded, "entry_by_status_created/1"),
+    ] {
+        let explained = plan(sql, false).await;
+        assert!(
+            explained.contains(&format!("index={index}")),
+            "{sql}: {explained}"
+        );
+        assert_eq!(rows(sql).await, scanned(sql).await, "{sql}");
+    }
+    // The UI's newest entries of every stage, through the `sys_vqueues` view,
+    // read the creation index, which holds every entry: each hour's runs, a
+    // run per service, merged into creation order. Newest first, or oldest
+    // first backwards, in one plan for every spelling of NULLs, with the scan's
+    // rows (creation times are distinct here), the whole page or a part.
+    let newest = include_str!("../../ui_queries/vqueues_newest.sql");
+    let view_scanned = |sql: &str| {
+        sql.replacen(
+            "FROM sys_vqueues v",
+            "FROM (SELECT * FROM sys_vqueues LIMIT 1000000) AS v",
+            1,
+        )
+    };
+    for page in [
+        newest.to_owned(),
+        newest.replace("LIMIT 250", "LIMIT 9 OFFSET 3"),
+    ] {
+        for spellings in [SPELLINGS, REVERSED] {
+            let first = page.replace("DESC NULLS LAST", spellings[0]);
+            let explained = plan(&first, false).await;
+            assert!(
+                explained.contains("index=entry_by_created/1"),
+                "{first}: {explained}"
+            );
+            for spelling in spellings {
+                let sql = page.replace("DESC NULLS LAST", spelling);
+                assert_eq!(
+                    unspelled(plan(&sql, false).await),
+                    unspelled(explained.clone()),
+                    "{sql}"
+                );
+                let found = rows(&sql).await;
+                assert!(!found.is_empty(), "{sql}");
+                assert_eq!(found, rows(&view_scanned(&sql)).await, "{sql}");
+            }
+        }
+    }
+    // It needs only the entries' IDs and creation times: the keys alone, no
+    // status fetched.
+    let analyzed = plan(newest, true).await;
+    assert!(
+        analyzed.contains("entry_index_reads=1") && analyzed.contains("entry_index_statuses=0"),
+        "{analyzed}"
+    );
+    // Without an order, a LIMIT reads the creation index only where the query
+    // bounds the creation time; otherwise the scan, which stops at the LIMIT
+    // too, reads instead.
+    let unbounded = "SELECT entry_id, num_attempts FROM sys_vqueues LIMIT 5";
+    let explained = plan(unbounded, false).await;
+    assert!(
+        explained.contains("TableScanExec") && !explained.contains("IndexScanExec"),
+        "{explained}"
+    );
+    let bounded = format!(
+        "SELECT entry_id, num_attempts FROM sys_vqueues \
+         WHERE created_at >= to_timestamp_millis({}) LIMIT 5",
+        BASE + 100
+    );
+    let explained = plan(&bounded, false).await;
+    assert!(
+        explained.contains("index=entry_by_created/1"),
+        "{explained}"
+    );
+    let page = rows(&bounded).await;
+    let all: HashSet<_> = rows(&bounded.replace(" LIMIT 5", ""))
+        .await
+        .into_iter()
+        .collect();
+    assert_eq!(page.len(), 5);
+    assert!(page.iter().all(|row| all.contains(row)));
+    assert_eq!(page.iter().collect::<HashSet<_>>().len(), page.len());
+    // The UI's finished page, through the `sys_vqueues` view: its stage and
+    // statuses read the status index first, the creation index where a
+    // partition can't.
+    let ui = include_str!("../../ui_queries/vqueues_finished_newest.sql");
+    let explained = plan(ui, false).await;
+    assert!(
+        explained.contains("index=entry_by_status_created/1, alternatives=[entry_by_created/1]"),
+        "{explained}"
+    );
+    let ui_scanned = ui.replacen(
+        "FROM sys_vqueues v",
+        "FROM (SELECT * FROM sys_vqueues LIMIT 1000000) AS v",
+        1,
+    );
+    assert_eq!(rows(ui).await, rows(&ui_scanned).await);
+    // All of the view's columns, `run_at` computed among them: the sort's
+    // column is one of the entries' own, so the page reads the index too.
+    let every_column = "SELECT * FROM sys_vqueues \
+        WHERE stage = 'finished' AND status IN ('succeeded', 'failed', 'cancelled', 'killed') \
+        ORDER BY created_at DESC NULLS LAST LIMIT 9";
+    let explained = plan(every_column, false).await;
+    assert!(
+        explained.contains("index=entry_by_status_created/1"),
+        "{explained}"
+    );
+    assert_eq!(
+        rows(every_column).await,
+        rows(&every_column.replacen(
+            "FROM sys_vqueues",
+            "FROM (SELECT * FROM sys_vqueues LIMIT 1000000) AS v",
+            1
+        ))
+        .await
+    );
+    // A LIMIT without an ORDER BY whose stages and statuses leave fewer lanes
+    // than all reads those lanes too, as the UI's failed entries of a
+    // deployment, byte for byte: the Failed lane, the deployment checked on
+    // each fetched status; and Finished entries alone. Any matches will do: a
+    // page holds the LIMIT's count of distinct matches.
+    let failed = include_str!("../../ui_queries/vqueues_failed_by_deployment.sql");
+    let undeployed = "SELECT entry_id FROM sys_vqueue_entry_status \
+        WHERE stage = 'finished' AND status = 'failed' AND deployment IS NULL LIMIT 3";
+    let finished = "SELECT entry_id FROM sys_vqueue_entry_status WHERE stage = 'finished' LIMIT 3";
+    for sql in [failed, undeployed, finished] {
+        let explained = plan(sql, false).await;
+        assert!(
+            explained.contains("index=entry_by_status_created/1"),
+            "{sql}: {explained}"
+        );
+    }
+    assert_eq!(
+        rows(failed).await,
+        rows(&failed.replacen(
+            "FROM sys_vqueues v",
+            "FROM (SELECT * FROM sys_vqueues LIMIT 1000000) AS v",
+            1,
+        ))
+        .await
+    );
+    let page = rows(undeployed).await;
+    let all: HashSet<_> = scanned(&undeployed.replace(" LIMIT 3", ""))
+        .await
+        .into_iter()
+        .collect();
+    assert_eq!(page.len(), 3.min(all.len()));
+    assert!(page.len() > 1 && page.iter().all(|row| all.contains(row)));
+    assert_eq!(page.iter().collect::<HashSet<_>>().len(), page.len());
+    // Queries that need only a status index's key columns read its keys alone,
+    // fetching no status: the UI's page, in creation order, and a count of
+    // finished entries by status since a transition time, in no order. Without
+    // a time bound, such a count reads the stage tables as before; a column
+    // the keys don't hold, the queue, fetches the statuses.
+    let fetches_nothing = |analyzed: &str| {
+        analyzed.contains("entry_index_reads=1") && analyzed.contains("entry_index_statuses=0")
+    };
+    let analyzed = plan(ui, true).await;
+    assert!(fetches_nothing(&analyzed), "{analyzed}");
+    let count = format!(
+        "SELECT status, COUNT(1) AS count FROM sys_vqueues WHERE stage = 'finished' \
+         AND transitioned_at >= to_timestamp_millis({}) GROUP BY status ORDER BY status",
+        BASE + 10_300
+    );
+    let explained = plan(&count, false).await;
+    assert!(
+        explained.contains("index=entry_by_status_transitioned/1"),
+        "{explained}"
+    );
+    let counted = rows(&count).await;
+    assert!(counted.len() > 1, "{counted:?}");
+    let count_scanned = count.replacen(
+        "FROM sys_vqueues",
+        "FROM (SELECT * FROM sys_vqueues LIMIT 1000000) AS sys_vqueues",
+        1,
+    );
+    assert_eq!(counted, rows(&count_scanned).await);
+    let analyzed = plan(&count, true).await;
+    assert!(fetches_nothing(&analyzed), "{analyzed}");
+    // A column the keys don't hold only in a condition: the count fetches the
+    // statuses. (Neither do the stage tables hold it.)
+    let conditioned = count
+        .replace("FROM sys_vqueues", "FROM sys_vqueue_entry_status")
+        .replace("GROUP BY", "AND needed_memory IS NULL GROUP BY");
+    let explained = plan(&conditioned, false).await;
+    assert!(
+        !explained.contains("entry_by_status_") && !explained.contains("vqueue_stages"),
+        "{explained}"
+    );
+    assert_eq!(rows(&conditioned).await, counted);
+    // Where the index isn't Complete, the count reads the next candidate, the
+    // stage tables, with the same counts.
+    let unready = crate::mocks::v2_session(
+        &manager,
+        vec![(
+            PartitionId::from(1),
+            Partition::new(PartitionId::from(1), KeyRange::FULL),
+        )],
+        2,
+    )
+    .await;
+    let unready = async |sql: &str| crate::mocks::rows(unready.as_ref(), sql).await;
+    assert_eq!(unready(&count).await, counted);
+    let analyzed = unready(&format!("EXPLAIN ANALYZE {count}"))
+        .await
+        .concat()
+        .join("\n");
+    assert!(
+        analyzed.contains("index=entry_by_status_transitioned/1, alternatives=[vqueue_stages]")
+            && analyzed.contains("index_candidates_skipped=1")
+            && !analyzed.contains("entry_index_scans_not_complete"),
+        "{analyzed}"
+    );
+    // Without a time bound, or until a time only, which leaves most of the
+    // history, such a read keeps the stage tables: a count, and a page with a
+    // tie-breaker, which asks for no order the index has.
+    let unbounded =
+        "SELECT status, COUNT(1) FROM sys_vqueues WHERE stage = 'finished' GROUP BY status";
+    let until = format!(
+        "SELECT entry_id, created_at FROM sys_vqueue_entry_status WHERE stage = 'finished' \
+         AND created_at <= to_timestamp_millis({}) ORDER BY created_at, entry_id LIMIT 9",
+        BASE + 100
+    );
+    for sql in [unbounded, until.as_str()] {
+        let explained = plan(sql, false).await;
+        assert!(!explained.contains("entry_by_status_"), "{explained}");
+    }
+    let fetched = by_created.replace("entry_id, status", "entry_id, vqueue_id, status");
+    assert_eq!(rows(&fetched).await, scanned(&fetched).await, "{fetched}");
+    let analyzed = plan(&fetched, true).await;
+    assert!(
+        analyzed.contains("index=entry_by_status_created/1")
+            && !analyzed.contains("entry_index_statuses=0"),
+        "{analyzed}"
+    );
+    // The read went through the index, merging its runs, and fetched only
+    // Finished statuses.
+    let analyzed = plan(&indexed[0], true).await;
+    assert!(
+        analyzed.contains("entry_index_reads=1") && !analyzed.contains("entry_index_scans=1"),
+        "{analyzed}"
+    );
+    assert!(analyzed.contains("entry_index_skipped=0"), "{analyzed}");
+    // Backwards too.
+    let analyzed = plan(
+        &indexed[0].replace("DESC NULLS LAST", "ASC NULLS LAST"),
+        true,
+    )
+    .await;
+    assert!(
+        analyzed.contains("entry_index_reads=1") && !analyzed.contains("entry_index_scans=1"),
+        "{analyzed}"
+    );
+
+    // The queue's entries read through its stage tables equal the scan's: the
+    // fixture writes each entry's stage key with its status, as production does.
+    let by_queue = format!(
+        "SELECT entry_id, stage, status FROM sys_vqueue_entry_status WHERE vqueue_id = '{qid}'"
+    );
+    let explained = plan(&by_queue, false).await;
+    assert!(explained.contains("index=vqueue_stages"), "{explained}");
+    let mut read = rows(&by_queue).await;
+    let mut expected = scanned(&by_queue).await;
+    read.sort();
+    expected.sort();
+    assert_eq!(read.len(), 140);
+    assert_eq!(read, expected);
+
+    // More runs than one read merges in its first hour, 260 services in one
+    // lane: the partition scans and sorts instead, before returning anything,
+    // and says why and what discovery examined.
     let mut tx = store.transaction();
-    for n in 0..140u64 {
-        let (stage, status) = statuses[(n % 7) as usize];
-        let created = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(BASE + n));
-        // Pairs share their transition time: ties for the LIMIT to split.
-        let transitioned = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(
-            BASE + 10_000 + (n / 2) * 10,
+    for service in 0..260u64 {
+        let created = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(
+            BASE + 1_000 + service,
         ));
+        let key = EntryKey::new(
+            false,
+            created.to_unix_millis(),
+            1_000 + service,
+            EntryId::new(
+                EntryKind::Invocation,
+                [
+                    200,
+                    service as u8,
+                    (service >> 8) as u8,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                ],
+            ),
+        );
+        let name = format!("s{service}");
+        let stats = EntryStatistics::new(created, key.run_at());
+        tx.put_vqueue_inbox(
+            &qid,
+            Stage::Finished,
+            &key,
+            &EntryValue {
+                status: Status::Succeeded,
+                metadata: EntryMetadata::default(),
+                stats: stats.clone(),
+            },
+        );
+        tx.create_vqueue_entry_status(
+            &EntryContext {
+                qid: &qid,
+                target: &EntryTargetRef::Service {
+                    scope: None,
+                    service: &name,
+                    handler: "h",
+                },
+            },
+            EntryStateRef {
+                stage: Stage::Finished,
+                status: Status::Succeeded,
+                entry_key: &key,
+                metadata: &EntryMetadata::default(),
+                stats: &stats,
+            },
+        );
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+    for sql in &indexed[..2] {
+        let all = scanned(&sql.replace(" LIMIT", " LIMIT 1000000 --")).await;
+        for spelling in SPELLINGS {
+            let sql = sql.replace("DESC NULLS LAST", spelling);
+            same(&rows(&sql).await, &scanned(&sql).await, &all, &sql);
+        }
+    }
+    let analyzed = plan(&indexed[0], true).await;
+    assert!(
+        analyzed.contains("entry_index_scans_too_many_runs=1"),
+        "{analyzed}"
+    );
+    assert!(
+        !analyzed.contains("entry_index_keys_examined=0"),
+        "{analyzed}"
+    );
+}
+
+/// Active entries newest created first, through the lanes of
+/// `entry_by_status_created/1` when every alternative fixes the stage to known
+/// stages: the same rows as the current-status scan, ties included, with the
+/// read's path and work shown. A query that doesn't prove its stages, or wants
+/// another order, reads another way; so does one on a few queues, which reads
+/// the stage tables first, and one without the order.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_entries_read_through_the_status_index_match_the_scan() {
+    use restate_types::vqueues::HandlerRef;
+
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    // The planner reads the index only where it's maintained.
+    Configuration::set(config.clone());
+
+    const BASE: u64 = 1_744_010_000_000;
+    let qid = VQueueId::custom(7, "q");
+    let stages = [
+        (Stage::Inbox, Status::New),
+        (Stage::Running, Status::Started),
+        (Stage::Suspended, Status::Yielded),
+        (Stage::Paused, Status::BackingOff),
+        (Stage::Inbox, Status::BackingOff),
+        (Stage::Finished, Status::Succeeded),
+    ];
+    let mut tx = store.transaction();
+    for n in 0..144u64 {
+        let (stage, status) = stages[(n % 6) as usize];
+        // Pairs share a creation millisecond, apart by their logical clock:
+        // ties for the LIMIT to split.
+        let created = UniqueTimestamp::from_parts_unchecked(BASE + n / 2, n % 2);
         let kind = if n % 5 == 0 {
             EntryKind::StateMutation
         } else {
@@ -700,14 +1302,24 @@ async fn finished_entries_read_through_their_index_match_the_scan() {
             n + 1,
             EntryId::new(kind, [n as u8; 16]),
         );
-        let mut stats = EntryStatistics::new(created, key.run_at());
-        stats.transitioned_at = transitioned;
         let service = ["Utils", "Promises", "Counter"][(n % 3) as usize];
         let handler = if kind == EntryKind::StateMutation {
             HandlerRef::StateMutation
         } else {
             HandlerRef::UserHandler(["call", "run"][(n % 2) as usize])
         };
+        // As in production, the entry's stage table holds it too.
+        let stats = EntryStatistics::new(created, key.run_at());
+        tx.put_vqueue_inbox(
+            &qid,
+            stage,
+            &key,
+            &EntryValue {
+                status,
+                metadata: EntryMetadata::default(),
+                stats: stats.clone(),
+            },
+        );
         tx.create_vqueue_entry_status(
             &EntryContext {
                 qid: &qid,
@@ -757,295 +1369,9 @@ async fn finished_entries_read_through_their_index_match_the_scan() {
         ))
         .await
     };
-    const INDEX: &str = "_idx_finished_entry_by_outcome";
-    let select = "SELECT entry_id, status, transitioned_at FROM sys_vqueue_entry_status";
-    let indexed = [
-        format!(
-            "{select} WHERE stage = 'finished' ORDER BY transitioned_at DESC NULLS LAST LIMIT 7"
-        ),
-        format!(
-            "{select} WHERE stage = 'finished' AND status IN ('failed', 'killed') \
-             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5 OFFSET 2"
-        ),
-        format!(
-            "{select} WHERE stage = 'finished' AND status = 'started' \
-             ORDER BY transitioned_at DESC NULLS LAST LIMIT 3"
-        ),
-        format!(
-            "{select} WHERE stage = 'finished' AND transitioned_at < to_timestamp_millis({}) \
-             ORDER BY transitioned_at DESC NULLS LAST LIMIT 4",
-            BASE + 10_300
-        ),
-        // Renamed above the source, the column is still never NULL.
-        "SELECT entry_id, status, transitioned_at AS finished FROM sys_vqueue_entry_status \
-         WHERE stage = 'finished' ORDER BY finished DESC NULLS LAST LIMIT 6"
-            .into(),
-    ];
-    let scans = [
-        // Status alone doesn't prove the stage.
-        format!(
-            "{select} WHERE status = 'failed' ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
-        ),
-        format!(
-            "{select} WHERE stage = 'finished' OR status = 'new' \
-             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
-        ),
-        format!(
-            "{select} WHERE stage IN ('finished', 'running') \
-             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
-        ),
-        format!("{select} WHERE stage = 'finished' ORDER BY created_at DESC NULLS LAST LIMIT 5"),
-        // A condition outside the allowlist.
-        format!(
-            "{select} WHERE stage = 'finished' AND num_attempts = 0 \
-             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
-        ),
-        // An outer join can add NULLs: nothing is asked of the source.
-        "SELECT e.entry_id, e.status, e.transitioned_at FROM (SELECT 1 AS one) AS o \
-         LEFT JOIN sys_vqueue_entry_status AS e ON e.stage = 'finished' \
-         ORDER BY e.transitioned_at DESC LIMIT 5"
-            .into(),
-    ];
-    // Tie-aware: the transition times in order, and every row a qualifying one.
-    let same =
-        |actual: &[Vec<String>], expected: &[Vec<String>], all: &[Vec<String>], sql: &str| {
-            let times =
-                |rows: &[Vec<String>]| rows.iter().map(|row| row[2].clone()).collect::<Vec<_>>();
-            assert_eq!(times(actual), times(expected), "{sql}");
-            assert!(actual.iter().all(|row| all.contains(row)), "{sql}");
-            assert_eq!(
-                actual.iter().collect::<HashSet<_>>().len(),
-                actual.len(),
-                "{sql}"
-            );
-        };
-    // The ordered column is never NULL: wherever the query puts NULLs, by
-    // default first for DESC, it reads the index in the same plan, but for the
-    // spelling, and gets the same rows. Ascending, it reads the index
-    // backwards, in one plan for every spelling too.
-    let unspelled = |plan: String| plan.replace(" NULLS FIRST", "").replace(" NULLS LAST", "");
-    for sql in &indexed {
-        let all = scanned(&sql.replace(" LIMIT", " LIMIT 1000000 --")).await;
-        for spellings in [SPELLINGS, REVERSED] {
-            let first = sql.replace("DESC NULLS LAST", spellings[0]);
-            let explained = plan(&first, false).await;
-            assert!(explained.contains(INDEX), "{first}: {explained}");
-            for spelling in spellings {
-                let sql = sql.replace("DESC NULLS LAST", spelling);
-                assert_eq!(
-                    unspelled(plan(&sql, false).await),
-                    unspelled(explained.clone()),
-                    "{sql}"
-                );
-                same(&rows(&sql).await, &scanned(&sql).await, &all, &sql);
-            }
-        }
-    }
-    for sql in &scans {
-        let explained = plan(sql, false).await;
-        assert!(!explained.contains(INDEX), "{sql}: {explained}");
-    }
-    // The read went through the index, merging its runs, and fetched only
-    // Finished statuses.
-    let analyzed = plan(&indexed[0], true).await;
-    assert!(
-        analyzed.contains("entry_index_reads=1") && !analyzed.contains("entry_index_scans=1"),
-        "{analyzed}"
-    );
-    assert!(analyzed.contains("entry_index_skipped=0"), "{analyzed}");
-    // Backwards too.
-    let analyzed = plan(
-        &indexed[0].replace("DESC NULLS LAST", "ASC NULLS LAST"),
-        true,
-    )
-    .await;
-    assert!(
-        analyzed.contains("entry_index_reads=1") && !analyzed.contains("entry_index_scans=1"),
-        "{analyzed}"
-    );
-
-    // More runs than one read merges: the partition scans and sorts instead,
-    // before returning anything, and says why and what discovery examined.
-    let mut tx = store.transaction();
-    for handler in 0..260u64 {
-        let created = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(
-            BASE + 1_000 + handler,
-        ));
-        let key = EntryKey::new(
-            false,
-            created.to_unix_millis(),
-            1_000 + handler,
-            EntryId::new(
-                EntryKind::Invocation,
-                [
-                    200,
-                    handler as u8,
-                    (handler >> 8) as u8,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    1,
-                ],
-            ),
-        );
-        let name = format!("h{handler}");
-        tx.create_vqueue_entry_status(
-            &EntryContext {
-                qid: &qid,
-                target: &EntryTargetRef::Service {
-                    scope: None,
-                    service: "Many",
-                    handler: &name,
-                },
-            },
-            EntryStateRef {
-                stage: Stage::Finished,
-                status: Status::Succeeded,
-                entry_key: &key,
-                metadata: &EntryMetadata::default(),
-                stats: &EntryStatistics::new(created, key.run_at()),
-            },
-        );
-    }
-    tx.commit().await.unwrap();
-    drop(tx);
-    for sql in &indexed[..2] {
-        let all = scanned(&sql.replace(" LIMIT", " LIMIT 1000000 --")).await;
-        for spelling in SPELLINGS {
-            let sql = sql.replace("DESC NULLS LAST", spelling);
-            same(&rows(&sql).await, &scanned(&sql).await, &all, &sql);
-        }
-    }
-    let analyzed = plan(&indexed[0], true).await;
-    assert!(
-        analyzed.contains("entry_index_scans_too_many_runs=1"),
-        "{analyzed}"
-    );
-    assert!(
-        !analyzed.contains("entry_index_keys_examined=0"),
-        "{analyzed}"
-    );
-}
-
-/// Active entries newest created first, through `active_entry_by_stage/1` when
-/// every alternative fixes the stage to some of Inbox, Running, Suspended and
-/// Paused: the same rows as the current-status scan, ties included, with the
-/// read's path and work shown. A query that doesn't prove its rows active, or
-/// wants another order, reads as before; so does one on a few queues, which
-/// reads the stage tables first, and one without the order.
-#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
-async fn active_entries_read_through_their_index_match_the_scan() {
-    use restate_types::vqueues::HandlerRef;
-
-    RocksDbManager::init();
-    let manager = PartitionStoreManager::create(true).await.unwrap();
-    let mut store = manager
-        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
-        .await
-        .unwrap();
-    let mut config = Configuration::default();
-    config.common.experimental.set_track_entry_indexes(true);
-    store
-        .verify_and_run_migrations(CancellationToken::new(), &config)
-        .await
-        .unwrap();
-    // The planner reads the index only where it's maintained.
-    Configuration::set(config.clone());
-
-    const BASE: u64 = 1_744_010_000_000;
-    let qid = VQueueId::custom(7, "q");
-    let stages = [
-        (Stage::Inbox, Status::New),
-        (Stage::Running, Status::Started),
-        (Stage::Suspended, Status::Yielded),
-        (Stage::Paused, Status::BackingOff),
-        (Stage::Inbox, Status::BackingOff),
-        (Stage::Finished, Status::Succeeded),
-    ];
-    let mut tx = store.transaction();
-    for n in 0..144u64 {
-        let (stage, status) = stages[(n % 6) as usize];
-        // Pairs share a creation millisecond, apart by their logical clock:
-        // ties for the LIMIT to split.
-        let created = UniqueTimestamp::from_parts_unchecked(BASE + n / 2, n % 2);
-        let kind = if n % 5 == 0 {
-            EntryKind::StateMutation
-        } else {
-            EntryKind::Invocation
-        };
-        let key = EntryKey::new(
-            false,
-            created.to_unix_millis(),
-            n + 1,
-            EntryId::new(kind, [n as u8; 16]),
-        );
-        let service = ["Utils", "Promises", "Counter"][(n % 3) as usize];
-        let handler = if kind == EntryKind::StateMutation {
-            HandlerRef::StateMutation
-        } else {
-            HandlerRef::UserHandler(["call", "run"][(n % 2) as usize])
-        };
-        tx.create_vqueue_entry_status(
-            &EntryContext {
-                qid: &qid,
-                target: &EntryTargetRef::VirtualObject {
-                    scope: None,
-                    service,
-                    key: "k",
-                    handler,
-                },
-            },
-            EntryStateRef {
-                stage,
-                status,
-                entry_key: &key,
-                metadata: &EntryMetadata::default(),
-                stats: &EntryStatistics::new(created, key.run_at()),
-            },
-        );
-    }
-    tx.commit().await.unwrap();
-    drop(tx);
-
-    let session = crate::mocks::v2_session(
-        &manager,
-        vec![(
-            PartitionId::MIN,
-            Partition::new(PartitionId::MIN, KeyRange::FULL),
-        )],
-        2,
-    )
-    .await;
-    let rows = async |sql: &str| crate::mocks::rows(session.as_ref(), sql).await;
-    let plan = async |sql: &str, analyze: bool| {
-        let mode = if analyze {
-            "EXPLAIN ANALYZE"
-        } else {
-            "EXPLAIN"
-        };
-        rows(&format!("{mode} {sql}")).await.concat().join("\n")
-    };
-    // The same query over a scan the index can't serve.
-    let scanned = async |sql: &str| {
-        rows(&sql.replacen(
-            "FROM sys_vqueue_entry_status",
-            "FROM (SELECT * FROM sys_vqueue_entry_status LIMIT 1000000) AS sys_vqueue_entry_status",
-            1,
-        ))
-        .await
-    };
     let queue = rows("SELECT vqueue_id FROM sys_vqueue_entry_status LIMIT 1").await[0][0].clone();
-    const INDEX: &str = "_idx_active_entry_by_stage";
-    const STAGES: &str = "_idx_entry_by_queue";
+    const INDEX: &str = "entry_by_status_created/1";
+    const STAGES: &str = "vqueue_stages";
     let select = "SELECT entry_id, status, created_at FROM sys_vqueue_entry_status";
     let newest = "ORDER BY created_at DESC NULLS LAST";
     let indexed = [
@@ -1072,22 +1398,50 @@ async fn active_entries_read_through_their_index_match_the_scan() {
         ),
         // Alternatives, each of active stages.
         format!("{select} WHERE stage = 'inbox' OR stage = 'suspended' {newest} LIMIT 6"),
-    ];
-    let scans = [
-        // Status alone doesn't prove the stage.
-        format!("{select} WHERE status = 'new' {newest} LIMIT 5"),
-        format!("{select} WHERE stage = 'inbox' OR status = 'new' {newest} LIMIT 5"),
-        format!("{select} WHERE stage IN ('inbox', 'finished') {newest} LIMIT 5"),
-        format!("{select} WHERE stage = 'finished' {newest} LIMIT 5"),
-        format!("{select} WHERE stage = 'unknown' {newest} LIMIT 5"),
-        format!("{select} WHERE stage = 'inbox' ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"),
-        // Conditions outside the allowlist: another column, and alternatives
-        // that aren't each a single stage or status condition.
+        // Any other conditions are checked on each candidate: another column,
+        // arithmetic, and alternatives of several conditions.
         format!("{select} WHERE stage = 'inbox' AND num_attempts = 0 {newest} LIMIT 5"),
+        format!("{select} WHERE stage = 'inbox' AND num_attempts + 1 = 1 {newest} LIMIT 5"),
         format!(
             "{select} WHERE (stage = 'inbox' AND status = 'new') OR stage = 'suspended' \
              {newest} LIMIT 6"
         ),
+        // Alternatives of a stage and a status: each one's lanes, the inbox's,
+        // which hold (inbox, new), though their union restricts neither column.
+        format!("{select} WHERE stage = 'inbox' OR status = 'new' {newest} LIMIT 5"),
+        // The index holds Finished entries too.
+        format!("{select} WHERE stage IN ('inbox', 'finished') {newest} LIMIT 5"),
+        // Lanes that aren't every combination of their stages and statuses:
+        // (inbox, new) and every paused pair. The probe also finds keys of
+        // (inbox, backing-off), which no lane reads.
+        format!(
+            "{select} WHERE stage IN ('inbox', 'paused') AND status IN ('new', 'paused') \
+             {newest} LIMIT 5"
+        ),
+        // A stage and a status that rule each other out leave no lane: the
+        // read returns nothing, as the scan does.
+        format!("{select} WHERE stage = 'inbox' AND status = 'paused' {newest} LIMIT 5"),
+        // A status alone: the only entries the index doesn't hold, those in a
+        // stage this binary doesn't know, show no status and match none.
+        format!("{select} WHERE status = 'new' {newest} LIMIT 5"),
+        // Alternatives that tie each stage to its own time: the read keeps
+        // both stages from the earlier time, wider than the condition, and
+        // checks each row. Oldest first, it visits the inbox entries before
+        // the later time, and drops them.
+        format!(
+            "{select} WHERE (stage = 'inbox' AND created_at >= to_timestamp_millis({})) \
+             OR (stage = 'finished' AND created_at >= to_timestamp_millis({})) {newest} LIMIT 10",
+            BASE + 50,
+            BASE + 20
+        ),
+    ];
+    let scans = [
+        // An alternative that restricts no lane column: every lane.
+        format!("{select} WHERE stage = 'inbox' OR num_attempts = 0 {newest} LIMIT 5"),
+        // `unknown` names no stage: the query selects nothing before any read.
+        format!("{select} WHERE stage = 'unknown' {newest} LIMIT 5"),
+        // The transition index's order.
+        format!("{select} WHERE stage = 'inbox' ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"),
     ];
     // Tie-aware: the creation times in order, and every row a qualifying one.
     let same =
@@ -1128,18 +1482,27 @@ async fn active_entries_read_through_their_index_match_the_scan() {
         let explained = plan(sql, false).await;
         assert!(!explained.contains(INDEX), "{sql}: {explained}");
     }
-    // A few queues read the stage tables first; without the order, a few
-    // active stages read them too.
-    for sql in [
-        format!("{select} WHERE vqueue_id = '{queue}' AND stage = 'inbox' {newest} LIMIT 5"),
-        format!("{select} WHERE stage IN ('inbox', 'paused') LIMIT 5"),
-    ] {
-        let explained = plan(&sql, false).await;
-        assert!(
-            explained.contains(STAGES) && !explained.contains(INDEX),
-            "{sql}: {explained}"
-        );
-    }
+    // A few queues read the stage tables first, and the status index's lanes,
+    // in the same order, where a partition can't; without the order, a few
+    // active stages read the lanes.
+    let sql = format!("{select} WHERE vqueue_id = '{queue}' AND stage = 'inbox' {newest} LIMIT 5");
+    let explained = plan(&sql, false).await;
+    assert!(
+        explained.contains(&format!(
+            "index={STAGES}, alternatives=[{INDEX}, entry_by_created/1]"
+        )),
+        "{sql}: {explained}"
+    );
+    let all = scanned(&sql.replace(" LIMIT", " LIMIT 1000000 --")).await;
+    let read = rows(&sql).await;
+    assert!(!read.is_empty(), "{sql}");
+    same(&read, &scanned(&sql).await, &all, &sql);
+    let sql = format!("{select} WHERE stage IN ('inbox', 'paused') LIMIT 5");
+    let explained = plan(&sql, false).await;
+    assert!(
+        explained.contains("index=entry_by_status_created/1"),
+        "{sql}: {explained}"
+    );
     // The read went through the index and skipped nothing.
     let analyzed = plan(&indexed[0], true).await;
     assert!(
@@ -1158,27 +1521,39 @@ async fn active_entries_read_through_their_index_match_the_scan() {
         "{analyzed}"
     );
 
-    // More runs than one read merges: the partition scans and sorts instead,
-    // before returning anything, and says why and what discovery examined.
+    // More runs than one read merges in its first hour, 260 services in one
+    // lane: the partition scans and sorts instead, before returning anything,
+    // and says why and what discovery examined.
     let mut tx = store.transaction();
-    for handler in 0..260u64 {
-        let created = UniqueTimestamp::from_parts_unchecked(BASE + 1_000 + handler, 0);
+    for service in 0..260u64 {
+        let created = UniqueTimestamp::from_parts_unchecked(BASE + 1_000 + service, 0);
         let mut remainder = [0; 16];
-        remainder[..3].copy_from_slice(&[200, handler as u8, (handler >> 8) as u8]);
+        remainder[..3].copy_from_slice(&[200, service as u8, (service >> 8) as u8]);
         let key = EntryKey::new(
             false,
             created.to_unix_millis(),
-            1_000 + handler,
+            1_000 + service,
             EntryId::new(EntryKind::Invocation, remainder),
         );
-        let name = format!("h{handler}");
+        let name = format!("s{service}");
+        let stats = EntryStatistics::new(created, key.run_at());
+        tx.put_vqueue_inbox(
+            &qid,
+            Stage::Inbox,
+            &key,
+            &EntryValue {
+                status: Status::New,
+                metadata: EntryMetadata::default(),
+                stats: stats.clone(),
+            },
+        );
         tx.create_vqueue_entry_status(
             &EntryContext {
                 qid: &qid,
                 target: &EntryTargetRef::Service {
                     scope: None,
-                    service: "Many",
-                    handler: &name,
+                    service: &name,
+                    handler: "h",
                 },
             },
             EntryStateRef {
@@ -1186,7 +1561,7 @@ async fn active_entries_read_through_their_index_match_the_scan() {
                 status: Status::New,
                 entry_key: &key,
                 metadata: &EntryMetadata::default(),
-                stats: &EntryStatistics::new(created, key.run_at()),
+                stats: &stats,
             },
         );
     }
@@ -1207,5 +1582,619 @@ async fn active_entries_read_through_their_index_match_the_scan() {
     assert!(
         !analyzed.contains("entry_index_keys_examined=0"),
         "{analyzed}"
+    );
+}
+
+/// The active entries, the inbox's of some statuses and every other active
+/// stage's, read through the status index the lanes one of the query's
+/// alternatives admits: the same rows as the scan, newest or oldest first,
+/// without walking (inbox, scheduled), where most entries may wait. The
+/// alternatives' union, which restricts no status, would read every inbox lane.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_entries_read_only_the_lanes_their_alternatives_admit() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    Configuration::set(config.clone());
+
+    // 20 active entries among 180 scheduled ones, all in one hour.
+    const BASE: u64 = 1_744_050_000_000;
+    const ACTIVE: u64 = 20;
+    const SCHEDULED: u64 = 180;
+    let active = [
+        (Stage::Inbox, Status::New),
+        (Stage::Running, Status::Started),
+        (Stage::Suspended, Status::Yielded),
+        (Stage::Paused, Status::BackingOff),
+        (Stage::Inbox, Status::Yielded),
+    ];
+    let qid = VQueueId::custom(7, "q");
+    let mut tx = store.transaction();
+    for n in 0..ACTIVE + SCHEDULED {
+        let (stage, status) = if n % 10 == 0 {
+            active[(n / 10) as usize % active.len()]
+        } else {
+            (Stage::Inbox, Status::Scheduled)
+        };
+        let created = UniqueTimestamp::from_parts_unchecked(BASE + n, 0);
+        let key = EntryKey::new(
+            false,
+            created.to_unix_millis(),
+            n + 1,
+            EntryId::new(EntryKind::Invocation, [n as u8; 16]),
+        );
+        let stats = EntryStatistics::new(created, key.run_at());
+        tx.put_vqueue_inbox(
+            &qid,
+            stage,
+            &key,
+            &EntryValue {
+                status,
+                metadata: EntryMetadata::default(),
+                stats: stats.clone(),
+            },
+        );
+        tx.create_vqueue_entry_status(
+            &EntryContext {
+                qid: &qid,
+                target: &EntryTargetRef::Service {
+                    scope: None,
+                    service: "Utils",
+                    handler: "run",
+                },
+            },
+            EntryStateRef {
+                stage,
+                status,
+                entry_key: &key,
+                metadata: &EntryMetadata::default(),
+                stats: &stats,
+            },
+        );
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let session = crate::mocks::v2_session(
+        &manager,
+        vec![(
+            PartitionId::MIN,
+            Partition::new(PartitionId::MIN, KeyRange::FULL),
+        )],
+        2,
+    )
+    .await;
+    let rows = async |sql: &str| crate::mocks::rows(session.as_ref(), sql).await;
+    let metric = |plan: &str, name: &str| -> u64 {
+        let (_, value) = plan.split_once(&format!("{name}=")).expect(name);
+        let digits = value.find(|c: char| !c.is_ascii_digit()).unwrap();
+        value[..digits].parse().unwrap()
+    };
+    for direction in ["DESC", "ASC"] {
+        let sql = format!(
+            "SELECT entry_id, status, created_at FROM sys_vqueue_entry_status \
+             WHERE stage IN ('inbox', 'running', 'suspended', 'paused') AND ((stage = 'inbox' \
+             AND status IN ('new', 'backing-off', 'started', 'ready', 'yielded')) \
+             OR stage = 'running' OR stage = 'suspended' OR stage = 'paused') \
+             ORDER BY created_at {direction} NULLS LAST LIMIT 250"
+        );
+        let read = rows(&sql).await;
+        let scanned = rows(&sql.replacen(
+            "FROM sys_vqueue_entry_status",
+            "FROM (SELECT * FROM sys_vqueue_entry_status LIMIT 1000000) AS sys_vqueue_entry_status",
+            1,
+        ))
+        .await;
+        assert_eq!(read.len(), ACTIVE as usize, "{sql}");
+        assert_eq!(read, scanned, "{sql}");
+        // Through the index, its keys alone, examining each active entry's key
+        // and a few more as the lanes open, not the 180 scheduled ones.
+        let analyzed = rows(&format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert!(
+            analyzed.contains("entry_index_reads=1") && !analyzed.contains("entry_index_scans=1"),
+            "{analyzed}"
+        );
+        let examined = metric(&analyzed, "entry_index_keys_examined");
+        assert!(
+            examined < 2 * ACTIVE,
+            "{direction}: {examined} keys examined"
+        );
+    }
+}
+
+/// `vqueue_stages`, the scheduler's stage records, holds every column of
+/// an entry status but the metadata exactly as the status does, so a query of
+/// `sys_vqueue_entry_status` or `sys_vqueues` that restricts stages or queues
+/// and needs no metadata column reads the records alone: the same rows as the
+/// scan, no status fetched, no value decoded for key columns. With the
+/// deployment, the read fetches each record's status and shows its current
+/// deployment, as before, even for an entry pinned since its last stage write.
+/// Unrestricted queries and entry-ID lookups keep their accesses.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_stage_index_covers_both_tables() {
+    use restate_limiter::LimitKey;
+    use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
+    use restate_storage_api::vqueue_table::{ReadVQueueTable, StoredEntryRef};
+    use restate_types::LockName;
+    use restate_types::identifiers::partitioner::HashPartitioner;
+    use restate_types::vqueues::HandlerRef;
+
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    const BASE: u64 = 1_744_040_000_000;
+    let at = |seconds: u64| {
+        UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(BASE + seconds * 1_000))
+            .unwrap()
+    };
+    // Each object's queue is under its key's partition key, as the lock names
+    // below say.
+    let hash = HashPartitioner::compute_partition_key;
+    let (a, b) = (
+        VQueueId::custom(hash("k"), "a"),
+        VQueueId::custom(hash("j"), "b"),
+    );
+    let target = |kind: EntryKind| EntryTargetRef::VirtualObject {
+        scope: None,
+        service: "Counter",
+        key: "k",
+        handler: match kind {
+            EntryKind::StateMutation => HandlerRef::StateMutation,
+            _ => HandlerRef::UserHandler("add"),
+        },
+    };
+    // Queue, stage, status, lock, run time, kind and deployment of each entry,
+    // written as the scheduler writes them: the status and its stage record,
+    // with the same tuple, status, metadata and statistics.
+    let entries = [
+        (
+            &a,
+            Stage::Inbox,
+            Status::New,
+            false,
+            5,
+            EntryKind::Invocation,
+            None,
+        ),
+        (
+            &a,
+            Stage::Inbox,
+            Status::BackingOff,
+            false,
+            1,
+            EntryKind::Invocation,
+            Some("dp_a"),
+        ),
+        (
+            &a,
+            Stage::Inbox,
+            Status::New,
+            false,
+            3,
+            EntryKind::StateMutation,
+            None,
+        ),
+        (
+            &a,
+            Stage::Running,
+            Status::Started,
+            true,
+            0,
+            EntryKind::Invocation,
+            None,
+        ),
+        (
+            &a,
+            Stage::Suspended,
+            Status::Started,
+            true,
+            0,
+            EntryKind::Invocation,
+            Some("dp_a"),
+        ),
+        (
+            &b,
+            Stage::Paused,
+            Status::BackingOff,
+            false,
+            0,
+            EntryKind::Invocation,
+            Some("dp_b"),
+        ),
+        (
+            &b,
+            Stage::Finished,
+            Status::Succeeded,
+            false,
+            0,
+            EntryKind::Invocation,
+            Some("dp_a"),
+        ),
+        (
+            &b,
+            Stage::Finished,
+            Status::Failed,
+            false,
+            0,
+            EntryKind::Invocation,
+            Some("dp_b"),
+        ),
+        (
+            &b,
+            Stage::Running,
+            Status::Started,
+            true,
+            0,
+            EntryKind::Invocation,
+            Some("dp_b"),
+        ),
+    ];
+    let mut tx = store.transaction();
+    for (qid, lock) in [(&a, "Counter/k"), (&b, "Counter/j")] {
+        tx.create_vqueue(
+            qid,
+            &VQueueMeta::new(
+                at(0),
+                None,
+                LimitKey::None,
+                VQueueLink::Lock(LockName::parse(lock).unwrap()),
+            ),
+        );
+    }
+    let mut ids = Vec::new();
+    for (n, &(qid, stage, status, has_lock, run_at, kind, deployment)) in entries.iter().enumerate()
+    {
+        let n = n as u64;
+        let key = EntryKey::new(
+            has_lock,
+            at(run_at).to_unix_millis(),
+            n + 1,
+            EntryId::new(kind, [n as u8 + 1; 16]),
+        );
+        let mut stats = EntryStatistics::new(at(n), key.run_at());
+        stats.transitioned_at = at(20 + n);
+        stats.num_attempts = n as u32;
+        stats.num_errors = (n % 2) as u32;
+        let metadata = EntryMetadata {
+            deployment: deployment.map(|deployment| deployment.to_restring()),
+            ..Default::default()
+        };
+        tx.create_vqueue_entry_status(
+            &EntryContext {
+                qid,
+                target: &target(kind),
+            },
+            EntryStateRef {
+                stage,
+                status,
+                entry_key: &key,
+                metadata: &metadata,
+                stats: &stats,
+            },
+        );
+        tx.put_vqueue_inbox(
+            qid,
+            stage,
+            &key,
+            &EntryValue {
+                status,
+                metadata,
+                stats,
+            },
+        );
+        ids.push((
+            key.entry_id().to_base_id(qid.partition_key()),
+            key.entry_id().display(qid.partition_key()).to_string(),
+        ));
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+    // The running entry of `a` is pinned to a deployment, as the processor
+    // pins one: its status only.
+    let (pinned_id, pinned) = ids[3].clone();
+    let mut tx = store.transaction();
+    let header = tx
+        .get_vqueue_entry_status(&pinned_id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.update_vqueue_entry_status(
+        &EntryContext {
+            qid: &a,
+            target: &target(EntryKind::Invocation),
+        },
+        StoredEntryRef::from_header(&header),
+        EntryStateRef {
+            metadata: &EntryMetadata {
+                deployment: Some("dp_new".to_restring()),
+                ..Default::default()
+            },
+            ..EntryStateRef::from_header(&header)
+        },
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let session = crate::mocks::v2_session(
+        &manager,
+        vec![(
+            PartitionId::MIN,
+            Partition::new(PartitionId::MIN, KeyRange::FULL),
+        )],
+        2,
+    )
+    .await;
+    let rows = async |sql: &str| crate::mocks::rows(session.as_ref(), sql).await;
+    let sorted = async |sql: &str| {
+        let mut rows = rows(sql).await;
+        rows.sort();
+        rows
+    };
+    // The same query over a scan of every status: the view and the table over a
+    // subquery that no index serves.
+    let view = include_str!("../../catalog/vqueues.sql")
+        .split_once(" AS SELECT")
+        .unwrap()
+        .1
+        .replace(
+            "restate.public.sys_vqueue_entry_status AS es",
+            "(SELECT * FROM restate.public.sys_vqueue_entry_status LIMIT 1000000) AS es",
+        );
+    let scanned = |sql: &str| {
+        format!(
+            "WITH sys_vqueues AS (SELECT{view}), \
+             statuses AS (SELECT * FROM sys_vqueue_entry_status LIMIT 1000000) {}",
+            sql.replace("FROM sys_vqueue_entry_status", "FROM statuses")
+        )
+    };
+    let analyze = async |sql: &str| {
+        rows(&format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n")
+    };
+
+    // Covered: the stage records alone.
+    for (sql, decoded) in [
+        (
+            "SELECT entry_id, status FROM sys_vqueue_entry_status WHERE stage = 'finished'".to_owned(),
+            2,
+        ),
+        (
+            "SELECT entry_id, num_attempts, num_errors FROM sys_vqueue_entry_status \
+             WHERE stage IN ('running', 'suspended')"
+                .to_owned(),
+            3,
+        ),
+        (
+            format!("SELECT stage, count(*) FROM sys_vqueue_entry_status WHERE vqueue_id = '{a}' GROUP BY stage"),
+            0,
+        ),
+        (
+            "SELECT v.entry_id AS id FROM sys_vqueues v WHERE v.stage = 'finished' \
+             AND (v.stage = 'finished' AND v.status IN ('succeeded', 'failed', 'cancelled', 'killed')) \
+             ORDER BY v.created_at DESC NULLS LAST LIMIT 250"
+                .to_owned(),
+            2,
+        ),
+        (
+            "SELECT id, COUNT(*) AS workload FROM sys_vqueues \
+             WHERE stage IN ('inbox', 'running', 'suspended', 'paused') \
+             GROUP BY id ORDER BY workload DESC LIMIT 251"
+                .to_owned(),
+            0,
+        ),
+        (
+            "SELECT MIN(v.transitioned_at) AS oldest_inboxed_at FROM sys_vqueues v \
+             WHERE v.id IN (SELECT vm.id FROM sys_vqueue_meta vm \
+             WHERE vm.service_name = 'Counter' AND vm.lock_name = 'Counter/k' AND vm.scope IS NULL) \
+             AND v.stage = 'inbox'"
+                .to_owned(),
+            3,
+        ),
+        (
+            format!(
+                "SELECT id AS vqueue_id, entry_id AS id, entry_kind AS kind, stage, status, has_lock, \
+                 run_at, sequence_number, created_at, transitioned_at \
+                 FROM sys_vqueues WHERE id = '{a}' AND stage = 'inbox' LIMIT 26"
+            ),
+            3,
+        ),
+    ] {
+        let expected = sorted(&scanned(&sql)).await;
+        // Not empty, nor an aggregate of no rows, such as the oldest entry of a
+        // queue the lock name didn't find.
+        assert!(
+            !expected.is_empty() && expected.iter().flatten().all(|value| !value.is_empty()),
+            "{sql}: {expected:?}"
+        );
+        assert_eq!(sorted(&sql).await, expected, "{sql}");
+        let plan = analyze(&sql).await;
+        assert!(
+            plan.contains("index=vqueue_stages")
+                && plan.contains(&format!("stage_values_decoded={decoded}"))
+                && !plan.contains("primary_keys_fetched"),
+            "covered: {sql}: {plan}"
+        );
+    }
+
+    // With the deployment: each record's status, its current deployment.
+    for (sql, expected) in [
+        (
+            format!(
+                "SELECT entry_id, deployment FROM sys_vqueues WHERE id = '{a}' AND entry_id = '{pinned}'"
+            ),
+            "dp_new",
+        ),
+        (
+            format!(
+                "SELECT entry_id, deployment FROM sys_vqueue_entry_status \
+                 WHERE vqueue_id = '{a}' AND stage = 'running'"
+            ),
+            "dp_new",
+        ),
+    ] {
+        assert_eq!(
+            rows(&sql).await,
+            [[pinned.clone(), expected.to_owned()]],
+            "{sql}"
+        );
+    }
+    let sql = format!("SELECT entry_id, deployment FROM sys_vqueues WHERE id = '{a}'");
+    assert_eq!(sorted(&sql).await, sorted(&scanned(&sql)).await);
+    let plan = analyze(&sql).await;
+    assert!(
+        plan.contains("index=vqueue_stages")
+            && plan.contains("primary_keys_fetched=5")
+            && !plan.contains("stage_keys_visited"),
+        "fetched: {plan}"
+    );
+
+    // Unrestricted, and entry IDs: the scan and the lookup, as before.
+    for (sql, access) in [
+        (
+            "SELECT entry_id, status FROM sys_vqueue_entry_status".to_owned(),
+            "TableScanExec",
+        ),
+        (
+            format!("SELECT status FROM sys_vqueues WHERE entry_id = '{pinned}'"),
+            "MultiGetExec",
+        ),
+    ] {
+        assert_eq!(sorted(&sql).await, sorted(&scanned(&sql)).await, "{sql}");
+        let plan = analyze(&sql).await;
+        assert!(
+            plan.contains(access) && !plan.contains("IndexScanExec"),
+            "{sql}: {plan}"
+        );
+    }
+    assert_eq!(
+        sorted("SELECT * FROM sys_vqueues").await,
+        sorted(&scanned("SELECT * FROM sys_vqueues")).await
+    );
+
+    // A read that fetches statuses first rejects the records that fail the
+    // conditions their values answer; a condition on the deployment is checked
+    // on the fetched status only, and qualifies the rows after. Conditions on
+    // the key alone install no check: navigation applies them already.
+    for (sql, work) in [
+        (
+            format!(
+                "SELECT entry_id, deployment FROM sys_vqueues WHERE id = '{a}' AND status = 'new'"
+            ),
+            &[
+                "index_keys_visited=5",
+                "index_keys_rejected=3",
+                "primary_keys_fetched=2",
+            ][..],
+        ),
+        (
+            "SELECT entry_id FROM sys_vqueue_entry_status \
+             WHERE deployment = 'dp_new' AND stage = 'running'"
+                .to_owned(),
+            &["index_keys_visited=2", "primary_keys_fetched=2"],
+        ),
+        (
+            "SELECT entry_id FROM sys_vqueue_entry_status \
+             WHERE stage IN ('inbox', 'running') AND (status = 'new' OR deployment = 'dp_new')"
+                .to_owned(),
+            &["index_keys_visited=5", "primary_keys_fetched=5"],
+        ),
+    ] {
+        let expected = sorted(&scanned(&sql)).await;
+        assert!(!expected.is_empty(), "{sql}");
+        assert_eq!(sorted(&sql).await, expected, "{sql}");
+        let plan = analyze(&sql).await;
+        let rejects = work
+            .iter()
+            .any(|metric| metric.starts_with("index_keys_rejected"));
+        assert!(
+            work.iter().all(|metric| plan.contains(metric))
+                && plan.contains("index_keys_rejected=") == rejects,
+            "{sql}: {plan}"
+        );
+    }
+    assert_eq!(
+        rows("SELECT entry_id FROM sys_vqueue_entry_status WHERE deployment = 'dp_new' AND stage = 'running'")
+            .await,
+        [[pinned.clone()]]
+    );
+
+    // A condition that can fail installs no check, whatever the others say: a
+    // record a status condition would reject must still reach the division, as
+    // it does when every status is fetched. The physical order is fixed here:
+    // the division first.
+    let schema = VqueueEntryStatus::arrow_schema();
+    let df_schema = DFSchema::try_from(schema.as_ref().clone()).unwrap();
+    let physical = |expr| {
+        SessionContext::new()
+            .create_physical_expr(expr, &df_schema)
+            .unwrap()
+    };
+    let failed = || col("status").eq(lit(ScalarValue::LargeUtf8(Some("failed".to_owned()))));
+    let dividing = physical(
+        (col("num_attempts") / col("num_errors"))
+            .gt(lit(0u32))
+            .and(failed()),
+    );
+    let comparing = physical(col("num_attempts").gt(lit(0u32)).and(failed()));
+    // Conditions on the key alone: navigation applies them.
+    let keyed = physical(
+        col("stage")
+            .eq(lit(ScalarValue::LargeUtf8(Some("running".to_owned()))))
+            .and(col("has_lock").eq(lit(true))),
+    );
+    let prefilters = |predicate| {
+        super::read::covered_prefilter(Some(predicate), &schema)
+            .unwrap()
+            .is_some()
+    };
+    assert_eq!(
+        [
+            prefilters(&dividing),
+            prefilters(&comparing),
+            prefilters(&keyed)
+        ],
+        [false, true, false],
+        "only_safe_value_conditions_prefilter"
+    );
+    let outcome = async |sql: &str| {
+        let result = session
+            .execute(sql, Default::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let batches: Vec<RecordBatch> = result
+            .stream
+            .try_collect()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+    };
+    let sql = format!(
+        "SELECT entry_id, deployment FROM sys_vqueues \
+         WHERE id = '{a}' AND num_attempts / num_errors > 0 AND status = 'backing-off'"
+    );
+    let (read, scan) = (outcome(&sql).await, outcome(&scanned(&sql)).await);
+    assert!(
+        [&read, &scan].iter().all(|outcome| outcome
+            .as_ref()
+            .is_err_and(|error| error.contains("Divide by zero"))),
+        "{read:?} {scan:?}"
     );
 }

@@ -8,25 +8,28 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use futures::Stream;
+use bytes::{Bytes, BytesMut};
+use futures::{Stream, StreamExt};
 use futures_util::stream;
+use rocksdb::DBRawIteratorWithThreadMode;
 
-use restate_memory::{LocalMemoryLease, LocalMemoryPool};
-use restate_rocksdb::{Priority, RocksDbReadPerfGuard};
-use restate_storage_api::journal_table::{
-    JournalEntry, ReadJournalTable, ScanJournalTable, ScanJournalTableRange, WriteJournalTable,
-};
+use restate_core::io::IoExecutor;
+use restate_memory::{ClaimedMemoryPool, LocalMemoryLease, LocalMemoryPool};
+use restate_rocksdb::RocksDbReadPerfGuard;
+use restate_storage_api::journal_table::{JournalEntry, ReadJournalTable, WriteJournalTable};
 use restate_storage_api::protobuf_types::PartitionStoreProtobufValue;
 use restate_storage_api::{BudgetedReadError, Result, StorageError};
 use restate_types::identifiers::{
-    EntryIndex, InvocationId, InvocationUuid, JournalEntryId, PartitionKey, WithPartitionKey,
+    EntryIndex, InvocationId, InvocationUuid, PartitionKey, WithPartitionKey,
 };
 
 use crate::TableKind::Journal;
+use crate::budgeted_reads::{MAX_INLINE_ROWS, budgeted_get};
 use crate::keys::{DecodeTableKey, EncodeTableKey, KeyKind, define_table_key};
+use crate::scan::PhysicalScan;
 use crate::{
-    PartitionStore, PartitionStoreSnapshot, PartitionStoreTransaction, StorageAccess,
-    StorageIterator, StorageRead, TableScan, break_on_err,
+    PartitionDb, PartitionStore, PartitionStoreSnapshot, PartitionStoreTransaction, StorageAccess,
+    StorageIterator, StorageRead, TableScan, TableScanIterationDecision, convert_to_upper_bound,
 };
 
 define_table_key!(
@@ -119,73 +122,6 @@ fn get_journal_entry<S: StorageRead>(
     storage.get_value_proto(key)
 }
 
-/// Budget-gated point read with a unified reserve-read-adjust loop.
-///
-/// Each iteration reads the raw value from RocksDB, compares the actual byte
-/// size against the lease held so far, and either:
-/// - **decodes immediately** when the lease already covers the value,
-/// - **tops up synchronously** via [`LocalMemoryPool::try_reserve`] when the
-///   delta is small enough,
-/// - **drops the pinned slice** (to avoid pinning RocksDB memtable memory
-///   across `.await`), awaits the deficit via [`LocalMemoryPool::reserve`],
-///   then retries.
-///
-/// On the very first iteration the lease is empty, so the first `try_reserve`
-/// acts as the fast path (single RocksDB read, no `.await` when budget is
-/// immediately available).
-async fn get_journal_entry_budgeted<S: StorageRead>(
-    storage: &mut S,
-    invocation_id: &InvocationId,
-    journal_index: u32,
-    budget: &mut LocalMemoryPool,
-) -> std::result::Result<Option<(JournalEntry, LocalMemoryLease)>, BudgetedReadError> {
-    let key = write_journal_entry_key(invocation_id, journal_index);
-
-    // Serialize key once — reused for all reads.
-    let buf = {
-        let key_buf = storage.cleared_key_buffer_mut(key.serialized_length());
-        key.serialize_to(key_buf);
-        key_buf.split()
-    };
-
-    let mut lease = budget.empty_lease();
-
-    loop {
-        // Read raw value from RocksDB.
-        // RocksDbPerfGuard is !Send and must not live across .await.
-        let deficit = {
-            let _x = RocksDbReadPerfGuard::new("get-journal-entry-budgeted");
-            let Some(pinned) = storage.get(KeyKind::Journal, &buf)? else {
-                return Ok(None);
-            };
-
-            let raw_size = pinned.as_ref().len();
-            if raw_size <= lease.size() {
-                // Lease already covers (or exceeds) the value — shrink and decode.
-                lease.shrink(lease.size() - raw_size);
-                let mut slice = pinned.as_ref();
-                let entry = JournalEntry::decode(&mut slice)?;
-                return Ok(Some((entry, lease)));
-            }
-
-            // Need more budget. Try synchronous top-up first.
-            let deficit = raw_size - lease.size();
-            if let Some(extra) = budget.try_reserve(deficit) {
-                lease.merge(extra);
-                let mut slice = pinned.as_ref();
-                let entry = JournalEntry::decode(&mut slice)?;
-                return Ok(Some((entry, lease)));
-            }
-
-            deficit
-        };
-
-        // Pinned slice dropped — safe to .await now.
-        let extra = budget.reserve(deficit, lease.size()).await?;
-        lease.merge(extra);
-    }
-}
-
 fn get_journal<'a, S: StorageRead>(
     storage: &'a S,
     invocation_id: &InvocationId,
@@ -199,6 +135,13 @@ fn get_journal<'a, S: StorageRead>(
     let iter = storage.iterator_from(TableScan::Prefix(key))?;
 
     Ok(JournalEntryIter::new(iter, journal_length))
+}
+
+fn journal_physical_scan(invocation_id: &InvocationId) -> PhysicalScan<Bytes> {
+    let key = JournalKey::builder()
+        .partition_key(invocation_id.partition_key())
+        .invocation_uuid(invocation_id.invocation_uuid());
+    TableScan::Prefix(key).into()
 }
 
 fn delete_journal<S: StorageAccess>(
@@ -238,84 +181,6 @@ impl ReadJournalTable for PartitionStore {
             journal_length,
         )?))
     }
-
-    async fn get_journal_entry_budgeted(
-        &mut self,
-        invocation_id: &InvocationId,
-        journal_index: u32,
-        budget: &mut LocalMemoryPool,
-    ) -> std::result::Result<Option<(JournalEntry, LocalMemoryLease)>, BudgetedReadError> {
-        self.assert_partition_key(invocation_id)?;
-        get_journal_entry_budgeted(self, invocation_id, journal_index, budget).await
-    }
-
-    fn get_journal_budgeted<'a>(
-        &'a self,
-        invocation_id: &InvocationId,
-        journal_length: EntryIndex,
-        budget: &'a mut LocalMemoryPool,
-    ) -> Result<
-        impl Stream<
-            Item = std::result::Result<
-                (EntryIndex, JournalEntry, LocalMemoryLease),
-                BudgetedReadError,
-            >,
-        > + Send
-        + 'a,
-    > {
-        self.assert_partition_key(invocation_id)?;
-        let iter = get_journal(self, invocation_id, journal_length)?;
-        Ok(budgeted_journal_stream(iter, budget))
-    }
-}
-
-impl ScanJournalTable for PartitionStore {
-    fn for_each_journal<
-        F: FnMut((JournalEntryId, JournalEntry)) -> std::ops::ControlFlow<()> + Send + Sync + 'static,
-    >(
-        &self,
-        range: ScanJournalTableRange,
-        mut f: F,
-    ) -> Result<impl Future<Output = Result<()>> + Send> {
-        let scan = match range {
-            ScanJournalTableRange::PartitionKey(partition_key) => {
-                TableScan::ScanPartitionKeyRange::<JournalKeyBuilder>(partition_key)
-            }
-            ScanJournalTableRange::InvocationId(invocation_id) => {
-                let start_partition_key = invocation_id.start().partition_key();
-                let end_partition_key = invocation_id.end().partition_key();
-                let start = JournalKey::builder()
-                    .partition_key(start_partition_key)
-                    .invocation_uuid(invocation_id.start().invocation_uuid());
-
-                let end = JournalKey::builder()
-                    .partition_key(end_partition_key)
-                    .invocation_uuid(invocation_id.end().invocation_uuid());
-
-                TableScan::RangeInclusive(start, end)
-            }
-        };
-
-        self.iterator_for_each(
-            "df-v1-journal",
-            Priority::Low,
-            scan,
-            move |(mut key, mut value)| {
-                let journal_key = break_on_err(JournalKey::deserialize_from(&mut key))?;
-                let journal_entry = break_on_err(JournalEntry::decode(&mut value))?;
-
-                let (partition_key, invocation_uuid, entry_index) = journal_key.split();
-
-                let journal_entry_id = JournalEntryId::from_parts(
-                    InvocationId::from_parts(partition_key, invocation_uuid),
-                    entry_index,
-                );
-
-                f((journal_entry_id, journal_entry)).map_break(Ok)
-            },
-        )
-        .map_err(|_| StorageError::OperationalError)
-    }
 }
 
 impl ReadJournalTable for PartitionStoreTransaction<'_> {
@@ -329,16 +194,6 @@ impl ReadJournalTable for PartitionStoreTransaction<'_> {
         get_journal_entry(self, invocation_id, journal_index)
     }
 
-    async fn get_journal_entry_budgeted(
-        &mut self,
-        invocation_id: &InvocationId,
-        journal_index: u32,
-        budget: &mut LocalMemoryPool,
-    ) -> std::result::Result<Option<(JournalEntry, LocalMemoryLease)>, BudgetedReadError> {
-        self.assert_partition_key(invocation_id)?;
-        get_journal_entry_budgeted(self, invocation_id, journal_index, budget).await
-    }
-
     fn get_journal<'a>(
         &'a self,
         invocation_id: &InvocationId,
@@ -350,25 +205,6 @@ impl ReadJournalTable for PartitionStoreTransaction<'_> {
             invocation_id,
             journal_length,
         )?))
-    }
-
-    fn get_journal_budgeted<'a>(
-        &'a self,
-        invocation_id: &InvocationId,
-        journal_length: EntryIndex,
-        budget: &'a mut LocalMemoryPool,
-    ) -> Result<
-        impl Stream<
-            Item = std::result::Result<
-                (EntryIndex, JournalEntry, LocalMemoryLease),
-                BudgetedReadError,
-            >,
-        > + Send
-        + 'a,
-    > {
-        self.assert_partition_key(invocation_id)?;
-        let iter = get_journal(self, invocation_id, journal_length)?;
-        Ok(budgeted_journal_stream(iter, budget))
     }
 }
 
@@ -383,16 +219,6 @@ impl ReadJournalTable for PartitionStoreSnapshot<'_> {
         get_journal_entry(self, invocation_id, journal_index)
     }
 
-    async fn get_journal_entry_budgeted(
-        &mut self,
-        invocation_id: &InvocationId,
-        journal_index: u32,
-        budget: &mut LocalMemoryPool,
-    ) -> std::result::Result<Option<(JournalEntry, LocalMemoryLease)>, BudgetedReadError> {
-        self.assert_partition_key(invocation_id)?;
-        get_journal_entry_budgeted(self, invocation_id, journal_index, budget).await
-    }
-
     fn get_journal<'a>(
         &'a self,
         invocation_id: &InvocationId,
@@ -405,12 +231,58 @@ impl ReadJournalTable for PartitionStoreSnapshot<'_> {
             journal_length,
         )?))
     }
+}
 
-    fn get_journal_budgeted<'a>(
+impl PartitionStore {
+    /// Budget-gated point read of a single journal entry.
+    ///
+    /// Fetches raw bytes from the store, peeks the serialized size, acquires a
+    /// [`LocalMemoryLease`] from `budget`, and only then decodes the entry.
+    pub async fn get_journal_v1_entry_budgeted(
+        &mut self,
+        invocation_id: &InvocationId,
+        journal_index: u32,
+        budget: &mut LocalMemoryPool,
+        executor: &(impl IoExecutor + Sync),
+    ) -> std::result::Result<Option<(JournalEntry, LocalMemoryLease)>, BudgetedReadError> {
+        self.assert_partition_key(invocation_id)?;
+        let key = write_journal_entry_key(invocation_id, journal_index);
+        let key = {
+            let key_buf = self.cleared_key_buffer_mut(key.serialized_length());
+            key.serialize_to(key_buf);
+            key_buf.split()
+        };
+        budgeted_get(
+            self,
+            "get-journal-entry-budgeted",
+            KeyKind::Journal,
+            &key,
+            budget,
+            executor,
+            |value| value.len(),
+            |mut value, lease| Ok((JournalEntry::decode(&mut value)?, lease)),
+        )
+        .await
+    }
+}
+
+impl PartitionStoreSnapshot<'_> {
+    /// Budget-gated journal stream.
+    ///
+    /// Each entry's raw byte size is peeked **before** deserialization. A
+    /// [`LocalMemoryLease`] is acquired from `budget` for that size, and only
+    /// then is the entry decoded. This prevents memory allocation when the
+    /// budget is exhausted.
+    ///
+    /// `budget` may be lent to a worker of `executor` until the stream is done
+    /// or dropped: the stream keeps it borrowed, and claiming it again
+    /// afterwards waits for it to come back.
+    pub fn get_journal_v1_budgeted<'a>(
         &'a self,
         invocation_id: &InvocationId,
         journal_length: EntryIndex,
-        budget: &'a mut LocalMemoryPool,
+        budget: ClaimedMemoryPool<'a>,
+        executor: &(impl IoExecutor + Sync),
     ) -> Result<
         impl Stream<
             Item = std::result::Result<
@@ -421,75 +293,30 @@ impl ReadJournalTable for PartitionStoreSnapshot<'_> {
         + 'a,
     > {
         self.assert_partition_key(invocation_id)?;
-        let iter = get_journal(self, invocation_id, journal_length)?;
-        Ok(budgeted_journal_stream(iter, budget))
-    }
-}
-
-/// Wraps a [`JournalEntryIter`] into an async [`Stream`] that acquires a memory
-/// lease from `budget` **before** decoding each entry.
-///
-/// Each entry is produced via a unified reserve-read-adjust loop: peek the raw
-/// byte size, attempt synchronous [`LocalMemoryPool::try_reserve`], and decode
-/// from the same iterator slices on success (fast path — no `.await`). When
-/// `try_reserve` fails the borrow is dropped and the deficit is awaited via
-/// [`LocalMemoryPool::reserve`], then the loop re-peeks the (unchanged)
-/// iterator position.
-fn budgeted_journal_stream<'a, I: StorageIterator + Send + 'a>(
-    iter: JournalEntryIter<I>,
-    budget: &'a mut LocalMemoryPool,
-) -> impl Stream<
-    Item = std::result::Result<(EntryIndex, JournalEntry, LocalMemoryLease), BudgetedReadError>,
-> + Send
-+ 'a {
-    futures::stream::unfold((iter, budget), |(mut iter, budget)| async move {
-        let mut lease = budget.empty_lease();
-        loop {
-            let deficit = {
-                let (k, v) = match iter.peek_item() {
-                    Some(Ok(item)) => item,
-                    Some(Err(e)) => return Some((Err(e.into()), (iter, budget))),
-                    None => return None,
-                };
-
-                let raw_size = v.len();
-                if raw_size <= lease.size() {
-                    // Lease already covers the value — shrink excess and decode.
-                    lease.shrink(lease.size() - raw_size);
-                    match decode_journal_entry(k, v) {
-                        Ok((idx, entry)) => {
-                            iter.advance();
-                            return Some((Ok((idx, entry, lease)), (iter, budget)));
-                        }
-                        Err(e) => return Some((Err(e.into()), (iter, budget))),
-                    }
-                }
-
-                // Need more budget. Try synchronous top-up first.
-                let deficit = raw_size - lease.size();
-                if let Some(extra) = budget.try_reserve(deficit) {
-                    lease.merge(extra);
-                    match decode_journal_entry(k, v) {
-                        Ok((idx, entry)) => {
-                            iter.advance();
-                            return Some((Ok((idx, entry, lease)), (iter, budget)));
-                        }
-                        Err(e) => return Some((Err(e.into()), (iter, budget))),
-                    }
-                }
-
-                deficit
-            };
-
-            // Slow path: borrow dropped — safe to .await now.
-            let extra = match budget.reserve(deficit, lease.size()).await {
-                Ok(l) => l,
-                Err(e) => return Some((Err(e.into()), (iter, budget))),
-            };
-            lease.merge(extra);
-            // Loop back: iterator hasn't moved, peek_item returns the same data.
+        if journal_length == 0 {
+            return Ok(stream::empty().left_stream());
         }
-    })
+        let mut remaining = journal_length;
+        let scan = self.prepare_budgeted_scan(
+            "get-journal-budgeted",
+            journal_physical_scan(invocation_id),
+            budget,
+            |_key, value| value.len(),
+            move |key, value, lease| {
+                let row =
+                    decode_journal_entry(key, value).map(|(index, entry)| (index, entry, lease));
+                remaining -= 1;
+                // Stop at the last entry rather than stepping past it.
+                if remaining == 0 {
+                    TableScanIterationDecision::BreakWith(row)
+                } else {
+                    TableScanIterationDecision::Emit(row)
+                }
+            },
+        );
+        let rows = scan.run_cached_then_offload(MAX_INLINE_ROWS, executor)?;
+        Ok(rows.right_stream())
+    }
 }
 
 impl WriteJournalTable for PartitionStoreTransaction<'_> {
@@ -512,6 +339,109 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
         let _x = RocksDbReadPerfGuard::new("delete-journal");
         delete_journal(self, invocation_id, journal_length)
     }
+}
+
+/// The invocations that have entries in a partition's journal table, in key order.
+///
+/// It reads the partition as it was when the scan was created, so later writes to the partition
+/// don't affect it.
+///
+/// *Since v1.8.2*
+pub struct InvocationsWithJournal<'a> {
+    iterator: DBRawIteratorWithThreadMode<'a, rocksdb::DB>,
+    key_buffer: BytesMut,
+}
+
+impl<'a> InvocationsWithJournal<'a> {
+    pub fn new(partition_db: &'a PartitionDb) -> Result<Self> {
+        // A one-time scan: caching what it reads would only push out the data the partition's
+        // commands read.
+        let mut read_options = rocksdb::ReadOptions::default();
+        read_options.fill_cache(false);
+
+        let mut key_buffer = BytesMut::new();
+        let iterator = partition_db.scan(
+            TableScan::ScanPartitionKeyRange::<JournalKeyBuilder>(
+                partition_db.partition().key_range,
+            )
+            .encode(&mut key_buffer),
+            read_options,
+        )?;
+        Ok(Self {
+            iterator,
+            key_buffer,
+        })
+    }
+}
+
+impl Iterator for InvocationsWithJournal<'_> {
+    type Item = Result<InvocationId>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (mut key, _) = match StorageIterator::item(&self.iterator) {
+            Ok(item) => item?,
+            Err(err) => return Some(Err(err)),
+        };
+        let (partition_key, invocation_uuid, _) = match JournalKey::deserialize_from(&mut key) {
+            Ok(key) => key.split(),
+            Err(err) => return Some(Err(err)),
+        };
+
+        // Continues with the first key after the entries of this invocation.
+        self.key_buffer.clear();
+        crate::keys::EncodeTableKeyPrefix::serialize_to(
+            &JournalKey::builder()
+                .partition_key(partition_key)
+                .invocation_uuid(invocation_uuid),
+            &mut self.key_buffer,
+        );
+        let success = convert_to_upper_bound(&mut self.key_buffer);
+        assert!(success, "journal key prefix overflowed");
+        self.iterator.seek(&self.key_buffer);
+
+        Some(Ok(InvocationId::from_parts(partition_key, invocation_uuid)))
+    }
+}
+
+/// Deletes all entries of a partition's journal table.
+///
+/// The deletion is written to the partition right away, outside of any transaction.
+///
+/// *Since v1.8.2*
+pub fn delete_journal_table(partition_db: &PartitionDb) -> Result<()> {
+    const KEY_PREFIX_LEN: usize = KeyKind::SERIALIZED_LENGTH + size_of::<PartitionKey>();
+    let key_range = partition_db.partition().key_range;
+
+    let mut start_key = [0u8; KEY_PREFIX_LEN];
+    crate::keys::EncodeTableKeyPrefix::serialize_to(
+        &JournalKey::builder().partition_key(key_range.start()),
+        &mut start_key.as_mut(),
+    );
+
+    let mut end_key = [0u8; KEY_PREFIX_LEN];
+    crate::keys::EncodeTableKeyPrefix::serialize_to(
+        &JournalKey::builder().partition_key(key_range.end()),
+        &mut end_key.as_mut(),
+    );
+    // The end key of a range delete is exclusive, so it is the first key after the entries of the
+    // last partition key.
+    let success = convert_to_upper_bound(&mut end_key);
+    assert!(success, "end key overflowed");
+
+    let mut write_batch = rocksdb::WriteBatch::default();
+    write_batch.delete_range_cf(
+        partition_db.cf_handle_for_key_kind(KeyKind::Journal),
+        start_key,
+        end_key,
+    );
+    let mut write_options = rocksdb::WriteOptions::default();
+    // We disable WAL since bifrost is our durable distributed log.
+    write_options.disable_wal(true);
+    partition_db
+        .rocksdb()
+        .inner()
+        .write_batch(&write_batch, &write_options)
+        .map_err(|err| StorageError::Generic(err.into()))
 }
 
 #[cfg(test)]

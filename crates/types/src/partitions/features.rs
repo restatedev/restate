@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use bytes::BytesMut;
+use strum::IntoEnumIterator;
 
 use restate_encoding::NetSerde;
 
@@ -41,9 +42,11 @@ use crate::{
     Eq,
     Hash,
     strum::FromRepr,
+    strum::EnumIter,
     strum::EnumString,
     strum::IntoStaticStr,
     strum::Display,
+    strum::VariantArray,
 )]
 #[strum(ascii_case_insensitive)]
 #[repr(u16)]
@@ -85,7 +88,42 @@ pub enum PartitionFeatureChange {
     ///
     /// *Since v1.8.2*
     EnableByteOffsets = 8,
+    /// Record vqueue entries' lifecycle more precisely, from the record that applies this change
+    /// on:
+    /// - every run of an entry records `started`, so that pausing or suspending it carries its
+    ///   latest attempt's status, which resuming or waking it up restores; before, a later run
+    ///   kept the status the entry had in the inbox, such as `backing-off`;
+    /// - an invocation's entry enters Finished at the invocation's completion time, never before
+    ///   its last modification, instead of at the completing record's time.
+    ///
+    /// *Since v1.8.2*
+    EnableVqLifecycleRefined = 9,
+    /// The invocation status of a completed invocation refers to the blob of its Output journal
+    /// entry instead of holding a copy of the result. Independent of the partition store's
+    /// journal-entry-blobs storage feature, which decides where entry contents are stored.
+    /// Proposed by the leader when `experimental-enable-write-blob-table` is set.
+    ///
+    /// *Since v1.8.2*
+    EnableInvocationStatusOutputBlob = 10,
+    /// Retire journal v1: kill the invocations whose journal is still stored in journal v1, and
+    /// delete the journal v1 table. Afterwards, the partition holds no journal v1 data, and stores
+    /// the journal of new invocations in journal v2.
+    ///
+    /// *Since v1.8.2*
+    RetireJournalV1 = 11,
 }
+
+/// The partition features this server requires. Each one retires logic this server no longer
+/// has, such as commands, command variants or state formats. A partition processor that lacks one
+/// of them refuses to start once it has applied a version barrier, and refuses to apply any
+/// command other than `AnnounceLeader` or `VersionBarrier` before then.
+///
+/// A release may only add a feature here once the previous release enables it on every
+/// partition, so that a rolling upgrade or a rollback never runs a partition without it. Only
+/// features that nothing disables again can be required.
+///
+/// *Since v1.8.2*
+pub const REQUIRED_PARTITION_FEATURES: &[PartitionFeatureChange] = &[];
 
 impl PartitionFeatureChange {
     /// The raw ID used on the wire.
@@ -106,6 +144,54 @@ impl PartitionFeatureChange {
             Self::EnableInconsistentStateMutationCleanup => &RESTATE_VERSION_1_8_0,
             Self::EnablePreflightSignalRecording => &RESTATE_VERSION_1_8_1,
             Self::EnableByteOffsets => &RESTATE_VERSION_1_8_2,
+            Self::EnableVqLifecycleRefined => &RESTATE_VERSION_1_8_2,
+            Self::EnableInvocationStatusOutputBlob => &RESTATE_VERSION_1_8_2,
+            Self::RetireJournalV1 => &RESTATE_VERSION_1_8_2,
+        }
+    }
+
+    /// Whether a barrier may carry this change as soon as every replica is held to its
+    /// [`Self::min_required_version`]: by the changes applied before, or by the barrier that
+    /// carries it. Such a change only alters what replicas record from then on: it costs no
+    /// rollback and needs no opt-in. It must ship in the release its minimum version names, so
+    /// that every server held to that version knows it.
+    pub fn rides_along(self) -> bool {
+        match self {
+            Self::EnableVqLifecycleRefined => true,
+            // Each needs its own decision: a migration, or an effect beyond what is recorded.
+            Self::EnableJournalV2
+            | Self::EnableVqueues
+            | Self::EnableUniqueRandomSeeds
+            | Self::EnableVqueuesSkipCompleted
+            | Self::EnablePreflightInvocationTerminationRetention
+            | Self::EnableInconsistentStateMutationCleanup
+            | Self::EnablePreflightSignalRecording
+            | Self::EnableByteOffsets
+            | Self::EnableInvocationStatusOutputBlob
+            | Self::RetireJournalV1 => false,
+        }
+    }
+
+    /// The name of the feature that this change enables, as [`PersistedFeatures::enabled_names`]
+    /// lists it.
+    ///
+    /// Snapshots record these names to tell which features their data has, so a name must never
+    /// change.
+    pub fn enabled_name(self) -> &'static str {
+        match self {
+            Self::EnableJournalV2 => "journal_v2",
+            Self::EnableVqueues => "vqueues",
+            Self::EnableUniqueRandomSeeds => "unique_random_seeds",
+            Self::EnableVqueuesSkipCompleted => "vqueues_skip_completed",
+            Self::EnablePreflightInvocationTerminationRetention => {
+                "preflight_invocation_termination_retention"
+            }
+            Self::EnableInconsistentStateMutationCleanup => "inconsistent_state_mutation_cleanup",
+            Self::EnablePreflightSignalRecording => "preflight_signal_recording",
+            Self::EnableByteOffsets => "byte_offsets",
+            Self::EnableVqLifecycleRefined => "vq_lifecycle_refined",
+            Self::EnableInvocationStatusOutputBlob => "invocation_status_output_blob",
+            Self::RetireJournalV1 => "journal_v1_retired",
         }
     }
 
@@ -137,6 +223,13 @@ impl PartitionFeatureChange {
                 !std::mem::replace(&mut features.preflight_signal_recording, true)
             }
             Self::EnableByteOffsets => !std::mem::replace(&mut features.byte_offsets, true),
+            Self::EnableVqLifecycleRefined => {
+                !std::mem::replace(&mut features.vq_lifecycle_refined, true)
+            }
+            Self::EnableInvocationStatusOutputBlob => {
+                !std::mem::replace(&mut features.invocation_status_output_blob, true)
+            }
+            Self::RetireJournalV1 => !std::mem::replace(&mut features.journal_v1_retired, true),
         }
     }
 }
@@ -149,8 +242,7 @@ impl PartitionFeatureChange {
 /// `false`).
 ///
 /// # Important
-/// When adding new fields to this struct, update [`PersistedFeatures::enabled_names`]
-/// accordingly.
+/// When adding new fields to this struct, add the [`PartitionFeatureChange`] that enables them.
 ///
 /// *Since v1.7.0*
 #[derive(
@@ -213,29 +305,61 @@ pub struct PersistedFeatures {
     /// *Since v1.8.2*
     #[bilrost(tag(8))]
     pub byte_offsets: bool,
+
+    /// Vqueue entries record their lifecycle more precisely
+    /// ([`PartitionFeatureChange::EnableVqLifecycleRefined`]).
+    ///
+    /// *Since v1.8.2*
+    #[bilrost(tag(9))]
+    pub vq_lifecycle_refined: bool,
+
+    /// The invocation status of a completed invocation refers to the blob of its Output journal
+    /// entry instead of holding a copy of the result. Independent of the partition store's
+    /// journal-entry-blobs storage feature, which decides where entry contents are stored.
+    /// Proposed by the leader when `experimental-enable-write-blob-table` is set.
+    ///
+    /// *Since v1.8.2*
+    #[bilrost(tag(10))]
+    pub invocation_status_output_blob: bool,
+    /// The partition holds no journal v1 data, and creates none.
+    ///
+    /// *Since v1.8.2*
+    #[bilrost(tag(11))]
+    pub journal_v1_retired: bool,
 }
 
 impl PersistedFeatures {
+    /// Whether the feature that `change` enables is enabled.
+    #[inline]
+    pub fn is_enabled(&self, change: PartitionFeatureChange) -> bool {
+        match change {
+            PartitionFeatureChange::EnableJournalV2 => self.journal_v2,
+            PartitionFeatureChange::EnableVqueues => self.vqueues,
+            PartitionFeatureChange::EnableUniqueRandomSeeds => self.unique_random_seeds,
+            PartitionFeatureChange::EnableVqueuesSkipCompleted => self.vqueues_skip_completed,
+            PartitionFeatureChange::EnablePreflightInvocationTerminationRetention => {
+                self.preflight_invocation_termination_retention
+            }
+            PartitionFeatureChange::EnableInconsistentStateMutationCleanup => {
+                self.inconsistent_state_mutation_cleanup
+            }
+            PartitionFeatureChange::EnablePreflightSignalRecording => {
+                self.preflight_signal_recording
+            }
+            PartitionFeatureChange::EnableByteOffsets => self.byte_offsets,
+            PartitionFeatureChange::EnableVqLifecycleRefined => self.vq_lifecycle_refined,
+            PartitionFeatureChange::EnableInvocationStatusOutputBlob => {
+                self.invocation_status_output_blob
+            }
+            PartitionFeatureChange::RetireJournalV1 => self.journal_v1_retired,
+        }
+    }
+
     /// Names of features currently enabled, in declaration order.
-    ///
-    /// Adding a new feature requires adding one entry here.
     pub fn enabled_names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [
-            self.journal_v2.then_some("journal_v2"),
-            self.vqueues.then_some("vqueues"),
-            self.unique_random_seeds.then_some("unique_random_seeds"),
-            self.vqueues_skip_completed
-                .then_some("vqueues_skip_completed"),
-            self.preflight_invocation_termination_retention
-                .then_some("preflight_invocation_termination_retention"),
-            self.inconsistent_state_mutation_cleanup
-                .then_some("inconsistent_state_mutation_cleanup"),
-            self.preflight_signal_recording
-                .then_some("preflight_signal_recording"),
-            self.byte_offsets.then_some("byte_offsets"),
-        ]
-        .into_iter()
-        .flatten()
+        PartitionFeatureChange::iter()
+            .filter(move |change| self.is_enabled(*change))
+            .map(PartitionFeatureChange::enabled_name)
     }
 }
 
@@ -304,9 +428,26 @@ mod tests {
         assert!(byte_offsets.apply_to(&mut features));
         assert!(!byte_offsets.apply_to(&mut features));
         assert!(features.byte_offsets);
+        // So can the refined vqueue lifecycle.
+        let lifecycle_refined = PartitionFeatureChange::EnableVqLifecycleRefined;
+        assert_eq!(
+            PartitionFeatureChange::from_repr(9),
+            Some(lifecycle_refined)
+        );
+        assert_eq!(
+            lifecycle_refined.min_required_version(),
+            &*crate::RESTATE_VERSION_1_8_2
+        );
+        assert!(lifecycle_refined.apply_to(&mut features));
+        assert!(!lifecycle_refined.apply_to(&mut features));
         assert_eq!(
             features.enabled_names().collect::<Vec<_>>(),
-            ["vqueues", "unique_random_seeds", "byte_offsets"]
+            [
+                "vqueues",
+                "unique_random_seeds",
+                "byte_offsets",
+                "vq_lifecycle_refined"
+            ]
         );
     }
 

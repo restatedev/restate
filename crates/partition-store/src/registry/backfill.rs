@@ -10,22 +10,34 @@
 
 //! The index backfill job (`index_backfill/1`): makes Backfilling indexes
 //! reflect the entries that existed before they were registered, with a walk of
-//! the entry statuses (see [`crate::walk`]), then makes them Ready.
+//! the entry statuses (see [`crate::walk`]), then makes them Complete.
+//!
+//! **Only after the vqueues migration.** The entry statuses hold every
+//! invocation only once the partition has fully migrated to vqueues, so the
+//! families over them register, and their walk starts, only then (see
+//! [`super::Family::requires_vqueues`]): at open, or at the walk driver's next
+//! step after the processor applied the migration and committed its batch. A
+//! walk never starts over a partition still migrating, and the entries written
+//! before it starts, the migrated ones included, lie within it.
 //!
 //! **Filling.** An entry reflected by an index lists the index's ID, its token
 //! (see [`super::active`]). Entries written since an index was registered already
 //! list it, so a walk fills every other entry, in entry-status key order: it
 //! applies the entry to each of its indexes, its members, that the entry does not
-//! list yet, and rewrites the entry with their tokens added, keeping the tokens it
-//! already lists. Members share the traversal: each entry's status is read and its
-//! target resolved once. The contributions, the rewritten entries and the walk's
-//! cursor commit together, a slice at a time, so a write after the commit finds
-//! the tokens and replaces the filled contributions instead of adding them again.
-//! The cursor only records how far the walk got.
+//! list yet, and rewrites the entry with their tokens added. Of the tokens it
+//! already lists, the rewrite keeps those of indexes still Backfilling, as a write
+//! does, and drops the others: a Complete or dropped index never reads them, and
+//! its ID is never reused. An index another walk is still filling keeps its token,
+//! or that walk would fill the entry again. Members share the traversal: each
+//! entry's status is read and its target resolved once. The contributions, the
+//! rewritten entries and the walk's cursor commit together, a slice at a time,
+//! so a write after the commit finds the tokens and replaces the filled
+//! contributions instead of adding them again. The cursor only records how far
+//! the walk got.
 //!
 //! **Completion.** Once no entry remains up to the walk's end, the same commit
 //! settles each member, unlinks it and removes the walk. A member that joined at
-//! the start of the source and found no gap becomes Ready. That is sound because
+//! the start of the source and found no gap becomes Complete. That is sound because
 //! the walk was a full pass for it with no gap: each entry it passed either listed
 //! the member's token already or was filled before the cursor moved past it. A
 //! slice that fails to fill an entry commits nothing, and entries written behind
@@ -36,13 +48,13 @@
 //! it counts them and rewrites both with token 70. A command then moves `B` to
 //! another stage: `B` lists 70, so the write moves its count. The next slice finds
 //! `C` written since (it lists 70) and skips it, fills `D` and `E`, and makes 70
-//! Ready: every entry was counted once.
+//! Complete: every entry was counted once.
 //!
 //! **Passive members.** A member whose definition can't fill
 //! ([`IndexDefinition::can_fill`]) leaves an entry without its token alone, and
 //! the walk counts the entry as uncovered for it, in the slice's commit. At the
 //! walk's end each member settles on its own: one that was a member from the
-//! pass's start and found no gap is made Ready; any other stays Backfilling,
+//! pass's start and found no gap is made Complete; any other stays Backfilling,
 //! unlinked, and its job waits for another pass (see [`crate::job`]).
 //!
 //! **Records.** Each member has a build job with the member's ID (see
@@ -56,6 +68,7 @@
 //! a slice at a time (see [`crate::walk::engine`]).
 
 use restate_storage_api::StorageError;
+use restate_storage_api::migration_job::MigrationJobIds;
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryStateRef, EntryStatusHeader, OwnedEntryStatusHeader,
 };
@@ -79,6 +92,9 @@ type Member = (&'static IndexDefinition, u32);
 /// The members of one walk.
 pub(crate) struct IndexBackfill {
     members: Vec<Member>,
+    /// The Backfilling indexes' tokens, which a filled entry keeps of those it
+    /// lists: the list a write in the same transaction stores.
+    unfinished: Vec<u8>,
 }
 
 impl IndexBackfill {
@@ -89,7 +105,10 @@ impl IndexBackfill {
                 "walk {walk} has more than 64 indexes"
             )));
         }
-        Ok(Self { members })
+        Ok(Self {
+            members,
+            unfinished: active.touched_by_on_write().to_vec(),
+        })
     }
 
     /// The members whose position is set in `filled_by`.
@@ -152,8 +171,12 @@ impl WalkJob for IndexBackfill {
             Ok(())
         })
         .map_err(|err| StorageError::Generic(err.context(format!("entry {entry}"))))?;
-        // Members are sorted by ID, so the tokens they add are too.
-        let touched_by = touched_by.with(self.filled(filled_by).map(|(_, id)| *id));
+        // Members are sorted by ID, so the tokens they add are too. The tokens of
+        // indexes no longer Backfilling are dropped.
+        let touched_by = touched_by.with(
+            self.filled(filled_by).map(|(_, id)| *id),
+            MigrationJobIds::from_bytes(&self.unfinished),
+        );
         tx.put_entry_status(key, header.vqueue_id(), &state, &touched_by);
         Ok(staged)
     }
@@ -166,7 +189,7 @@ impl WalkJob for IndexBackfill {
     ) -> Result<(), StorageError> {
         for (id, settlement) in settled {
             match settlement {
-                Settlement::Certified => set_ready(registry, *id, at)?,
+                Settlement::Certified => set_complete(registry, *id, at)?,
                 Settlement::Unfinished => registry
                     .unlink(*id)
                     .map_err(|err| StorageError::Conversion(err.into()))?,
@@ -176,13 +199,13 @@ impl WalkJob for IndexBackfill {
     }
 }
 
-/// Makes the Backfilling index `id` Ready at `at`.
-fn set_ready(registry: &mut Registry, id: u32, at: u64) -> Result<(), StorageError> {
+/// Makes the Backfilling index `id` Complete at `at`.
+fn set_complete(registry: &mut Registry, id: u32, at: u64) -> Result<(), StorageError> {
     registry
-        .set_ready(id)
+        .set_complete(id)
         .map_err(|err| StorageError::Conversion(err.into()))?;
     if let Some(timeline) = registry.timeline_mut(id) {
-        timeline.ready_at = Some(at);
+        timeline.completed_at = Some(at);
     }
     Ok(())
 }
@@ -212,7 +235,7 @@ pub(crate) fn register_job(
 /// now, linked to them and to their build jobs, which must exist (see
 /// [`register_job`]). A job keeps what earlier passes recorded; one that waited
 /// runs again. A partition without entries has nothing to walk: the indexes
-/// become Ready at once and their jobs finish, completed. For a new
+/// become Complete at once and their jobs finish, completed. For a new
 /// registration that takes no pass; for a job that waited, it is a full pass
 /// that found nothing. The change is staged on `registry` (which issues the
 /// walk's ID), `walks` and `jobs`; the caller commits them.
@@ -254,7 +277,7 @@ pub(crate) fn start(
                 }
             }
             None => {
-                set_ready(registry, *id, at)?;
+                set_complete(registry, *id, at)?;
                 if job.status == MigrationJobStatus::Pending {
                     job.started_at = Some(at);
                 } else {

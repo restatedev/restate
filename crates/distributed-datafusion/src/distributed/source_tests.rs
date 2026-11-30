@@ -51,6 +51,37 @@ impl ScanPartition for UnexecutedReader {
     }
 }
 
+/// A reader that knows no index: index work reaches it as a scan.
+#[derive(Debug)]
+struct ScanOnlyReader;
+
+impl ScanPartition for ScanOnlyReader {
+    fn prepare_read(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        _: SchemaRef,
+        _: Option<Arc<dyn PhysicalExpr>>,
+        _: Option<usize>,
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        anyhow::ensure!(matches!(access, PrimaryRead::Scan), "only scans");
+        Ok(Arc::new(NoRows))
+    }
+}
+
+#[derive(Debug)]
+struct NoRows;
+
+impl PreparedPartitionRead for NoRows {
+    fn execute(
+        &self,
+        _: PartitionReadContext,
+        _: usize,
+        _: ReadMetrics,
+    ) -> anyhow::Result<SendableRecordBatchStream> {
+        unreachable!("the codec test never executes a read")
+    }
+}
+
 #[restate_core::test]
 async fn primary_access_codec_validates_keys_scope_and_capability() {
     let core = TestCoreEnv::create_with_single_node(1, 1).await;
@@ -75,6 +106,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         owner: Some(owner),
         ordering: vec![],
         limit: None,
+        orders: Vec::new(),
         work: SourceWork::MultiGet(PartitionWork::from_reads(
             Default::default(),
             vec![PrimaryLookup {
@@ -121,16 +153,26 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         owner: Some(owner),
         ordering: vec!["partition_key".into()],
         limit: Some(7),
+        orders: Vec::new(),
+        // Two candidates, in the planner's preference order.
         work: SourceWork::IndexScan(IndexWork {
-            index: ReString::from_static("_idx_entry_by_queue"),
             work: PartitionWork::from_reads(
                 Default::default(),
                 vec![PartitionScan {
                     partition: PartitionId::MIN,
                 }],
             ),
-            ordering: Vec::new(),
             bound: Some(51),
+            candidates: vec![
+                IndexCandidate {
+                    index: ReString::from_static("vqueue_stages"),
+                    ordering: Vec::new(),
+                },
+                IndexCandidate {
+                    index: ReString::from_static("entry_by_status_created/1"),
+                    ordering: Vec::new(),
+                },
+            ],
         }),
     };
     let mut encoded = Vec::new();
@@ -156,6 +198,19 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         index_work.encode_to_vec(),
         "index_work_round_trips"
     );
+    let SourceWork::IndexScan(IndexWork { candidates, .. }) =
+        &source_plan(decoded.as_ref()).unwrap().descriptor.work
+    else {
+        panic!("index work decodes as index work");
+    };
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.index.as_ref())
+            .collect::<Vec<&str>>(),
+        ["vqueue_stages", "entry_by_status_created/1"],
+        "candidates_keep_their_order"
+    );
     // The fallback bound travels apart from the source's limit; work without
     // one decodes unbounded.
     let wire = &source_plan(decoded.as_ref()).unwrap().descriptor;
@@ -180,15 +235,18 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             .work,
         SourceWork::IndexScan(IndexWork { bound: None, .. })
     ));
+    // A worker that knows none of the candidates scans instead, and the engine
+    // sorts its rows under the bound: it neither fails the query nor prepares
+    // an index read.
+    let scanning = SourceRegistry::local_only(core.metadata.clone());
+    scanning.register_partition_scanner::<StateTable>(Arc::new(ScanOnlyReader));
     assert!(
         SourceCodec {
-            manager: Some(manager.clone())
+            manager: Some(scanning)
         }
         .try_decode(&encoded, &[], &context, &converter)
-        .unwrap_err()
-        .to_string()
-        .contains("cannot read index '_idx_entry_by_queue'"),
-        "unsupported_indexes_fail_at_binding"
+        .is_ok(),
+        "unknown_candidates_scan_instead"
     );
 
     // G2: a worker that predates index work decodes it with the old shape (tags
@@ -445,8 +503,10 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
     for access in [
         Access::Scan,
         Access::Index {
-            index: ReString::from_static("_idx_test"),
-            ordering: Vec::new(),
+            candidates: vec![IndexCandidate {
+                index: ReString::from_static("test_index/1"),
+                ordering: Vec::new(),
+            }],
             bound: None,
         },
         Access::Primary(Box::new(EntrySelection(keys))),
@@ -460,7 +520,7 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
             Default::default(),
             Arc::clone(&schema),
             Arc::clone(&statistics),
-            vec![],
+            SourceOrders::default(),
             None,
             None,
             access,
@@ -587,8 +647,8 @@ fn partition_reads_keep_template_order_only_with_a_lane_per_partition() {
         owner: None,
         ordering: Vec::new(),
         limit: None,
+        orders: Vec::new(),
         work: SourceWork::IndexScan(IndexWork {
-            index: ReString::from_static("_idx_test"),
             work: PartitionWork::from_reads(
                 Default::default(),
                 (0..3)
@@ -597,12 +657,15 @@ fn partition_reads_keep_template_order_only_with_a_lane_per_partition() {
                     })
                     .collect(),
             ),
-            ordering: vec![SortedColumn {
-                name: "created_at".into(),
-                descending: true,
-                nulls_first: false,
-            }],
             bound: None,
+            candidates: vec![IndexCandidate {
+                index: ReString::from_static("test_index/1"),
+                ordering: vec![SortedColumn {
+                    name: "created_at".into(),
+                    descending: true,
+                    nulls_first: false,
+                }],
+            }],
         }),
     };
     let source = SourcePlan::new(descriptor, Arc::clone(&schema), None, None, None)
@@ -690,6 +753,7 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
             owner: None,
             ordering: Vec::new(),
             limit: None,
+            orders: Vec::new(),
             work: SourceWork::TableScan(PartitionWork::from_reads(
                 Default::default(),
                 vec![PartitionScan {
@@ -745,7 +809,7 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
     .unwrap();
     let plan = newest(column("made", 1), Some(7), Arc::new(renamed));
     let demands = Demands::of(&plan);
-    let demand = demands.on(&source).unwrap();
+    let demand = demands.on(source.as_ref()).unwrap();
     assert_eq!(demand.fetch, 7);
     assert_eq!(
         demand.ordering,
@@ -774,9 +838,9 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
     )
     .unwrap();
     let plan = newest(column("later", 0), Some(7), Arc::new(computed));
-    assert!(Demands::of(&plan).on(&source).is_none());
+    assert!(Demands::of(&plan).on(source.as_ref()).is_none());
     let plan = newest(column("created_at", 1), None, Arc::clone(&source));
-    assert!(Demands::of(&plan).on(&source).is_none());
+    assert!(Demands::of(&plan).on(source.as_ref()).is_none());
 
     // One scan under two consumers: an unbounded one, or another bound. Two
     // scans are each their consumer's.
@@ -793,13 +857,16 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
         union(bounded(51, &shared), filter(service(), Arc::clone(&shared))),
         union(bounded(51, &shared), bounded(1, &shared)),
     ] {
-        assert!(Demands::of(&plan).on(&shared).is_none());
+        assert!(Demands::of(&plan).on(shared.as_ref()).is_none());
     }
     let (first, second) = (scan(), scan());
     let plan = union(bounded(51, &first), filter(service(), Arc::clone(&second)));
     let demands = Demands::of(&plan);
-    assert_eq!(demands.on(&first).map(|demand| demand.fetch), Some(51));
-    assert!(demands.on(&second).is_none());
+    assert_eq!(
+        demands.on(first.as_ref()).map(|demand| demand.fetch),
+        Some(51)
+    );
+    assert!(demands.on(second.as_ref()).is_none());
 }
 
 /// A partition that can't keep its index's order keeps its first `bound`
@@ -930,6 +997,7 @@ async fn partition_reads_filter_before_emitting_only_without_a_fetch() {
             ordering: Vec::new(),
             limit,
             work,
+            orders: Vec::new(),
         };
         SourcePlan::new(
             descriptor,
@@ -951,10 +1019,12 @@ async fn partition_reads_filter_before_emitting_only_without_a_fetch() {
     let table = scan(SourceWork::TableScan(reads()), None);
     let index = scan(
         SourceWork::IndexScan(IndexWork {
-            index: ReString::from_static("_idx_test"),
             work: reads(),
-            ordering: Vec::new(),
             bound: Some(51),
+            candidates: vec![IndexCandidate {
+                index: ReString::from_static("test_index/1"),
+                ordering: Vec::new(),
+            }],
         }),
         None,
     );
@@ -1042,4 +1112,58 @@ async fn partition_reads_filter_before_emitting_only_without_a_fetch() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Divide by zero"), "{error}");
+}
+
+/// A key-ordered read declares each order of its source up to the first term it
+/// doesn't project or whose function it doesn't know, an order of several terms
+/// as one ordering; workers that predate orders get the first of plain columns.
+#[test]
+fn key_ordered_reads_declare_their_orders() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+
+    use crate::source_registry::{SourceOrder, SourceTerm};
+
+    let term = |column: &str, function: Option<&str>| SourceTerm {
+        column: column.into(),
+        function: function.map(Into::into),
+    };
+    let orders = SourceOrders(vec![
+        SourceOrder {
+            terms: vec![term("partition_key", None)],
+        },
+        SourceOrder {
+            terms: vec![term("id", Some("invocation_id")), term("index", None)],
+        },
+        SourceOrder {
+            terms: vec![term("id", Some("unknown")), term("index", None)],
+        },
+    ]);
+    let field = |name: &str| match name {
+        "partition_key" => Field::new(name, DataType::UInt64, false),
+        "index" => Field::new(name, DataType::UInt32, false),
+        _ => Field::new(name, DataType::LargeUtf8, false),
+    };
+    for (columns, declared) in [
+        (
+            &["partition_key", "id", "index"][..],
+            vec![
+                vec!["partition_key@0"],
+                vec!["invocation_id(id@1)", "index@2"],
+            ],
+        ),
+        (
+            &["id", "partition_key"],
+            vec![vec!["partition_key@1"], vec!["invocation_id(id@0)"]],
+        ),
+        (&["index", "partition_key"], vec![vec!["partition_key@1"]]),
+        (&["index"], vec![]),
+    ] {
+        let schema = Schema::new(columns.iter().map(|name| field(name)).collect::<Vec<_>>());
+        let orderings: Vec<Vec<String>> = key_orderings(&orders, &schema)
+            .iter()
+            .map(|ordering| ordering.iter().map(|sort| sort.expr.to_string()).collect())
+            .collect();
+        assert_eq!(orderings, declared, "{columns:?}");
+    }
+    assert_eq!(orders.columns(), ["partition_key"]);
 }

@@ -8,24 +8,50 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Invocations found through the entry index, newest created first or,
+//! Invocations found through an entry index, newest created first or,
 //! backwards ([`ReadDirection::Backward`]), oldest first.
 //!
-//! The entry index `entry_by_service_created/1` holds one key per vqueue entry,
-//! sorted by service, handler and creation time, newest first. A query that
-//! names a service, and perhaps a handler, reads the matching runs merged into
-//! creation order and fetches the invocation of each entry, instead of reading
-//! every invocation status of the partition:
+//! The entry index `entry_by_created/1` holds one key per vqueue entry, sorted
+//! by creation hour, newest first, then service and creation time, newest
+//! first; the handler is in the key's value. A query reads one hour at a time:
+//! the hour's runs, one per service it names (or every service with an
+//! invocation in that hour), merged into creation order, and fetches the
+//! invocation of each entry, instead of reading every invocation status of the
+//! partition. The query's conditions on the handler are checked on each key's
+//! value, and the partition keys it names on each entry's ID, so an entry of
+//! another handler, or of another virtual object, is never fetched; every
+//! condition, the handler's included, is checked again on the fetched status.
+//! For a query on `target_handler_name = 'run'`:
 //!
 //! ```text
-//! entry index runs                     invocation statuses, 25 per multi-get
-//! (Promises, "promise"): t9 t7 t4   ─┐
-//!                                    ├─▶  t9 t8 t7 t5 t4 …, each checked
-//! (Promises, "resolve"): t8 t5      ─┘
+//! entry index runs: time, handler     invocation statuses, 25 per multi-get
+//! hour h9: (h9, A): t9 run, t7 run  ─┐
+//!          (h9, B): t8 run, t6 get  ─┴─▶  t9 t8 t7, each checked; t6 not fetched
+//! hour h8: (h8, A): t5 run, t4 run  ─┬─▶  t5 t4 …
 //! ```
 //!
-//! The index finds every invocation only once the partition has fully migrated
-//! to vqueues and the index is Ready ([`EntryIndexRead::unusable`]). Both are
+//! A query on invocation statuses or outcomes reads `entry_by_status_created/1`
+//! instead, which leads with each entry's stored stage and status. Each stage
+//! and status, a **lane**, is read like `entry_by_created/1`, its keys' values
+//! holding the handler too, and the lanes are merged into creation order
+//! again:
+//!
+//! ```text
+//! lane (Finished, Failed):    t8 t3    ─┐
+//! lane (Finished, Killed):    t9       ─┼─▶  t9 t8 t5 t3 …
+//! lane (Finished, Cancelled): t5       ─┘
+//! ```
+//!
+//! A query names the invocations' `stage`, `effective_status`, `completed`,
+//! public `status` or `completion_result`, which select the lanes their entries
+//! can be in ([`EntryByStatusCreatedKey::lanes`]). One probe of the index finds
+//! which of them have keys, and only those are read. The probe and the lanes'
+//! discovery share the limits of one read; past them the read scans instead,
+//! before it returns anything. Later, each step advances one lane, and every
+//! lane has its next key at hand before the read hands out the earliest.
+//!
+//! An index finds every invocation only once the partition has fully migrated
+//! to vqueues and the index is Complete ([`EntryIndexRead::unusable`]). Both are
 //! read through the query's own snapshot when the read opens. If either doesn't
 //! hold, or finding the runs takes more than one read allows, the read scans the
 //! invocation statuses instead, before it returns anything: the result is
@@ -45,43 +71,72 @@
 //! its invocation's status, of the same incarnation (created by the same
 //! record) and created at the same millisecond: anything else fails the read
 //! instead of returning a wrong row.
+//!
+//! A **keys-only** read ([`EntryIndexCursor::open_keys`]) hands out each
+//! invocation as its key holds it ([`InvocationKeyRow`]): its ID, service,
+//! handler, scope and creation time, and in a status lane its entry's stage and
+//! stored status. It fetches no status, so it doesn't check the entry against
+//! one either. That relies on the invariant the check guards: an invocation
+//! and its entry are created and deleted by the same command, with the same
+//! creation time, record and target, and a Complete index has exactly one key
+//! per entry, maintained with it. A keys-only read, like any other, reads only
+//! a Complete index of a fully migrated partition.
 
 use std::num::NonZeroUsize;
+use std::ops::{Bound, RangeBounds};
 use std::sync::{Arc, Mutex};
 
 use restate_rocksdb::reads::{OwnedPinnedBatch, ReadSnapshot as RocksReadSnapshot};
 use restate_storage_api::StorageError;
-use restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
+use restate_storage_query_api::SelectionSchema;
 use restate_storage_query_api::scan::{CursorStep, ReadDirection};
-use restate_storage_query_api::selection::Selection;
-use restate_storage_query_api::tables::index::EntryByServiceCreated as EntryIndex;
-use restate_types::identifiers::InvocationId;
+use restate_storage_query_api::schema::index::IndexRestriction;
+use restate_storage_query_api::selection::{Selection, ValuePredicate};
+use restate_storage_query_api::tables::index::{
+    EntryByCreated as EntryIndex, EntryByCreatedClause as EntryIndexClause,
+    EntryByCreatedColumn as EntryIndexColumn, EntryByStatusCreated as StatusIndex,
+    EntryByStatusCreatedClause as StatusIndexClause,
+    EntryByStatusCreatedColumn as StatusIndexColumn,
+};
+use restate_types::ServiceName;
+use restate_types::identifiers::{InvocationId, WithPartitionKey};
 use restate_types::time::MillisSinceEpoch;
-use restate_types::vqueues::Seq;
+use restate_types::vqueues::{CanonicalEntryId, Seq};
+use restate_util_string::ReString;
 
-use crate::index::RegisteredIndex;
+use crate::index::{IndexValueRef, PartitionKeyFilter, RegisteredIndex};
 use crate::keys::selection::{KeySelection, PrepareKeySelection};
 use crate::keys::{EncodeTableKey, KeyKind};
 use crate::ordered_runs::{OrderedRuns, OrderedRunsDiscovery, OrderedRunsLimits, RetainedMemory};
 use crate::partition_db::PhysicalPartition;
 use crate::registry::IndexKind;
-use crate::vqueue_table::{EntryByServiceCreated, EntryByServiceCreatedKey};
+use crate::status_lanes::{Lanes, StatusLanes};
+use crate::vqueue_table::{
+    EntryByCreated, EntryByCreatedKey, EntryByStatusCreated, EntryByStatusCreatedKey,
+    EntryStatusKey, EntryTargetValueRef,
+};
 use crate::{ReadSnapshot, Result};
 
+use super::read_cursor::{InvocationEntry, InvocationKeyRow, decode_entry};
 use super::{
     INVOCATION_STATUS_MULTI_GET_BATCH_SIZE, InvocationStatusKey, create_invocation_status_key,
 };
 
-/// A run is the entries of one service and handler.
+/// A run is the entries of one creation hour and service
+/// (`entry_by_created/1`).
 const RUN_FIELDS: usize = 2;
 
-/// Not measured. A service has few handlers, so a query naming a few services
-/// stays well within `max_runs`.
+/// Not measured. The read merges one hour's runs at a time, one per service
+/// with an invocation created in that hour. If the first hour it reads has more
+/// than `max_runs`, it scans instead, before returning anything; a later hour
+/// merges all of its runs, however many services were active in it.
 const LIMITS: OrderedRunsLimits = OrderedRunsLimits {
     max_runs: 256,
     max_discovery_keys: 4096,
     buffer: NonZeroUsize::new(8).unwrap(),
     step_budget: NonZeroUsize::new(256).unwrap(),
+    // Runs of an hour and a service, merged one hour at a time.
+    bucket_fields: 1,
 };
 
 /// Statuses fetched per multi-get, and the window that holds their invocations.
@@ -104,8 +159,8 @@ pub enum ScanReason {
     /// The partition hasn't fully migrated to vqueues: an invocation may have no
     /// entry.
     NotMigrated,
-    /// The index isn't Ready on the read's snapshot.
-    NotReady,
+    /// The index isn't Complete on the read's snapshot.
+    NotComplete,
     /// Finding the runs takes more than one read allows.
     TooManyRuns,
 }
@@ -200,38 +255,301 @@ impl Drop for Held {
     }
 }
 
-/// A read of invocations through the entry index, restricted by the index's
+/// A read of invocations through an entry index, restricted by the index's
 /// columns, newest created first or, backwards, oldest first. The restriction
 /// may admit more entries than the query matches: the caller keeps its
 /// predicate.
 pub struct EntryIndexRead {
-    index: Arc<KeySelection<EntryByServiceCreatedKey>>,
+    index: IndexRead,
+    conditions: Arc<EntryConditions>,
     direction: ReadDirection,
 }
 
+enum IndexRead {
+    /// `entry_by_created/1`.
+    Created(Arc<KeySelection<EntryByCreatedKey>>),
+    /// `entry_by_status_created/1`, a lane per stage and status.
+    Status(StatusLanes<EntryByStatusCreatedKey>),
+}
+
 impl EntryIndexRead {
+    /// A read of `entry_by_created/1`.
     pub fn prepare(selection: &Selection<EntryIndex>, direction: ReadDirection) -> Result<Self> {
         Ok(Self {
-            index: Arc::new(EntryByServiceCreatedKey::prepare_candidates(selection)?),
+            index: IndexRead::Created(Arc::new(EntryByCreatedKey::prepare_candidates(selection)?)),
+            conditions: Arc::new(EntryConditions::of(
+                selection,
+                EntryIndexColumn::TargetHandlerName,
+                |clause| match clause {
+                    EntryIndexClause::TargetHandlerName(predicate) => Some(predicate),
+                    _ => None,
+                },
+            )),
             direction,
         })
+    }
+
+    /// A read of `entry_by_status_created/1`, of the lanes the invocations of
+    /// one of `restriction`'s alternatives can be in, each restricted by their
+    /// union.
+    pub fn prepare_by_status(
+        restriction: &IndexRestriction<StatusIndex>,
+        direction: ReadDirection,
+    ) -> Result<Self> {
+        let selection = restriction.union();
+        let lanes = StatusLanes::new(
+            EntryByStatusCreatedKey::lanes(restriction.alternatives()),
+            |stages, statuses| EntryByStatusCreatedKey::prepare_lanes(selection, stages, statuses),
+        )?;
+        Ok(Self {
+            index: IndexRead::Status(lanes),
+            conditions: Arc::new(EntryConditions::of(
+                selection,
+                StatusIndexColumn::TargetHandlerName,
+                |clause| match clause {
+                    StatusIndexClause::TargetHandlerName(predicate) => Some(predicate),
+                    _ => None,
+                },
+            )),
+            direction,
+        })
+    }
+
+    /// Restricts the read to invocations under the partition keys `keys`
+    /// admits, such as the one key of a virtual object's invocations. An entry
+    /// of another key is skipped before its status is fetched, so a page of one
+    /// object reads the index keys of its service but fetches only the object's
+    /// statuses. The caller's predicate still checks every fetched status.
+    pub fn with_partition_keys(mut self, keys: PartitionKeyFilter) -> Self {
+        Arc::make_mut(&mut self.conditions).partition_keys = keys;
+        self
     }
 
     /// Why a read on `snapshot` can't go through the index, if it can't. It can,
     /// and so return the invocations in creation order, once the partition
     /// has fully migrated to vqueues, so every invocation has its entry, and the
-    /// index is Ready.
-    pub fn unusable(snapshot: &ReadSnapshot) -> Result<Option<ScanReason>> {
+    /// index is Complete.
+    pub fn unusable(&self, snapshot: &ReadSnapshot) -> Result<Option<ScanReason>> {
+        let definition = match self.index {
+            IndexRead::Created(_) => EntryByCreated::DEFINITION,
+            IndexRead::Status(_) => EntryByStatusCreated::DEFINITION,
+        };
         Ok(if !snapshot.fully_migrated_to_vqueues()? {
             Some(ScanReason::NotMigrated)
         } else if snapshot
-            .ready_index(EntryByServiceCreated::DEFINITION, IndexKind::Secondary)
+            .complete_index(definition, IndexKind::Secondary)
             .is_err()
         {
-            Some(ScanReason::NotReady)
+            Some(ScanReason::NotComplete)
         } else {
             None
         })
+    }
+
+    /// The bytes its selections hold, its handler conditions included.
+    fn retained_bytes(&self) -> usize {
+        self.conditions.retained_bytes()
+            + match &self.index {
+                IndexRead::Created(selection) => selection.shared_retained_bytes(),
+                IndexRead::Status(lanes) => lanes.retained_bytes(),
+            }
+    }
+}
+
+/// What an entry must meet before its status is fetched: the selection's
+/// conditions on the handler, which both indexes keep in each key's value, and
+/// the partition keys the read is restricted to
+/// ([`EntryIndexRead::with_partition_keys`]), which each entry's ID tells. An
+/// entry that fails one is skipped. The caller's predicate still checks the
+/// fetched status.
+#[derive(Clone)]
+struct EntryConditions {
+    handlers: Box<[ValuePredicate<ReString>]>,
+    partition_keys: PartitionKeyFilter,
+}
+
+impl EntryConditions {
+    /// The conditions of `selection` on `column`, the handler, which
+    /// `handler` takes out of their clauses.
+    fn of<'a, T: SelectionSchema>(
+        selection: &'a Selection<T>,
+        column: T::Column,
+        handler: impl Fn(&'a T::Clause) -> Option<&'a ValuePredicate<ReString>>,
+    ) -> Self {
+        let handlers = match selection {
+            Selection::Predicates(predicates) => predicates
+                .for_column(column)
+                .iter()
+                .filter_map(handler)
+                .cloned()
+                .collect(),
+            Selection::All | Selection::Empty => Box::default(),
+        };
+        Self {
+            handlers,
+            partition_keys: PartitionKeyFilter::ALL,
+        }
+    }
+
+    /// Whether the entry of invocation `id`, whose key holds `value`, meets every
+    /// condition. An invocation's entry always holds its handler.
+    fn admit(&self, id: &InvocationId, value: &[u8]) -> Result<bool> {
+        if !self.partition_keys.admits(id.partition_key()) {
+            return Ok(false);
+        }
+        if self.handlers.is_empty() {
+            return Ok(true);
+        }
+        let handler = EntryTargetValueRef::decode(value)?
+            .handler
+            .ok_or(StorageError::DataIntegrityError)?;
+        Ok(self.handlers.iter().all(|predicate| match predicate {
+            ValuePredicate::Equal(expected) => expected.as_str() == handler,
+            ValuePredicate::In(values) => values.iter().any(|value| value.as_str() == handler),
+            ValuePredicate::Range { lower, upper } => RangeBounds::<str>::contains(
+                &(
+                    lower.as_ref().map(ReString::as_str),
+                    upper.as_ref().map(ReString::as_str),
+                ),
+                handler,
+            ),
+        }))
+    }
+
+    /// Everything the shared conditions hold, the two reference counts of
+    /// their `Arc` included.
+    fn retained_bytes(&self) -> usize {
+        let string = |value: &ReString| value.len();
+        let heap = |predicate: &ValuePredicate<ReString>| match predicate {
+            ValuePredicate::Equal(value) => string(value),
+            ValuePredicate::In(values) => {
+                values.capacity() * std::mem::size_of::<ReString>()
+                    + values.iter().map(string).sum::<usize>()
+            }
+            ValuePredicate::Range { lower, upper } => [lower, upper]
+                .into_iter()
+                .map(|bound| match bound {
+                    Bound::Included(value) | Bound::Excluded(value) => string(value),
+                    Bound::Unbounded => 0,
+                })
+                .sum(),
+        };
+        std::mem::size_of::<Self>()
+            + 2 * std::mem::size_of::<usize>()
+            + std::mem::size_of_val(&*self.handlers)
+            + self.handlers.iter().map(heap).sum::<usize>()
+            + self.partition_keys.heap_bytes()
+    }
+}
+
+/// What one key of an entry index holds of its entry: its canonical ID, when
+/// it was created, its service, the key's value (its handler and scope) and,
+/// for a status lane, its stage and stored status, which the lane's keys lead
+/// with.
+struct IndexKey<'a> {
+    canonical_id: CanonicalEntryId,
+    created_at: MillisSinceEpoch,
+    service: ServiceName,
+    value: &'a [u8],
+    entry: Option<InvocationEntry>,
+}
+
+/// What a keys-only read keeps of the key it is on, besides the key's value,
+/// which the merge still holds.
+struct KeptKey {
+    id: InvocationId,
+    created_at: MillisSinceEpoch,
+    service: ServiceName,
+    entry: Option<InvocationEntry>,
+}
+
+/// What a read hands out for each invocation it finds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hands {
+    /// Its status, fetched with its window's.
+    Status,
+    /// Its status and its entry: a status lane's from its keys, any other's
+    /// fetched with the statuses.
+    StatusAndEntry,
+    /// Its key alone, fetching nothing ([`EntryIndexCursor::current_key`]).
+    Key,
+}
+
+/// The index read the cursor merges.
+enum Source {
+    Created(OrderedRuns<EntryByCreated>),
+    Lanes(Lanes<EntryByStatusCreated>),
+}
+
+impl Source {
+    fn advance(&mut self) -> Result<CursorStep> {
+        match self {
+            Self::Created(runs) => runs.advance(),
+            Self::Lanes(lanes) => lanes.advance(),
+        }
+    }
+
+    /// The entry of the key the last step produced.
+    fn current(&self) -> Result<IndexKey<'_>> {
+        Ok(match self {
+            Self::Created(runs) => {
+                let (key, value) = runs.current()?;
+                let key = key.decode_all()?;
+                IndexKey {
+                    canonical_id: key.canonical_id,
+                    created_at: key.created_at.0.to_unix_millis(),
+                    service: key.target_service_name,
+                    value,
+                    entry: None,
+                }
+            }
+            Self::Lanes(lanes) => {
+                let (key, value) = lanes.current()?;
+                let key = key.decode_all()?;
+                IndexKey {
+                    canonical_id: key.canonical_id,
+                    created_at: key.created_at.0.to_unix_millis(),
+                    service: key.target_service_name,
+                    value,
+                    entry: Some(InvocationEntry {
+                        stage: key.stage,
+                        status: key.status,
+                    }),
+                }
+            }
+        })
+    }
+
+    /// The value of the key the last step produced.
+    fn value(&self) -> Result<&[u8]> {
+        Ok(match self {
+            Self::Created(runs) => runs.current()?.1,
+            Self::Lanes(lanes) => lanes.current()?.1,
+        })
+    }
+
+    /// Keys examined so far.
+    fn examined(&self) -> u64 {
+        match self {
+            Self::Created(runs) => runs.examined(),
+            Self::Lanes(lanes) => lanes.examined(),
+        }
+    }
+
+    /// Runs merged now.
+    fn runs(&self) -> usize {
+        match self {
+            Self::Created(runs) => runs.runs(),
+            Self::Lanes(lanes) => lanes.runs(),
+        }
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Created(runs) => runs.retained_bytes(),
+            Self::Lanes(lanes) => lanes.retained_bytes(),
+        }
     }
 }
 
@@ -240,19 +558,27 @@ impl EntryIndexRead {
 /// out in index order.
 pub(super) struct EntryIndexCursor {
     /// `None` once the read failed: it holds nothing then.
-    runs: Option<OrderedRuns<EntryByServiceCreated>>,
+    source: Option<Source>,
     runs_done: bool,
+    conditions: Arc<EntryConditions>,
     /// The window's invocations in index order, with their entries' creation
     /// records and times.
     window: Vec<(InvocationId, Seq, MillisSinceEpoch)>,
     /// Next window position to hand out, once the window is fetched.
     next: Option<usize>,
+    /// The window's entries, if the read asked for them: a status lane's from
+    /// its keys, any other's fetched with the statuses.
+    entries: Option<Vec<Option<InvocationEntry>>>,
     key_buf: Vec<u8>,
     results: Option<OwnedPinnedBatch<RocksReadSnapshot<PhysicalPartition>>>,
     /// The bytes of the fetched statuses, charged while they're held.
     results_bytes: usize,
     /// Window position the cursor is on.
     current: Option<usize>,
+    /// Whether the read hands out its keys alone, fetching no status.
+    keys_only: bool,
+    /// The key a keys-only read is on.
+    key: Option<KeptKey>,
     held: Held,
     /// Learns how many statuses each multi-get requests, and how many index
     /// keys the read examined.
@@ -277,7 +603,7 @@ impl Drop for EntryIndexCursor {
 /// How opening went: the runs to merge and what the read holds, or the scan's
 /// reason and the index keys examined before it was chosen.
 enum Opened {
-    Index(OrderedRuns<EntryByServiceCreated>, Held),
+    Index(Source, Held),
     Scan(ScanReason, u64),
 }
 
@@ -293,10 +619,46 @@ impl EntryIndexCursor {
     /// for a scan on this snapshot ([`EntryIndexRead::unusable`]), or finding its
     /// runs takes more than one read allows. Nothing is held then. Either way,
     /// `execution` learns the path before this returns.
+    #[cfg(test)]
     pub(super) fn open(
         snapshot: &ReadSnapshot,
         read: &EntryIndexRead,
         execution: &EntryIndexExecution,
+    ) -> Result<Option<Self>> {
+        Self::open_with(snapshot, read, execution, false)
+    }
+
+    /// [`Self::open`], also reading each invocation's entry if `entries`
+    /// ([`Self::entry`]).
+    pub(super) fn open_with(
+        snapshot: &ReadSnapshot,
+        read: &EntryIndexRead,
+        execution: &EntryIndexExecution,
+        entries: bool,
+    ) -> Result<Option<Self>> {
+        let hands = if entries {
+            Hands::StatusAndEntry
+        } else {
+            Hands::Status
+        };
+        Self::open_as(snapshot, read, execution, hands)
+    }
+
+    /// [`Self::open`] for a keys-only read: it hands out each invocation's key
+    /// alone ([`Self::current_key`]) and fetches nothing.
+    pub(super) fn open_keys(
+        snapshot: &ReadSnapshot,
+        read: &EntryIndexRead,
+        execution: &EntryIndexExecution,
+    ) -> Result<Option<Self>> {
+        Self::open_as(snapshot, read, execution, Hands::Key)
+    }
+
+    fn open_as(
+        snapshot: &ReadSnapshot,
+        read: &EntryIndexRead,
+        execution: &EntryIndexExecution,
+        hands: Hands,
     ) -> Result<Option<Self>> {
         let Execution {
             memory,
@@ -307,7 +669,7 @@ impl EntryIndexCursor {
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened = Self::try_open(snapshot, read, memory, &mut discovered);
+        let opened = Self::try_open(snapshot, read, memory, hands, &mut discovered);
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -318,7 +680,14 @@ impl EntryIndexCursor {
             }
         };
         let cursor = match opened {
-            Opened::Index(runs, held) => Ok(Self::new(snapshot, runs, held, fetched)),
+            Opened::Index(source, held) => Ok(Self::new(
+                snapshot,
+                source,
+                Arc::clone(&read.conditions),
+                held,
+                fetched,
+                hands,
+            )),
             Opened::Scan(reason, examined) => {
                 // What discovery examined before it gave up is work done too.
                 if examined > 0 {
@@ -329,7 +698,7 @@ impl EntryIndexCursor {
         };
         chosen(match &cursor {
             Ok(cursor) => EntryIndexPath::Index {
-                runs: cursor.runs.as_ref().map_or(0, OrderedRuns::runs),
+                runs: cursor.source.as_ref().map_or(0, Source::runs),
             },
             Err(reason) => EntryIndexPath::Scan(*reason),
         });
@@ -340,53 +709,87 @@ impl EntryIndexCursor {
         snapshot: &ReadSnapshot,
         read: &EntryIndexRead,
         memory: SharedMemory,
+        hands: Hands,
         discovered: &mut u64,
     ) -> Result<Opened> {
-        if let Some(reason) = EntryIndexRead::unusable(snapshot)? {
+        if let Some(reason) = read.unusable(snapshot)? {
             return Ok(Opened::Scan(reason, 0));
         }
-        // The caller's selection, and the window with its keys, before the window
-        // is allocated.
+        // The caller's selections, their handler conditions included, and the
+        // window with its keys, before the window is allocated. A keys-only
+        // read has no window.
         let mut held = Held {
             memory: memory.clone(),
             bytes: 0,
         };
+        let window = WINDOW * std::mem::size_of::<(InvocationId, Seq, MillisSinceEpoch)>()
+            + WINDOW * KEY_LEN;
         held.grow(
-            read.index.retained_bytes()
-                + WINDOW * std::mem::size_of::<(InvocationId, Seq, MillisSinceEpoch)>()
-                + WINDOW * KEY_LEN,
+            read.retained_bytes()
+                + match hands {
+                    Hands::Status => window,
+                    Hands::StatusAndEntry => {
+                        window + WINDOW * std::mem::size_of::<Option<InvocationEntry>>()
+                    }
+                    Hands::Key => 0,
+                },
         )?;
-        let discovery = snapshot.ordered_runs_counted::<EntryByServiceCreated>(
-            Arc::clone(&read.index),
-            RUN_FIELDS,
-            read.direction,
-            LIMITS,
-            Box::new(memory),
-            discovered,
-        )?;
-        Ok(match discovery {
-            OrderedRunsDiscovery::Ready(runs) => Opened::Index(runs, held),
-            OrderedRunsDiscovery::TooManyRuns { examined } => {
-                Opened::Scan(ScanReason::TooManyRuns, examined)
+        let lanes = match &read.index {
+            IndexRead::Created(selection) => {
+                let discovery = snapshot.ordered_runs_counted::<EntryByCreated>(
+                    Arc::clone(selection),
+                    RUN_FIELDS,
+                    read.direction,
+                    LIMITS,
+                    Box::new(memory),
+                    discovered,
+                )?;
+                return Ok(match discovery {
+                    OrderedRunsDiscovery::Ready(runs) => Opened::Index(Source::Created(runs), held),
+                    OrderedRunsDiscovery::TooManyRuns { examined } => {
+                        Opened::Scan(ScanReason::TooManyRuns, examined)
+                    }
+                });
             }
-        })
+            IndexRead::Status(lanes) => lanes,
+        };
+        Ok(
+            match Lanes::open(
+                snapshot,
+                lanes,
+                read.direction,
+                LIMITS,
+                (&memory, &mut held),
+                discovered,
+            )? {
+                Some(lanes) => Opened::Index(Source::Lanes(lanes), held),
+                None => Opened::Scan(ScanReason::TooManyRuns, *discovered),
+            },
+        )
     }
 
     fn new(
         snapshot: &ReadSnapshot,
-        runs: OrderedRuns<EntryByServiceCreated>,
+        source: Source,
+        conditions: Arc<EntryConditions>,
         held: Held,
         fetched: Box<dyn Fn(usize, u64) + Send>,
+        hands: Hands,
     ) -> Self {
+        let window = if hands == Hands::Key { 0 } else { WINDOW };
         Self {
-            runs: Some(runs),
+            source: Some(source),
             runs_done: false,
-            window: Vec::with_capacity(WINDOW),
+            conditions,
+            window: Vec::with_capacity(window),
             next: None,
-            key_buf: Vec::with_capacity(WINDOW * KEY_LEN),
+            entries: (hands == Hands::StatusAndEntry).then(|| Vec::with_capacity(WINDOW)),
+            key_buf: Vec::with_capacity(window * KEY_LEN),
             results: None,
             results_bytes: 0,
             current: None,
+            keys_only: hands == Hands::Key,
+            key: None,
             held,
             fetched,
             reported: 0,
@@ -398,10 +801,7 @@ impl EntryIndexCursor {
     /// Tells `fetched` of a multi-get of `statuses`, if any, and of the index
     /// keys examined since it last learned.
     fn report(&mut self, statuses: usize) {
-        let examined = self
-            .runs
-            .as_ref()
-            .map_or(self.reported, OrderedRuns::examined);
+        let examined = self.source.as_ref().map_or(self.reported, Source::examined);
         let new = examined.saturating_sub(self.reported);
         if statuses > 0 || new > 0 {
             (self.fetched)(statuses, new);
@@ -425,13 +825,15 @@ impl EntryIndexCursor {
     /// window with its keys, the fetched statuses and the snapshot.
     fn release(&mut self, ended: Ended) {
         self.report(0);
-        self.runs = None;
+        self.source = None;
         self.results = None;
         self.results_bytes = 0;
         self.window = Vec::new();
+        self.entries = self.entries.as_ref().map(|_| Vec::new());
         self.key_buf = Vec::new();
         self.next = None;
         self.current = None;
+        self.key = None;
         let held = self.held.bytes;
         self.held.shrink(held);
         self.snapshot = None;
@@ -448,11 +850,40 @@ impl EntryIndexCursor {
             }
             None => {}
         }
-        let (Some(runs), Some(snapshot)) = (&mut self.runs, &self.snapshot) else {
+        let (Some(source), Some(snapshot)) = (&mut self.source, &self.snapshot) else {
             return Err(StorageError::DataIntegrityError);
         };
         snapshot.check_active()?;
         self.current = None;
+        if self.keys_only {
+            // Each admitted key is a row: there is no status to fetch.
+            self.key = None;
+            if self.runs_done {
+                return Ok(CursorStep::Done);
+            }
+            return Ok(match source.advance()? {
+                CursorStep::Done => {
+                    self.runs_done = true;
+                    CursorStep::Done
+                }
+                CursorStep::Skipped => CursorStep::Skipped,
+                CursorStep::Record => {
+                    let key = source.current()?;
+                    match key.canonical_id.to_base_entry_id().to_invocation_id() {
+                        Some(id) if self.conditions.admit(&id, key.value)? => {
+                            self.key = Some(KeptKey {
+                                id,
+                                created_at: key.created_at,
+                                service: key.service,
+                                entry: key.entry,
+                            });
+                            CursorStep::Record
+                        }
+                        _ => CursorStep::Skipped,
+                    }
+                }
+            });
+        }
         if let Some(next) = self.next {
             if next < self.window.len() {
                 self.next = Some(next + 1);
@@ -460,6 +891,9 @@ impl EntryIndexCursor {
             }
             self.next = None;
             self.window.clear();
+            if let Some(entries) = &mut self.entries {
+                entries.clear();
+            }
             self.results = None;
             self.held.shrink(std::mem::take(&mut self.results_bytes));
         }
@@ -471,14 +905,19 @@ impl EntryIndexCursor {
         if self.runs_done {
             return Ok(CursorStep::Done);
         }
-        match runs.advance()? {
+        match source.advance()? {
             CursorStep::Done => self.runs_done = true,
             CursorStep::Skipped => {}
             CursorStep::Record => {
-                let key = runs.current()?.0.decode_all()?;
-                if let Some(id) = key.canonical_id.to_base_entry_id().to_invocation_id() {
-                    let created_at = key.created_at.0.to_unix_millis();
-                    self.window.push((id, key.canonical_id.seq(), created_at));
+                let key = source.current()?;
+                if let Some(id) = key.canonical_id.to_base_entry_id().to_invocation_id()
+                    && self.conditions.admit(&id, key.value)?
+                {
+                    self.window
+                        .push((id, key.canonical_id.seq(), key.created_at));
+                    if let Some(entries) = &mut self.entries {
+                        entries.push(key.entry);
+                    }
                 }
             }
         }
@@ -515,6 +954,39 @@ impl EntryIndexCursor {
         self.held.grow(bytes)?;
         self.results = Some(fetched);
         self.results_bytes = bytes;
+        self.fetch_entries()
+    }
+
+    /// Fetches the window's entries with one multi-get, if the read asked for
+    /// them and its index keys didn't tell them (`entry_by_created/1`'s don't).
+    fn fetch_entries(&mut self) -> Result<()> {
+        const ENTRY_KEY_LEN: usize = EntryStatusKey::serialized_length_fixed();
+        let Some(entries) = &mut self.entries else {
+            return Ok(());
+        };
+        if entries.iter().all(Option::is_some) {
+            return Ok(());
+        }
+        self.key_buf.clear();
+        for (id, ..) in &self.window {
+            EntryStatusKey::from(*id).serialize_to(&mut self.key_buf);
+        }
+        let (keys, remainder) = self.key_buf.as_chunks::<ENTRY_KEY_LEN>();
+        debug_assert!(remainder.is_empty());
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or(StorageError::DataIntegrityError)?;
+        let reader = snapshot.storage_snapshot().reader();
+        let values = reader
+            .multi_get_pinned(KeyKind::VQueueEntryStatus, keys, false)
+            .map_err(|error| StorageError::Generic(error.into()))?;
+        for (slot, entry) in entries.iter_mut().enumerate() {
+            let value = values
+                .get(slot)
+                .map_err(|error| StorageError::Generic(error.into()))?;
+            *entry = value.map(decode_entry).transpose()?;
+        }
         Ok(())
     }
 
@@ -567,7 +1039,19 @@ impl EntryIndexCursor {
     }
 
     /// The status the step positioned on, already checked against its entry.
-    pub(super) fn current(&self) -> Result<(InvocationId, InvocationStatusV2Lazy<'_>)> {
+    #[cfg(test)]
+    pub(super) fn current(
+        &self,
+    ) -> Result<(
+        InvocationId,
+        restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy<'_>,
+    )> {
+        let (id, value) = self.current_raw()?;
+        Ok((id, super::decode_invocation_status_lazy(value)?))
+    }
+
+    /// [`Self::current`], with the status's stored bytes.
+    pub(super) fn current_raw(&self) -> Result<(InvocationId, &[u8])> {
         self.snapshot
             .as_ref()
             .ok_or(StorageError::DataIntegrityError)?
@@ -575,7 +1059,38 @@ impl EntryIndexCursor {
         let slot = self.current.ok_or(StorageError::DataIntegrityError)?;
         let (id, ..) = self.window[slot];
         let value = self.value(slot)?.ok_or(StorageError::DataIntegrityError)?;
-        Ok((id, super::decode_invocation_status_lazy(value)?))
+        Ok((id, value))
+    }
+
+    /// The invocation a keys-only read's step positioned on, as its key holds
+    /// it: an invocation's key always holds its handler.
+    pub(super) fn current_key(&self) -> Result<InvocationKeyRow<'_>> {
+        self.snapshot
+            .as_ref()
+            .ok_or(StorageError::DataIntegrityError)?
+            .check_active()?;
+        let (Some(key), Some(source)) = (&self.key, &self.source) else {
+            return Err(StorageError::DataIntegrityError);
+        };
+        let value = EntryTargetValueRef::decode(source.value()?)?;
+        Ok(InvocationKeyRow {
+            id: key.id,
+            created_at: key.created_at,
+            target_service_name: key.service.as_str(),
+            target_handler_name: value.handler.ok_or(StorageError::DataIntegrityError)?,
+            scope: value.scope,
+            entry: key.entry,
+        })
+    }
+
+    /// The entry of the invocation the step positioned on, if the read asked
+    /// for entries.
+    pub(super) fn entry(&self) -> Result<Option<InvocationEntry>> {
+        let slot = self.current.ok_or(StorageError::DataIntegrityError)?;
+        Ok(self
+            .entries
+            .as_ref()
+            .and_then(|entries| entries.get(slot).copied().flatten()))
     }
 }
 
@@ -656,7 +1171,7 @@ mod tests {
         EntryContext, EntryKey, EntryMetadata, EntryStateRef, Stage, Status, WriteVQueueTable,
     };
     use restate_storage_query_api::selection::ValuePredicate;
-    use restate_storage_query_api::tables::index::EntryByServiceCreatedClause;
+    use restate_storage_query_api::tables::index::EntryByCreatedClause;
     use restate_types::config::Configuration;
     use restate_types::identifiers::{InvocationUuid, PartitionId, WithPartitionKey};
     use restate_types::invocation::InvocationTarget;
@@ -711,7 +1226,8 @@ mod tests {
             .await
             .unwrap();
         let mut config = Configuration::default();
-        config.common.experimental.set_track_entry_indexes(true);
+        config.common.experimental.set_indexes(true);
+        store.mark_fully_migrated_to_vqueues().await;
         store
             .verify_and_run_migrations(CancellationToken::new(), &config)
             .await
@@ -755,15 +1271,15 @@ mod tests {
 
         let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
         let service = || {
-            Selection::All.and(EntryByServiceCreatedClause::TargetServiceName(
+            Selection::All.and(EntryByCreatedClause::TargetServiceName(
                 ValuePredicate::Equal("S".into()),
             ))
         };
         let read = EntryIndexRead::prepare(&service(), ReadDirection::Forward).unwrap();
-        let fixed = read.index.retained_bytes()
+        let fixed = read.retained_bytes()
             + WINDOW * std::mem::size_of::<(InvocationId, Seq, MillisSinceEpoch)>()
             + WINDOW * KEY_LEN;
-        assert!(read.index.retained_bytes() > 0);
+        assert!(read.retained_bytes() > 0);
 
         // Newest first, and backwards, oldest first.
         let backward = EntryIndexRead::prepare(&service(), ReadDirection::Backward).unwrap();
@@ -785,7 +1301,7 @@ mod tests {
                 assert_eq!(cursor.results_bytes, statuses);
                 assert_eq!(
                     memory.now(),
-                    fixed + statuses + cursor.runs.as_ref().unwrap().retained_bytes(),
+                    fixed + statuses + cursor.source.as_ref().unwrap().retained_bytes(),
                     "the charge is what the read holds"
                 );
                 fetched = fetched.max(statuses);
@@ -903,7 +1419,7 @@ mod tests {
         };
         assert_eq!(refusing.refused(), Some(window), "{failed}");
         assert_eq!(refusing.now(), 0, "a failed read holds nothing");
-        assert!(cursor.runs.is_none() && cursor.results.is_none());
+        assert!(cursor.source.is_none() && cursor.results.is_none());
         assert_eq!(cursor.window.capacity() + cursor.key_buf.capacity(), 0);
         assert!(
             closed.as_mut().now_or_never().is_some(),
@@ -959,7 +1475,7 @@ mod tests {
         };
         assert!(failed.to_string().contains("created by record"), "{failed}");
         assert_eq!(memory.now(), 0);
-        assert!(cursor.runs.is_none() && cursor.results.is_none());
+        assert!(cursor.source.is_none() && cursor.results.is_none());
         assert!(
             closed.as_mut().now_or_never().is_some(),
             "a failed read releases its snapshot"
@@ -1000,7 +1516,7 @@ mod tests {
         drop(tx);
         let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
         let read_big = EntryIndexRead::prepare(
-            &Selection::All.and(EntryByServiceCreatedClause::TargetServiceName(
+            &Selection::All.and(EntryByCreatedClause::TargetServiceName(
                 ValuePredicate::Equal("Big".into()),
             )),
             ReadDirection::Forward,
@@ -1012,7 +1528,7 @@ mod tests {
             .unwrap();
         let unreported = loop {
             assert_ne!(cursor.advance().unwrap(), CursorStep::Done);
-            let navigated = cursor.runs.as_ref().map_or(0, OrderedRuns::examined);
+            let navigated = cursor.source.as_ref().map_or(0, Source::examined);
             if navigated > cursor.reported && cursor.reported > 0 {
                 break navigated - cursor.reported;
             }
@@ -1025,7 +1541,7 @@ mod tests {
         );
         drop(snapshot);
 
-        // Not Ready: a migrated partition that doesn't maintain the index scans.
+        // Not Complete: a migrated partition that doesn't maintain the index scans.
         let mut plain = manager
             .open(&Partition::new(PartitionId::from(1), KeyRange::FULL), None)
             .await
@@ -1047,7 +1563,7 @@ mod tests {
         );
         assert_eq!(
             path.try_recv(),
-            Ok(EntryIndexPath::Scan(ScanReason::NotReady))
+            Ok(EntryIndexPath::Scan(ScanReason::NotComplete))
         );
         drop(snapshot);
 
@@ -1069,5 +1585,358 @@ mod tests {
             Ok(EntryIndexPath::Scan(ScanReason::NotMigrated))
         );
         assert_eq!(memory.now(), 0);
+    }
+
+    /// A read of invocation statuses or outcomes reads only the lanes their
+    /// entries can be in, merged into creation order both ways: failed
+    /// invocations skip every Succeeded key, and other stages every Finished
+    /// one, and an entry of another handler is skipped on its key's value.
+    /// The lanes' opening shares one read's limits, so lanes that each
+    /// fit but together don't scan instead, before returning anything; later
+    /// hours merge all of their runs, however many.
+    #[restate_core::test]
+    async fn status_lanes_merge_into_creation_order_within_shared_limits() {
+        use restate_storage_query_api::tables::index::EntryByStatusCreatedClause;
+
+        const HOUR: u64 = 3_600_000;
+        const BASE: u64 = 1_744_009_200_000; // the start of an hour
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let mut config = Configuration::default();
+        config.common.experimental.set_indexes(true);
+        let mut next = 0u64;
+        // Stores an invocation of `service` and its entry in `stage` and `status`.
+        let mut put = |tx: &mut crate::PartitionStoreTransaction<'_>,
+                       service: &str,
+                       stage: Stage,
+                       status: Status,
+                       created: u64| {
+            next += 1;
+            let id = InvocationId::from_parts(next * 7919, InvocationUuid::from_u128(next.into()));
+            let target = InvocationTarget::service(service, "h");
+            let created = MillisSinceEpoch::new(created);
+            let mut completed = CompletedInvocation::mock_neo();
+            completed.invocation_target = target.clone();
+            completed.timestamps = StatusTimestamps::init(created);
+            completed.creation_seq = Some(Seq::new(next));
+            tx.put_invocation_status(&id, &InvocationStatus::Completed(completed))
+                .unwrap();
+            let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+            let key = EntryKey::new(false, created.to_unix_millis(), next, EntryId::from(id));
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &VQueueId::custom(id.partition_key(), "q"),
+                    target: &target.entry_target_ref(),
+                },
+                EntryStateRef {
+                    stage,
+                    status,
+                    entry_key: &key,
+                    metadata: &EntryMetadata::default(),
+                    stats: &EntryStatistics::new(created, key.run_at()),
+                },
+            );
+            (created.to_unix_millis().as_u64(), stage, status)
+        };
+        let open = async |id: u16| {
+            let mut store = manager
+                .open(&Partition::new(PartitionId::from(id), KeyRange::FULL), None)
+                .await
+                .unwrap();
+            store.mark_fully_migrated_to_vqueues().await;
+            store
+                .verify_and_run_migrations(CancellationToken::new(), &config)
+                .await
+                .unwrap();
+            store
+        };
+        let migrated = |tx: &mut crate::PartitionStoreTransaction<'_>| {
+            tx.put_state_machine_features(&PersistedFeatures {
+                vqueues: true,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        // Three hours of two services, in every kind of stage and status: the
+        // statuses of each stage interleave in creation time.
+        let mut store = open(10).await;
+        let mut tx = store.transaction();
+        let kinds = [
+            (Stage::Finished, Status::Succeeded),
+            (Stage::Finished, Status::Failed),
+            (Stage::Finished, Status::Killed),
+            (Stage::Finished, Status::Succeeded),
+            (Stage::Running, Status::Started),
+            (Stage::Inbox, Status::New),
+            (Stage::Suspended, Status::Started),
+            (Stage::Finished, Status::Succeeded),
+        ];
+        let mut stored = Vec::new();
+        for n in 0..96u64 {
+            let (stage, status) = kinds[(n % 8) as usize];
+            let service = if n % 3 == 0 { "A" } else { "B" };
+            stored.push(put(&mut tx, service, stage, status, BASE + n * (HOUR / 32)));
+        }
+        migrated(&mut tx);
+        tx.commit().await.unwrap();
+        drop(tx);
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+        let read = |selection: Selection<StatusIndex>, direction| {
+            EntryIndexRead::prepare_by_status(&selection.into(), direction).unwrap()
+        };
+        let failure = || {
+            Selection::All.and(EntryByStatusCreatedClause::CompletionResult(
+                ValuePredicate::Equal(Some("failure".into())),
+            ))
+        };
+        let active = || {
+            Selection::All.and(EntryByStatusCreatedClause::Status(ValuePredicate::In(
+                vec!["invoked".into(), "inboxed".into(), "suspended".into()],
+            )))
+        };
+        let memory = Counting::default();
+        // Every record's creation time, and the keys the read examined.
+        let records = |read: &EntryIndexRead| {
+            let (opening, path, examined) = execution(&memory);
+            let mut cursor = EntryIndexCursor::open(&snapshot, read, &opening)
+                .unwrap()
+                .unwrap();
+            let mut created = Vec::new();
+            loop {
+                match cursor.advance().unwrap() {
+                    CursorStep::Record => {
+                        created.push(cursor.current().unwrap().1.inner.creation_time)
+                    }
+                    CursorStep::Skipped => {}
+                    CursorStep::Done => break,
+                }
+            }
+            assert_eq!(memory.now(), 0, "everything is released at the end");
+            (
+                path.try_recv().unwrap(),
+                created,
+                examined.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        let expected = |keep: &dyn Fn(Stage, Status) -> bool, backward: bool| {
+            let mut times = stored
+                .iter()
+                .filter(|(_, stage, status)| keep(*stage, *status))
+                .map(|(created, ..)| *created)
+                .collect::<Vec<_>>();
+            times.sort_unstable();
+            if !backward {
+                times.reverse();
+            }
+            times
+        };
+        let failed = |stage, status| stage == Stage::Finished && status != Status::Succeeded;
+        let (path, created, examined) = records(&read(failure(), ReadDirection::Forward));
+        // Two lanes, Failed and Killed, each with a run per service and hour.
+        assert_eq!(path, EntryIndexPath::Index { runs: 4 });
+        assert_eq!(created, expected(&failed, false));
+        // At most twice the 24 failed keys; the 48 Succeeded ones aren't read.
+        assert!(examined <= 2 * 24, "{examined}");
+        let (_, created, _) = records(&read(failure(), ReadDirection::Backward));
+        assert_eq!(created, expected(&failed, true));
+        // The handler is checked on the keys' values: every entry's is "h".
+        let handler = |name: &str| {
+            failure().and(EntryByStatusCreatedClause::TargetHandlerName(
+                ValuePredicate::Equal(name.into()),
+            ))
+        };
+        let (_, created, _) = records(&read(handler("h"), ReadDirection::Forward));
+        assert_eq!(created, expected(&failed, false));
+        let (_, created, _) = records(&read(handler("other"), ReadDirection::Forward));
+        assert!(created.is_empty());
+        // Partition keys are checked on each entry's ID: of the failed
+        // invocations, only those under the named keys are read. The n-th
+        // stored invocation has the partition key (n + 1) * 7919; the 5th is
+        // running, so its lane isn't read at all.
+        let key = |n: u64| KeyRange::new((n + 1) * 7919, (n + 1) * 7919);
+        let (_, created, _) = records(
+            &read(failure(), ReadDirection::Forward)
+                .with_partition_keys(PartitionKeyFilter::new([key(1), key(2), key(4)])),
+        );
+        assert_eq!(created, vec![stored[2].0, stored[1].0]);
+        // Nothing selected: every lane, each entry once.
+        for backward in [false, true] {
+            let direction = if backward {
+                ReadDirection::Backward
+            } else {
+                ReadDirection::Forward
+            };
+            let (_, created, _) = records(&read(Selection::All, direction));
+            assert_eq!(created, expected(&|_, _| true, backward));
+        }
+        let (_, created, examined) = records(&read(active(), ReadDirection::Forward));
+        assert_eq!(
+            created,
+            expected(&|stage, _| stage != Stage::Finished, false)
+        );
+        // At most twice the 36 active keys, which discovery and reading ahead
+        // each visit; none of the 60 Finished keys beyond the probe's seeks.
+        assert!(examined <= 2 * 36, "{examined}");
+        // A service and a time window narrow every lane.
+        let windowed = failure()
+            .and(EntryByStatusCreatedClause::TargetServiceName(
+                ValuePredicate::Equal("B".into()),
+            ))
+            .and(EntryByStatusCreatedClause::CreatedAt(
+                ValuePredicate::Range {
+                    lower: std::ops::Bound::Included(MillisSinceEpoch::new(BASE + HOUR)),
+                    upper: std::ops::Bound::Unbounded,
+                },
+            ));
+        let (_, created, _) = records(&read(windowed, ReadDirection::Forward));
+        let b = stored
+            .iter()
+            .enumerate()
+            .filter(|(n, (created, stage, status))| {
+                n % 3 != 0 && *created >= BASE + HOUR && failed(*stage, *status)
+            })
+            .map(|(_, (created, ..))| *created)
+            .rev()
+            .collect::<Vec<_>>();
+        assert_eq!(created, b);
+        drop(snapshot);
+
+        // Two lanes with 130 services each in their first hour: each lane fits
+        // one read's 256 runs, both don't, so the read scans.
+        let mut store = open(11).await;
+        let mut tx = store.transaction();
+        for (n, status) in (0..260u64).zip([Status::Failed, Status::Killed].into_iter().cycle()) {
+            put(
+                &mut tx,
+                &format!("s{}", n / 2),
+                Stage::Finished,
+                status,
+                BASE + n,
+            );
+        }
+        migrated(&mut tx);
+        tx.commit().await.unwrap();
+        drop(tx);
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+        let (opening, path, examined) = execution(&memory);
+        let wide = read(failure(), ReadDirection::Forward);
+        // Counted independently of the read's accounting: the probe and the
+        // nine failure lanes' selections, each behind its own `Arc`.
+        assert!(
+            wide.retained_bytes()
+                >= 10
+                    * (std::mem::size_of::<KeySelection<EntryByStatusCreatedKey>>()
+                        + 2 * std::mem::size_of::<usize>())
+        );
+        assert!(
+            EntryIndexCursor::open(&snapshot, &wide, &opening)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            path.try_recv(),
+            Ok(EntryIndexPath::Scan(ScanReason::TooManyRuns))
+        );
+        assert!(examined.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        assert_eq!(memory.now(), 0);
+        drop(snapshot);
+
+        // Later hours merge all of their runs, however many: the read has
+        // returned rows, so it can't scan instead. Two lanes, each with one run
+        // in its newest hour; in the hour before, the Failed lane has 257, more
+        // than one read's first hours may have, and the Killed lane 130.
+        let mut store = open(12).await;
+        let mut tx = store.transaction();
+        let mut times = Vec::new();
+        for (status, older) in [(Status::Failed, 257u64), (Status::Killed, 130)] {
+            let newest = put(
+                &mut tx,
+                &format!("{status}"),
+                Stage::Finished,
+                status,
+                BASE + HOUR,
+            );
+            times.push(newest.0);
+            for n in 0..older {
+                let entry = put(
+                    &mut tx,
+                    &format!("{status}{n}"),
+                    Stage::Finished,
+                    status,
+                    BASE + n,
+                );
+                times.push(entry.0);
+            }
+        }
+        migrated(&mut tx);
+        tx.commit().await.unwrap();
+        drop(tx);
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+        let (opening, path, _) = execution(&memory);
+        let mut cursor = EntryIndexCursor::open(&snapshot, &wide, &opening)
+            .unwrap()
+            .unwrap();
+        assert_eq!(path.try_recv(), Ok(EntryIndexPath::Index { runs: 2 }));
+        let mut created = Vec::new();
+        while cursor.advance().unwrap() != CursorStep::Done {
+            if let Ok((_, status)) = cursor.current() {
+                created.push(status.inner.creation_time);
+            }
+        }
+        times.sort_unstable();
+        times.reverse();
+        assert_eq!(created, times);
+        assert_eq!(memory.now(), 0, "a finished read holds nothing");
+        drop((cursor, snapshot));
+
+        // Opened, the read charges exactly what it holds: its selections, the
+        // window, each lane's slot, place in the priming order and own charge,
+        // and none of the probe's prefixes any more. Refused at its largest
+        // charge, nothing opens and nothing stays charged.
+        let mut store = open(14).await;
+        let mut tx = store.transaction();
+        for (n, status) in (0..6u64).zip(
+            [Status::Failed, Status::Killed, Status::Cancelled]
+                .into_iter()
+                .cycle(),
+        ) {
+            put(&mut tx, "s", Stage::Finished, status, BASE + n);
+        }
+        migrated(&mut tx);
+        tx.commit().await.unwrap();
+        drop(tx);
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+        let measuring = Counting::default();
+        let (opening, _, _) = execution(&measuring);
+        let cursor = EntryIndexCursor::open(&snapshot, &wide, &opening)
+            .unwrap()
+            .unwrap();
+        let Some(Source::Lanes(lanes)) = &cursor.source else {
+            panic!("a status read merges lanes");
+        };
+        assert_eq!(lanes.lanes.len(), 3);
+        assert_eq!(lanes.unprimed.capacity(), 3);
+        assert_eq!(
+            measuring.now(),
+            wide.retained_bytes()
+                + WINDOW * std::mem::size_of::<(InvocationId, Seq, MillisSinceEpoch)>()
+                + WINDOW * KEY_LEN
+                + 3 * (std::mem::size_of::<crate::status_lanes::Lane<EntryByStatusCreated>>()
+                    + std::mem::size_of::<usize>())
+                + cursor.source.as_ref().unwrap().retained_bytes(),
+            "the charge is what the opened read holds"
+        );
+        let peak = measuring.peak();
+        drop(cursor);
+        assert_eq!(measuring.now(), 0);
+        let refusing = Counting::with(Charge {
+            limit: Some(peak - 1),
+            ..Default::default()
+        });
+        let (opening, path, _) = execution(&refusing);
+        assert!(EntryIndexCursor::open(&snapshot, &wide, &opening).is_err());
+        assert!(path.try_recv().is_err(), "a failed open chooses no path");
+        assert_eq!(refusing.now(), 0, "a refused open holds nothing");
     }
 }

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use restate_util_bytecount::NonZeroByteCount;
+use restate_util_time::NonZeroFriendlyDuration;
 
 use crate::config::throttling::ThrottlingOptions;
 
@@ -55,6 +56,79 @@ pub struct QueryEngineOptions {
     /// Since v1.7.1
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limiting: Option<ThrottlingOptions>,
+
+    /// # Batch compression
+    ///
+    /// Compression of the record batches that the experimental query engine V2 sends from one
+    /// node to another: `none`, `lz4` or `zstd`. A node compresses the batches it sends and
+    /// reads batches compressed either way, so nodes with different settings can talk to each
+    /// other. Lz4 uses little CPU; Zstd sends fewer bytes at a higher CPU cost.
+    ///
+    /// Batches a node sends to itself are never compressed. Nor are any batches while
+    /// `networking.disable-compression` is `false`, since the connection compresses them
+    /// already.
+    ///
+    /// Default: `none`
+    ///
+    /// Applies to the query tasks installed after a change.
+    ///
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "is_default_batch_compression")]
+    pub batch_compression: QueryBatchCompression,
+
+    /// # Index catalog refresh interval
+    ///
+    /// How often an admin node checks the state of the indexes and statistics, from
+    /// `restate.cluster.registry`. The `/version` endpoint reports the result: for
+    /// example, `query_engine.stats_tables` turns false when a partition's leader,
+    /// which statistics reads go to, answers with its store open and lacks a
+    /// complete status gauge, for instance before the partition has fully
+    /// migrated to vqueues, and true again once no such leader is left. Partitions without a known
+    /// leader, and leaders that are down, don't answer or have no open store, don't
+    /// count.
+    /// A check that fails as a whole, or takes longer than this interval, keeps
+    /// the last result and is retried sooner: after 5 seconds, then twice as
+    /// long each time, up to this interval. Without `experimental-enable-indexes`,
+    /// nothing is checked and the result is `false`.
+    ///
+    /// Default: 1 minute
+    ///
+    /// Since v1.8.2
+    pub index_catalog_refresh_interval: NonZeroFriendlyDuration,
+
+    /// # Disable index reads
+    ///
+    /// Turns off the V2 planner's index reads on this node: queries scan, and look
+    /// up rows by key, instead of reading the entry indexes. The indexes stay
+    /// built and maintained, so turning this off again uses them right away. Meant
+    /// as an emergency switch, for example for a bug in an index read. Only
+    /// meaningful with `experimental-enable-indexes`; the statistics tables are not
+    /// affected.
+    ///
+    /// Takes effect for the next query planned on this node, also in existing
+    /// sessions.
+    ///
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_index_reads: bool,
+}
+
+fn is_default_batch_compression(compression: &QueryBatchCompression) -> bool {
+    *compression == QueryBatchCompression::default()
+}
+
+/// # Query batch compression
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum QueryBatchCompression {
+    /// No compression.
+    #[default]
+    None,
+    /// LZ4: fast, with a moderate compression ratio.
+    Lz4,
+    /// Zstandard: slower, with a higher compression ratio.
+    Zstd,
 }
 
 impl QueryEngineOptions {
@@ -72,6 +146,9 @@ impl Default for QueryEngineOptions {
             query_parallelism: None,
             datafusion_options: HashMap::new(),
             rate_limiting: None,
+            batch_compression: QueryBatchCompression::default(),
+            index_catalog_refresh_interval: NonZeroFriendlyDuration::from_secs_unchecked(60),
+            disable_index_reads: false,
         }
     }
 }

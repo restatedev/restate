@@ -64,6 +64,7 @@ use restate_vqueues::{RefillMode, ResourceManager, SchedulerService, VQueueHandl
 use restate_wal_protocol::control::{AnnounceLeaderCommand, VersionBarrierCommand};
 use restate_wal_protocol::timer::TimerKeyValue;
 use restate_wal_protocol::v2::{Envelope, ErasedCommand, Raw};
+use restate_worker_api::invoker::InvokerHandle as _;
 use restate_worker_api::{
     LeaderQueryCommand, LeaderQueryRequest, LeaderQueryResponse, LeaderQuerySender,
 };
@@ -618,17 +619,49 @@ where
 
             // On by default from v1.9.0, including development and release-candidate builds, once
             // every worker runs it: until then, the cluster can still roll back to any v1.8.x.
-            let byte_offsets_by_default = SemanticRestateVersion::current()
+            let on_by_default_from_1_9 = SemanticRestateVersion::current()
                 .release_is_equal_or_newer_than(&RESTATE_VERSION_1_9_0)
                 && Metadata::with_current(|m| {
                     m.nodes_config_ref()
                         .all_workers_run_at_least(&RESTATE_VERSION_1_9_0)
                 });
-            if (byte_offsets_by_default || config.common.experimental.is_byte_offsets_enabled())
+            if (on_by_default_from_1_9 || config.common.experimental.is_byte_offsets_enabled())
                 && !processor.fsm().features().is_byte_offsets_enabled()
             {
                 feature_changes.push(PartitionFeatureChange::EnableByteOffsets);
             }
+            if (on_by_default_from_1_9
+                || config.common.experimental.is_vq_lifecycle_refined_enabled())
+                && !processor.fsm().features().is_vq_lifecycle_refined_enabled()
+            {
+                feature_changes.push(PartitionFeatureChange::EnableVqLifecycleRefined);
+            }
+            if config.common.experimental.is_write_blob_table_enabled()
+                && !processor
+                    .fsm()
+                    .features()
+                    .is_invocation_status_output_blob_enabled()
+            {
+                feature_changes.push(PartitionFeatureChange::EnableInvocationStatusOutputBlob);
+            }
+
+            // Its barrier arm runs after the ones above, such as the vqueues migration.
+            if (on_by_default_from_1_9 || config.common.experimental.is_retire_journal_v1_enabled())
+                && !processor.fsm().features().is_journal_v1_retired()
+            {
+                feature_changes.push(PartitionFeatureChange::RetireJournalV1);
+            }
+
+            // Changes that cost no rollback ride along once every replica is held to their
+            // minimum version: by the changes enabled before, or by the barrier this round
+            // proposes anyway, which also holds the replicas to the partition's current minimum.
+            let barrier_version = (!feature_changes.is_empty())
+                .then(|| processor.fsm().min_restate_version().clone());
+            let riding = processor
+                .fsm()
+                .features()
+                .riding_along(&feature_changes, barrier_version.as_ref());
+            feature_changes.extend(riding);
 
             if !feature_changes.is_empty() {
                 // Smallest version that supports every listed feature, but never below
@@ -695,7 +728,16 @@ where
                 InvokerService::from_options(
                     processor.partition_id(),
                     processor.key_range(),
-                    InvokerStorageReader::new(partition_store.clone()),
+                    InvokerStorageReader::new(
+                        partition_store.clone(),
+                        // Where the invoker's reads continue when they need the disk.
+                        partition_store
+                            .partition_db()
+                            .rocksdb()
+                            .executor()
+                            .low_pri()
+                            .clone(),
+                    ),
                     invoker_tx,
                     &config.worker.invoker.service_client,
                     schema,
@@ -729,12 +771,15 @@ where
 
             let invoker_name = format_restring!("invoker-{}", processor.partition_id());
             let invoker_config = Configuration::live().map(|c| &c.worker.invoker);
-            let invoker_task_guard =
-                TaskCenter::spawn_unmanaged(TaskKind::SystemService, invoker_name, async move {
+            let invoker_task_guard = TaskCenter::spawn_unmanaged_local(
+                TaskKind::SystemService,
+                invoker_name,
+                async move {
                     let _invoker_status_guard = invoker_status_guard;
                     invoker.run(invoker_config).await
-                })?
-                .into_guard();
+                },
+            )?
+            .into_guard();
 
             let scheduler_service = if config.worker.disable_scheduler {
                 warn!(
@@ -749,15 +794,25 @@ where
                 } else {
                     RefillMode::Blocking
                 };
+                // Blocked queues ask this partition's invoker to suspend a waiting invocation
+                // that holds the permit they need. The invoker ignores these requests while
+                // eager suspension is disabled in its live configuration.
+                let mut invoker_handle = invoker_handle.clone();
+                let resource_manager = ResourceManager::create(
+                    partition_store.partition_db().clone(),
+                    node_ctx.invoker_capacity.concurrency.clone(),
+                    node_ctx.invoker_capacity.invocation_token_bucket.clone(),
+                    node_ctx.invoker_capacity.memory_pool.clone(),
+                    node_ctx.invoker_capacity.initial_invocation_memory,
+                )
+                .await?
+                .with_eager_suspension_sink(Box::new(move |target| {
+                    // The invoker only stops when leadership ends, and the scheduler goes away
+                    // with it.
+                    let _ = invoker_handle.suspend_idle(target);
+                }));
                 SchedulerService::create(
-                    ResourceManager::create(
-                        partition_store.partition_db().clone(),
-                        node_ctx.invoker_capacity.concurrency.clone(),
-                        node_ctx.invoker_capacity.invocation_token_bucket.clone(),
-                        node_ctx.invoker_capacity.memory_pool.clone(),
-                        node_ctx.invoker_capacity.initial_invocation_memory,
-                    )
-                    .await?,
+                    resource_manager,
                     partition_store.partition_db().clone(),
                     processor.vqueues_mut(),
                     refill_mode,
@@ -1121,7 +1176,7 @@ mod tests {
     use restate_types::service_protocol::ServiceProtocolVersion;
     use restate_types::sharding::KeyRange;
     use restate_types::{GenerationalNodeId, Version};
-    use restate_wal_protocol::control::AnnounceLeaderCommand;
+    use restate_wal_protocol::control::{AnnounceLeaderCommand, VersionBarrierCommand};
     use restate_wal_protocol::invocation::PauseInvocationCommand;
     use restate_wal_protocol::v2::{CommandKind, Envelope, Raw, commands};
     use restate_worker_api::invoker::capacity::InvokerCapacity;
@@ -1139,7 +1194,7 @@ mod tests {
     const PARTITION_KEY_RANGE: KeyRange = KeyRange::FULL;
     const PARTITION: Partition = Partition::new(PARTITION_ID, PARTITION_KEY_RANGE);
 
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn become_leader_then_step_down() -> googletest::Result<()> {
         let env = TestCoreEnv::create_with_single_node(0, 0).await;
 
@@ -1271,10 +1326,107 @@ mod tests {
         Ok(())
     }
 
+    /// A partition that turned byte offsets on already holds every replica to v1.8.2, so its next
+    /// leader proposes the refined vqueue lifecycle along, which costs no rollback: before taking
+    /// over, it proposes a barrier carrying exactly that change, at v1.8.2.
+    #[test(restate_core::test)]
+    async fn refined_vqueue_lifecycle_rides_along_with_byte_offsets() -> googletest::Result<()> {
+        let env = TestCoreEnv::create_with_single_node(0, 0).await;
+
+        RocksDbManager::init();
+        let bifrost = Bifrost::init_in_memory(env.metadata_writer).await;
+        let replica_set_states = PartitionReplicaSetStates::default();
+        let partition_store_manager = PartitionStoreManager::create(true).await?;
+        let ingress = IngestionClient::new(
+            env.networking.clone(),
+            env.metadata.updateable_partition_table(),
+            PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
+            NonZeroUsize::new(10 * 1024 * 1024).unwrap(),
+            SessionOptions::default(),
+        );
+        let mut node_ctx = NodeContext::new(
+            NODE_ID,
+            Configuration::live(),
+            replica_set_states,
+            RuleBookCacheHandle::detached(),
+            bifrost.clone(),
+            InvokerCapacity::new_unlimited(),
+            PartitionLeaderHandlesRegistry::default(),
+        );
+        let mut partition_store = partition_store_manager.open(&PARTITION, None).await?;
+        let mut ctx = ProcessorRawContext::new(
+            Arc::new(PARTITION),
+            PersistedFeatures {
+                vq_lifecycle_refined: false,
+                ..PersistedFeatures::from_iter([
+                    PartitionFeatureChange::EnableJournalV2,
+                    PartitionFeatureChange::EnableVqueues,
+                    PartitionFeatureChange::EnableUniqueRandomSeeds,
+                    PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
+                    PartitionFeatureChange::EnableInconsistentStateMutationCleanup,
+                    PartitionFeatureChange::EnablePreflightSignalRecording,
+                    PartitionFeatureChange::EnableByteOffsets,
+                ])
+            },
+        );
+        let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();
+        let mut state = LeadershipState::new(PARTITION_ID, ingress, leader_query_tx);
+        state
+            .run_for_leader(
+                &mut ctx,
+                &node_ctx,
+                Box::new(LeadershipInfo {
+                    version: Version::MIN,
+                    leader_epoch: LeaderEpoch::from(1),
+                    current_config: PartitionConfiguration::default().into(),
+                    next_config: None,
+                }),
+            )
+            .await?;
+
+        let mut reader = bifrost
+            .create_reader(PARTITION_ID.into(), KeyFilter::Any, Lsn::OLDEST, Lsn::MAX)
+            .expect("valid reader");
+        let announce_leader: commands::AnnounceLeaderCommand = reader
+            .next()
+            .await
+            .unwrap()?
+            .try_decode::<Envelope<Raw>>()
+            .unwrap()?
+            .into_typed::<AnnounceLeaderCommand>()
+            .into_inner()
+            .unwrap();
+        state
+            .on_announce_leader(
+                &mut node_ctx,
+                &mut ctx,
+                &mut partition_store,
+                announce_leader.leader_epoch,
+            )
+            .await?;
+
+        assert!(matches!(state.state, State::BecomingLeader { .. }));
+        let barrier = reader
+            .next()
+            .await
+            .unwrap()?
+            .try_decode::<Envelope<Raw>>()
+            .unwrap()?
+            .into_typed::<VersionBarrierCommand>()
+            .into_inner()
+            .unwrap();
+        assert_eq!(
+            barrier.feature_changes,
+            [PartitionFeatureChange::EnableVqLifecycleRefined.id()]
+        );
+        assert_eq!(barrier.version, *restate_types::RESTATE_VERSION_1_8_2);
+        Ok(())
+    }
+
     /// Pausing a vqueue invocation fences invoker activity: after the leader appends the pause
     /// command and clears the fencing token, effects carrying the paused attempt's token are
     /// dropped at write time while the resumed attempt's effects are accepted.
-    #[test(restate_core::test)]
+    #[test(restate_core::test(flavor = "local"))]
     async fn pause_fences_stale_invoker_effects() -> googletest::Result<()> {
         let env = TestCoreEnv::create_with_single_node(0, 0).await;
 
@@ -1311,6 +1463,9 @@ mod tests {
                 inconsistent_state_mutation_cleanup: true,
                 preflight_signal_recording: true,
                 byte_offsets: true,
+                vq_lifecycle_refined: true,
+                invocation_status_output_blob: true,
+                journal_v1_retired: true,
             },
         );
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();

@@ -8,12 +8,17 @@ replica, the one-time data migrations it runs in the background, and the
 background jobs doing that work:
 
 - `restate.cluster.registry`: one row per index or statistic on each replica,
-  with its definition, its status (`backfilling`, `ready` or `dropped`), when it
-  was registered, became ready or was dropped, why it was dropped, and an
-  estimate of the storage it takes, including writes not yet flushed
-  (`approx_size_bytes`). One-time migrations are listed too, with kind
-  `migration`, status `in_progress` or `complete`, and when they completed
-  (`completed_at`).
+  with its definition, its status (`backfilling`, `complete` or `dropped`), when
+  it was registered, completed (`completed_at`) or was dropped, why it was
+  dropped, and an estimate of the storage it takes, including writes not yet
+  flushed (`approx_size_bytes`). One-time migrations are listed too, with kind
+  `migration`, status `in_progress` or `complete`, when they completed, and
+  when a rollback last set them back to in progress so that they run again
+  (`reset_at`). Each open replica that has had indexes enabled also has one row
+  of kind `registry` (status `present`), even before it has any index, and keeps
+  it after indexes are disabled again. A dropped index or statistic stays listed
+  for `worker.storage.finished-migration-jobs-retention` (24 hours by default)
+  after it was dropped, like a finished job, and then its row disappears.
 - `restate.cluster.migration_jobs`: one row per background job on each
   replica, building an index (`index_backfill`) or running a one-time
   migration (`migration`), with its status (`pending`, `running`, `waiting`,
@@ -21,6 +26,8 @@ background jobs doing that work:
   pass ends (`eta`), the rows it examined and changed, its work time, and its
   failures with the last error.
   `blocked_by` gives the reason the replica last saw for it not to progress:
+  `unknown-migration` (the node runs a release that doesn't know the
+  migration, for example after a rollback; a release that knows it runs it),
   `background-migrations-disabled`, `snapshot-export`, `failure-backoff` or
   `throttled`. A snapshot export shows from the moment the replica next checks
   for one, and NULL only means no reason is known, not that the job is

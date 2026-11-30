@@ -12,7 +12,8 @@
 //!
 //! Keys store `kind | partition_key | length | digest`: the vqueue ID's partition
 //! key forms the header and the rest of the ID is a fixed-width, mem-comparable
-//! ordered field. A selection narrows the header, and an ID restriction positions
+//! ordered field. A selection narrows the header, to the partition keys of its
+//! IDs, scopes, or an unscoped object's lock name, and an ID restriction positions
 //! the iterator at that queue's key. Many queues can share a partition key (every
 //! queue of one scope), and they are skipped by seeking, not read.
 
@@ -22,14 +23,15 @@ use bilrost::BorrowedMessage;
 
 use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::metadata::VQueueMetaRef;
+use restate_storage_query_api::ordering::{NativeOrder, OrderFunction, OrderInput, OrderTerm};
 use restate_storage_query_api::schema::{RecordProgress, row_written};
 use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::selection::domain::Domain;
 use restate_storage_query_api::tables::vqueue_meta::{
     VQueueMetaView, VqueueMeta, VqueueMetaClause, VqueueMetaColumn, VqueueMetaDomains,
+    partition_keys,
 };
 use restate_storage_query_api::{PreparedRead, RowSink, SchemaBinding, Table};
-use restate_types::identifiers::partitioner::HashPartitioner;
 use restate_types::vqueues::VQueueId;
 
 use crate::keys::codecs::VQueueIdSuffixCodec;
@@ -49,6 +51,20 @@ pub enum VQueueMetaTable {}
 impl Table for VQueueMetaTable {
     type Record<'a> = (KeyDecoder<'a, MetaKey>, &'a [u8]);
     type Scan = KeySelection<MetaKey>;
+    /// Keys are the queue ID's bytes, which start with its partition key.
+    const NATIVE_ORDERS: &'static [NativeOrder] = &[
+        &[OrderTerm::Column("partition_key")],
+        &[OrderTerm::Function(OrderFunction::VQueueId)],
+    ];
+
+    fn order_key<R>(
+        (key, _): &Self::Record<'_>,
+        function: OrderFunction,
+        with: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let (id,) = key.decode_all().ok()?.split();
+        id.order_key(function, with)
+    }
 }
 
 impl PhysicalTable for VQueueMetaTable {
@@ -99,24 +115,50 @@ impl SchemaBinding for VQueueMetaBinding {
     }
 
     fn prepare(selection: &Selection<VqueueMeta>) -> Result<PreparedRead<VQueueMetaTable>> {
+        // Only these partition keys can hold matching queues: a scoped queue is
+        // under its scope's hash, a virtual object's unscoped queue under its
+        // lock name's key's hash. The rule takes two columns, so it is derived
+        // up front, with the partition-key clauses, and given for each clause on
+        // these columns: intersecting it again changes nothing.
+        let (mut keys, mut scope, mut lock_name) = (Domain::all(), Domain::all(), Domain::all());
+        if let Selection::Predicates(columns) = selection {
+            for column in [
+                VqueueMetaColumn::PartitionKey,
+                VqueueMetaColumn::Scope,
+                VqueueMetaColumn::LockName,
+            ] {
+                for clause in columns.for_column(column) {
+                    match clause {
+                        VqueueMetaClause::PartitionKey(predicate) => {
+                            keys = keys.intersect(predicate.into())
+                        }
+                        VqueueMetaClause::Scope(predicate) => {
+                            scope = scope.intersect(predicate.into())
+                        }
+                        VqueueMetaClause::LockName(predicate) => {
+                            lock_name = lock_name.intersect(predicate.into())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let derived = partition_keys(keys, scope, &lock_name);
         let (request, precision) = prepare_partition_keyed(
             selection,
             &[
                 VqueueMetaColumn::PartitionKey,
                 VqueueMetaColumn::Id,
                 VqueueMetaColumn::Scope,
+                VqueueMetaColumn::LockName,
             ],
             |clause| match clause {
-                VqueueMetaClause::PartitionKey(predicate) => Some(predicate.into()),
                 VqueueMetaClause::Id(predicate) => {
                     Some(Domain::from(predicate).map_values(|id| id.partition_key()))
                 }
-                // A NULL scope leaves the partition key unknown.
-                VqueueMetaClause::Scope(predicate) => {
-                    Some(Domain::from(predicate).try_map_values(|scope| {
-                        scope.as_deref().map(HashPartitioner::compute_partition_key)
-                    }))
-                }
+                VqueueMetaClause::PartitionKey(_)
+                | VqueueMetaClause::Scope(_)
+                | VqueueMetaClause::LockName(_) => Some(derived.clone()),
                 _ => None,
             },
             |clause, literals| match clause {

@@ -89,11 +89,12 @@ use restate_worker_api::{PartitionReadError, ProcessorsManagerCommand, Processor
 
 use crate::metric_definitions::{
     ERROR_STOP, FLARE_REASON_AHEAD_OF_LOG, FLARE_REASON_MIGRATION_BARRIER,
-    FLARE_REASON_SNAPSHOT_UNAVAILABLE, FLARE_REASON_VERSION_BARRIER, GAP_STOP, NORMAL_STOP,
-    NUM_ACTIVE_PARTITION_LEADERS, NUM_ACTIVE_PARTITIONS, NUM_PARTITIONS, PARTITION_APPLIED_LSN_LAG,
-    PARTITION_BLOCKED_FLARE, PARTITION_LABEL, PARTITION_NUM_UNKNOWN_APPLIED_LSN_LAG,
-    PARTITION_START, PARTITION_STOP, PARTITION_TIME_SINCE_LAST_STATUS_UPDATE, REASON_LABEL,
-    SNAPSHOT_AGE, STARTUP_ERROR_STOP, TYPE_LABEL,
+    FLARE_REASON_MISSING_REQUIRED_FEATURES, FLARE_REASON_SNAPSHOT_UNAVAILABLE,
+    FLARE_REASON_VERSION_BARRIER, GAP_STOP, NORMAL_STOP, NUM_ACTIVE_PARTITION_LEADERS,
+    NUM_ACTIVE_PARTITIONS, NUM_PARTITIONS, PARTITION_APPLIED_LSN_LAG, PARTITION_BLOCKED_FLARE,
+    PARTITION_LABEL, PARTITION_NUM_UNKNOWN_APPLIED_LSN_LAG, PARTITION_START, PARTITION_STOP,
+    PARTITION_TIME_SINCE_LAST_STATUS_UPDATE, REASON_LABEL, SNAPSHOT_AGE, STARTUP_ERROR_STOP,
+    TYPE_LABEL,
 };
 use crate::partition::{LeadershipInfo, NodeContext, ProcessorError};
 use crate::partition_processor_manager::processor_state::{
@@ -700,6 +701,12 @@ where
                                 Err(e @ ProcessorError::MigrationBarrier { .. }) => {
                                     counter!(PARTITION_STOP, PARTITION_LABEL => partition_id.to_string(), TYPE_LABEL => ERROR_STOP).increment(1);
                                     gauge!(PARTITION_BLOCKED_FLARE, PARTITION_LABEL => partition_id.to_string(), REASON_LABEL => FLARE_REASON_MIGRATION_BARRIER).set(1);
+                                    error!(%partition_id, "Partition processor start error: {e}");
+                                    PostStopAction::Restart(RestartDelay::MaxBackoff)
+                                }
+                                Err(e @ ProcessorError::MissingRequiredFeatures { .. }) => {
+                                    counter!(PARTITION_STOP, PARTITION_LABEL => partition_id.to_string(), TYPE_LABEL => ERROR_STOP).increment(1);
+                                    gauge!(PARTITION_BLOCKED_FLARE, PARTITION_LABEL => partition_id.to_string(), REASON_LABEL => FLARE_REASON_MISSING_REQUIRED_FEATURES).set(1);
                                     error!(%partition_id, "Partition processor start error: {e}");
                                     PostStopAction::Restart(RestartDelay::MaxBackoff)
                                 }
@@ -1694,6 +1701,7 @@ where
         if result.is_ok() {
             // the partition can only have been blocked on data we just deleted
             gauge!(PARTITION_BLOCKED_FLARE, PARTITION_LABEL => partition_id.to_string(), REASON_LABEL => FLARE_REASON_AHEAD_OF_LOG).set(0);
+            gauge!(PARTITION_BLOCKED_FLARE, PARTITION_LABEL => partition_id.to_string(), REASON_LABEL => FLARE_REASON_MISSING_REQUIRED_FEATURES).set(0);
         }
 
         if let Some(pending) = pending {
@@ -2705,6 +2713,17 @@ mod tests {
         if let Some(position) = position {
             tx.set_fsm_position(position);
         }
+        // A partition fully migrated to vqueues, which the indexes need.
+        {
+            use restate_storage_api::fsm_table::WriteFsmTable;
+            tx.put_state_machine_features(
+                &restate_types::partitions::features::PersistedFeatures {
+                    vqueues: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
         for i in 0..n {
             let partition_key = partition.key_range.start() + i;
             let mut uuid = [0; 16];
@@ -2767,7 +2786,7 @@ mod tests {
         );
         seed_finished_entries(stores, &partition, entries, position).await;
         let mut config = Configuration::default();
-        config.common.experimental.set_track_status_gauges(true);
+        config.common.experimental.set_indexes(true);
         (config, stores.faults(&partition))
     }
 
@@ -2788,13 +2807,13 @@ mod tests {
         reached.await.unwrap();
     }
 
-    /// Whether the service gauges are Ready in a new snapshot of `store`.
-    fn ready(store: &restate_partition_store::PartitionStore) -> bool {
+    /// Whether the service gauges are Complete in a new snapshot of `store`.
+    fn complete(store: &restate_partition_store::PartitionStore) -> bool {
         use restate_partition_store::registry::IndexKind;
 
         let snapshot = store.query_read(Default::default()).unwrap().0;
         snapshot
-            .ready_index("service_stats/1", IndexKind::Aggregate)
+            .complete_index("service_stats/1", IndexKind::Aggregate)
             .is_ok()
     }
 
@@ -2840,7 +2859,7 @@ mod tests {
         reached.await.unwrap();
         // The observer reads the store directly, not through the processor.
         let store = stores.get_partition_store(PartitionId::MIN).await.unwrap();
-        assert!(!ready(&store));
+        assert!(!complete(&store));
         assert_eq!(
             store.walk_stats(),
             restate_partition_store::walk::WalkStatsSnapshot::default()
@@ -2856,7 +2875,7 @@ mod tests {
                 "{stats:?}"
             );
         }
-        assert!(!ready(&store));
+        assert!(!complete(&store));
 
         // A query read admitted while a step waits makes that step busy; the next
         // one is quiet again.
@@ -2883,12 +2902,12 @@ mod tests {
             );
         }
 
-        // Unheld, the backfill runs to its end: Ready, each entry counted once, as
+        // Unheld, the backfill runs to its end: Complete, each entry counted once, as
         // a read admitted by the processor shows.
         let (idle, _) = faults.pause(FaultPoint::WalksIdle);
         drop(resume);
         idle.await.unwrap();
-        assert!(ready(&store));
+        assert!(complete(&store));
         let snapshot = read().await.unwrap();
         assert_eq!(service_total(&snapshot), 300);
         let done = store.walk_stats();
@@ -3060,7 +3079,7 @@ mod tests {
         idle.await.unwrap();
         let done = store.walk_stats();
         assert_eq!((done.examined, done.fence_skips), (300, 3), "{done:?}");
-        assert!(ready(&store));
+        assert!(complete(&store));
         let snapshot = store.query_read(Default::default()).unwrap().0;
         assert_eq!(service_total(&snapshot), 300);
         drop((snapshot, store));
@@ -3137,7 +3156,7 @@ mod tests {
         idle.await.unwrap();
         let store = stores.get_partition_store(PartitionId::MIN).await.unwrap();
         assert_eq!(store.walk_stats().examined, 300 - 16);
-        assert!(ready(&store));
+        assert!(complete(&store));
         let snapshot = store.query_read(Default::default()).unwrap().0;
         assert_eq!(service_total(&snapshot), 300, "every entry counted once");
         drop((snapshot, store));

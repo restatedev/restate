@@ -8,28 +8,32 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::Duration;
 
-use super::storage_test_environment;
+use super::{low_pri_executor, storage_test_environment};
+use crate::blob_table::BLOB_OVERHEAD;
 use bytes::Bytes;
 use bytestring::ByteString;
 use futures_util::StreamExt;
-use restate_memory::LocalMemoryPool;
+use restate_memory::{
+    ByteCount, LendableMemoryPool, LocalMemoryPool, MemoryPool, NonZeroByteCount, OutOfMemoryKind,
+};
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
-use restate_storage_api::Transaction;
 use restate_storage_api::blob_table::{RawParts, ReadBlobTable};
 use restate_storage_api::journal_table_v2::{
     NotificationEntryIndex, ReadJournalTable, WriteJournalTable,
 };
-use restate_types::config::Configuration;
+use restate_storage_api::{BudgetedReadError, Transaction};
+use restate_types::config::{Configuration, InvokerOptionsBuilder, set_current_config};
 use restate_types::identifiers::{InvocationId, InvocationUuid};
 use restate_types::invocation::{InvocationTarget, ServiceInvocationSpanContext};
 use restate_types::journal_v2::raw::{RawCommandSpecificMetadata, RawNotificationResultVariant};
 use restate_types::journal_v2::{
     CallCommand, CallRequest, Command, CommandType, CompletionId, CompletionType, Entry,
     EntryMetadata, EntryType, InputCommand, NotificationId, NotificationType, OneWayCallCommand,
-    SleepCommand, SleepCompletion,
+    OutputCommand, OutputResult, SleepCommand, SleepCompletion,
 };
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::time::MillisSinceEpoch;
@@ -329,13 +333,12 @@ async fn journal_entry_content_blob() {
         .await
         .unwrap();
 
-    let threshold = config.worker.inline_journal_entry_threshold.as_usize();
+    let threshold = BLOB_OVERHEAD;
     let header = StoredRawEntryHeader::new(MillisSinceEpoch::now());
     let large = StoredRawEntry::new(
         header.clone(),
-        Entry::from(InputCommand {
-            headers: vec![],
-            payload: Bytes::from(vec![7; threshold + 1]),
+        Entry::from(OutputCommand {
+            result: OutputResult::Success(Bytes::from(vec![7; threshold + 1])),
             name: Default::default(),
         })
         .encode::<ServiceProtocolV4Codec>(),
@@ -374,7 +377,7 @@ async fn journal_entry_content_blob() {
         .unwrap();
     assert_eq!(inline.try_into_inline().unwrap(), small);
 
-    // The metadata of a command is available before its content is read from the blob
+    // Only eligible entries are stored in a blob, however large
     let Entry::Command(Command::Call(mut call)) = mock_call_command(0, 1) else {
         unreachable!("a call command");
     };
@@ -384,52 +387,53 @@ async fn journal_entry_content_blob() {
         Entry::from(call).encode::<ServiceProtocolV4Codec>(),
     );
     let call_id = InvocationId::from_parts(1, InvocationUuid::from_u128(3));
-    txn.put_journal_entry(&call_id, 0, &large_call, &[0, 1])
-        .unwrap()
-        .expect("stored in a blob");
+    assert_eq!(
+        txn.put_journal_entry(&call_id, 0, &large_call, &[0, 1])
+            .unwrap(),
+        None
+    );
     let stored_call = txn.get_journal_entry(call_id, 0).await.unwrap().unwrap();
-    assert_eq!(stored_call.ty(), EntryType::Command(CommandType::Call));
-    restate_test_util::assert!(let Some(RawCommandSpecificMetadata::CallOrSend(_)) = stored_call.command_specific_metadata());
-    assert_eq!(txn.hydrate_journal_entry(stored_call).unwrap(), large_call);
+    assert_eq!(stored_call.try_into_inline().unwrap(), large_call);
 
     // The copy shares the blob
     txn.copy_journal_entry(&copy_id, 0, stored, &[]).unwrap();
 
-    // Budgeted scans of the transaction see the blobs it wrote, and their updated ref counts
-    let mut budget = LocalMemoryPool::unlimited();
-    let entries: Vec<_> = txn
-        .get_journal_budgeted(MOCK_INVOCATION_ID_1, 2, &mut budget)
-        .unwrap()
-        .map(|item| item.unwrap().1)
-        .collect()
-        .await;
-    assert_eq!(entries, [large.clone(), small.clone()]);
-    let entries: Vec<_> = txn
-        .get_journal_budgeted(copy_id, 1, &mut budget)
-        .unwrap()
-        .map(|item| item.unwrap().1)
-        .collect()
-        .await;
-    assert_eq!(entries, std::slice::from_ref(&large));
     txn.commit().await.unwrap();
     drop(txn);
 
     // Budgeted reads return hydrated entries, the lease covers the blob
+    let executor = low_pri_executor(&rocksdb);
+    let mut budget = LocalMemoryPool::unlimited();
     let (entry, lease) = rocksdb
-        .get_journal_entry_budgeted(MOCK_INVOCATION_ID_1, 0, &mut budget)
+        .get_journal_v2_entry_budgeted(MOCK_INVOCATION_ID_1, 0, &mut budget, &executor)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(entry, large);
     assert!(lease.size() > threshold);
     drop(lease);
-    let entries: Vec<_> = rocksdb
-        .get_journal_budgeted(MOCK_INVOCATION_ID_1, 2, &mut budget)
-        .unwrap()
-        .map(|item| item.unwrap().1)
-        .collect()
-        .await;
-    assert_eq!(entries, [large.clone(), small]);
+    let mut budget = LendableMemoryPool::new(budget);
+    for (invocation_id, expected) in [
+        (MOCK_INVOCATION_ID_1, vec![large.clone(), small]),
+        // The copy shares the blob
+        (copy_id, vec![large.clone()]),
+    ] {
+        let snapshot = rocksdb.snapshot().unwrap();
+        let entries: Vec<_> = snapshot
+            .get_journal_v2_budgeted(
+                invocation_id,
+                expected.len() as u32,
+                budget.claim().await,
+                &executor,
+            )
+            .unwrap()
+            .map(|item| item.unwrap())
+            .collect()
+            .await;
+        assert!(entries[0].2.size() > threshold);
+        let entries: Vec<_> = entries.into_iter().map(|(_, entry, _)| entry).collect();
+        assert_eq!(entries, expected);
+    }
     assert_eq!(
         rocksdb
             .get_blob::<RawParts>(blob_id)
@@ -464,4 +468,100 @@ async fn journal_entry_content_blob() {
             .unwrap()
             .is_none()
     );
+
+    // The kill switch stores even eligible entries inline
+    config.worker.storage.disable_journal_entry_blobs = true;
+    set_current_config(config);
+    let mut txn = rocksdb.transaction();
+    assert_eq!(
+        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[])
+            .unwrap(),
+        None
+    );
+    let stored = txn
+        .get_journal_entry(MOCK_INVOCATION_ID_1, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.try_into_inline().unwrap(), large);
+}
+
+/// Every entry the invoker accepts from a service must be readable within the per-invocation
+/// memory limit, including the envelope added when storing it.
+#[restate_core::test]
+async fn largest_accepted_entry_fits_per_invocation_memory_limit() {
+    let mut rocksdb = storage_test_environment().await;
+    let options = InvokerOptionsBuilder::default()
+        .message_size_limit(Some(NonZeroByteCount::new(
+            NonZeroUsize::new(1024 * 1024).unwrap(),
+        )))
+        .build()
+        .unwrap();
+    // The service protocol decoder rejects messages of `message_size_limit()` bytes or more.
+    let largest_message = options.message_size_limit().get() - 1;
+    let input = |payload_len| {
+        Entry::from(InputCommand {
+            headers: vec![],
+            payload: Bytes::from(vec![7; payload_len]),
+            name: Default::default(),
+        })
+        .encode::<ServiceProtocolV4Codec>()
+    };
+    let framing = input(largest_message).serialized_length() - largest_message;
+    let entry = StoredRawEntry::new(
+        StoredRawEntryHeader::new(MillisSinceEpoch::now()),
+        input(largest_message - framing),
+    );
+    assert_eq!(entry.inner.serialized_length(), largest_message);
+
+    let mut txn = rocksdb.transaction();
+    txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &entry, &[])
+        .unwrap();
+    txn.commit().await.unwrap();
+    drop(txn);
+
+    let executor = low_pri_executor(&rocksdb);
+    let pool = MemoryPool::with_capacity(NonZeroByteCount::new(
+        NonZeroUsize::new(16 * 1024 * 1024).unwrap(),
+    ));
+    let budget = |upper_bound| {
+        LocalMemoryPool::new(
+            pool.clone(),
+            pool.empty_lease(),
+            ByteCount::ZERO,
+            upper_bound,
+        )
+    };
+
+    // The stored envelope makes the entry larger than the accepted message.
+    let result = rocksdb
+        .get_journal_v2_entry_budgeted(
+            MOCK_INVOCATION_ID_1,
+            0,
+            &mut budget(NonZeroByteCount::new(options.message_size_limit())),
+            &executor,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(BudgetedReadError::OutOfMemory {
+                kind: OutOfMemoryKind::UpperBoundExceeded,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+
+    let (read, _lease) = rocksdb
+        .get_journal_v2_entry_budgeted(
+            MOCK_INVOCATION_ID_1,
+            0,
+            &mut budget(options.per_invocation_memory_limit()),
+            &executor,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, entry);
 }

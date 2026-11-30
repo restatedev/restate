@@ -208,11 +208,13 @@ pub trait LiveSelection<T: SelectionSchema>: Send {
 /// | `col = x` | `Equal(Some(x))` |
 /// | `col < x` | `Range { lower: Excluded(None), upper: Excluded(Some(x)) }` |
 /// | `col = NULL` | `In(vec![])`, because the comparison is never true |
+/// | `col IN (x, y) OR col IS NULL` | `In(vec![Some(x), Some(y), None])` |
 ///
 /// Finite string enums instead enumerate names through
 /// [`SelectionValue::finite_strings`] and select matching native variants. For
 /// example, `stage < 'queued'` becomes `In([Finished, Inbox, Paused])`, independent
 /// of native enum order and without requiring `"queued"` to name a variant.
+#[derive(Clone)]
 pub enum ValuePredicate<V> {
     /// Matches values equal to the specified value.
     Equal(V),
@@ -242,6 +244,63 @@ impl<V: PartialOrd> ValuePredicate<V> {
             Self::Equal(expected) => value == expected,
             Self::In(values) => values.contains(value),
             Self::Range { lower, upper } => (lower.as_ref(), upper.as_ref()).contains(&value),
+        }
+    }
+}
+
+impl<V> ValuePredicate<V> {
+    /// Its shape, whatever the value type: a list of values, or a range.
+    pub fn restriction(&self) -> Restriction {
+        match self {
+            Self::Equal(_) => Restriction::Points(1),
+            Self::In(values) => Restriction::Points(values.len()),
+            Self::Range { lower, upper } => Restriction::Range {
+                lower: !matches!(lower, Bound::Unbounded),
+                upper: !matches!(upper, Bound::Unbounded),
+            },
+        }
+    }
+}
+
+/// The shape of the conditions on one column, whatever its type, as a planner
+/// asks of it: `created_at >= T` is a range bounded below, `vqueue_id IN (…)`
+/// a list of points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restriction {
+    /// Values in a list of this many.
+    Points(usize),
+    /// Values between two ends, each bounded or not. `IS NOT NULL` is bounded
+    /// below: NULL is the least value.
+    Range { lower: bool, upper: bool },
+}
+
+impl Restriction {
+    /// The shape of two conditions on the same column, both true: a list if
+    /// either is one, at most as long; otherwise a range bounded where either
+    /// is.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Points(left), Self::Points(right)) => Self::Points(left.min(right)),
+            (points @ Self::Points(_), _) | (_, points @ Self::Points(_)) => points,
+            (
+                Self::Range { lower, upper },
+                Self::Range {
+                    lower: other_lower,
+                    upper: other_upper,
+                },
+            ) => Self::Range {
+                lower: lower || other_lower,
+                upper: upper || other_upper,
+            },
+        }
+    }
+
+    /// Whether the values are bounded from below: points, or a range with a
+    /// lower end, such as "since T".
+    pub fn bounded_below(self) -> bool {
+        match self {
+            Self::Points(_) => true,
+            Self::Range { lower, .. } => lower,
         }
     }
 }

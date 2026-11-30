@@ -11,15 +11,26 @@
 //! Opening a partition reconciles its registry with this binary and its
 //! configuration, before the partition processor starts writing:
 //!
-//! 0. **Discard** the walks of a kind or source this binary doesn't know, if they
-//!    allow it (see [`crate::walk::OnUnknown`]); their members and their
-//!    migration are unlinked. A walk that doesn't allow it refuses the open
+//! 0. **Discard** the walks this binary can't run, of a later release's kind,
+//!    source or links, if they allow it (see [`crate::walk::OnUnknown`]); the
+//!    entries linking them are unlinked. A walk that doesn't allow it refuses the open
 //!    before anything changes, as does a migration this binary doesn't know
-//!    whose entry says so (see [`super::MigrationOnUnknown`]).
+//!    whose entry says so (see [`super::MigrationOnUnknown`]). A Complete
+//!    migration this binary doesn't know whose entry says `Rerun` goes back to
+//!    InProgress, to run again under a binary that knows it.
 //! 1. **Retire** maintained indexes of definitions this binary does not know (a
 //!    rollback, or another build): their keys are range-deleted and they become
 //!    Dropped, keeping their IDs reserved.
-//! 2. **Reset** the indexes of families whose reset is requested, the same way.
+//! 2. **Drop** the indexes of every family while indexes aren't enabled
+//!    (`experimental-enable-indexes` off), the same way, and those of a family
+//!    over the vqueue entries while the partition hasn't fully migrated to
+//!    vqueues (see [`Family::requires_vqueues`]): such a family registers once
+//!    the migration is applied, at the next open, or at the walk driver's next
+//!    step after the processor applied it ([`PartitionDb::request_vqueue_indexes`]).
+//!    A dropped index's entry expires like a finished job's record, one
+//!    retention after the drop, and the open leaves the expired entries out of
+//!    the registry, at once with a retention of 0; their IDs stay reserved
+//!    ([`Registry::expire_dropped`]).
 //! 3. **Register** each requested definition that has no maintained index, under
 //!    a fresh ID, with a `Pending` build job.
 //!    Running out of IDs skips the request with an error log.
@@ -31,7 +42,7 @@
 //! 5. **Settle the job records** (see [`crate::job`]) with the registry, which
 //!    decides. Registering and dropping record their times on the indexes'
 //!    timelines and jobs. Records that disagree follow the registry: a job whose
-//!    index is Ready or dropped, or whose migration is Complete, is finished at
+//!    index is Complete or dropped, or whose migration is Complete, is finished at
 //!    an unknown time, and a Backfilling index or a migration in progress
 //!    without a job gets one with unknown times. A job that
 //!    finishes gets its final record, which expires after the configured
@@ -41,12 +52,14 @@
 //!    over the entries that exist now (see [`super::backfill`]): new
 //!    registrations, indexes whose definition can fill now, and passive ones
 //!    whose wait is over. A partition without entries has nothing to walk: those
-//!    indexes become Ready instead.
-//! 7. **Fence:** once an index was ever registered, the `registry` storage
-//!    feature is in the store's ledger, so older binaries cannot open it.
+//!    indexes become Complete instead.
+//! 7. **Fence:** while indexes are enabled, or once an index was ever
+//!    registered, the `registry` storage feature is in the store's ledger, with
+//!    a registry record, so older binaries cannot open it. Indexes enabled fence
+//!    the store even before any family registers.
 //!
 //! ```text
-//! open ─▶ load (one scan) + validate ─▶ retire · reset · register · start walks
+//! open ─▶ load (one scan) + validate ─▶ retire · drop · register · start walks
 //!          (an invalid state fails the open)              │
 //!                          one batch: the changed records (see `records`) + fence
 //!                                                         │
@@ -64,9 +77,9 @@
 //! effect depends on them, and a failed flush publishes nothing.
 //!
 //! Reconciliation, from its reads to that publication, is work of the
-//! partition's session, like the legacy cleanup: closing the partition waits for
-//! it, and a closed partition rejects it with `OperationalError`, so the handle
-//! of a closed partition can neither write nor publish into a later session.
+//! partition's session: closing the partition waits for it, and a closed
+//! partition rejects it with `OperationalError`, so the handle of a closed
+//! partition can neither write nor publish into a later session.
 //!
 //! Walks do not run here. They run in the background, a slice per commit,
 //! through the walk engine (see [`crate::walk::engine`]) once the processor is
@@ -83,7 +96,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rocksdb::WriteBatch;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use zerocopy::IntoBytes;
 
 use restate_clock::WallClock;
@@ -120,12 +133,16 @@ pub(crate) const FAMILIES: &[Family] = &[
 
 /// What opening a partition asks of its registry.
 pub(crate) struct Requests {
+    /// Whether indexes are enabled: the store gets the `registry` fence, and its
+    /// version floor, even before any definition registers.
+    pub(crate) fence: bool,
     /// Definitions to register when they have no maintained index.
     pub(crate) maintain: Vec<&'static IndexDefinition>,
-    /// Definitions whose maintained index is dropped.
-    pub(crate) reset: Vec<&'static IndexDefinition>,
-    /// How long the record of a job that finishes is kept
-    /// (`worker.storage.finished-migration-jobs-retention`).
+    /// Definitions whose maintained index is dropped, because indexes aren't
+    /// enabled.
+    pub(crate) disabled: Vec<&'static IndexDefinition>,
+    /// How long the record of a job that finishes, and the entry of an index
+    /// that is dropped, is kept (`worker.storage.finished-migration-jobs-retention`).
     pub(crate) retention: Duration,
     /// The one-time migrations this binary knows. Each registers once, on a
     /// fenced store; entries of any other migration follow their policy.
@@ -136,8 +153,9 @@ impl Default for Requests {
     /// No requests and no migrations, with the default retention.
     fn default() -> Self {
         Self {
+            fence: false,
             maintain: Vec::new(),
-            reset: Vec::new(),
+            disabled: Vec::new(),
             retention: StorageOptions::default()
                 .finished_migration_jobs_retention
                 .to_std(),
@@ -147,8 +165,17 @@ impl Default for Requests {
 }
 
 impl Requests {
-    pub(crate) fn from_config(families: &[Family], config: &Configuration) -> Self {
+    /// What an open asks: every family while indexes are enabled, except those
+    /// over the vqueue entries while the partition hasn't fully migrated to
+    /// vqueues (`vqueues_migrated`); the others are dropped.
+    pub(crate) fn from_config(
+        families: &[Family],
+        config: &Configuration,
+        vqueues_migrated: bool,
+    ) -> Self {
+        let enabled = config.common.experimental.is_indexes_enabled();
         let mut requests = Self {
+            fence: enabled,
             retention: config
                 .worker
                 .storage
@@ -158,12 +185,30 @@ impl Requests {
             ..Self::default()
         };
         for family in families {
-            if (family.reset)(config) {
-                requests.reset.extend(family.definitions);
-            } else if (family.maintain)(config) {
+            if enabled && (vqueues_migrated || !family.requires_vqueues) {
                 requests.maintain.extend(family.definitions);
+            } else {
+                requests.disabled.extend(family.definitions);
             }
         }
+        requests
+    }
+
+    /// What the processor asks once the partition has fully migrated to
+    /// vqueues: the families over the vqueue entries, while indexes are
+    /// enabled. Drops nothing.
+    pub(crate) fn vqueue_families(families: &[Family], config: &Configuration) -> Self {
+        let mut requests = Self::from_config(families, config, true);
+        requests.maintain.retain(|definition| {
+            families.iter().any(|family| {
+                family.requires_vqueues
+                    && family
+                        .definitions
+                        .iter()
+                        .any(|member| std::ptr::eq(*member, *definition))
+            })
+        });
+        requests.disabled.clear();
         requests
     }
 }
@@ -219,7 +264,10 @@ impl PartitionStore {
                  binaries that don't know it; open the store with that release or a newer one",
                 migration.definition, migration.id
             )),
-            None => walks.preflight(migrations).err().map(|err| err.to_string()),
+            None => walks
+                .preflight(registry, migrations)
+                .err()
+                .map(|err| err.to_string()),
         };
         if let Some(reason) = refused {
             let minimum = get_min_restate_version_from_partition_db(db)?;
@@ -272,14 +320,13 @@ impl PartitionStore {
                 .map_err(|err| barrier(format!("position of walk {}", walk.id), err))
         };
         for walk in walks.entries() {
+            // A walk this binary can't run keeps its positions opaque: the open
+            // discards it, or refused above.
+            if !walk.is_known(registry, migrations) {
+                continue;
+            }
             let linked = registry.and_then(|registry| registry.migration_of_walk(walk.id));
             if walk.is_index_backfill() {
-                if let Some(migration) = linked {
-                    return Err(integrity(format!(
-                        "link of migration '{}' to index backfill {}",
-                        migration.definition, walk.id
-                    )));
-                }
                 for member in &walk.members {
                     if registry
                         .and_then(|registry| registry.get(member.index))
@@ -301,11 +348,8 @@ impl PartitionStore {
                     return Err(integrity(format!("walk {} without members", walk.id)));
                 }
             } else if let Some(definition) = migrations.iter().find(|known| known.runs(walk)) {
-                // A migration's walk runs its own entry, with neither members
-                // nor parameters.
+                // A migration's walk runs its own entry, without parameters.
                 if linked.is_none_or(|migration| migration.definition != definition.name)
-                    || registry.is_some_and(|registry| registry.members(walk.id).next().is_some())
-                    || !walk.members.is_empty()
                     || !walk.params.is_empty()
                     || walk
                         .cursor
@@ -319,9 +363,77 @@ impl PartitionStore {
                 }
                 positions(walk, definition.source, &[])?;
             }
-            // Any other walk keeps its positions opaque; the open discards it.
         }
         Ok((records, unreadable_jobs))
+    }
+
+    /// Registers the families over the vqueue entries once the partition has
+    /// fully migrated to vqueues, as the next open would, and starts their walk.
+    /// Returns whether it registered: indexes are enabled, the store was fenced
+    /// at open, and the committed state-machine features show the full
+    /// migration. A store opened while indexes were off waits for its next open,
+    /// which fences it.
+    ///
+    /// The walk driver calls it when the processor asked for these indexes
+    /// ([`PartitionDb::request_vqueue_indexes`]), between command batches, with
+    /// `tx` holding no pending writes: the batch that applied the migration is
+    /// committed, and every entry it or an earlier batch wrote lies within the
+    /// walk, which starts at the source's first key and ends at its last key now.
+    /// The processor is the store's only writer, so no entry changes while the
+    /// registry is reconciled; afterwards `tx` maintains the registered indexes,
+    /// so later writes are covered by themselves. Registering again registers
+    /// nothing.
+    pub(crate) async fn register_vqueue_indexes(
+        &mut self,
+        tx: &mut crate::PartitionStoreTransaction<'_>,
+    ) -> Result<bool, StorageError> {
+        use crate::fsm_table::{
+            get_state_machine_features_from_partition_db, get_storage_features_from_partition_db,
+            get_storage_version_from_partition_db,
+        };
+
+        let db = self.partition_db().clone();
+        let requests = {
+            let config = Configuration::pinned();
+            if !config.common.experimental.is_indexes_enabled() {
+                return Ok(false);
+            }
+            Requests::vqueue_families(FAMILIES, &config)
+        };
+        if !self.storage_features().is_registry
+            || !get_state_machine_features_from_partition_db(&db)?.vqueues
+        {
+            return Ok(false);
+        }
+        let current_version = SemanticRestateVersion::current();
+        let mut features = LoadedStorageFeatures::load(
+            get_storage_features_from_partition_db(&db)?,
+            get_storage_version_from_partition_db(&db)?,
+            current_version,
+        )
+        .map_err(|barrier| {
+            StorageError::Generic(anyhow::anyhow!(
+                "storage features require Restate {}",
+                barrier.required_min_version
+            ))
+        })?;
+        let mut min_restate_version = get_min_restate_version_from_partition_db(&db)?;
+        self.reconcile_registry(
+            crate::registry::INDEX_DEFINITIONS,
+            &requests,
+            FenceState {
+                features: &mut features,
+                current_version,
+                min_restate_version: &mut min_restate_version,
+            },
+        )
+        .await
+        .map_err(|err| match err {
+            MigrationError::StorageError(err) => err,
+            err => StorageError::Generic(err.into()),
+        })?;
+        tx.set_published_registry(self.published_registry());
+        Ok(true)
     }
 
     /// Reconciles the registry with `known` definitions and `requests`; see the
@@ -355,10 +467,11 @@ impl PartitionStore {
             by: ReString::from(current_version.to_string()),
         };
 
-        // Walks this binary doesn't know, and may discard: their members restart
-        // under this binary's kind, or are retired below; their migration waits
-        // for a binary that knows it.
-        let discarded = walks.discard_unknown(requests.migrations);
+        // Walks this binary can't run, and may discard: their members restart
+        // under this binary's kind, or are retired below; a known migration
+        // restarts with a walk of its own below, the others wait for a binary
+        // that knows them.
+        let discarded = walks.discard_unknown(Some(&registry), requests.migrations);
         if !discarded.is_empty() {
             let on_discarded =
                 |walk: Option<u64>| walk.is_some_and(|walk| discarded.contains(&walk));
@@ -386,7 +499,18 @@ impl PartitionStore {
                 walks = ?discarded,
                 indexes = ?unlinked,
                 migrations = ?waiting,
-                "Discarded walks of a kind this binary doesn't know"
+                "Discarded walks this binary can't run"
+            );
+        }
+        // This binary's writes may undo the Complete migrations it doesn't know;
+        // those whose entry says so run again once a binary that knows them
+        // opens the store.
+        let rerun = super::migration::rerun_unknown(&mut registry, requests.migrations, &stamp);
+        if !rerun.is_empty() {
+            warn!(
+                migrations = ?rerun,
+                "Set migrations this binary doesn't know back to in progress, so that a binary \
+                 that knows them runs them again"
             );
         }
 
@@ -419,13 +543,25 @@ impl PartitionStore {
             );
         }
 
-        for definition in &requests.reset {
+        for definition in &requests.disabled {
             if let Some(id) = registry.maintained(definition.name).map(|active| active.id) {
                 append_instance_delete(&db, &mut batch, definition.kind, id)?;
-                drop_and_record(&mut registry, &mut jobs, id, DropReason::Reset, &stamp)
+                drop_and_record(&mut registry, &mut jobs, id, DropReason::NotEnabled, &stamp)
                     .map_err(registry_error)?;
-                info!(definition = definition.name, id, "Reset the index");
+                info!(
+                    definition = definition.name,
+                    id,
+                    "Dropped the index: indexes are not enabled, or the partition hasn't fully \
+                     migrated to vqueues"
+                );
             }
+        }
+        // The entries of dropped indexes that expired leave the registry; one
+        // dropped above expires at once with a retention of 0, its keys being
+        // deleted in this batch. The counter keeps their IDs reserved.
+        let expired = registry.expire_dropped(stamp.at, requests.retention);
+        if !expired.is_empty() {
+            debug!(indexes = ?expired, "Removed the expired entries of dropped indexes");
         }
         // A walk whose members were all dropped has nothing left to backfill;
         // surviving members keep their walk, its position and their evidence,
@@ -477,8 +613,9 @@ impl PartitionStore {
         }
 
         // Migrations run on a fenced store only: fenced before this open, or by
-        // its registrations above. A migration never sets the fence itself.
-        if features.enabled().is_registry || !registry.indexes().is_empty() {
+        // this open, because indexes are enabled or it registered some. A
+        // migration never sets the fence itself.
+        if features.enabled().is_registry || requests.fence || !registry.indexes().is_empty() {
             super::migration::reconcile(
                 &db,
                 &mut registry,
@@ -528,7 +665,7 @@ impl PartitionStore {
         }
 
         let partition = db.partition().id();
-        let fenced = !registry.indexes().is_empty()
+        let fenced = (requests.fence || !registry.indexes().is_empty())
             && features.append_registry_fence(
                 current_version,
                 current_min_restate_version,
@@ -536,8 +673,9 @@ impl PartitionStore {
                 &mut batch,
                 partition,
             )?;
-        // Only what changed: a store where nothing was ever registered gets no
-        // registry, and an unreadable job record that nothing replaced goes.
+        // Only what changed: a store that is not fenced and where nothing was
+        // ever registered gets no registry, and an unreadable job record that
+        // nothing replaced goes. A fenced store always has a registry record.
         let mut sink = BatchSink {
             batch: &mut batch,
             cf: db.cf_handle(),
@@ -551,7 +689,9 @@ impl PartitionStore {
                 jobs: &persisted.jobs,
             },
             View {
-                registry: (persisted.registry.is_some() || registry != Registry::default())
+                registry: (persisted.registry.is_some()
+                    || registry != Registry::default()
+                    || features.enabled().is_registry)
                     .then_some(&registry),
                 walks: &walks,
                 jobs: &jobs.unfinished,
@@ -578,14 +718,19 @@ impl PartitionStore {
 
         // Whatever this or an earlier attempt wrote becomes durable before
         // anything depends on it: registry changes, walks, fence, deletions,
-        // effects.
-        if !registry.indexes().is_empty() || !registry.migrations().is_empty() {
+        // effects. A fenced store flushes even with nothing registered: an
+        // earlier attempt may have written its fence and empty registry without
+        // finishing the flush, and the writes skip the WAL.
+        if features.enabled().is_registry
+            || !registry.indexes().is_empty()
+            || !registry.migrations().is_empty()
+        {
             flush(&db).await?;
         }
 
         // Writes maintain the reconciled indexes from here on, and walks run on
         // the records as committed.
-        db.install_published_registry(Arc::new(
+        db.shared_registry().publish(Arc::new(
             PublishedRegistry::new(&registry, &walks, known)
                 .with_jobs(jobs.unfinished, requests.retention)
                 .with_migrations(requests.migrations),
@@ -595,7 +740,8 @@ impl PartitionStore {
 }
 
 /// Drops index `id` and records why: its timeline gets the time and `reason`,
-/// and its build job, if unfinished, finishes Cancelled.
+/// and its build job, if unfinished, finishes Cancelled. The index's entry
+/// expires with that job's record, one retention later.
 fn drop_and_record(
     registry: &mut Registry,
     jobs: &mut MigrationJobRecords,
@@ -620,7 +766,7 @@ fn drop_and_record(
     }
     registry.drop_index(id)?;
     if let Some(timeline) = registry.timeline_mut(id) {
-        timeline.dropped(stamp.at, reason);
+        timeline.dropped(stamp.at, reason, jobs.retention());
     }
     jobs.finish(
         job_id,
@@ -635,7 +781,7 @@ fn drop_and_record(
 /// The records lag them when they couldn't be read, or when another binary
 /// changed builds or migrations without writing records this one reads.
 ///
-/// - An unfinished job whose index is Ready or whose migration is Complete is
+/// - An unfinished job whose index is Complete or whose migration is Complete is
 ///   finished, completed, at an unknown time; one whose entry is dropped or gone
 ///   is finished, cancelled. A migration in a state this binary doesn't know
 ///   leaves its job alone.
@@ -730,7 +876,7 @@ fn settle_jobs(registry: &Registry, walks: &Walks, jobs: &mut MigrationJobRecord
 enum Progress {
     /// A Backfilling index or a migration in progress, with its walk if any.
     Running(Option<u64>),
-    /// A Ready index or a Complete migration.
+    /// A Complete index or a Complete migration.
     Done,
     /// A dropped index, or no entry at all.
     Gone,
@@ -743,7 +889,7 @@ impl Progress {
         if let Some(index) = registry.get(id) {
             return match index.state {
                 IndexStatus::Backfilling => Self::Running(index.walk),
-                IndexStatus::Ready => Self::Done,
+                IndexStatus::Complete => Self::Done,
                 _ => Self::Gone,
             };
         }
@@ -839,6 +985,44 @@ fn registry_error(err: RegistryError) -> MigrationError {
 }
 
 #[cfg(test)]
+impl PartitionStore {
+    /// Reconciles the registry to maintain only `definitions`, as a release
+    /// that knew only those would; definitions outside the binary's own list
+    /// included, such as a retired one kept for tests.
+    pub(crate) async fn maintain_only(&mut self, definitions: &[&'static IndexDefinition]) {
+        use crate::features::LoadedStorageFeatures;
+        use crate::fsm_table::{
+            get_min_restate_version_from_partition_db, get_storage_features_from_partition_db,
+            get_storage_version_from_partition_db,
+        };
+        use restate_types::SemanticRestateVersion;
+
+        let db = self.partition_db().clone();
+        let mut features = LoadedStorageFeatures::load(
+            get_storage_features_from_partition_db(&db).unwrap(),
+            get_storage_version_from_partition_db(&db).unwrap(),
+            SemanticRestateVersion::current(),
+        )
+        .unwrap();
+        let mut min = get_min_restate_version_from_partition_db(&db).unwrap();
+        self.reconcile_registry(
+            definitions,
+            &Requests {
+                maintain: definitions.to_vec(),
+                ..Default::default()
+            },
+            FenceState {
+                features: &mut features,
+                current_version: SemanticRestateVersion::current(),
+                min_restate_version: &mut min,
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use restate_rocksdb::RocksDbManager;
     use restate_types::identifiers::PartitionId;
@@ -871,16 +1055,37 @@ mod tests {
                 );
             }
         }
-        // Nothing is requested by default; a reset overrides maintenance.
+        // Every released family reads the vqueue entries. Each is maintained only
+        // with indexes enabled on a partition fully migrated to vqueues, and
+        // dropped otherwise; indexes enabled fence the store either way. The
+        // processor's registration after the migration asks for the same
+        // families and drops nothing.
+        assert!(FAMILIES.iter().all(|family| family.requires_vqueues));
+        let all = FAMILIES
+            .iter()
+            .map(|family| family.definitions.len())
+            .sum::<usize>();
         let mut config = Configuration::default();
-        let requests = Requests::from_config(FAMILIES, &config);
-        assert!(requests.maintain.is_empty() && requests.reset.is_empty());
-        config.common.experimental.set_track_status_gauges(true);
-        assert_eq!(Requests::from_config(FAMILIES, &config).maintain.len(), 3);
-        config.common.experimental.set_status_gauges_reset(true);
-        let requests = Requests::from_config(FAMILIES, &config);
-        assert!(requests.maintain.is_empty());
-        assert_eq!(requests.reset.len(), 3);
+        for (indexes, migrated, fence, maintained) in [
+            (false, false, false, 0),
+            (false, true, false, 0),
+            (true, false, true, 0),
+            (true, true, true, all),
+        ] {
+            config.common.experimental.set_indexes(indexes);
+            let requests = Requests::from_config(FAMILIES, &config, migrated);
+            let case = format!("indexes {indexes}, migrated {migrated}");
+            assert_eq!(requests.fence, fence, "{case}");
+            assert_eq!(requests.maintain.len(), maintained, "{case}");
+            assert_eq!(requests.disabled.len(), all - maintained, "{case}");
+            let after_migration = Requests::vqueue_families(FAMILIES, &config);
+            assert_eq!(
+                after_migration.maintain.len(),
+                if indexes { all } else { 0 },
+                "{case}"
+            );
+            assert!(after_migration.disabled.is_empty(), "{case}");
+        }
     }
 
     fn ignore(
@@ -1080,7 +1285,7 @@ mod tests {
             &mut store,
             &[&INDEX, &STAT],
             Requests {
-                reset: vec![&STAT],
+                disabled: vec![&STAT],
                 ..Default::default()
             },
         )
@@ -1113,6 +1318,64 @@ mod tests {
             (66, 67)
         );
         assert_eq!(registry.get(66).unwrap().walk, Some(2));
+
+        // Each drop set its entry's expiry, a retention after the drop, as for a
+        // finished job; until then the entry stays.
+        let day = Requests::default().retention.as_millis() as u64;
+        for id in [64, 65] {
+            let timeline = &registry.get(id).unwrap().timeline;
+            assert!(timeline.dropped_at.is_some(), "{id}");
+            assert_eq!(timeline.expires_at, timeline.dropped_at.map(|at| at + day));
+        }
+
+        // Once 64 expired, the next open leaves its entry out of the registry. 65,
+        // planted without an expiry as a development build dropped it, gets one
+        // from its drop. The counter keeps every ID it issued.
+        let mut planted = registry.clone();
+        planted.timeline_mut(64).unwrap().expires_at = Some(1);
+        planted.timeline_mut(65).unwrap().expires_at = None;
+        records::testing::overwrite(&db, &planted, &walks(&store));
+        reconcile(&mut store, &[&INDEX, &STAT], maintain(&[&INDEX, &STAT]))
+            .await
+            .unwrap();
+        let expired = persisted(&store);
+        assert!(expired.get(64).is_none());
+        assert_eq!(expired.get(65), registry.get(65));
+        assert_eq!(expired.next_id, registry.next_id);
+
+        // With a retention of 0, an index dropped by an open expires at once: that
+        // open deletes its keys, cancels its build and removes its entry; the
+        // walk it shared keeps its other member. 65 keeps the expiry its drop
+        // set, from the retention configured then. The definition registers again
+        // under a fresh ID, and the next open accepts what this one wrote.
+        raw.put_cf(
+            db.cf_handle(),
+            [index(66), b"payload".to_vec()].concat(),
+            b"",
+        )
+        .unwrap();
+        reconcile(
+            &mut store,
+            &[&INDEX, &STAT],
+            Requests {
+                disabled: vec![&INDEX],
+                retention: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let dropped = persisted(&store);
+        assert!(dropped.get(66).is_none());
+        assert_eq!(keys(&store, &index(66)), 0);
+        assert_eq!(dropped.get(65), registry.get(65));
+        assert_eq!(dropped.get(67).unwrap().walk, Some(2));
+        let cancelled = records::get_job(&db, 66).unwrap();
+        assert_eq!(cancelled.status, MigrationJobStatus::Cancelled);
+        reconcile(&mut store, &[&INDEX, &STAT], maintain(&[&INDEX, &STAT]))
+            .await
+            .unwrap();
+        assert_eq!(persisted(&store).maintained("index/1").unwrap().id, 68);
     }
 
     #[restate_core::test]
@@ -1414,13 +1677,13 @@ mod backfill_tests {
             .unwrap();
     }
 
-    /// Why `definition` is not Ready in a new snapshot of `store`.
+    /// Why `definition` is not Complete in a new snapshot of `store`.
     fn reason(store: &PartitionStore, definition: &IndexDefinition) -> String {
         store
             .query_read(CancellationToken::new())
             .unwrap()
             .0
-            .ready_index(definition.name, definition.kind)
+            .complete_index(definition.name, definition.kind)
             .unwrap_err()
             .to_string()
     }
@@ -1470,7 +1733,7 @@ mod backfill_tests {
         seed(&mut store).await;
 
         // Registering starts a walk over the entries; running it in slices of
-        // three makes the index Ready.
+        // three makes the index Complete.
         reconcile(&mut store, maintain(&COUNT)).await;
         let index = registry(&store).maintained("count/1").unwrap().clone();
         assert_eq!(
@@ -1480,11 +1743,11 @@ mod backfill_tests {
         assert!(reason(&store, &COUNT).contains("backfill walk 1 has examined 0 entries"));
         run_walks(&mut store).await;
         let index = registry(&store).maintained("count/1").unwrap().clone();
-        assert_eq!((index.state, index.walk), (IndexStatus::Ready, None));
+        assert_eq!((index.state, index.walk), (IndexStatus::Complete, None));
         assert_eq!(count(&store, index.id), SEEDED, "every_entry_once");
         assert!(
             store.published_registry().touched_by_on_write().is_empty(),
-            "ready_indexes_are_not_listed"
+            "complete_indexes_are_not_listed"
         );
         assert!(walks(&store).entries().is_empty());
 
@@ -1522,7 +1785,7 @@ mod backfill_tests {
         let index = registry_after(&store, "resumed/1");
         assert_eq!(
             (index.state, count(&store, resumed.id)),
-            (IndexStatus::Ready, SEEDED),
+            (IndexStatus::Complete, SEEDED),
             "resumed_walks_finish_without_double_counting"
         );
     }
@@ -1595,7 +1858,7 @@ mod backfill_tests {
                 let index = registry_after(store, definition.name);
                 assert_eq!(
                     (index.state, index.walk, count(store, id)),
-                    (IndexStatus::Ready, None, SEEDED),
+                    (IndexStatus::Complete, None, SEEDED),
                     "{} reflects every entry once",
                     definition.name
                 );
@@ -1639,8 +1902,30 @@ mod backfill_tests {
         assert_eq!(count(&store, index.id), SEEDED - 2);
         assert_eq!(
             registry(&store).get(index.id).unwrap().state,
-            IndexStatus::Ready
+            IndexStatus::Complete
         );
+
+        // With a retention of 0, dropping COUNT removes its entry in the same
+        // open, while the entries keep its token until their next write. The
+        // next build gets a fresh ID, so a write finds no token of it on a filled
+        // entry and adopts the entry instead of replacing what the old build
+        // counted; the walk then counts every other entry once.
+        let first = read_chunk(&store, None, 1).unwrap();
+        assert!(listed(&first[0]));
+        let disable = Requests {
+            disabled: vec![&COUNT],
+            retention: Duration::ZERO,
+            ..Default::default()
+        };
+        reconcile(&mut store, disable).await;
+        assert!(registry(&store).get(index.id).is_none());
+        reconcile(&mut store, maintain(&COUNT)).await;
+        let rebuilt = registry(&store).maintained(COUNT.name).unwrap().id;
+        assert_eq!(rebuilt, index.id + 1);
+        update(&mut store, &first[0].1).await;
+        assert_eq!(count(&store, rebuilt), 1, "adopted, not replaced");
+        run_walks(&mut store).await;
+        assert_eq!(count(&store, rebuilt), SEEDED - 2);
     }
 
     /// Flushes `store`, so that [`testing::written`] then lists the records the
@@ -1657,7 +1942,7 @@ mod backfill_tests {
         let version = ReString::from(SemanticRestateVersion::current().to_string());
         let day = Requests::default().retention.as_millis() as u64;
 
-        // An empty partition has nothing to walk: the index is Ready at once, and
+        // An empty partition has nothing to walk: the index is Complete at once, and
         // its job finishes at once, completed without a pass, expiring a
         // retention later.
         let mut empty = manager
@@ -1677,7 +1962,7 @@ mod backfill_tests {
                 job.created_at,
                 job.started_at,
                 job.finished_at,
-                index.timeline.ready_at
+                index.timeline.completed_at
             ),
             (registered_at, registered_at, registered_at, registered_at)
         );
@@ -1745,7 +2030,7 @@ mod backfill_tests {
         }
 
         // The finishing slice writes the registry, which stamps the indexes
-        // Ready, deletes its walk, and finishes every member's job, completed
+        // Complete, deletes its walk, and finishes every member's job, completed
         // after one pass, with its expiry; none stays unfinished.
         let mut tx = store.transaction();
         tx.put_invocation_status(&invocation, &status).unwrap();
@@ -1784,7 +2069,7 @@ mod backfill_tests {
             assert!(job.finished_at.is_some());
             assert_eq!(job.expires_at, job.finished_at.map(|at| at + day));
             assert_eq!(
-                registry(&store).get(id).unwrap().timeline.ready_at,
+                registry(&store).get(id).unwrap().timeline.completed_at,
                 job.finished_at
             );
         }
@@ -1888,7 +2173,7 @@ mod backfill_tests {
         reconcile(
             &mut store,
             Requests {
-                reset: vec![&RESUMED],
+                disabled: vec![&RESUMED],
                 ..Requests::default()
             },
         )
@@ -1915,11 +2200,14 @@ mod backfill_tests {
 
         // COUNT's build completed and ADOPTED was dropped without their jobs
         // being updated: the open finishes both, at an unknown time, writing
-        // their two records and nothing else. They expire a retention after the
-        // open, here at once: a retention of 0 keeps no finished job.
+        // their two records. They expire a retention after the open, here at
+        // once: a retention of 0 keeps no finished job. ADOPTED's entry, dropped
+        // without an expiry and at an unknown time, as by a development build,
+        // expires from the open too, so the open also writes the registry without
+        // it. RESUMED's entry keeps the day its drop gave it.
         let mut registry_now = registry(&store);
         let mut walks_now = walks(&store);
-        registry_now.set_ready(count).unwrap();
+        registry_now.set_complete(count).unwrap();
         registry_now.drop_index(adopted).unwrap();
         walks_now.remove(walk).unwrap();
         write_state(&store, &registry_now, &walks_now);
@@ -1932,8 +2220,18 @@ mod backfill_tests {
             },
         )
         .await;
-        assert_eq!(testing::sequence(&db) - sequence, 2, "two job records");
+        assert_eq!(
+            testing::sequence(&db) - sequence,
+            3,
+            "two job records and the registry"
+        );
         assert!(unfinished(&store).entries().is_empty());
+        let settled = registry(&store);
+        assert!(settled.get(adopted).is_none());
+        assert_eq!(
+            settled.get(reset_index).unwrap().state,
+            IndexStatus::Dropped
+        );
         let now = WallClock::now_ms().as_u64();
         for (id, status) in [
             (count, MigrationJobStatus::Completed),
@@ -1974,13 +2272,13 @@ mod backfill_tests {
 
         // A release adds PASSIVE's fill mid-pass: the rest of the pass fills it,
         // but its gap stays for this pass. At the end each member settles on its
-        // own: COUNT is Ready, PASSIVE waits, maintained and unlinked.
+        // own: COUNT is Complete, PASSIVE waits, maintained and unlinked.
         let filling: &[&'static IndexDefinition] = &[&COUNT, &PASSIVE_FILLING];
         try_reconcile(&mut store, filling, Requests::default())
             .await
             .unwrap();
         run_walks(&mut store).await;
-        assert_eq!(index(&store, active).state, IndexStatus::Ready);
+        assert_eq!(index(&store, active).state, IndexStatus::Complete);
         let unlinked = index(&store, passive);
         assert_eq!(
             (unlinked.state, unlinked.walk),
@@ -1998,7 +2296,7 @@ mod backfill_tests {
         );
         assert!(waiting.next_eligible_at.is_some());
         assert_eq!(self::count(&store, passive), SEEDED - 10);
-        // Queries learn why it isn't Ready: it waits, not "not started".
+        // Queries learn why it isn't Complete: it waits, not "not started".
         assert!(
             reason(&store, &PASSIVE_FILLING).contains(
                 "it waits for its next pass; the last full pass found 10 entries it couldn't cover"
@@ -2111,10 +2409,10 @@ mod backfill_tests {
         run_walks(&mut store).await;
 
         // Both saw only a suffix, with or without gaps: no full pass, nothing
-        // observed, eligible again at once. COUNT, there from the start, is Ready.
+        // observed, eligible again at once. COUNT, there from the start, is Complete.
         assert_eq!(
             registry(&store).get(active).unwrap().state,
-            IndexStatus::Ready
+            IndexStatus::Complete
         );
         for id in [adopted, passive] {
             let job = committed_job(&store, id);
@@ -2155,7 +2453,7 @@ mod backfill_tests {
         RocksDbManager::init();
         let manager = PartitionStoreManager::create(true).await.unwrap();
 
-        // A partition without entries has nothing to walk: its index is Ready
+        // A partition without entries has nothing to walk: its index is Complete
         // at once, and no walk starts.
         let mut empty = manager
             .open(&Partition::new(PartitionId::from(2), KeyRange::FULL), None)
@@ -2163,7 +2461,7 @@ mod backfill_tests {
             .unwrap();
         reconcile(&mut empty, maintain(&COUNT)).await;
         let index = registry(&empty).maintained(COUNT.name).unwrap().clone();
-        assert_eq!((index.state, index.walk), (IndexStatus::Ready, None));
+        assert_eq!((index.state, index.walk), (IndexStatus::Complete, None));
         assert!(walks(&empty).entries().is_empty());
 
         // COUNT's walk filled ten entries and RESUMED's twenty, each started at
@@ -2204,9 +2502,10 @@ mod backfill_tests {
             "started_walks_wait"
         );
 
-        // Filling keeps the tokens an entry already lists: the fifth entry lists
-        // both walks' indexes, the fifteenth RESUMED's only. Deleting them removes
-        // exactly the counts they contributed.
+        // Filling keeps the tokens of indexes still Backfilling that an entry
+        // already lists: the fifth entry lists both walks' indexes, the fifteenth
+        // RESUMED's only. Deleting them removes exactly the counts they
+        // contributed.
         let entries = read_chunk(&store, None, usize::MAX).unwrap();
         let tokens = |entry: usize| {
             let listed = entries[entry].2.touched_by();
@@ -2234,10 +2533,22 @@ mod backfill_tests {
         run_walks(&mut store).await;
         for definition in [&COUNT, &RESUMED, &ADOPTED] {
             let index = registry_after(&store, definition.name);
-            assert_eq!(index.state, IndexStatus::Ready);
+            assert_eq!(index.state, IndexStatus::Complete);
             assert_eq!(count(&store, index.id), SEEDED - 2, "{}", definition.name);
         }
         assert!(self::walks(&store).entries().is_empty());
+        // ADOPTED's walk, the last, filled every entry left once COUNT and
+        // RESUMED were Complete: it dropped their tokens, so each entry lists
+        // ADOPTED's alone, not the three.
+        let adopted = registry_after(&store, ADOPTED.name).id;
+        let entries = read_chunk(&store, None, usize::MAX).unwrap();
+        assert_eq!(entries.len() as u64, SEEDED - 2);
+        assert!(
+            entries
+                .iter()
+                .all(|(_, _, header)| header.touched_by().ids().unwrap().eq([adopted])),
+            "finished_tokens_drop_out_when_filled"
+        );
     }
 
     #[restate_core::test]
@@ -2295,7 +2606,10 @@ mod backfill_tests {
         drop(tx);
         run_walks(&mut store).await;
         assert_eq!(count(&store, id), SEEDED);
-        assert_eq!(registry(&store).get(id).unwrap().state, IndexStatus::Ready);
+        assert_eq!(
+            registry(&store).get(id).unwrap().state,
+            IndexStatus::Complete
+        );
         assert!(self::walks(&store).entries().is_empty());
     }
 
@@ -2364,7 +2678,8 @@ mod backfill_tests {
         // its write budget, nor writes them.
         let mut earlier =
             MigrationJobRecords::new(MigrationJobs::default(), Duration::from_secs(3600));
-        for id in 1_000..1_030 {
+        let earlier_jobs = 5 * all.len() as u32;
+        for id in 1_000..1_000 + earlier_jobs {
             let mut job =
                 MigrationJob::index_backfill(id, ReString::from_static("old/1"), None, None, None);
             job.record_failure(0, &"x".repeat(crate::job::MAX_ERROR_LEN), 0);
@@ -2509,7 +2824,7 @@ mod backfill_tests {
             registry(&store)
                 .indexes()
                 .iter()
-                .all(|index| (index.state == IndexStatus::Ready) != (index.id == passive))
+                .all(|index| (index.state == IndexStatus::Complete) != (index.id == passive))
         );
         assert_eq!(index_rows(&store), index_rows(&reference));
         // The finishing slice finished every active member's job and left the
@@ -2576,7 +2891,7 @@ mod backfill_tests {
         reconcile(
             &mut store,
             Requests {
-                reset: vec![&ADOPTED],
+                disabled: vec![&ADOPTED],
                 ..Default::default()
             },
         )
@@ -2594,14 +2909,14 @@ mod backfill_tests {
         let after = registry(&store);
         assert_eq!(
             (after.get(count_id).unwrap().state, count(&store, count_id)),
-            (IndexStatus::Ready, SEEDED)
+            (IndexStatus::Complete, SEEDED)
         );
         assert_eq!(
             (
                 after.get(resumed_id).unwrap().state,
                 count(&store, resumed_id)
             ),
-            (IndexStatus::Ready, SEEDED)
+            (IndexStatus::Complete, SEEDED)
         );
         assert!(self::walks(&store).entries().is_empty());
     }
@@ -2818,13 +3133,15 @@ mod backfill_tests {
     ) -> Option<&'static str> {
         let active = tx.published_registry();
         let replica = ReplicaMigrations {
+            has_registry: true,
             partition_id: db.partition().id(),
             key_range: db.partition().key_range,
             registry: active.registry().clone(),
             walks: active.walks().clone(),
             jobs: active.jobs().clone(),
             index_sizes: Default::default(),
-            driver: db.driver_state().get(),
+            driver: db.shared_registry().driver_state().get(),
+            unknown_migrations: active.unknown_migrations(active.registry()),
         };
         let job = active.jobs().get(MigrationJobId::for_entry(id))?;
         replica.blocked_by(job, now)
@@ -2917,15 +3234,15 @@ mod backfill_tests {
         };
 
         // The walks take turns. The failing one waits out its backoff while the
-        // other finishes: ADOPTED is Ready and PASSIVE waits with gaps, while
+        // other finishes: ADOPTED is Complete and PASSIVE waits with gaps, while
         // COUNT keeps failing.
         for _ in 0..1_000 {
-            if state(&tx, adopted) == IndexStatus::Ready {
+            if state(&tx, adopted) == IndexStatus::Complete {
                 break;
             }
             drive(&mut driver, &mut tx, 1).await;
         }
-        assert_eq!(state(&tx, adopted), IndexStatus::Ready);
+        assert_eq!(state(&tx, adopted), IndexStatus::Complete);
         assert!(published_job(&tx, count).failures > 0);
         assert_eq!(state(&tx, count), IndexStatus::Backfilling);
         assert_eq!(
@@ -2949,7 +3266,7 @@ mod backfill_tests {
             }
         }
         drive(&mut driver, &mut tx, 10_000).await;
-        assert_eq!(driver.due(), None, "idle once everything is Ready");
+        assert_eq!(driver.due(), None, "idle once everything is Complete");
         drop(tx);
         for id in [count, passive] {
             assert_eq!(
@@ -2957,7 +3274,7 @@ mod backfill_tests {
                     registry(&store).get(id).unwrap().state,
                     self::count(&store, id)
                 ),
-                (IndexStatus::Ready, kept),
+                (IndexStatus::Complete, kept),
                 "{id}"
             );
         }
@@ -3012,7 +3329,13 @@ mod backfill_tests {
             Some("throttled")
         );
         assert_eq!(blocked_by(&db, &tx, passive, Instant::now()), None);
-        let refill = db.driver_state().get().unwrap().throttled_until.unwrap();
+        let refill = db
+            .shared_registry()
+            .driver_state()
+            .get()
+            .unwrap()
+            .throttled_until
+            .unwrap();
         assert_eq!(blocked_by(&db, &tx, count, refill), None);
         drive(&mut driver, &mut tx, 1).await;
         assert!(
@@ -3070,6 +3393,7 @@ mod backfill_tests {
         };
         assert_eq!(replica.progress_percent(&unstarted), None);
         let single = ReplicaMigrations {
+            has_registry: true,
             key_range: KeyRange::new(5, 5),
             ..replica.clone()
         };
@@ -3084,6 +3408,7 @@ mod backfill_tests {
             .id
             .partition_key();
         let quarter = ReplicaMigrations {
+            has_registry: true,
             key_range: KeyRange::new(key - 5, key + 15),
             ..replica.clone()
         };
@@ -3096,6 +3421,7 @@ mod backfill_tests {
         assert_eq!(quarter.eta(&unstarted, start, start + 15 * minute), None);
         assert_eq!(quarter.eta(running, start, start - 1), None);
         let at_start = ReplicaMigrations {
+            has_registry: true,
             key_range: KeyRange::new(key, key + 20),
             ..replica.clone()
         };
@@ -3103,6 +3429,7 @@ mod backfill_tests {
         // 1 of 200 keys: the percent rounds down to 0, but the estimate uses the
         // exact position.
         let early = ReplicaMigrations {
+            has_registry: true,
             key_range: KeyRange::new(key - 1, key + 199),
             ..replica.clone()
         };
@@ -3192,6 +3519,29 @@ mod backfill_tests {
             .unwrap();
         assert!(skipped.replicas[0].index_sizes.is_empty());
 
+        // A dropped index is listed until its entry expires. A report then hides
+        // it, before the next open removes it from the registry.
+        let disable = Requests {
+            disabled: vec![&PASSIVE],
+            ..Default::default()
+        };
+        try_reconcile(&mut store, known, disable).await.unwrap();
+        let listed = report().await;
+        let dropped = listed.replicas[0].registry.get(passive).unwrap();
+        assert_eq!(dropped.state, IndexStatus::Dropped);
+        let mut planted = registry(&store);
+        planted.timeline_mut(passive).unwrap().expires_at = Some(WallClock::now_ms().as_u64());
+        write_state(&store, &planted, &walks(&store));
+        assert!(report().await.replicas[0].registry.get(passive).is_none());
+        assert!(
+            registry(&store).get(passive).is_some(),
+            "until the next open"
+        );
+        try_reconcile(&mut store, known, Requests::default())
+            .await
+            .unwrap();
+        assert!(registry(&store).get(passive).is_none());
+
         // An unreadable record is reported with its replica, never as a replica
         // without indexes.
         let db = store.partition_db();
@@ -3275,7 +3625,7 @@ mod backfill_tests {
         }
         let db = store.partition_db();
         testing::put_jobs(db, jobs.entries());
-        db.install_published_registry(Arc::new(active.successor(
+        db.shared_registry().publish(Arc::new(active.successor(
             None,
             active.walks().clone(),
             jobs,
@@ -3302,7 +3652,7 @@ mod backfill_tests {
             let faults = manager.faults(&partition);
             faults.fail(FaultPoint::PassStart, RocksError::ReadOnly);
             drive(&mut driver, &mut tx, 1).await;
-            let state = db.driver_state().get().unwrap();
+            let state = db.shared_registry().driver_state().get().unwrap();
             let retry = state
                 .backoff_starts
                 .iter()
@@ -3344,7 +3694,7 @@ mod backfill_tests {
             [first, second].map(|id| blocked_by(&db, &tx, id, Instant::now())),
             [Some("snapshot-export"), None]
         );
-        let state = db.driver_state().get().unwrap();
+        let state = db.shared_registry().driver_state().get().unwrap();
         let due = state
             .eligible_at
             .iter()
@@ -3410,7 +3760,7 @@ mod backfill_tests {
                 .walk
         };
 
-        // The near walk ends: RESUMED is Ready and the late joiner ADOPTED waits,
+        // The near walk ends: RESUMED is Complete and the late joiner ADOPTED waits,
         // eligible at once. Starting its pass fails once.
         manager
             .faults(&partition)
@@ -3435,7 +3785,12 @@ mod backfill_tests {
             Some("failure-backoff")
         );
         assert_eq!(blocked_by(&db, &tx, count, Instant::now()), None);
-        let (_, retry) = db.driver_state().get().unwrap().backoff_starts[0];
+        let (_, retry) = db
+            .shared_registry()
+            .driver_state()
+            .get()
+            .unwrap()
+            .backoff_starts[0];
         assert_eq!(blocked_by(&db, &tx, adopted, retry), None);
         // COUNT's walk takes the next turn while the start waits out its backoff;
         // then the start succeeds, with no reopen.
@@ -3446,7 +3801,14 @@ mod backfill_tests {
             "a turn for COUNT"
         );
         drive(&mut driver, &mut tx, 10_000).await;
-        assert!(db.driver_state().get().unwrap().backoff_starts.is_empty());
+        assert!(
+            db.shared_registry()
+                .driver_state()
+                .get()
+                .unwrap()
+                .backoff_starts
+                .is_empty()
+        );
         drop(tx);
         for id in [resumed, adopted, count] {
             assert_eq!(
@@ -3454,7 +3816,7 @@ mod backfill_tests {
                     registry(&store).get(id).unwrap().state,
                     self::count(&store, id)
                 ),
-                (IndexStatus::Ready, SEEDED),
+                (IndexStatus::Complete, SEEDED),
                 "{id}"
             );
         }
@@ -3519,7 +3881,10 @@ mod backfill_tests {
             .await;
         }
         assert!(
-            Arc::ptr_eq(&tx.published_registry(), &db.published_registry().unwrap()),
+            Arc::ptr_eq(
+                &tx.published_registry(),
+                &db.shared_registry().published().unwrap()
+            ),
             "the processor's transaction and the partition share the committed set"
         );
 
@@ -3573,13 +3938,13 @@ mod backfill_tests {
             registry(&store)
                 .indexes()
                 .iter()
-                .all(|index| index.state == IndexStatus::Ready)
+                .all(|index| index.state == IndexStatus::Complete)
         );
         assert_eq!(index_rows(&store), index_rows(&reference));
         let snapshot = store.query_read(CancellationToken::new()).unwrap().0;
         for definition in all {
             snapshot
-                .ready_index(definition.name, definition.kind)
+                .complete_index(definition.name, definition.kind)
                 .unwrap();
         }
     }
@@ -3618,7 +3983,10 @@ mod backfill_tests {
         let mut driver = store.walk_driver(&StorageOptions::default());
         drop(idle);
         assert_eq!(
-            db.driver_state().get().map(|state| state.disabled),
+            db.shared_registry()
+                .driver_state()
+                .get()
+                .map(|state| state.disabled),
             Some(false)
         );
         let recheck = driver.tuning_mut().fence_recheck;
@@ -3683,18 +4051,33 @@ mod backfill_tests {
             blocked_by(&db, &tx, id, Instant::now()),
             Some("failure-backoff")
         );
-        let (_, retry) = db.driver_state().get().unwrap().backoff_walks[0];
+        let (_, retry) = db
+            .shared_registry()
+            .driver_state()
+            .get()
+            .unwrap()
+            .backoff_walks[0];
         assert_eq!(blocked_by(&db, &tx, id, retry), None);
         tx.put_invocation_status(&invocation, &status).unwrap();
         tx.commit().await.unwrap();
         drive(&mut driver, &mut tx, 1_000).await;
         // Recovered, nothing is reported; without a driver, nothing is either.
-        assert!(db.driver_state().get().unwrap().backoff_walks.is_empty());
+        assert!(
+            db.shared_registry()
+                .driver_state()
+                .get()
+                .unwrap()
+                .backoff_walks
+                .is_empty()
+        );
         drop(driver);
-        assert_eq!(db.driver_state().get(), None);
+        assert_eq!(db.shared_registry().driver_state().get(), None);
         drop(tx);
         assert_eq!(count(&store, id), SEEDED);
-        assert_eq!(registry(&store).get(id).unwrap().state, IndexStatus::Ready);
+        assert_eq!(
+            registry(&store).get(id).unwrap().state,
+            IndexStatus::Complete
+        );
     }
 
     #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3790,7 +4173,7 @@ mod backfill_tests {
         fn scope(metadata: &ReadMetadata<'_>) -> crate::Result<IndexScope> {
             Ok(IndexScope {
                 partition: metadata.partition.partition_id,
-                index: metadata.ready_index(COUNT.name, COUNT.kind)?,
+                index: metadata.complete_index(COUNT.name, COUNT.kind)?,
             })
         }
 
@@ -3825,17 +4208,17 @@ mod backfill_tests {
         Ok(total)
     }
 
-    fn not_ready<T: std::fmt::Debug>(result: crate::Result<T>) -> bool {
+    fn not_complete<T: std::fmt::Debug>(result: crate::Result<T>) -> bool {
         match result {
-            Err(StorageError::Generic(err)) => {
-                err.downcast_ref::<super::super::IndexNotReady>().is_some()
-            }
-            other => panic!("expected IndexNotReady, got {other:?}"),
+            Err(StorageError::Generic(err)) => err
+                .downcast_ref::<super::super::IndexNotComplete>()
+                .is_some(),
+            other => panic!("expected IndexNotComplete, got {other:?}"),
         }
     }
 
     #[restate_core::test]
-    async fn queries_admit_only_ready_indexes_of_their_snapshot() {
+    async fn queries_admit_only_complete_indexes_of_their_snapshot() {
         RocksDbManager::init();
         let manager = PartitionStoreManager::create(true).await.unwrap();
         let mut store = manager
@@ -3847,59 +4230,66 @@ mod backfill_tests {
             |store: &PartitionStore| store.query_read(CancellationToken::new()).unwrap().0;
 
         let unregistered = snapshot(&store);
-        assert!(not_ready(
-            unregistered.ready_index("count/1", IndexKind::Aggregate)
+        assert!(not_complete(
+            unregistered.complete_index("count/1", IndexKind::Aggregate)
         ));
-        assert!(not_ready(snapshot_count(&unregistered)), "table_reads_fail");
+        assert!(
+            not_complete(snapshot_count(&unregistered)),
+            "table_reads_fail"
+        );
         reconcile(&mut store, maintain(&COUNT)).await;
         let backfilling = snapshot(&store);
         assert!(
-            not_ready(backfilling.ready_index("count/1", IndexKind::Aggregate)),
-            "backfilling_indexes_are_not_ready"
+            not_complete(backfilling.complete_index("count/1", IndexKind::Aggregate)),
+            "backfilling_indexes_are_not_complete"
         );
-        assert!(not_ready(snapshot_count(&backfilling)));
+        assert!(not_complete(snapshot_count(&backfilling)));
 
         run_walks(&mut store).await;
         let id = registry(&store).maintained("count/1").unwrap().id;
         assert!(
-            not_ready(backfilling.ready_index("count/1", IndexKind::Aggregate)),
-            "readiness_is_that_of_the_snapshot"
+            not_complete(backfilling.complete_index("count/1", IndexKind::Aggregate)),
+            "completion_is_that_of_the_snapshot"
         );
-        assert!(not_ready(snapshot_count(&backfilling)));
-        let ready = snapshot(&store);
+        assert!(not_complete(snapshot_count(&backfilling)));
+        let complete = snapshot(&store);
         assert_eq!(
-            ready.ready_index("count/1", IndexKind::Aggregate).unwrap(),
+            complete
+                .complete_index("count/1", IndexKind::Aggregate)
+                .unwrap(),
             id
         );
-        assert_eq!(snapshot_count(&ready).unwrap(), SEEDED);
+        assert_eq!(snapshot_count(&complete).unwrap(), SEEDED);
         assert!(
-            not_ready(ready.ready_index("count/1", IndexKind::Secondary)),
+            not_complete(complete.complete_index("count/1", IndexKind::Secondary)),
             "kinds_must_match"
         );
-        assert!(not_ready(
-            ready.ready_index("absent/1", IndexKind::Aggregate)
+        assert!(not_complete(
+            complete.complete_index("absent/1", IndexKind::Aggregate)
         ));
 
         reconcile(
             &mut store,
             Requests {
-                reset: vec![&COUNT],
+                disabled: vec![&COUNT],
                 ..Default::default()
             },
         )
         .await;
         assert!(
-            not_ready(snapshot(&store).ready_index("count/1", IndexKind::Aggregate)),
-            "dropped_indexes_are_not_ready"
+            not_complete(snapshot(&store).complete_index("count/1", IndexKind::Aggregate)),
+            "dropped_indexes_are_not_complete"
         );
-        assert!(not_ready(snapshot_count(&snapshot(&store))));
+        assert!(not_complete(snapshot_count(&snapshot(&store))));
         assert_eq!(
-            ready.ready_index("count/1", IndexKind::Aggregate).unwrap(),
+            complete
+                .complete_index("count/1", IndexKind::Aggregate)
+                .unwrap(),
             id,
             "an_admitted_snapshot_keeps_its_view"
         );
         assert_eq!(
-            snapshot_count(&ready).unwrap(),
+            snapshot_count(&complete).unwrap(),
             SEEDED,
             "and_reads_its_data"
         );
@@ -4060,15 +4450,19 @@ mod open_tests {
         reconcile(&mut store, maintain()).await.unwrap();
         engine::run_all(&mut store, 3).await.unwrap();
         let completed = get_registry(&db).unwrap().unwrap();
-        assert_eq!(completed.get(id).unwrap().state, IndexStatus::Ready);
+        assert_eq!(completed.get(id).unwrap().state, IndexStatus::Complete);
 
         // An attempt that wrote registry state but did not flush it: a retry on
         // the same physical store, with nothing left to change, still flushes.
         let mut later = completed.clone();
-        later.register("other/1", IndexKind::Secondary).unwrap();
-        later
-            .drop_index(later.maintained("other/1").unwrap().id)
-            .unwrap();
+        let other = later.register("other/1", IndexKind::Secondary).unwrap();
+        later.drop_index(other).unwrap();
+        // Dropped as this binary records it, with its expiry a day later.
+        later.timeline_mut(other).unwrap().dropped(
+            WallClock::now_ms().as_u64(),
+            DropReason::NotEnabled,
+            Requests::default().retention,
+        );
         write_unflushed(&db, &later, &Walks::default());
         drop(store);
         let mut retry = manager.open(&partition, None).await.unwrap();
@@ -4106,7 +4500,7 @@ mod open_tests {
         key.extend_from_slice(b"payload");
         let raw = db.rocksdb().inner().as_raw_db();
         raw.put_cf(db.cf_handle(), &key, b"value").unwrap();
-        let installed = db.published_registry().unwrap();
+        let installed = db.shared_registry().published().unwrap();
         let ledger = |db: &PartitionDb| {
             serde_json::to_value(get_storage_features_from_partition_db(db).unwrap()).unwrap()
         };
@@ -4116,7 +4510,7 @@ mod open_tests {
         // the index nor publish, whether it has a change to make or not.
         manager.close(partition.id()).await;
         let reset = Requests {
-            reset: vec![&STAT],
+            disabled: vec![&STAT],
             ..Default::default()
         };
         for requests in [reset, maintain()] {
@@ -4133,7 +4527,7 @@ mod open_tests {
         assert_eq!(records::load(&db).unwrap().0.walks, walks);
         assert_eq!(ledger(&db), fenced, "the_fence_stays");
         assert!(
-            Arc::ptr_eq(&db.published_registry().unwrap(), &installed),
+            Arc::ptr_eq(&db.shared_registry().published().unwrap(), &installed),
             "nothing_was_published"
         );
 
@@ -4156,9 +4550,10 @@ mod open_tests {
         let db = store.partition_db().clone();
         let faults = manager.faults(&partition);
         // Seeding installed the empty set a store without reconciliation uses.
-        let empty = db.published_registry().unwrap();
+        let empty = db.shared_registry().published().unwrap();
         assert!(empty.registry().indexes().is_empty());
-        let unpublished = |db: &PartitionDb| Arc::ptr_eq(&db.published_registry().unwrap(), &empty);
+        let unpublished =
+            |db: &PartitionDb| Arc::ptr_eq(&db.shared_registry().published().unwrap(), &empty);
 
         // A failed flush fails the open and publishes nothing: the registration
         // is written, but not installed.
@@ -4187,9 +4582,43 @@ mod open_tests {
         assert!(unpublished(&db), "unpublished_while_the_flush_is_pending");
         drop(resume);
         retry.await.unwrap();
-        let installed = db.published_registry().unwrap();
+        let installed = db.shared_registry().published().unwrap();
         assert_eq!(installed.registry(), &written);
         assert!(!installed.touched_by_on_write().is_empty());
+    }
+
+    /// A store opened with indexes enabled but nothing to register still gets
+    /// its fence and registry made durable: a retry after a failed flush flushes
+    /// again, though the earlier attempt's writes are already visible.
+    #[restate_core::test]
+    async fn a_registry_only_store_flushes_again_after_a_failed_flush() {
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let partition = Partition::new(PartitionId::MIN, KeyRange::FULL);
+        let mut store = manager.open(&partition, None).await.unwrap();
+        let faults = manager.faults(&partition);
+        let mut config = Configuration::default();
+        config.common.experimental.set_indexes(true);
+        for attempt in ["first", "retry"] {
+            faults.fail(FaultPoint::RegistryFlush, RocksError::ReadOnly);
+            assert!(
+                store
+                    .verify_and_run_migrations(CancellationToken::new(), &config)
+                    .await
+                    .is_err(),
+                "{attempt}: the flush fails the open"
+            );
+            assert!(
+                get_registry(store.partition_db())
+                    .unwrap()
+                    .is_some_and(|registry| registry.indexes().is_empty()),
+                "{attempt}: an empty registry is written"
+            );
+        }
+        store
+            .verify_and_run_migrations(CancellationToken::new(), &config)
+            .await
+            .unwrap();
     }
 
     #[restate_core::test]
@@ -4211,17 +4640,13 @@ mod open_tests {
         invalid.register("stat/1", IndexKind::Aggregate).unwrap();
         invalid.next_id = 10;
         write_unflushed(&db, &invalid, &Walks::default());
-        // A legacy gauge, which a successful open would delete first.
-        let legacy = crate::features::legacy_status_gauge_key(db.partition().id(), 1);
-        let raw = db.rocksdb().inner().as_raw_db();
-        raw.put_cf(db.cf_handle(), &legacy, b"value").unwrap();
         let ledger = |db: &PartitionDb| {
             serde_json::to_value(get_storage_features_from_partition_db(db).unwrap()).unwrap()
         };
         let before = ledger(&db);
         let entries = read_chunk(&store, None, usize::MAX).unwrap().len();
         let mut config = Configuration::default();
-        config.common.experimental.set_track_status_gauges(true);
+        config.common.experimental.set_indexes(true);
         let error = store
             .verify_and_run_migrations(CancellationToken::new(), &config)
             .await
@@ -4231,10 +4656,6 @@ mod open_tests {
             "the_registry_fails_the_open: {error}"
         );
         assert_eq!(ledger(&db), before, "no_feature_was_enabled");
-        assert!(
-            raw.get_cf(db.cf_handle(), &legacy).unwrap().is_some(),
-            "no_legacy_gauge_was_deleted"
-        );
         assert!(
             get_registry(&db).is_err(),
             "the_invalid_registry_is_left_as_is"

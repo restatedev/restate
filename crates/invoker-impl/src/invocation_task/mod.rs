@@ -31,7 +31,9 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, instrument};
 
-use restate_memory::{LocalMemoryLease, LocalMemoryPool, PinnableMemoryStream};
+use restate_memory::{
+    LendableMemoryPool, LocalMemoryLease, LocalMemoryPool, OutOfMemoryKind, PinnableMemoryStream,
+};
 use restate_service_client::{ResponseBody, ServiceClient, ServiceClientError};
 use restate_types::LimitKey;
 use restate_types::deployment::PinnedDeployment;
@@ -55,6 +57,7 @@ use restate_worker_api::invoker::invocation_reader::{
 use super::Notification;
 use crate::TokenBucket;
 use crate::error::{InvocationMemoryExhausted, InvokerError};
+use crate::fair_channel;
 use crate::metric_definitions::{INVOKER_EAGER_STATE_TRUNCATED, INVOKER_TASK_DURATION};
 
 // Clippy false positive, might be caused by Bytes contained within HeaderValue.
@@ -119,7 +122,29 @@ where
 
     let mut stream = std::pin::pin!(state.into_inner());
     while let Some(result) = stream.as_mut().next().await {
-        let (key, value, lease) = result.map_err(InvokerError::from_state_reader)?;
+        let (key, value, lease) = match result {
+            Ok(row) => row,
+            // The stream reserves an entry's budget before yielding it, so an entry
+            // that doesn't fit next to the collected (pinned) ones fails with
+            // `UpperBoundExceeded` before the size check below can truncate. Both mean
+            // the same: the rest of the state is served lazily.
+            Err(err)
+                if err
+                    .budget_exhaustion()
+                    .is_some_and(|oom| oom.kind == OutOfMemoryKind::UpperBoundExceeded) =>
+            {
+                debug!(
+                    "Eager state doesn't fit in the invocation's memory budget after {} entries ({}), \
+                     sending partial state",
+                    entries.len(),
+                    ByteCount::from(total_size),
+                );
+                counter!(INVOKER_EAGER_STATE_TRUNCATED).increment(1);
+                is_partial = true;
+                break;
+            }
+            Err(err) => return Err(InvokerError::from_state_reader(err)),
+        };
         let entry_size = key.len() + value.len();
 
         // Check if adding this entry would exceed the limit
@@ -159,6 +184,36 @@ pub(super) struct InvocationTaskOutput {
     pub(super) inner: InvocationTaskOutputInner,
 }
 
+/// Rough weight of the heap allocations of outputs whose payload isn't measured.
+const UNMEASURED_PAYLOAD_WEIGHT: usize = 64;
+
+impl fair_channel::Weight for InvocationTaskOutput {
+    fn weight(&self) -> usize {
+        // Every output counts its inline size. On top of that, the deployment-controlled payloads
+        // are measured; the other outputs' allocations are small or sent at most once per
+        // attempt, so they count a fixed weight.
+        size_of::<Self>()
+            + match &self.inner {
+                InvocationTaskOutputInner::NewCommand { command, .. } => {
+                    command.serialized_length()
+                }
+                InvocationTaskOutputInner::NewNotificationProposal { notification, .. } => {
+                    notification.serialized_length()
+                }
+                InvocationTaskOutputInner::AwaitingOn { encoded_length, .. } => *encoded_length,
+                // Sent once per attempt, when the deployment is selected or responds.
+                InvocationTaskOutputInner::PinnedDeployment(..)
+                | InvocationTaskOutputInner::ServerHeaderReceived(_)
+                // Terminal: the last output of an attempt.
+                | InvocationTaskOutputInner::Closed
+                | InvocationTaskOutputInner::SuspendedV2(_)
+                | InvocationTaskOutputInner::SuspendedV3(_)
+                | InvocationTaskOutputInner::Failed(..)
+                | InvocationTaskOutputInner::ShouldYield { .. } => UNMEASURED_PAYLOAD_WEIGHT,
+            }
+    }
+}
+
 pub(super) enum InvocationTaskOutputInner {
     // `has_changed` indicates if we believe this is a freshly selected endpoint or not.
     PinnedDeployment(PinnedDeployment, /* has_changed: */ bool),
@@ -184,6 +239,12 @@ pub(super) enum InvocationTaskOutputInner {
     },
     AwaitingOn {
         unresolved_future: UnresolvedFuture,
+        /// Length of the encoded message, a proxy for the future's size.
+        encoded_length: usize,
+        /// False if the invocation must not be suspended eagerly: the SDK reports that some
+        /// awaited notification is a side effect it is still executing, or the service or
+        /// handler is declared non-preemptable.
+        suspendable: bool,
     },
     Closed,
     SuspendedV2(HashSet<NotificationId>),
@@ -255,6 +316,8 @@ pub(super) struct InvocationTask<DMR> {
     idempotency_key: Option<ReString>,
     inactivity_timeout: Duration,
     abort_timeout: Duration,
+    /// Whether the invoked handler allows eager suspension, resolved per attempt.
+    preemptable: bool,
     eager_state_size_limit: usize,
     message_size_warning: NonZeroUsize,
     message_size_limit: NonZeroUsize,
@@ -263,7 +326,7 @@ pub(super) struct InvocationTask<DMR> {
 
     // Invoker tx/rx
     schemas: Live<DMR>,
-    invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+    invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
     invoker_rx: mpsc::UnboundedReceiver<Notification>,
 
     // throttling
@@ -340,7 +403,7 @@ where
         message_size_limit: NonZeroUsize,
         retry_count_since_last_stored_entry: u32,
         deployment_metadata_resolver: Live<Schemas>,
-        invoker_tx: mpsc::UnboundedSender<InvocationTaskOutput>,
+        invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
         action_token_bucket: Option<TokenBucket>,
         limit_key: LimitKey<ReString>,
@@ -355,6 +418,7 @@ where
             invocation_target,
             inactivity_timeout: default_inactivity_timeout,
             abort_timeout: default_abort_timeout,
+            preemptable: true,
             // Make sure eager_state_size_limit is capped to message size limit
             eager_state_size_limit: cmp::min(eager_state_size_limit, message_size_limit.get()),
             schemas: deployment_metadata_resolver,
@@ -384,14 +448,18 @@ where
         ),
         skip_all,
     )]
-    pub async fn run<IR>(mut self, mut invocation_reader: IR, mut budget: LocalMemoryPool)
+    pub async fn run<IR>(mut self, mut invocation_reader: IR, budget: LocalMemoryPool)
     where
         IR: InvocationReader + Clone,
     {
         let start = Instant::now();
+        let mut budget = LendableMemoryPool::new(budget);
         let terminal_state = self
             .select_protocol_version_and_run(&mut invocation_reader, &mut budget)
             .await;
+        // A read that was cut short may still be finishing on a storage worker
+        // with the budget lent to it.
+        let mut budget = budget.into_inner().await;
 
         // Failed and ShouldYield return the budget to the invoker main loop.
         // Failed: the budget is stashed on the ISM for retry reuse.
@@ -433,7 +501,7 @@ where
     async fn select_protocol_version_and_run<IR>(
         &mut self,
         invocation_reader: &mut IR,
-        invocation_budget: &mut LocalMemoryPool,
+        invocation_budget: &mut LendableMemoryPool,
     ) -> TerminalLoopState<()>
     where
         IR: InvocationReader + Clone,
@@ -528,6 +596,7 @@ where
                 abort_timeout: None,
                 inactivity_timeout: None,
                 state_preload_policy: StatePreloadPolicy::All,
+                preemptable: true,
             });
 
         // Override the inactivity timeout and abort timeout, if available
@@ -537,6 +606,7 @@ where
         if let Some(abort_timeout) = invocation_attempt_options.abort_timeout {
             self.abort_timeout = abort_timeout;
         }
+        self.preemptable = invocation_attempt_options.preemptable;
 
         if chosen_service_protocol_version < ServiceProtocolVersion::V4 {
             // We don't support migrating from journal v2 to journal v1!
@@ -582,7 +652,7 @@ where
 impl<Schemas> InvocationTask<Schemas> {
     /// Send a non-terminal message to the invoker main loop.
     pub(crate) fn send_invoker_tx(&self, invocation_task_output_inner: InvocationTaskOutputInner) {
-        let _ = self.invoker_tx.send(InvocationTaskOutput {
+        self.invoker_tx.send(InvocationTaskOutput {
             invocation_id: self.invocation_id,
             fencing_token: self.fencing_token,
             inner: invocation_task_output_inner,
@@ -693,23 +763,32 @@ where
 #[cfg(test)]
 mod tests {
     use std::convert::Infallible;
+    use std::num::NonZeroUsize;
     use std::sync::LazyLock;
 
     use bytes::Bytes;
     use futures::stream;
 
-    use restate_memory::{IgnorePinnableMemoryStream, LocalMemoryLease, LocalMemoryPool};
+    use restate_memory::{
+        IgnorePinnableMemoryStream, LocalMemoryLease, LocalMemoryPool, NonZeroByteCount,
+        OutOfMemory, OutOfMemoryKind,
+    };
     use restate_worker_api::invoker::{InvocationReaderError, invocation_reader::EagerState};
 
     use super::collect_eager_state;
 
+    /// Optionally carries the kind of budget exhaustion to report.
     #[derive(Debug, derive_more::Display)]
-    struct TestError;
+    #[display("test error")]
+    struct TestError(Option<OutOfMemoryKind>);
 
     impl std::error::Error for TestError {}
     impl InvocationReaderError for TestError {
-        fn budget_exhaustion(&self) -> Option<restate_memory::OutOfMemory> {
-            None
+        fn budget_exhaustion(&self) -> Option<OutOfMemory> {
+            self.0.map(|kind| OutOfMemory {
+                needed: NonZeroByteCount::new(NonZeroUsize::MIN),
+                kind,
+            })
         }
     }
 
@@ -806,11 +885,43 @@ mod tests {
 
     #[tokio::test]
     async fn collect_eager_state_stream_error_propagated() {
-        let items: Vec<StateResult> = vec![Err(TestError)];
+        let items: Vec<StateResult> = vec![Err(TestError(None))];
         let state = EagerState::new_complete(IgnorePinnableMemoryStream::new(stream::iter(items)));
 
         let result = collect_eager_state(Some(state), 1024, std::convert::identity).await;
         assert!(result.is_err(), "stream error should be propagated");
+    }
+
+    #[tokio::test]
+    async fn collect_eager_state_budget_exhaustion() {
+        // Exceeding the per-invocation upper bound truncates to partial state
+        let items = vec![
+            entry(10, 10),
+            Err(TestError(Some(OutOfMemoryKind::UpperBoundExceeded))),
+            entry(10, 10),
+        ];
+        let state = EagerState::new_complete(IgnorePinnableMemoryStream::new(stream::iter(items)));
+
+        let (is_partial, entries, _memory_lease) =
+            collect_eager_state(Some(state), 1024, std::convert::identity)
+                .await
+                .unwrap();
+
+        assert!(
+            is_partial,
+            "upper bound exceeded should yield partial state"
+        );
+        assert_eq!(entries.len(), 1, "entries before the error are kept");
+
+        // Other kinds of exhaustion are still propagated
+        let items = vec![
+            entry(10, 10),
+            Err(TestError(Some(OutOfMemoryKind::PoolExhausted))),
+        ];
+        let state = EagerState::new_complete(IgnorePinnableMemoryStream::new(stream::iter(items)));
+
+        let result = collect_eager_state(Some(state), 1024, std::convert::identity).await;
+        assert!(result.is_err(), "pool exhaustion should be propagated");
     }
 
     #[tokio::test]

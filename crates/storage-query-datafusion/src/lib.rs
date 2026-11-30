@@ -17,6 +17,7 @@ pub use catalog::{
     ClusterTables, MetadataTables, RegisterTable, TableInventoryBuilder, UserTables,
 };
 pub use environment::DataFusionEnv;
+pub use stats::stats_tables_ready;
 
 pub mod remote_query_scanner_server;
 
@@ -92,7 +93,7 @@ pub(crate) fn encode_schema(schema: &Schema) -> Vec<u8> {
 pub(crate) fn decode_schema(ipc_bytes: &[u8]) -> anyhow::Result<Schema> {
     let ipc_schema = datafusion::arrow::ipc::root_as_schema(ipc_bytes)
         .map_err(|e| anyhow::anyhow!("unable to decode {}", e))?;
-    let schema = datafusion::arrow::ipc::convert::fb_to_schema(ipc_schema);
+    let schema = datafusion::arrow::ipc::convert::try_fb_to_schema(ipc_schema)?;
     Ok(schema)
 }
 

@@ -108,6 +108,15 @@ pub struct Schema {
     unindexed: SchemaUnindexed,
     /// Derived from `unindexed.deployments`, never persisted.
     active_service_revisions: HashMap<String, ActiveServiceRevision>,
+    /// Uncompressed size in bytes of the encoded value this schema was decoded from, never
+    /// persisted. Cleared whenever the schema is modified in memory.
+    ///
+    /// Only feeds the `restate.schema.size.bytes` metric, which tracks the cost of every node
+    /// decoding the whole schema as a single metadata value. Recorded at decode time because
+    /// recomputing it with `encoded_len()` costs about half a decode.
+    ///
+    /// TODO: Remove this field and the metric once the schema moves out of the metadata store.
+    uncompressed_size: Option<usize>,
 }
 
 impl Default for SchemaUnindexed {
@@ -146,6 +155,7 @@ impl From<SchemaUnindexed> for Schema {
                 unindexed.deployments.values(),
             ),
             unindexed,
+            uncompressed_size: None,
         }
     }
 }
@@ -170,6 +180,18 @@ impl Schema {
     /// to force update of the schema from v1.
     pub fn touch(&mut self) {
         self.unindexed.version = self.unindexed.version.next();
+        self.uncompressed_size = None;
+    }
+
+    /// Uncompressed size in bytes of the encoded schema this was decoded from. The cost of
+    /// decoding a schema grows with it. `None` if the schema was created or modified in memory.
+    pub fn uncompressed_size(&self) -> Option<usize> {
+        self.uncompressed_size
+    }
+
+    pub(crate) fn with_uncompressed_size(mut self, uncompressed_size: usize) -> Self {
+        self.uncompressed_size = Some(uncompressed_size);
+        self
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -236,35 +258,42 @@ mod storage {
         }
     }
 
+    /// Decodes a [`SchemaUnindexed`] and returns the uncompressed size of its encoding in bytes.
+    fn decode_with_size<B: bytes::Buf>(
+        buf: B,
+        kind: StorageCodecKind,
+    ) -> Result<(SchemaUnindexed, usize), StorageDecodeError> {
+        let (schema, uncompressed) = match kind {
+            StorageCodecKind::FlexbuffersSerde => {
+                let uncompressed = buf.remaining();
+                (
+                    storage::decode::decode_serde::<SchemaUnindexed, _>(buf, kind)?,
+                    uncompressed,
+                )
+            }
+            StorageCodecKind::ZstdBilrostDefault => {
+                let (mut schema, uncompressed) =
+                    storage::decode::decode_bilrost_zstd_with_len::<SchemaUnindexed, _>(buf)?;
+                // TODO(v1.10): Remove this assignment together with `bilrost_encoded`.
+                schema.bilrost_encoded = true;
+                (schema, uncompressed)
+            }
+            _ => return Err(StorageDecodeError::UnsupportedCodecKind(kind)),
+        };
+
+        schema
+            .verify()
+            .map_err(|err| StorageDecodeError::DecodeValue(err.into()))?;
+
+        Ok((schema, uncompressed))
+    }
+
     impl StorageDecode for SchemaUnindexed {
         fn decode<B: bytes::Buf>(buf: B, kind: StorageCodecKind) -> Result<Self, StorageDecodeError>
         where
             Self: Sized,
         {
-            match kind {
-                StorageCodecKind::FlexbuffersSerde => {
-                    let schema = storage::decode::decode_serde::<SchemaUnindexed, _>(buf, kind)?;
-
-                    schema
-                        .verify()
-                        .map_err(|err| StorageDecodeError::DecodeValue(err.into()))?;
-
-                    Ok(schema)
-                }
-                StorageCodecKind::ZstdBilrostDefault => {
-                    let mut schema =
-                        storage::decode::decode_bilrost_zstd::<SchemaUnindexed, _>(buf)?;
-
-                    // TODO(v1.10): Remove this assignment together with `bilrost_encoded`.
-                    schema.bilrost_encoded = true;
-                    schema
-                        .verify()
-                        .map_err(|err| StorageDecodeError::DecodeValue(err.into()))?;
-
-                    Ok(schema)
-                }
-                _ => Err(StorageDecodeError::UnsupportedCodecKind(kind)),
-            }
+            decode_with_size(buf, kind).map(|(schema, _)| schema)
         }
     }
 
@@ -283,7 +312,8 @@ mod storage {
         where
             Self: Sized,
         {
-            SchemaUnindexed::decode(buf, kind).map(Into::into)
+            decode_with_size(buf, kind)
+                .map(|(schema, size)| Schema::from(schema).with_uncompressed_size(size))
         }
     }
 }
@@ -589,6 +619,11 @@ struct ServiceRevision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[bilrost(tag(18))]
     retry_policy_on_max_attempts: Option<OnMaxAttempts>,
+    /// If false, invocations of this service are never preempted, i.e. eagerly suspended to free
+    /// up concurrency capacity for other invocations. Unset means preemptable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(tag(20))]
+    preemptable: Option<bool>,
 
     /// This is a cache for the computed value of ServiceOpenAPI
     #[serde(skip)]
@@ -700,6 +735,7 @@ impl ServiceRevision {
                         handler.as_handler_metadata(
                             &configuration,
                             self.public,
+                            self.preemptable.unwrap_or(true),
                             served_using_protocol_type,
                         ),
                     )
@@ -726,6 +762,7 @@ impl ServiceRevision {
                 .unwrap_or_else(|| configuration.worker.invoker.abort_timeout.into()),
             enable_lazy_state: self.enable_lazy_state.unwrap_or(false),
             state_preload_policy: self.state_preload_policy.clone().unwrap_or_default(),
+            preemptable: self.preemptable.unwrap_or(true),
             retry_policy,
             info,
         }
@@ -833,6 +870,11 @@ struct Handler {
     #[bilrost(tag = 18)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_policy_on_max_attempts: Option<OnMaxAttempts>,
+    /// Whether invocations of this handler can be preempted, i.e. eagerly suspended to free up
+    /// concurrency capacity for other invocations. Unset means the service setting applies.
+    #[bilrost(tag = 20)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preemptable: Option<bool>,
 }
 
 impl MapAsVecItem for Handler {
@@ -848,6 +890,7 @@ impl Handler {
         &self,
         configuration: &Pinned<Configuration>,
         service_level_public: bool,
+        service_level_preemptable: bool,
         served_using_protocol_type: Option<ProtocolType>,
     ) -> service::HandlerMetadata {
         let mut info = vec![];
@@ -903,6 +946,7 @@ impl Handler {
             abort_timeout: self.abort_timeout,
             enable_lazy_state: self.enable_lazy_state,
             state_preload_policy: self.state_preload_policy.clone(),
+            preemptable: self.preemptable.unwrap_or(service_level_preemptable),
             retry_policy: HandlerRetryPolicyMetadata {
                 initial_interval: self.retry_policy_initial_interval,
                 exponentiation_factor: self.retry_policy_exponentiation_factor,
@@ -1136,6 +1180,10 @@ impl InvocationTargetResolver for Schema {
                 .inactivity_timeout
                 .or(service_revision.inactivity_timeout),
             state_preload_policy,
+            preemptable: handler
+                .preemptable
+                .or(service_revision.preemptable)
+                .unwrap_or(true),
         })
     }
 

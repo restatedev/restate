@@ -260,7 +260,7 @@ impl datafusion::catalog::TableProvider for NodeFanOutTableProvider {
     async fn scan(
         &self,
         _state: &dyn datafusion::catalog::Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
@@ -290,7 +290,7 @@ impl datafusion::catalog::TableProvider for NodeFanOutTableProvider {
             self.table_name.clone(),
             filters.to_vec(),
             limit,
-            self.statistics.clone().project(projection),
+            self.statistics.clone().project(projection.as_ref()),
         )))
     }
 

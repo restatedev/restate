@@ -129,7 +129,7 @@ fn has_text_modifier(data_type: &DataType) -> bool {
         )
         | DataType::Nullable(inner)
         | DataType::LowCardinality(inner) => has_text_modifier(inner),
-        DataType::Map(key, value) => has_text_modifier(key) || has_text_modifier(value),
+        DataType::Map(key, value, _) => has_text_modifier(key) || has_text_modifier(value),
         DataType::Tuple(fields) | DataType::Struct(fields, _) => fields
             .iter()
             .any(|field| has_text_modifier(&field.field_type)),
@@ -257,6 +257,8 @@ impl VisitorMut for RedactLiterals {
             | TableFactor::SemanticView { alias, .. } => {
                 alias.as_ref().is_some_and(alias_has_text_modifier)
             }
+            // Its aliases are plain identifiers, without column types.
+            TableFactor::UnpivotExpr { .. } => false,
         })
     }
 

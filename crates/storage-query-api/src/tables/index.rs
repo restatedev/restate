@@ -11,12 +11,13 @@
 use datafusion::arrow::datatypes::DataType;
 
 use restate_storage_api::vqueue_table::Stage;
-use restate_types::identifiers::{CanonicalEntryId, InvocationId, InvocationUuid};
+use restate_types::identifiers::CanonicalEntryId;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
 
 use super::{invocation_status, vqueue_entry_status};
+use crate::schema::index::lane;
 
 crate::define_schema! {
     /// Persisted entries ordered by stage, service, next transition time, and sequence.
@@ -97,68 +98,19 @@ crate::define_schema! {
 }
 
 crate::define_schema! {
-    /// Persisted entry-index records ordered by stage, service, and transition time.
-    /// Inspection includes only indexed records; entries predating enablement may be absent.
-    entry_by_service {
-        name: "_idx_entry_by_service",
-        primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
-        row: for<'a> EntryByServiceView<'a>, append: append_entry_by_service,
-        columns {
-            /// The entry's service stored in the index.
-            #[starts_with]
-            service_name: Option<ReString> => DataType::LargeUtf8,
-            /// The VQueue stage, compared by its string representation.
-            #[starts_with]
-            stage => DataType::LargeUtf8,
-            /// The entry's last stage transition, at millisecond precision.
-            transitioned_at => TimestampMillisecond,
-            /// The complete indexed entry incarnation.
-            canonical_id => DataType::LargeUtf8,
-            /// Resource ID without its sequence suffix.
-            entry_id => DataType::LargeUtf8,
-            /// Partition key encoded in the canonical ID.
-            partition_key => DataType::UInt64,
-        }
-        key {
-            stage: asc nulls_last,
-            service_name: asc nulls_last,
-            transitioned_at: desc nulls_last,
-        }
-    }
-}
-
-/// A covering index row; formatted IDs are written only when projected.
-pub struct EntryByServiceView<'a> {
-    pub service_name: &'a str,
-    pub stage: Stage,
-    pub transitioned_at: MillisSinceEpoch,
-    pub canonical_id: CanonicalEntryId,
-}
-
-fn append_entry_by_service(
-    builder: &mut EntryByServiceBatchBuilder,
-    value: EntryByServiceView<'_>,
-) {
-    let mut row = builder.row();
-    row.service_name(value.service_name);
-    row.stage(value.stage.as_str());
-    row.transitioned_at(value.transitioned_at.as_u64() as i64);
-    row.fmt_canonical_id(value.canonical_id);
-    row.fmt_entry_id(value.canonical_id.to_base_entry_id());
-    row.partition_key(value.canonical_id.partition_key());
-}
-
-crate::define_schema! {
     /// Vqueue stage entries, the scheduler's per-stage queues, as an index of entry
     /// status. Only key-derived columns: current status, metadata, and statistics
     /// are in `sys_vqueue_entry_status`. The physical suffix after the queue is
     /// `has_lock | next_at | sequence_number | entry_id`; the declared key order is
     /// not an SQL ordering guarantee (stage and queue bytes are not text order).
+    ///
+    /// Named `vqueue_stages` in `EXPLAIN` and in index work. Unlike the entry
+    /// indexes below, whose names are their registry definitions, the stage
+    /// tables are maintained by the scheduler and aren't a registered
+    /// definition, so the name has no version.
     entry_by_queue {
-        name: "_idx_entry_by_queue",
+        name: "vqueue_stages",
         primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
         row: for<'a> EntryByQueueView<'a>, append: append_entry_by_queue,
         columns {
             /// The stage holding the entry.
@@ -178,12 +130,53 @@ crate::define_schema! {
             /// Partition key of the entry's queue.
             partition_key => DataType::UInt64,
         }
+        // Each stage has its own table, told apart by its key kind: the stage is
+        // no field. These follow the key kind and the queue's partition key.
         key {
-            stage: asc nulls_last,
-            vqueue_id: asc nulls_last,
-            has_lock: desc nulls_last,
-            next_at: asc nulls_last,
-            sequence_number: asc nulls_last,
+            vqueue_id       => asc,  // the queue ID after its partition key
+            has_lock        => desc, // lock holders first
+            next_at         => asc,
+            sequence_number => asc,
+            entry_id        => asc,
+        }
+        // The stage is the lane: a table per stage, each showing its own.
+        key kind => lanes { stage => lane::stage },
+        // No field holds it: storage assembles it from the queue's partition key,
+        // the sequence number and the entry ID.
+        reference: canonical_id gives {
+            partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+        },
+        // Exact copies only: the scheduler rewrites the status and the statistics
+        // with every stage change, but not the metadata when only the metadata
+        // changes.
+        stored {
+            status => status,
+            stats => [
+                created_at,
+                transitioned_at,
+                num_attempts,
+                num_errors,
+                num_pauses,
+                num_suspensions,
+                num_yields,
+                first_attempt_at,
+                latest_attempt_at,
+                first_runnable_at,
+                latest_attempt_blocked_on_invoker_concurrency,
+                latest_attempt_blocked_on_throttling_rules,
+                latest_attempt_blocked_on_invoker_throttling,
+                latest_attempt_blocked_on_invoker_memory,
+                latest_attempt_blocked_on_concurrency_rules,
+                latest_attempt_blocked_on_lock,
+                latest_attempt_blocked_on_deployment_concurrency,
+                total_blocked_on_invoker_concurrency,
+                total_blocked_on_throttling_rules,
+                total_blocked_on_invoker_throttling,
+                total_blocked_on_invoker_memory,
+                total_blocked_on_concurrency_rules,
+                total_blocked_on_lock,
+                total_blocked_on_deployment_concurrency,
+            ],
         }
     }
 }
@@ -210,19 +203,14 @@ fn append_entry_by_queue(builder: &mut EntryByQueueBatchBuilder, value: EntryByQ
 }
 
 crate::define_schema! {
-    /// Vqueue entries by target service and handler, newest created first: the
-    /// entry index `entry_by_service_created/1`, read instead of scanning
-    /// `sys_invocation_status`. Its columns are the invocation columns they
-    /// restrict. The index also holds state mutations, which have no handler and
-    /// name no invocation; reads skip them. Not shown as a table.
-    entry_by_service_created {
-        name: "_idx_entry_by_service_created",
+    /// Vqueue entries by creation hour and service, newest created first, each
+    /// with its handler: the entry index `entry_by_created/1`, read instead of
+    /// scanning `sys_invocation_status`. Its columns are the invocation columns
+    /// they restrict. The index also holds state mutations, which have no
+    /// handler and name no invocation; reads skip them. Not shown as a table.
+    entry_by_created {
+        name: "entry_by_created/1",
         primary: invocation_status::InvocationStatus,
-        // A locator only: a state mutation's names no invocation.
-        reference: canonical_id => |id| InvocationId::from_parts(
-            id.partition_key(),
-            InvocationUuid::from_bytes(*id.as_entry_id().remainder_bytes()),
-        ),
         columns {
             /// The invoked service.
             target_service_name => DataType::LargeUtf8,
@@ -235,64 +223,89 @@ crate::define_schema! {
             canonical_id: CanonicalEntryId => DataType::LargeUtf8,
         }
         key {
-            target_service_name: asc nulls_last,
-            target_handler_name: asc nulls_first,
-            created_at: desc nulls_last,
+            created_hour        => bucket(created_at),
+            target_service_name => asc,
+            created_at          => desc,
+            // A state mutation names no invocation.
+            //
+            // TODO(canonical_id): the reference doesn't give `canonical_id`,
+            // so no read writes it from the keys alone. An invocation created
+            // on a vqueue before statuses recorded `creation_seq` shows a
+            // NULL `canonical_id` in `sys_invocation_status` and
+            // `sys_invocation`, while its key holds one. Give it here and in
+            // `entry_by_status_created` once `canonical_id` is guaranteed for
+            // every invocation: a future migration that enforces the backfill
+            // and proves it. Entries always show theirs.
+            canonical_id        => ref gives { id, partition_key },
         }
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 
 crate::define_schema! {
-    /// Finished vqueue entries by stored status, service and handler, newest
-    /// finished first: the entry index `finished_entry_by_outcome/1`, read
-    /// instead of scanning `sys_vqueue_entry_status` for its Finished entries.
-    /// Status and transition time are the entry table's columns; service and
-    /// handler are the index's own, which the entry table doesn't show. Not
-    /// shown as a table.
-    finished_entry_by_outcome {
-        name: "_idx_finished_entry_by_outcome",
-        primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
+    /// Vqueue entries by stored stage and status, creation hour and service,
+    /// newest created first: the entry index `entry_by_status_created/1`, read
+    /// instead of scanning `sys_invocation_status` for the invocations of some
+    /// stages, statuses or outcomes. Its columns are the invocation columns
+    /// that restrict it: `stage`, `effective_status`, `completed`, `status` and
+    /// `completion_result` select the stored stages and statuses their
+    /// invocations' entries can have. The stage and status lead the key, so no
+    /// column orders it as a whole; each stage and status is newest created
+    /// first. The index also holds state mutations, which name no invocation;
+    /// reads skip them. Not shown as a table.
+    entry_by_status_created {
+        name: "entry_by_status_created/1",
+        primary: invocation_status::InvocationStatus,
         columns {
-            /// The entry's stored status.
+            /// The stage of the invocation's entry.
+            stage => DataType::LargeUtf8,
+            /// What the invocation is doing now, its entry's effective status.
+            effective_status => DataType::LargeUtf8,
+            /// Whether the invocation has finished.
+            completed => DataType::Boolean,
+            /// The invocation's status.
             status => DataType::LargeUtf8,
-            /// The service the entry targets.
-            target_service_name: ReString => DataType::LargeUtf8,
-            /// The handler the entry targets; NULL for a state mutation.
-            target_handler_name: Option<ReString> => DataType::LargeUtf8,
-            /// When the entry entered Finished. The index keeps its full
+            /// Whether a completed invocation succeeded or failed.
+            completion_result => DataType::LargeUtf8,
+            /// The invoked service.
+            target_service_name => DataType::LargeUtf8,
+            /// The invoked handler, held in each key's value.
+            target_handler_name => DataType::LargeUtf8,
+            /// When the invocation was created. The index keeps its full
             /// timestamp; this column compares at millisecond precision.
-            transitioned_at => TimestampMillisecond,
+            created_at => TimestampMillisecond,
             /// The complete indexed entry incarnation.
-            canonical_id => DataType::LargeUtf8,
+            canonical_id: CanonicalEntryId => DataType::LargeUtf8,
         }
         key {
-            status: asc nulls_last,
-            target_service_name: asc nulls_last,
-            target_handler_name: asc nulls_first,
-            transitioned_at: desc nulls_last,
+            stage, status => lanes {
+                stage             => lane::stage,
+                effective_status  => lane::effective_status,
+                completed         => lane::completed,
+                status            => lane::invocation_status, // deprecated since v1.8.2
+                completion_result => lane::completion_result, // deprecated since v1.8.2
+            },
+            created_hour        => bucket(created_at),
+            target_service_name => asc,
+            created_at          => desc,
+            // A state mutation names no invocation. Not `canonical_id`: see
+            // TODO(canonical_id) at `entry_by_created`'s reference.
+            canonical_id        => ref gives { id, partition_key },
         }
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 
 crate::define_schema! {
-    /// Active vqueue entries, those in Inbox, Running, Suspended or Paused, by
-    /// stage, service and handler, newest created first: the entry index
-    /// `active_entry_by_stage/1`, read instead of scanning
-    /// `sys_vqueue_entry_status` for its active entries. Stage and creation time
-    /// are the entry table's columns; service and handler are the index's own,
-    /// which the entry table doesn't show. Not shown as a table.
-    active_entry_by_stage {
-        name: "_idx_active_entry_by_stage",
+    /// Every vqueue entry by creation hour and service, newest created first:
+    /// the entry index `entry_by_created/1`, read instead of scanning
+    /// `sys_vqueue_entry_status` for the newest or oldest entries. The services
+    /// split each hour into runs, so no column orders the index as a whole; a
+    /// read merges an hour's runs into creation order. Not shown as a table.
+    entry_status_by_created {
+        name: "entry_by_created/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
-        reference: canonical_id => |id| id.to_base_entry_id(),
         columns {
-            /// The entry's stored stage.
-            stage => DataType::LargeUtf8,
-            /// The service the entry targets.
-            target_service_name: ReString => DataType::LargeUtf8,
-            /// The handler the entry targets; NULL for a state mutation.
-            target_handler_name: Option<ReString> => DataType::LargeUtf8,
             /// When the entry was created. The index keeps its full timestamp;
             /// this column compares at millisecond precision.
             created_at => TimestampMillisecond,
@@ -300,10 +313,221 @@ crate::define_schema! {
             canonical_id => DataType::LargeUtf8,
         }
         key {
-            stage: asc nulls_last,
-            target_service_name: asc nulls_last,
-            target_handler_name: asc nulls_first,
-            created_at: desc nulls_last,
+            created_hour        => bucket(created_at),
+            target_service_name => hidden, // entries show no service
+            created_at          => desc,
+            canonical_id        => ref gives {
+                partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+            },
         }
+        stored {} // the value holds a handler and a scope; entries show neither
+    }
+}
+
+crate::define_schema! {
+    /// Vqueue entries in a known stage by stage, status, creation hour and
+    /// service, newest created first: the entry index
+    /// `entry_by_status_created/1`, read instead of scanning
+    /// `sys_vqueue_entry_status` for the entries of some stages and statuses.
+    /// Each stage and status is newest created first; no column orders the
+    /// index as a whole. Not shown as a table.
+    entry_status_by_status_created {
+        name: "entry_by_status_created/1",
+        primary: vqueue_entry_status::VqueueEntryStatus,
+        columns {
+            /// The entry's stored stage.
+            stage => DataType::LargeUtf8,
+            /// The entry's stored status.
+            status => DataType::LargeUtf8,
+            /// When the entry was created. The index keeps its full timestamp;
+            /// this column compares at millisecond precision.
+            created_at => TimestampMillisecond,
+            /// The complete indexed entry incarnation.
+            canonical_id => DataType::LargeUtf8,
+        }
+        key {
+            stage, status => lanes {
+                stage  => lane::stage,
+                status => lane::effective_status, // an entry's status is its effective status
+            },
+            created_hour        => bucket(created_at),
+            target_service_name => hidden, // entries show no service
+            created_at          => desc,
+            canonical_id        => ref gives {
+                partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+            },
+        }
+        stored {} // the value holds a handler and a scope; entries show neither
+    }
+}
+
+crate::define_schema! {
+    /// Vqueue entries in a known stage by stage, status, transition hour and
+    /// service, newest transitioned first: the entry index
+    /// `entry_by_status_transitioned/1`, read instead of scanning
+    /// `sys_vqueue_entry_status` for the entries of some stages and statuses
+    /// in a window of transition times. Each stage and status is newest
+    /// transitioned first; no column orders the index as a whole. Not shown as
+    /// a table.
+    entry_status_by_status_transitioned {
+        name: "entry_by_status_transitioned/1",
+        primary: vqueue_entry_status::VqueueEntryStatus,
+        columns {
+            /// The entry's stored stage.
+            stage => DataType::LargeUtf8,
+            /// The entry's stored status.
+            status => DataType::LargeUtf8,
+            /// When the entry entered its stage. The index keeps its full
+            /// timestamp; this column compares at millisecond precision.
+            transitioned_at => TimestampMillisecond,
+            /// The complete indexed entry incarnation.
+            canonical_id => DataType::LargeUtf8,
+        }
+        key {
+            stage, status => lanes {
+                stage  => lane::stage,
+                status => lane::effective_status, // an entry's status is its effective status
+            },
+            transitioned_hour   => bucket(transitioned_at),
+            target_service_name => hidden, // entries show no service
+            transitioned_at     => desc,
+            canonical_id        => ref gives {
+                partition_key, entry_id, canonical_id, sequence_number, entry_kind,
+            },
+        }
+        stored {} // the value holds a handler and a scope; entries show neither
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use strum::VariantArray;
+
+    use restate_storage_api::vqueue_table::Status;
+    use restate_util_string::ReString;
+
+    use super::*;
+    use crate::SelectionSchema;
+    use crate::schema::index::lane::Lane;
+    use crate::schema::index::{IndexView, LaneView, Shown};
+    use crate::selection::{Selection, ValuePredicate};
+
+    /// The lanes, of every stored stage and status, a query on view `V` reads.
+    fn read<V: LaneView>(selection: Selection<V>) -> Vec<Lane> {
+        let admitted = V::admitted(&selection);
+        Stage::VALUES
+            .into_iter()
+            .flat_map(|stage| Status::VARIANTS.iter().map(move |status| (stage, *status)))
+            .filter(|lane| admitted(*lane))
+            .collect()
+    }
+
+    /// The lane rule's worked example: the same question on invocations and
+    /// entries reads the same lanes, and each deprecated invocation column the
+    /// lanes whose rows may show the value, the sentinel's included.
+    #[test]
+    fn views_read_the_lanes_their_rows_can_show() {
+        use EntryByStatusCreatedClause as Invocations;
+        use EntryStatusByStatusCreatedClause as Entries;
+        let invocations = |clause| read(Selection::<EntryByStatusCreated>::All.and(clause));
+        let entries = |clause| read(Selection::<EntryStatusByStatusCreated>::All.and(clause));
+
+        let failed = ValuePredicate::Equal("failed".parse().unwrap());
+        let failed_invocations = invocations(Invocations::EffectiveStatus(failed.clone()));
+        assert_eq!(failed_invocations, [(Stage::Finished, Status::Failed)]);
+        assert_eq!(entries(Entries::Status(failed)), failed_invocations);
+
+        let running = ValuePredicate::Equal(Stage::Running);
+        let in_running = invocations(Invocations::Stage(running.clone()));
+        assert_eq!(in_running.len(), 10);
+        assert_eq!(entries(Entries::Stage(running)), in_running);
+
+        let named = |name| ValuePredicate::Equal(ReString::from_static(name));
+        // The inbox's backing-off, started and yielded, every lane of Running, and
+        // the 5 inbox pairs no code path writes, which show their stored status.
+        assert_eq!(invocations(Invocations::Status(named("invoked"))).len(), 18);
+        let failure = ValuePredicate::Equal(Some(ReString::from_static("failure")));
+        let failures = invocations(Invocations::CompletionResult(failure));
+        assert_eq!(failures.len(), 9);
+        assert!(!failures.contains(&(Stage::Finished, Status::Succeeded)));
+        // `completed` is Finished: true reads its 10 lanes, those of the status
+        // `completed` and of entries in Finished; false the other stages' 40.
+        let completed = |value| invocations(Invocations::Completed(ValuePredicate::Equal(value)));
+        let in_finished = entries(Entries::Stage(ValuePredicate::Equal(Stage::Finished)));
+        assert_eq!(completed(true).len(), 10);
+        assert_eq!(completed(true), in_finished);
+        assert_eq!(
+            completed(true),
+            invocations(Invocations::Status(named("completed")))
+        );
+        let unfinished = ValuePredicate::In(vec![
+            Stage::Inbox,
+            Stage::Paused,
+            Stage::Running,
+            Stage::Suspended,
+        ]);
+        assert_eq!(completed(false).len(), 40);
+        assert_eq!(completed(false), entries(Entries::Stage(unfinished)));
+
+        assert_eq!(read(Selection::<EntryByStatusCreated>::All).len(), 50);
+        assert!(read(Selection::<EntryStatusByStatusCreated>::Empty).is_empty());
+
+        // `entry_by_created/1` as invocations see it: the hour leads and the
+        // handler is in the value.
+        let key: Vec<_> = <EntryByCreated as IndexView>::KEY
+            .iter()
+            .map(|field| field.tag)
+            .collect();
+        assert_eq!(
+            key,
+            [
+                "created_hour",
+                "target_service_name",
+                "created_at",
+                "canonical_id"
+            ]
+        );
+        assert!(matches!(
+            <EntryByCreated as IndexView>::KEY[0].shows,
+            Shown::Bucket(EntryByCreatedColumn::CreatedAt, "created_at")
+        ));
+        assert_eq!(<EntryByCreated as IndexView>::STORED[0].field, "handler");
+    }
+
+    /// Each view keeps what its lanes show, for a read to rebuild a column from
+    /// the lane alone: one value of the stage, the effective status and an
+    /// invocation's `completed` in every lane, any of several of its deprecated
+    /// `status` and `completion_result` in the sentinel's lanes. The stage
+    /// tables' lane is their key kind, the stage, which no field holds.
+    #[test]
+    fn views_keep_what_their_lanes_show() {
+        fn one_per_lane<V: LaneView>() -> Vec<(&'static str, bool)> {
+            V::LANE_COLUMNS
+                .iter()
+                .map(|lane| (V::Primary::tag(lane.column), lane.one_per_lane()))
+                .collect()
+        }
+        assert_eq!(
+            one_per_lane::<EntryByStatusCreated>(),
+            [
+                ("stage", true),
+                ("effective_status", true),
+                ("completed", true),
+                ("status", false),
+                ("completion_result", false),
+            ]
+        );
+        assert_eq!(
+            one_per_lane::<EntryStatusByStatusCreated>(),
+            [("stage", true), ("status", true)]
+        );
+        assert_eq!(one_per_lane::<EntryByQueue>(), [("stage", true)]);
+        let stages = Selection::<EntryByQueue>::All.and(EntryByQueueClause::Stage(
+            ValuePredicate::In(vec![Stage::Inbox, Stage::Paused]),
+        ));
+        let admitted = EntryByQueue::admitted(&stages);
+        assert!(
+            admitted((Stage::Paused, Status::Unknown)) && !admitted((Stage::Running, Status::New))
+        );
     }
 }

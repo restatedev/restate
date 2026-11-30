@@ -23,7 +23,7 @@ use std::time::Duration;
 pub use cache::{VQueueHandle, VQueuesMeta, VQueuesMetaCache};
 pub use metric_definitions::describe_metrics;
 pub use restate_worker_api::{ResourceKind, SchedulingStatus, VQueueSchedulerStatus};
-pub use scheduler::{RefillMode, ResourceManager, SchedulerService};
+pub use scheduler::{EagerSuspensionSink, RefillMode, ResourceManager, SchedulerService};
 pub use util::*;
 
 use smallvec::SmallVec;
@@ -33,7 +33,7 @@ use restate_clock::RoughTimestamp;
 use restate_clock::time::MillisSinceEpoch;
 use restate_limiter::LimitKey;
 use restate_storage_api::invocation_status_table::{
-    CompletedInvocation, InFlightInvocationMetadata,
+    CompletedInvocation, ExitStatus, InFlightInvocationMetadata,
 };
 use restate_storage_api::lock_table::{LockState, WriteLockTable};
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
@@ -363,12 +363,17 @@ where
     /// in the the Inbox stage.
     ///
     /// Otherwise, this will panic.
+    ///
+    /// The entry records `new_status` while it runs: `Started` for its first run. A
+    /// later run either records `Started` too, or keeps the status it had in the
+    /// inbox, as runs did before a partition refines its vqueue lifecycle.
     pub fn run_entry(
         &mut self,
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
         wait_stats: WaitStats,
+        new_status: Status,
     ) -> EntryKey {
         let vqueue_id = header.vqueue_id();
         assert_eq!(vqueue_id, self.cache.get(self.handle).unwrap().vqueue_id());
@@ -414,12 +419,6 @@ where
             header.entry_key().acquire_lock()
         } else {
             *header.entry_key()
-        };
-
-        let new_status = if !header.has_started() {
-            Status::Started
-        } else {
-            header.status()
         };
 
         debug!(
@@ -1398,16 +1397,17 @@ where
         let stage = Stage::Finished;
 
         // How do we know if the invocation was "killed" or cancelled?
-        let status = match completed.response_result {
-            restate_types::invocation::ResponseResult::Success(_) => Status::Succeeded,
-            restate_types::invocation::ResponseResult::Failure(ref e) => {
-                if e.code() == restate_types::errors::codes::ABORTED {
+        let status = match completed.response_result.result() {
+            ExitStatus::Success => Status::Succeeded,
+            ExitStatus::Failure((code, message)) => {
+                if code == restate_types::errors::codes::ABORTED {
                     // Special handling for cancel/kill. Definitely not ideal, but the current
                     // design leaves me with no other options.
                     //
                     // This takes the same approach as what the UI does to determine if the
-                    // invocation was killed or cancelled.
-                    match e.message.as_ref() {
+                    // invocation was killed or cancelled. A partial message is only truncated
+                    // past its first 200 characters, so it can be matched the same way.
+                    match message.as_str() {
                         "cancelled" | "Cancelled" | "canceled" | "Canceled" => Status::Cancelled,
                         "killed" | "Killed" => Status::Killed,
                         _ => Status::Failed,
@@ -1420,8 +1420,6 @@ where
 
         let created_at =
             UniqueTimestamp::from_unix_millis_unchecked(completed.timestamps.creation_time());
-        let modified_at =
-            UniqueTimestamp::from_unix_millis_unchecked(completed.timestamps.modification_time());
         let completed_at = UniqueTimestamp::from_unix_millis_unchecked(
             completed
                 .timestamps
@@ -1454,7 +1452,9 @@ where
         // truth for this information.
         // This needs to be > 0 because this is how we denote that an entry "has_started" in stats.
         stats.num_attempts = 1;
-        stats.transitioned_at = modified_at;
+        // The entry entered Finished when the invocation completed: its stored
+        // completion time, or its modification time when that is absent.
+        stats.transitioned_at = completed_at;
         stats.latest_attempt_at = completed
             .timestamps
             .running_transition_time()

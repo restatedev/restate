@@ -26,8 +26,11 @@
 //! - `<`, `<=`, `>`, and `>=`, including reversed comparisons, when the column's
 //!   value type supports order-preserving literal conversion or finite string values.
 //! - `!=` and `NOT IN` for finite string values, translated into native sets.
-//! - `IS NULL`. An `IS NULL OR <comparison or IN>` condition on the same column
-//!   can discard the NULL arm only when the target column cannot be NULL.
+//! - `IS NULL`, also as an alternative of a same-column OR of equalities or IN
+//!   lists, as in `scope = 'a' OR scope IS NULL OR scope IN ('b', 'c')`: on a
+//!   nullable column NULL joins the values, on a column that cannot be NULL it
+//!   matches nothing. `IS NULL OR <comparison or NOT IN>` drops the NULL arm when
+//!   the column cannot be NULL, and otherwise stays residual.
 //! - Literal prefixes expressed as case-sensitive `LIKE 'prefix%'` or the
 //!   built-in `starts_with`, on columns declaring prefix support. LIKE escapes
 //!   are decoded; other wildcard patterns remain residual.
@@ -116,7 +119,8 @@ pub fn comparison_domain<V: SelectionValue + Ord + Clone>(
     predicate.build::<V>().map(Domain::from)
 }
 
-/// Literal membership extracted from one column's equality, IN, or OR predicate.
+/// Literal membership extracted from one column's equality, IN, `IS NULL`, or OR
+/// predicate.
 ///
 /// Borrows and deduplicates literals without converting them or interpreting SQL
 /// NULLs. Shared by typed-clause compilation and partition/ID lookup extraction,
@@ -126,10 +130,14 @@ pub fn comparison_domain<V: SelectionValue + Ord + Clone>(
 pub struct InList<'a> {
     /// The column shared by every alternative, matched by name.
     pub col: &'a Column,
-    /// Literal alternatives, including any SQL NULLs, in unspecified order.
+    /// Literal alternatives, including any SQL NULLs, in unspecified order. A NULL
+    /// literal matches nothing, not even a NULL value; see [`Self::null`].
     pub list: HashSet<&'a ScalarValue>,
     /// Whether the input is a standalone NOT IN expression.
     pub negated: bool,
+    /// Whether `col IS NULL` is one of the alternatives, so a NULL value matches.
+    /// A user that cannot look NULL values up must reject the list, not drop it.
+    pub null: bool,
 }
 
 /// Compiles one supported condition against the target's logical column types.
@@ -162,13 +170,13 @@ pub fn parse_clause<T: SelectionSchema>(predicate: &Arc<dyn PhysicalExpr>) -> Op
     if let Some(binary) = predicate.downcast_ref::<BinaryExpr>()
         && *binary.op() == Operator::Or
     {
-        if let Some(clause) = parse_null_or::<T>(binary) {
-            return Some(clause);
-        }
         // DataFusion expands short IN lists into ORs. Only normalize unions of
-        // literals on the same column; any unsupported arm keeps the whole OR residual.
-        let values = InList::parse(predicate, 64)?;
-        return T::value_clause(T::column_from_sql(values.col.name())?, values);
+        // literals and IS NULL on the same column; any other arm keeps the whole
+        // OR residual, except the TopK shape `parse_null_or` reads.
+        return match InList::parse(predicate, 64) {
+            Some(values) => T::value_clause(T::column_from_sql(values.col.name())?, values),
+            None => parse_null_or::<T>(binary),
+        };
     }
     if let Some(like) = predicate.downcast_ref::<LikeExpr>() {
         if like.negated() || like.case_insensitive() {
@@ -202,12 +210,15 @@ enum LiteralPredicate<'a> {
     In(&'a [Arc<dyn PhysicalExpr>], bool),
 }
 
-/// Builds the second arm of `col IS NULL OR <predicate>`. The NULL arm can only
-/// be dropped for value types that have no NULL; otherwise the OR stays residual.
+/// Builds the second arm of `col IS NULL OR <predicate>` when it is no list
+/// alternative, such as a range. The NULL arm can only be dropped for value types
+/// that have no NULL; otherwise the OR stays residual, since one value predicate
+/// cannot hold a range plus NULL.
 struct NonNullOr<'a>(LiteralPredicate<'a>);
 
 impl<'a> InList<'a> {
-    /// Extracts equality, literal IN/NOT IN, or same-column positive OR alternatives.
+    /// Extracts equality, literal IN/NOT IN, `IS NULL`, or same-column positive OR
+    /// alternatives.
     ///
     /// Every OR arm must be understood; mixed columns, negated arms, and nonliteral
     /// alternatives reject the whole expression. FALSE/NULL Boolean arms are
@@ -232,6 +243,15 @@ impl<'a> InList<'a> {
                 col,
                 list,
                 negated: in_list.negated(),
+                null: false,
+            });
+        }
+        if let Some(is_null) = predicate.downcast_ref::<IsNullExpr>() {
+            return Some(Self {
+                col: is_null.arg().downcast_ref::<Column>()?,
+                list: HashSet::new(),
+                negated: false,
+                null: true,
             });
         }
 
@@ -245,6 +265,7 @@ impl<'a> InList<'a> {
                     col,
                     list: HashSet::from_iter([lit.value()]),
                     negated: false,
+                    null: false,
                 })
             }
             Operator::Or => {
@@ -265,6 +286,7 @@ impl<'a> InList<'a> {
 
                 if left.col.name() == right.col.name() && !left.negated && !right.negated {
                     left.list.extend(right.list);
+                    left.null |= right.null;
                     Some(left)
                 } else {
                     None
@@ -284,8 +306,9 @@ fn extract_column_literal<'a>(
     Some((col, lit))
 }
 
-/// Parses `col IS NULL OR <comparison on col>`. TopK dynamic filters take this
-/// form for NULLS FIRST orderings, including on columns that cannot be NULL.
+/// Parses `col IS NULL OR <comparison or NOT IN on col>`, which [`InList`] cannot
+/// express. TopK dynamic filters take this form for NULLS FIRST orderings,
+/// including on columns that cannot be NULL.
 fn parse_null_or<T: SelectionSchema>(or: &BinaryExpr) -> Option<T::Clause> {
     let (is_null, other) = match (
         or.left().downcast_ref::<IsNullExpr>(),
@@ -447,11 +470,29 @@ impl ValuePredicateBuilder for NonNullOr<'_> {
 }
 
 impl ValuePredicateBuilder for InList<'_> {
+    /// `scope IN ('a', 'b') OR scope IS NULL` becomes `In([Some(a), Some(b), None])`
+    /// on a nullable column, and `In([a, b])` on one that cannot be NULL.
     fn build<V: SelectionValue>(self) -> Option<ValuePredicate<V>> {
         if self.negated {
             return collect_excluded_strings(self.list.into_iter().map(Some));
         }
-        collect_values(self.list.into_iter().map(Some))
+        let values = collect_values(self.list.into_iter().map(Some))?;
+        if !self.null {
+            return Some(values);
+        }
+        match V::from_literal(SelectionLiteral::Null) {
+            Err(LiteralConversionError::Unrepresentable) => Some(values),
+            Ok(null) => {
+                let mut values = match values {
+                    ValuePredicate::Equal(value) => vec![value],
+                    ValuePredicate::In(values) => values,
+                    ValuePredicate::Range { .. } => return None,
+                };
+                values.push(null);
+                Some(ValuePredicate::In(values))
+            }
+            Err(LiteralConversionError::Unsupported) => None,
+        }
     }
 }
 
@@ -586,8 +627,8 @@ mod tests {
     use datafusion::physical_expr::planner::logical2physical;
     use datafusion::prelude::SessionContext;
 
-    use restate_storage_api::vqueue_table::{Stage, Status};
-    use restate_types::vqueues::EntryKind;
+    use restate_storage_api::vqueue_table::Stage;
+    use restate_types::vqueues::{EffectiveStatus, EntryKind};
     use restate_util_string::ReString;
 
     use crate::selection::{Selection, compile};
@@ -927,30 +968,32 @@ mod tests {
         const U: Option<bool> = None;
         #[rustfmt::skip]
         let stages = [
-            // SQL predicate                                          finished inbox paused running suspended unknown   clauses domains
-            ("stage < 'queued'",                                       [T, T, T, F, F, F], E, E),
-            ("'queued' > stage",                                       [T, T, T, F, F, F], E, E),
-            ("stage <= 'running'",                                     [T, T, T, T, F, F], E, E),
-            ("stage > 'queued'",                                       [F, F, F, T, T, T], E, E),
-            ("stage >= 'unknown'",                                     [F, F, F, F, F, T], E, E),
-            ("stage = 'unknown'",                                      [F, F, F, F, F, T], E, E),
-            ("stage = 'queued'",                                       [F, F, F, F, F, F], E, E),
-            ("stage != 'queued'",                                      [T, T, T, T, T, T], E, E),
-            ("stage = 'RUNNING'",                                      [F, F, F, F, F, F], E, E),
-            ("stage IN ('queued', 'running', 'running', NULL)",         [U, U, U, T, U, U], E, E),
-            ("stage NOT IN ('queued', 'running')",                     [T, T, T, F, T, T], E, E),
-            ("stage NOT IN ('queued', 'running', NULL)",               [U, U, U, F, U, U], E, E),
-            ("stage = 'queued' OR stage = 'running'",                   [F, F, F, T, F, F], E, E),
-            ("stage = 'queued' OR stage = 'running' OR NULL",           [U, U, U, T, U, U], E, E),
-            ("stage > 'running' AND stage < 'suspended'",               [F, F, F, F, F, F], E, E),
-            ("stage < NULL",                                           [U, U, U, U, U, U], E, E),
-            ("stage IS NULL",                                          [F, F, F, F, F, F], E, C),
-            ("stage LIKE 's%'",                                        [F, F, F, F, T, F], E, C),
-            ("starts_with(stage, 'in')",                               [F, T, F, F, F, F], E, C),
-            ("stage LIKE 'r_n%'",                                      [F, F, F, T, F, F], C, C),
-            ("stage ILIKE 'RUN%'",                                     [F, F, F, T, F, F], C, C),
+            // SQL predicate                                          finished inbox paused running suspended   clauses domains
+            ("stage < 'queued'",                                       [T, T, T, F, F], E, E),
+            ("'queued' > stage",                                       [T, T, T, F, F], E, E),
+            ("stage <= 'running'",                                     [T, T, T, T, F], E, E),
+            ("stage > 'queued'",                                       [F, F, F, T, T], E, E),
+            ("stage >= 'unknown'",                                     [F, F, F, F, F], E, E),
+            ("stage = 'unknown'",                                      [F, F, F, F, F], E, E),
+            ("stage = 'queued'",                                       [F, F, F, F, F], E, E),
+            ("stage != 'queued'",                                      [T, T, T, T, T], E, E),
+            // The `Unknown` sentinel is no value.
+            ("stage != 'unknown'",                                     [T, T, T, T, T], E, E),
+            ("stage = 'RUNNING'",                                      [F, F, F, F, F], E, E),
+            ("stage IN ('queued', 'running', 'running', NULL)",         [U, U, U, T, U], E, E),
+            ("stage NOT IN ('queued', 'running')",                     [T, T, T, F, T], E, E),
+            ("stage NOT IN ('queued', 'running', NULL)",               [U, U, U, F, U], E, E),
+            ("stage = 'queued' OR stage = 'running'",                   [F, F, F, T, F], E, E),
+            ("stage = 'queued' OR stage = 'running' OR NULL",           [U, U, U, T, U], E, E),
+            ("stage > 'running' AND stage < 'suspended'",               [F, F, F, F, F], E, E),
+            ("stage < NULL",                                           [U, U, U, U, U], E, E),
+            ("stage IS NULL",                                          [F, F, F, F, F], E, C),
+            ("stage LIKE 's%'",                                        [F, F, F, F, T], E, C),
+            ("starts_with(stage, 'in')",                               [F, T, F, F, F], E, C),
+            ("stage LIKE 'r_n%'",                                      [F, F, F, T, F], C, C),
+            ("stage ILIKE 'RUN%'",                                     [F, F, F, T, F], C, C),
         ];
-        check_enum_cases::<VqueueEntryStatus, _, 6>(
+        check_enum_cases::<VqueueEntryStatus, _, 5>(
             VqueueEntryStatus::arrow_schema(),
             "stage",
             [
@@ -959,7 +1002,6 @@ mod tests {
                 Stage::Paused,
                 Stage::Running,
                 Stage::Suspended,
-                Stage::Unknown,
             ],
             [
                 Some("finished"),
@@ -967,7 +1009,6 @@ mod tests {
                 Some("paused"),
                 Some("running"),
                 Some("suspended"),
-                Some("unknown"),
             ],
             &stages,
             |clause, value| match clause {
@@ -976,47 +1017,30 @@ mod tests {
             },
             |domains| &domains.stage,
         );
+        // The effective status: the twelve names in their order; `unknown`, the
+        // sentinel, is none of them.
         #[rustfmt::skip]
         let statuses = [
-            // SQL predicate                                          backing-off cancelled failed killed new scheduled started succeeded unknown yielded
-            ("status < 'queued'",                                     [T, T, T, T, T, F, F, F, F, F], E, E),
-            ("status >= 'started'",                                   [F, F, F, F, F, F, T, T, T, T], E, E),
-            ("status BETWEEN 'scheduled' AND 'succeeded'",             [F, F, F, F, F, T, T, T, F, F], E, E),
-            ("status = 'unknown'",                                    [F, F, F, F, F, F, F, F, T, F], E, E),
-            ("status != 'queued'",                                    [T, T, T, T, T, T, T, T, T, T], E, E),
-            ("status IN ('bogus', 'started', NULL)",                   [U, U, U, U, U, U, T, U, U, U], E, E),
-            ("status NOT IN ('new', 'started', 'unknown')",             [T, T, T, T, F, T, F, T, F, T], E, E),
-            ("status NOT IN ('bogus', NULL)",                          [U, U, U, U, U, U, U, U, U, U], E, E),
+            // SQL predicate                                   backing-off cancelled failed killed new paused ready running scheduled succeeded suspended yielded
+            ("status < 'queued'",                              [T, T, T, T, T, T, F, F, F, F, F, F], E, E),
+            ("status >= 'started'",                            [F, F, F, F, F, F, F, F, F, T, T, T], E, E),
+            ("status BETWEEN 'ready' AND 'scheduled'",          [F, F, F, F, F, F, T, T, T, F, F, F], E, E),
+            // The stored status `started` is no effective status.
+            ("status = 'started'",                             [F, F, F, F, F, F, F, F, F, F, F, F], E, E),
+            ("status = 'unknown'",                             [F, F, F, F, F, F, F, F, F, F, F, F], E, E),
+            ("status != 'queued'",                             [T, T, T, T, T, T, T, T, T, T, T, T], E, E),
+            ("status IN ('bogus', 'ready', NULL)",              [U, U, U, U, U, U, T, U, U, U, U, U], E, E),
+            ("status NOT IN ('new', 'ready', 'running')",        [T, T, T, T, F, T, F, F, T, T, T, T], E, E),
+            ("status NOT IN ('bogus', NULL)",                   [U, U, U, U, U, U, U, U, U, U, U, U], E, E),
+            ("status IS NULL",                                 [F, F, F, F, F, F, F, F, F, F, F, F], E, C),
             // This column deliberately does not declare prefix support.
-            ("status LIKE 's%'",                                       [F, F, F, F, F, T, T, T, F, F], C, C),
+            ("status LIKE 's%'",                                [F, F, F, F, F, F, F, F, T, T, T, F], C, C),
         ];
-        check_enum_cases::<VqueueEntryStatus, _, 10>(
+        check_enum_cases::<VqueueEntryStatus, _, 12>(
             VqueueEntryStatus::arrow_schema(),
             "status",
-            [
-                Status::BackingOff,
-                Status::Cancelled,
-                Status::Failed,
-                Status::Killed,
-                Status::New,
-                Status::Scheduled,
-                Status::Started,
-                Status::Succeeded,
-                Status::Unknown,
-                Status::Yielded,
-            ],
-            [
-                Some("backing-off"),
-                Some("cancelled"),
-                Some("failed"),
-                Some("killed"),
-                Some("new"),
-                Some("scheduled"),
-                Some("started"),
-                Some("succeeded"),
-                Some("unknown"),
-                Some("yielded"),
-            ],
+            EffectiveStatus::VALUES,
+            EffectiveStatus::VALUES.map(|status| Some(status.as_str())),
             &statuses,
             |clause, value| match clause {
                 Clause::Status(predicate) => matches_value(predicate, value),
@@ -1041,19 +1065,19 @@ mod tests {
         const U: Option<bool> = None;
         #[rustfmt::skip]
         let cases = [
-            // SQL predicate                              NULL finished inbox paused running suspended unknown
-            ("stage < 'queued'",                           [U, T, T, T, F, F, F], E, E),
-            ("stage = 'queued'",                           [U, F, F, F, F, F, F], E, E),
-            ("stage != 'queued'",                          [U, T, T, T, T, T, T], E, E),
-            ("stage IN ('running', 'queued', NULL)",       [U, U, U, U, T, U, U], E, E),
-            ("stage NOT IN ('running', 'queued')",         [U, T, T, T, F, T, T], E, E),
-            ("stage NOT IN ('running', 'queued', NULL)",   [U, U, U, U, F, U, U], E, E),
-            ("stage = 'unknown'",                          [U, F, F, F, F, F, T], E, E),
-            ("stage IS NULL",                              [T, F, F, F, F, F, F], E, C),
-            ("stage LIKE '%'",                             [U, T, T, T, T, T, T], C, C),
-            ("starts_with(stage, 's')",                     [U, F, F, F, F, T, F], E, C),
+            // SQL predicate                              NULL finished inbox paused running suspended
+            ("stage < 'queued'",                           [U, T, T, T, F, F], E, E),
+            ("stage = 'queued'",                           [U, F, F, F, F, F], E, E),
+            ("stage != 'queued'",                          [U, T, T, T, T, T], E, E),
+            ("stage IN ('running', 'queued', NULL)",       [U, U, U, U, T, U], E, E),
+            ("stage NOT IN ('running', 'queued')",         [U, T, T, T, F, T], E, E),
+            ("stage NOT IN ('running', 'queued', NULL)",   [U, U, U, U, F, U], E, E),
+            ("stage = 'unknown'",                          [U, F, F, F, F, F], E, E),
+            ("stage IS NULL",                              [T, F, F, F, F, F], E, C),
+            ("stage LIKE '%'",                             [U, T, T, T, T, T], C, C),
+            ("starts_with(stage, 's')",                     [U, F, F, F, F, T], E, C),
         ];
-        check_enum_cases::<NullableEnum, _, 7>(
+        check_enum_cases::<NullableEnum, _, 6>(
             NullableEnum::arrow_schema(),
             "stage",
             [
@@ -1063,7 +1087,6 @@ mod tests {
                 Some(Stage::Paused),
                 Some(Stage::Running),
                 Some(Stage::Suspended),
-                Some(Stage::Unknown),
             ],
             [
                 None,
@@ -1072,7 +1095,6 @@ mod tests {
                 Some("paused"),
                 Some("running"),
                 Some("suspended"),
-                Some("unknown"),
             ],
             &cases,
             |clause, value| match clause {
@@ -1988,21 +2010,18 @@ mod tests {
                 matches!(fields.for_column(LogicalColumn::Handler), [Clause::Handler(ValuePredicate::In(values))] if values.is_empty())
             );
         }
-        // No stored row shows `timer`, while `unknown` is a kind that rows can show.
-        let Selection::Predicates(fields) = translate(col("kind").eq(string(Some("timer")))) else {
-            panic!("expected empty kind domain")
-        };
-        assert!(
-            matches!(fields.for_column(LogicalColumn::Kind), [Clause::Kind(ValuePredicate::In(values))] if values.is_empty())
-        );
-        let Selection::Predicates(fields) = translate(col("kind").eq(string(Some("unknown"))))
-        else {
-            panic!("expected the unknown kind")
-        };
-        assert!(matches!(
-            fields.for_column(LogicalColumn::Kind),
-            [Clause::Kind(ValuePredicate::Equal(EntryKind::Unknown))]
-        ));
+        // No kind is named `timer`, nor `unknown`: the `Unknown` sentinel is no
+        // value.
+        for name in ["timer", "unknown"] {
+            let Selection::Predicates(fields) = translate(col("kind").eq(string(Some(name))))
+            else {
+                panic!("expected empty kind domain")
+            };
+            assert!(
+                matches!(fields.for_column(LogicalColumn::Kind), [Clause::Kind(ValuePredicate::In(values))] if values.is_empty()),
+                "{name}"
+            );
+        }
 
         let Selection::Predicates(fields) = translate(
             col("service_name")
@@ -2078,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn null_first_thresholds_preserve_nullable_and_mixed_column_predicates() {
+    fn is_null_or_conditions_follow_column_nullability() {
         fn threshold(filter: &Selection<TestTable>) -> (Bound<&str>, Bound<&str>) {
             let Selection::Predicates(fields) = filter else {
                 panic!("expected constraints")
@@ -2094,8 +2113,26 @@ mod tests {
             )
         }
 
+        fn handlers(filter: Selection<TestTable>) -> Vec<Option<String>> {
+            let Selection::Predicates(fields) = filter else {
+                panic!("expected constraints")
+            };
+            let [Clause::Handler(ValuePredicate::In(values))] =
+                fields.for_column(LogicalColumn::Handler)
+            else {
+                panic!("expected a handler list")
+            };
+            let mut values: Vec<_> = values
+                .iter()
+                .map(|value| value.as_ref().map(ReString::to_string))
+                .collect();
+            values.sort();
+            values
+        }
+
         // TopK filters for NULLS FIRST orderings keep an impossible NULL arm on
-        // non-nullable columns; the NULL arm of a nullable column stays residual.
+        // non-nullable columns; the NULL arm of a nullable column stays residual
+        // next to a range.
         let topk = col("service_name")
             .is_null()
             .or(col("service_name").gt(string(Some("beta"))));
@@ -2108,6 +2145,65 @@ mod tests {
             ),
             Selection::All
         ));
+        // IS NULL is one more alternative of an OR of equalities or IN lists,
+        // wherever it sits: first, in the middle or last of `a OR b OR c` (which
+        // nests to the left), or beside a group. A NULL literal in a list adds
+        // nothing.
+        let alpha = |column: &str| col(column).eq(string(Some("alpha")));
+        let beta = |column: &str| col(column).eq(string(Some("beta")));
+        let null = |column: &str| col(column).is_null();
+        let shapes = |column: &str| {
+            [
+                null(column).or(alpha(column)).or(beta(column)),
+                alpha(column).or(null(column)).or(beta(column)),
+                alpha(column).or(beta(column)).or(null(column)),
+                null(column).or(alpha(column).or(beta(column))),
+                col(column)
+                    .in_list(
+                        vec![string(Some("beta")), string(None), string(Some("alpha"))],
+                        false,
+                    )
+                    .or(null(column)),
+            ]
+        };
+        // On a nullable column, NULL joins the values.
+        let expected = |names: &[&str]| {
+            let mut values: Vec<_> = names.iter().map(|name| Some(name.to_string())).collect();
+            values.push(None);
+            values.sort();
+            values
+        };
+        for expression in shapes("handler") {
+            assert_eq!(
+                handlers(translate(expression.clone())),
+                expected(&["alpha", "beta"]),
+                "{expression}"
+            );
+        }
+        assert_eq!(
+            handlers(translate(alpha("handler").or(null("handler")))),
+            expected(&["alpha"])
+        );
+        assert!(matches!(
+            translate(
+                null("handler").or(col("handler").in_list(vec![string(Some("alpha"))], true))
+            ),
+            Selection::All
+        ));
+        // On a column that cannot be NULL, the NULL alternative matches nothing.
+        for expression in shapes("service_name") {
+            let Selection::Predicates(fields) = translate(expression.clone()) else {
+                panic!("expected a service list: {expression}")
+            };
+            let [Clause::ServiceName(ValuePredicate::In(names))] =
+                fields.for_column(LogicalColumn::ServiceName)
+            else {
+                panic!("expected a service list: {expression}")
+            };
+            let mut names: Vec<_> = names.iter().map(ReString::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["alpha", "beta"], "{expression}");
+        }
         assert!(matches!(
             translate(
                 col("service_name")

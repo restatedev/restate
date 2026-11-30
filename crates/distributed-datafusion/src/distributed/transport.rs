@@ -8,13 +8,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::ExecutionPlanProperties;
@@ -37,15 +38,62 @@ use restate_types::GenerationalNodeId;
 use restate_types::net::ProtocolVersion;
 use restate_types::net::distributed_query::{
     QueryTaskAnalyze, QueryTaskClose, QueryTaskClosed, QueryTaskExecute, QueryTaskId,
-    QueryTaskInstall, QueryTaskInstalled, QueryTaskNext, QueryTaskReplyBody, QueryTaskRequest,
+    QueryTaskInstall, QueryTaskNext, QueryTaskReplyBody, QueryTaskRequest,
 };
+use restate_util_string::ReString;
 
-use crate::{decode_record_batch, decode_schema};
+use crate::decode_schema;
 
 use super::analyze::{Arrival, ReportRegistry};
+use super::ipc;
 use super::report::{digest, read_report};
 
 type Tasks = Arc<Mutex<HashMap<TaskKey, RemoteTask>>>;
+
+/// The DataFusion options a task carries to its worker: those DataFusion reads
+/// while it runs a plan, which a session's `SET` or a node's
+/// `admin.query-engine.datafusion-options` can change. An option read only while
+/// planning stays on the coordinator, whose plan carries its effect. The worker
+/// starts from DataFusion's defaults, sets these, and skips any its DataFusion
+/// doesn't know, so that an option a newer DataFusion added or renamed doesn't
+/// fail the task on a node with an older one.
+pub(super) const TASK_OPTIONS: &[&str] = &[
+    // Batches: the rows per batch that most operators emit, and whether the
+    // symmetric hash join holds its output to that size.
+    "datafusion.execution.batch_size",
+    "datafusion.execution.enforce_batch_size_in_joins",
+    // Spilling: the memory a sort reserves to merge before it spills and the size
+    // below which it sorts in one batch, and spill files' size and compression.
+    "datafusion.execution.sort_spill_reservation_bytes",
+    "datafusion.execution.sort_in_place_threshold_bytes",
+    "datafusion.execution.max_spill_file_size_bytes",
+    "datafusion.execution.spill_compression",
+    // Aggregation: when a partial aggregation stops grouping and passes rows on,
+    // and which aggregation implementation runs.
+    "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
+    "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+    "datafusion.execution.enable_migration_aggregate",
+    // Hash join build: when the build side gets a perfect hash table, and up to
+    // what size and how many distinct values it becomes an IN list in the probe
+    // side's dynamic filter.
+    "datafusion.execution.perfect_hash_join_small_build_threshold",
+    "datafusion.execution.perfect_hash_join_min_key_density",
+    "datafusion.optimizer.hash_join_inlist_pushdown_max_size",
+    "datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values",
+    // Functions: `to_unixtime` of a string reads the session's time zone while it
+    // runs, and `to_timestamp` and its variants return timestamps in it.
+    "datafusion.execution.time_zone",
+];
+
+/// The set values of [`TASK_OPTIONS`] in `options`.
+fn task_options(options: &ConfigOptions) -> BTreeMap<ReString, ReString> {
+    options
+        .entries()
+        .into_iter()
+        .filter(|entry| TASK_OPTIONS.contains(&entry.key.as_str()))
+        .filter_map(|entry| entry.value.map(|value| (entry.key.into(), value.into())))
+        .collect()
+}
 
 pub(super) struct RestateChannelResolver<N> {
     network: N,
@@ -76,7 +124,7 @@ impl<N: NetworkSender> ChannelResolver for RestateChannelResolver<N> {
             .map_err(|err| exec_datafusion_err!("invalid query owner: {err}"))?;
         let connection = self
             .network
-            .get_connection(node, Swimlane::Datafusion)
+            .get_connection(node, Swimlane::QueryEngine)
             .in_tc_as_task(
                 &self.task_center,
                 TaskKind::InPlace,
@@ -206,14 +254,7 @@ impl WorkerChannel for RestateWorkerChannel {
         let install = QueryTaskInstall {
             id: id.clone(),
             plan: request.plan.encode(ctx)?.into(),
-            options: ctx
-                .session_config()
-                .options()
-                .entries()
-                .into_iter()
-                .filter(|entry| entry.key.starts_with("datafusion."))
-                .filter_map(|entry| entry.value.map(|value| (entry.key.into(), value.into())))
-                .collect(),
+            options: task_options(ctx.session_config().options()),
             runtime_headers: headers
                 .iter()
                 .map(|(name, value)| {
@@ -246,11 +287,9 @@ impl WorkerChannel for RestateWorkerChannel {
         let reply = rpc(&self.connection, QueryTaskRequest::Install(install)).await?;
         // The registry waits for the task's report only if its worker will send one.
         let registry = match reply {
-            QueryTaskReplyBody::Installed(QueryTaskInstalled {
-                schema: actual,
-                analyze,
-            }) => {
-                if decode_schema(&actual).map_err(|err| DataFusionError::External(err.into()))?
+            QueryTaskReplyBody::Installed(installed) => {
+                if decode_schema(&installed.schema)
+                    .map_err(|err| DataFusionError::External(err.into()))?
                     != *schema
                 {
                     return exec_err!(
@@ -258,10 +297,13 @@ impl WorkerChannel for RestateWorkerChannel {
                     );
                 }
                 registry.filter(|registry| {
-                    registry.installed(report_key, analyze.is_some(), plan_digest);
+                    registry.installed(report_key, installed.analyze.is_some(), plan_digest);
                     #[cfg(test)]
-                    telemetry(&id, format!("installed report={}", analyze.is_some()));
-                    analyze.is_some()
+                    telemetry(
+                        &id,
+                        format!("installed report={}", installed.analyze.is_some()),
+                    );
+                    installed.analyze.is_some()
                 })
             }
             _ => return exec_err!("worker did not acknowledge task installation"),
@@ -366,29 +408,27 @@ impl WorkerChannel for RestateWorkerChannel {
         Ok(
             (request.target_partition_start..request.target_partition_end)
                 .map(|partition| {
-                    stream::try_unfold(task.clone(), move |task| async move {
-                        let reply = rpc(
-                            &task.connection,
-                            QueryTaskRequest::Next(QueryTaskNext {
-                                id: task.id.clone(),
-                                partition: partition as u64,
-                            }),
-                        )
-                        .await?;
-                        match reply {
-                            QueryTaskReplyBody::End(()) => Ok(None),
-                            QueryTaskReplyBody::Batch(bytes) => {
-                                let batch = decode_record_batch(&bytes)?;
-                                if batch.schema() != task.schema {
-                                    return exec_err!(
-                                        "remote task returned a different output schema"
-                                    );
+                    let decoder = ipc::Decoder::new(Arc::clone(&task.schema));
+                    stream::try_unfold(
+                        (task.clone(), decoder),
+                        move |(task, mut decoder)| async move {
+                            let reply = rpc(
+                                &task.connection,
+                                QueryTaskRequest::Next(QueryTaskNext {
+                                    id: task.id.clone(),
+                                    partition: partition as u64,
+                                }),
+                            )
+                            .await?;
+                            match reply {
+                                QueryTaskReplyBody::End(()) => Ok(None),
+                                QueryTaskReplyBody::Batch(data) => {
+                                    Ok(Some((decoder.decode(data)?, (task, decoder))))
                                 }
-                                Ok(Some((batch, task)))
+                                _ => exec_err!("unexpected task output response"),
                             }
-                            _ => exec_err!("unexpected task output response"),
-                        }
-                    })
+                        },
+                    )
                     .boxed()
                 })
                 .collect(),

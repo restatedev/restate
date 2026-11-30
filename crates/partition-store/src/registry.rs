@@ -14,8 +14,8 @@
 //!
 //! | Entry | Life | Run by | Defined in |
 //! |---|---|---|---|
-//! | [`Index`] | Backfilling ─▶ Ready ─▶ Dropped | its build job, on a walk | an index definition, below |
-//! | [`Migration`] | InProgress ─▶ Complete | its job, on a walk | an `OnlineMigration` (`migrations::online`) |
+//! | [`Index`] | Backfilling ─▶ Complete ─▶ Dropped | its build job, on a walk | an index definition, below |
+//! | [`Migration`] | InProgress ─▶ Complete, and back for `Rerun` | its job, on a walk | an `OnlineMigration` (`migrations::online`) |
 //!
 //! This page describes indexes; [`migration`] describes migrations.
 //!
@@ -41,7 +41,8 @@
 //! One counter issues IDs for secondary and aggregate indexes and migrations
 //! alike, starting at [`FIRST_ID`], so that an entry's tokens are never
 //! ambiguous and an entry's job can have the entry's ID. IDs are never reused,
-//! not even after an index is dropped, and fit the `u32` of both key prefixes.
+//! not even after an index is dropped and its entry expired and left the
+//! registry, and fit the `u32` of both key prefixes.
 //! Registering a definition that already has a maintained index returns that
 //! index; ordinary reopening therefore consumes no IDs.
 //!
@@ -61,6 +62,8 @@
 //! assert_eq!(registry.get(64).unwrap().state, IndexStatus::Dropped);
 //! ```
 
+use std::time::Duration;
+
 use restate_util_string::ReString;
 
 mod active;
@@ -68,6 +71,7 @@ mod backfill;
 pub mod migration;
 mod reconcile;
 pub mod records;
+mod shared;
 
 #[cfg(test)]
 pub(crate) use active::TEST_INTRODUCED;
@@ -75,6 +79,7 @@ pub(crate) use active::{Family, INDEX_DEFINITIONS, IndexDefinition, PublishedReg
 pub(crate) use backfill::{IndexBackfill, start as start_backfill};
 pub use migration::{Migration, MigrationOnUnknown, MigrationState, MigrationTimeline};
 pub(crate) use reconcile::{FAMILIES, FenceState, Requests};
+pub(crate) use shared::SharedRegistry;
 
 /// Whether this binary's definition `name` fills rows itself (`Some(true)`, an
 /// active one) or relies on writes and deletions (`Some(false)`, a passive one);
@@ -90,9 +95,9 @@ pub fn fill_capability(name: &str) -> Option<bool> {
 /// and statistic (1–3) identities that predate the registry.
 ///
 /// This floor constrains registry envelopes only: an ID below it is invalid.
-/// Opening a partition deletes the legacy status gauges
-/// (`PartitionStore::remove_legacy_status_gauges`); keys under the static index
-/// identities are not handled here.
+/// Neither the legacy status gauges, which stay under their retired key kind
+/// (`KeyKind::LegacyStats`), never read, nor keys under the static index
+/// identities are handled here.
 pub const FIRST_ID: u32 = 64;
 
 /// The first walk ID the registry issues: a store without a registry has
@@ -125,11 +130,11 @@ pub enum IndexKind {
     Aggregate,
 }
 
-/// Where an index is in its life. Writes maintain a `Backfilling` or `Ready`
-/// index; queries read only a `Ready` one.
+/// Where an index is in its life. Writes maintain a `Backfilling` or `Complete`
+/// index; queries read only a `Complete` one.
 ///
 /// ```text
-/// register ──▶ Backfilling ──(walk reflects every entry)──▶ Ready
+/// register ──▶ Backfilling ──(walk reflects every entry)──▶ Complete
 ///                  │                                          │
 ///                  └──────────── drop ───────────────────────┘──▶ Dropped
 /// ```
@@ -147,9 +152,12 @@ pub enum IndexStatus {
     Backfilling,
     /// Maintained, and every entry is reflected: queries may use it.
     #[bilrost(2)]
-    Ready,
-    /// Neither maintained nor readable; its keys were deleted. The ID stays
-    /// reserved, so a stale token in an entry never matches a new index.
+    Complete,
+    /// Neither maintained nor readable; its keys were deleted. Its entry stays
+    /// for operators until it expires, a retention after the drop
+    /// ([`IndexTimeline::expires_at`]), and the next open then removes it. The
+    /// counter keeps its ID reserved either way: it never issues an ID twice,
+    /// so a stale token in an entry never matches a new index.
     #[bilrost(3)]
     Dropped,
 }
@@ -164,10 +172,14 @@ pub enum IndexStatus {
 /// reason without a version floor. Never reuse a number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
-    /// Its family's reset was requested.
+    /// A reset option asked for it. Those options were removed before release;
+    /// development builds may have stored this reason.
     Reset = 1,
     /// The binary that opened the store doesn't know its definition.
     UnknownDefinition = 2,
+    /// The store was opened with indexes not enabled
+    /// (`experimental-enable-indexes` off).
+    NotEnabled = 3,
 }
 
 impl DropReason {
@@ -176,6 +188,7 @@ impl DropReason {
         match number {
             1 => Some(Self::Reset),
             2 => Some(Self::UnknownDefinition),
+            3 => Some(Self::NotEnabled),
             _ => None,
         }
     }
@@ -183,7 +196,9 @@ impl DropReason {
 
 /// When an index went through its states, for operators. Every field is `None`
 /// (or 0) until its event happens, or when unknown. Nothing reads it to decide
-/// anything. Times are wall-clock milliseconds since the epoch on this replica.
+/// anything about the index; `expires_at` only decides when a dropped index's
+/// entry leaves the registry. Times are wall-clock milliseconds since the epoch
+/// on this replica.
 #[derive(Debug, Clone, Default, PartialEq, Eq, bilrost::Message)]
 pub struct IndexTimeline {
     #[bilrost(1)]
@@ -192,12 +207,18 @@ pub struct IndexTimeline {
     #[bilrost(2)]
     pub registered_by: Option<ReString>,
     #[bilrost(3)]
-    pub ready_at: Option<u64>,
+    pub completed_at: Option<u64>,
     #[bilrost(4)]
     pub dropped_at: Option<u64>,
     /// Why it was dropped: a [`DropReason`] number, 0 when not dropped.
     #[bilrost(5)]
     pub drop_reason: u32,
+    /// When the entry of this dropped index expires, as a finished job's record
+    /// does: when it was dropped plus `worker.storage.finished-migration-jobs-retention`
+    /// as configured then. Readers hide the entry from then on, and the next
+    /// open removes it from the registry. `None` while not dropped.
+    #[bilrost(6)]
+    pub expires_at: Option<u64>,
 }
 
 impl std::fmt::Display for IndexTimeline {
@@ -206,8 +227,12 @@ impl std::fmt::Display for IndexTimeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "registered={:?} registered_by={:?} ready={:?} dropped={:?}",
-            self.registered_at, self.registered_by, self.ready_at, self.dropped_at
+            "registered={:?} registered_by={:?} completed={:?} dropped={:?} expires={:?}",
+            self.registered_at,
+            self.registered_by,
+            self.completed_at,
+            self.dropped_at,
+            self.expires_at
         )?;
         match (self.drop_reason, DropReason::from_number(self.drop_reason)) {
             (0, _) => Ok(()),
@@ -218,10 +243,12 @@ impl std::fmt::Display for IndexTimeline {
 }
 
 impl IndexTimeline {
-    /// Records that the index was dropped at `at` for `reason`.
-    pub(crate) fn dropped(&mut self, at: u64, reason: DropReason) {
+    /// Records that the index was dropped at `at` for `reason`; its entry
+    /// expires `retention` later.
+    pub(crate) fn dropped(&mut self, at: u64, reason: DropReason, retention: Duration) {
         self.dropped_at = Some(at);
         self.drop_reason = reason as u32;
+        self.expires_at = Some(crate::job::expiry(at, retention));
     }
 }
 
@@ -245,18 +272,24 @@ pub struct Index {
 }
 
 impl Index {
-    /// Maintained on writes: Backfilling or Ready.
+    /// Maintained on writes: Backfilling or Complete.
     pub fn is_maintained(&self) -> bool {
-        matches!(self.state, IndexStatus::Backfilling | IndexStatus::Ready)
+        matches!(self.state, IndexStatus::Backfilling | IndexStatus::Complete)
+    }
+
+    /// Whether this is a dropped index whose entry expired at `now`: readers
+    /// hide it, and the next open removes it.
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.state == IndexStatus::Dropped && self.timeline.expires_at.is_some_and(|at| at <= now)
     }
 }
 
-/// A query needs an index that is not Ready in the partition snapshot it reads:
+/// A query needs an index that is not Complete in the partition snapshot it reads:
 /// not registered, still being backfilled, dropped, or the registry is unreadable.
 /// Reading it anyway could miss entries, so the read fails instead.
 #[derive(Debug, thiserror::Error)]
-#[error("'{definition}' is not ready on partition {partition}: {reason}")]
-pub struct IndexNotReady {
+#[error("'{definition}' is not complete on partition {partition}: {reason}")]
+pub struct IndexNotComplete {
     pub definition: ReString,
     pub partition: restate_types::identifiers::PartitionId,
     pub reason: String,
@@ -365,9 +398,10 @@ impl Registry {
                 return invalid("only a Backfilling index can be backfilled");
             }
         }
+        // Several entries may link one walk: a later release's walk may run a
+        // migration and the builds that require it. The open decides whether
+        // this binary can run such a walk (`crate::walk::Walk::is_known`).
         let mut definitions = std::collections::BTreeSet::new();
-        let mut walks: std::collections::BTreeSet<_> =
-            self.indexes.iter().filter_map(|entry| entry.walk).collect();
         for migration in &self.migrations {
             issued(migration.id)?;
             if !definitions.insert(&migration.definition) {
@@ -379,9 +413,6 @@ impl Registry {
             }
             if migration.walk.is_some() && migration.state() == Some(MigrationState::Complete) {
                 return invalid("a Complete migration has a walk");
-            }
-            if migration.walk.is_some_and(|walk| !walks.insert(walk)) {
-                return invalid("a migration shares its walk");
             }
         }
         Ok(())
@@ -454,7 +485,7 @@ impl Registry {
         Ok(id)
     }
 
-    /// The maintained (Backfilling or Ready) index of `definition`, if any.
+    /// The maintained (Backfilling or Complete) index of `definition`, if any.
     pub fn maintained(&self, definition: &str) -> Option<&Index> {
         self.indexes
             .iter()
@@ -508,23 +539,47 @@ impl Registry {
         Ok(())
     }
 
-    /// Completes a Backfilling index: unlinks its walk and makes it Ready.
-    pub fn set_ready(&mut self, id: u32) -> Result<(), RegistryError> {
-        use IndexStatus::{Backfilling, Ready};
-        let entry = self.transition(id, &[Backfilling], Ready)?;
+    /// Completes a Backfilling index: unlinks its walk and makes it Complete.
+    pub fn set_complete(&mut self, id: u32) -> Result<(), RegistryError> {
+        use IndexStatus::{Backfilling, Complete};
+        let entry = self.transition(id, &[Backfilling], Complete)?;
         entry.walk = None;
-        entry.state = Ready;
+        entry.state = Complete;
         Ok(())
     }
 
     /// Stops maintaining a maintained index, keeping its ID reserved. The caller
     /// deletes its keys in the same batch that persists this change.
     pub fn drop_index(&mut self, id: u32) -> Result<(), RegistryError> {
-        use IndexStatus::{Backfilling, Dropped, Ready};
-        let entry = self.transition(id, &[Backfilling, Ready], Dropped)?;
+        use IndexStatus::{Backfilling, Complete, Dropped};
+        let entry = self.transition(id, &[Backfilling, Complete], Dropped)?;
         entry.walk = None;
         entry.state = Dropped;
         Ok(())
+    }
+
+    /// Removes the entries of the dropped indexes that expired at `now`, and
+    /// returns their IDs. The counter never issues them again, and a token an
+    /// entry still holds for one is ignored: writes consult only maintained
+    /// indexes.
+    pub(crate) fn remove_expired(&mut self, now: u64) -> Vec<u32> {
+        self.indexes
+            .extract_if(.., |index| index.is_expired(now))
+            .map(|index| index.id)
+            .collect()
+    }
+
+    /// As [`Self::remove_expired`], after giving each dropped index without an
+    /// expiry one, `retention` after its drop, or after `now` if that time is
+    /// unknown. Only development builds dropped indexes without an expiry.
+    pub(crate) fn expire_dropped(&mut self, now: u64, retention: Duration) -> Vec<u32> {
+        for index in &mut self.indexes {
+            if index.state == IndexStatus::Dropped && index.timeline.expires_at.is_none() {
+                let dropped_at = index.timeline.dropped_at.unwrap_or(now);
+                index.timeline.expires_at = Some(crate::job::expiry(dropped_at, retention));
+            }
+        }
+        self.remove_expired(now)
     }
 }
 
@@ -593,13 +648,13 @@ mod tests {
                 .to_string()
                 .ends_with(" drop_reason=unknown(99)")
         );
-        // Known reasons show by name.
+        // Known reasons show by name, after the expiry a drop sets.
         let mut reset = back.timeline;
-        reset.dropped(7, DropReason::Reset);
+        reset.dropped(7, DropReason::Reset, Duration::from_millis(3));
         assert!(
             reset
                 .to_string()
-                .ends_with(" dropped=Some(7) drop_reason=Reset")
+                .ends_with(" dropped=Some(7) expires=Some(10) drop_reason=Reset")
         );
     }
 
@@ -632,8 +687,8 @@ mod tests {
             Some(7),
             "links_persist"
         );
-        registry.set_ready(64).unwrap();
-        assert_eq!(registry.get(64).unwrap().state, IndexStatus::Ready);
+        registry.set_complete(64).unwrap();
+        assert_eq!(registry.get(64).unwrap().state, IndexStatus::Complete);
         assert_eq!(registry.get(64).unwrap().walk, None);
 
         // Round trips preserve the counter: reopening consumes no IDs.
@@ -648,6 +703,33 @@ mod tests {
             "disabled_ids_stay_reserved"
         );
         assert_eq!(reopened.indexes().len(), 3);
+
+        // A dropped index's entry expires a retention after its drop. One a
+        // development build dropped without an expiry gets one, here from the
+        // check's time, its drop time being unknown. Maintained indexes never
+        // expire, and the counter never issues an expired entry's ID again.
+        let retention = Duration::from_millis(10);
+        let mut expiring = reopened.clone();
+        expiring.drop_index(65).unwrap();
+        let timeline = expiring.timeline_mut(65).unwrap();
+        timeline.dropped(100, DropReason::NotEnabled, retention);
+        assert!(expiring.expire_dropped(105, retention).is_empty());
+        let expires = |registry: &Registry, id| registry.get(id).unwrap().timeline.expires_at;
+        assert_eq!(
+            (expires(&expiring, 64), expires(&expiring, 65)),
+            (Some(115), Some(110))
+        );
+        assert!(!expiring.get(65).unwrap().is_expired(109));
+        assert_eq!(expiring.expire_dropped(110, retention), [65]);
+        assert_eq!(expiring.remove_expired(115), [64]);
+        expiring.timeline_mut(66).unwrap().expires_at = Some(0);
+        assert!(expiring.remove_expired(u64::MAX).is_empty());
+        assert_eq!(expiring.next_id, reopened.next_id);
+        assert_eq!(
+            expiring.register("b/1", IndexKind::Aggregate),
+            Ok(67),
+            "expired_ids_stay_reserved"
+        );
 
         // The last ID fits the key prefixes' u32; the next registration fails
         // without changing anything.
@@ -700,19 +782,19 @@ mod tests {
         let mut registry = Registry::default();
         let id = registry.register("a/1", IndexKind::Secondary).unwrap();
         let missing = Err(RegistryError::UnknownId(99));
-        assert_eq!(registry.set_ready(99), missing);
+        assert_eq!(registry.set_complete(99), missing);
         assert_eq!(registry.drop_index(99), missing);
         assert_eq!(registry.link(99, 1), missing);
-        registry.set_ready(id).unwrap();
-        let ready_again = Err(RegistryError::InvalidTransition {
+        registry.set_complete(id).unwrap();
+        let complete_again = Err(RegistryError::InvalidTransition {
             id,
-            from: IndexStatus::Ready,
-            to: IndexStatus::Ready,
+            from: IndexStatus::Complete,
+            to: IndexStatus::Complete,
         });
-        assert_eq!(registry.set_ready(id), ready_again);
+        assert_eq!(registry.set_complete(id), complete_again);
         assert!(
             registry.link(id, 1).is_err(),
-            "ready_indexes_are_not_backfilled"
+            "complete_indexes_are_not_backfilled"
         );
         registry.drop_index(id).unwrap();
         assert!(
@@ -721,7 +803,7 @@ mod tests {
         );
 
         // Migrations take IDs from the same counter, register once, and complete
-        // for good. A state or policy number a later release adds is kept.
+        // once. A state or policy number a later release adds is kept.
         let by = || ReString::from_static("1.8.2");
         let keep = MigrationOnUnknown::Keep;
         let migration = registry.register_migration("m/1", keep, 1, by()).unwrap();
@@ -762,7 +844,7 @@ mod tests {
             valid
         };
         type Corruption = (&'static str, fn(&mut Registry));
-        let broken: [Corruption; 14] = [
+        let broken: [Corruption; 13] = [
             ("counter below the floor", |r| r.next_id = 10),
             ("walk counter at zero", |r| r.next_walk_id = 0),
             ("ID not issued", |r| r.next_id = 65),
@@ -772,8 +854,8 @@ mod tests {
             ("two maintained indexes", |r| {
                 r.indexes[1].definition = "a/1".into()
             }),
-            ("walk on a Ready index", |r| {
-                r.indexes[0].state = IndexStatus::Ready;
+            ("walk on a Complete index", |r| {
+                r.indexes[0].state = IndexStatus::Complete;
                 r.indexes[0].walk = Some(1);
             }),
             ("migration ID of an index", |r| r.migrations[0].id = 64),
@@ -781,9 +863,6 @@ mod tests {
             ("migration without a state", |r| r.migrations[0].state = 0),
             ("walk on a Complete migration", |r| {
                 r.migrations[0].state = MigrationState::Complete as u32
-            }),
-            ("migration on an index's walk", |r| {
-                r.migrations[0].walk = Some(1)
             }),
             ("migration registered twice", |r| {
                 let twice = Migration {
@@ -796,6 +875,11 @@ mod tests {
             }),
         ];
         assert!(Registry::decode(&valid.encode()).is_ok());
+        // Entries sharing a walk load: a later release's walk may run a
+        // migration and the builds that require it.
+        let mut shared = valid.clone();
+        shared.migrations[0].walk = Some(1);
+        assert!(Registry::decode(&shared.encode()).is_ok());
         for (case, corrupt) in broken {
             let mut registry = valid.clone();
             corrupt(&mut registry);

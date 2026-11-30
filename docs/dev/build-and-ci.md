@@ -148,7 +148,7 @@ Triggered on: PRs, pushes to `main`, `release/*`, and `hotfix/*` branches, and a
 | `sdk-rust` | SDK-Rust integration tests |
 | `e2e` | End-to-end tests from `restatedev/e2e` |
 
-Experimental feature tests (currently `e2e-bilrost-schema`) run with `continue-on-error: true` and don't block merges.
+Experimental feature tests (currently `e2e-bilrost-schema` and `e2e-write-blob-table`) run with `continue-on-error: true` and don't block merges.
 
 A new push to a PR cancels that PR's CI run that is still in progress.
 
@@ -221,6 +221,11 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 - `cacheReadOnly`: Read the build cache without exporting to it
 
 `cacheOnly` and `cacheReadOnly` can only be set through `workflow_call`. `workflow_dispatch` is at GitHub's 10-input limit.
+
+**Image tags** (non-`release` profiles prefix each tag with `<profile>-`):
+- Branch builds are tagged with the branch name (`/` becomes `-`). The tag moves with every rebuild of that branch.
+- Release tags (`vX.Y.Z`) get semver tags (`X.Y.Z`, `X.Y.Z-<date>`, `X.Y`) and, for the newest release, `latest`.
+- Any other git tag becomes the image tag as is. Use this for a custom build that must stay identifiable: push a tag and dispatch the workflow on it, e.g. `gh workflow run docker.yml --ref my-build.2` publishes `restate:my-build.2`. Such tags must not start with `v` (no image tag would be produced) and must not contain `X.Y.Z`, because that would trigger `release.yml`.
 
 **Build optimizations:**
 - Uses `sccache` with WarpBuild cache, keyed by Cargo profile and `Cargo.lock`

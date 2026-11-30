@@ -217,7 +217,7 @@ async fn stage_index_access_matches_scans_across_windows_and_owners() {
                         .accesses
                         .iter()
                         .all(|(_, access)| matches!(access, PrimaryRead::Index(index)
-                            if index.name() == "_idx_entry_by_queue")),
+                            if index.name() == "vqueue_stages")),
                     indexed,
                     "owners_receive_the_planned_access: {sql}: {:?}",
                     reads.accesses
@@ -244,18 +244,22 @@ async fn stage_index_access_matches_scans_across_windows_and_owners() {
                 rows.len() == 1 && qualifying.contains(&rows[0][0]),
                 "unordered_limits_count_qualifying_rows: {sql}: {rows:?}"
             );
-            // The leaf reports the index work: every reference of the queue was
-            // fetched and matched; navigation evaluated at least those keys. A
-            // remote task reports it to the coordinator.
-            let sql = format!(
-                "EXPLAIN ANALYZE SELECT entry_id FROM sys_vqueue_entry_status WHERE vqueue_id = '{}'",
-                busy
-            );
-            let plan = crate::mocks::rows(session.as_ref(), &sql)
-                .await
-                .concat()
-                .join("\n");
-            let metric = |name: &str| -> u64 {
+            // The leaf reports the index work: with the deployment, which the
+            // stage records don't hold exactly, every reference of the queue
+            // was fetched and matched; navigation evaluated at least those
+            // keys. A remote task reports it to the coordinator.
+            let analyze = async |columns: &str| {
+                let sql = format!(
+                    "EXPLAIN ANALYZE SELECT {columns} FROM sys_vqueue_entry_status \
+                     WHERE vqueue_id = '{busy}'"
+                );
+                crate::mocks::rows(session.as_ref(), &sql)
+                    .await
+                    .concat()
+                    .join("\n")
+            };
+            let plan = analyze("entry_id, deployment").await;
+            let metric = |plan: &str, name: &str| -> u64 {
                 let at = plan
                     .find(&format!("{name}="))
                     .unwrap_or_else(|| panic!("{name} missing: {plan}"));
@@ -268,15 +272,24 @@ async fn stage_index_access_matches_scans_across_windows_and_owners() {
             };
             assert_eq!(
                 [
-                    metric("index_references"),
-                    metric("primary_keys_fetched"),
-                    metric("primary_missing"),
-                    metric("primary_mismatched"),
+                    metric(&plan, "index_references"),
+                    metric(&plan, "primary_keys_fetched"),
+                    metric(&plan, "primary_missing"),
+                    metric(&plan, "primary_mismatched"),
                 ],
                 [600, 600, 0, 0],
                 "index_work_metrics: distributed={distributed}: {plan}"
             );
-            assert!(metric("index_keys_visited") >= 600, "{plan}");
+            assert!(metric(&plan, "index_keys_visited") >= 600, "{plan}");
+            // Without it, the stage records alone: the same keys, no status
+            // fetched, no value decoded for a key column.
+            let plan = analyze("entry_id").await;
+            assert!(
+                metric(&plan, "stage_keys_visited") >= 600
+                    && metric(&plan, "stage_values_decoded") == 0
+                    && !plan.contains("primary_keys_fetched"),
+                "covered_reads_fetch_nothing: distributed={distributed}: {plan}"
+            );
 
             // An unrestricted ordered limit keeps the scan and its sort.
             let sql = "SELECT entry_id FROM sys_vqueue_entry_status ORDER BY entry_id LIMIT 5";
@@ -298,12 +311,11 @@ async fn stage_index_access_matches_scans_across_windows_and_owners() {
 
 /// The workflow page through the entry index, across eight partitions on three
 /// owners: the same rows as a scan, newest created first, with the query's other
-/// conditions applied before its LIMIT and OFFSET. Another order, a tie-breaker
-/// or a condition outside the index's allowlist scans every partition instead,
-/// with the same rows. Each partition takes its own path, shown by
-/// invocations the index lacks:
+/// conditions applied before its LIMIT and OFFSET, whatever they are. Another
+/// order or a tie-breaker scans every partition instead, with the same rows.
+/// Each partition takes its own path, shown by invocations the index lacks:
 /// - most read the index;
-/// - one hasn't fully migrated to vqueues, and one has no Ready index: they
+/// - one hasn't fully migrated to vqueues, and one has no Complete index: they
 ///   scan, filter, and keep the newest rows the query needs; the first holds
 ///   73 page matches, more than the page and its OFFSET reach;
 /// - one holds a service with more handlers than one read merges: it scans
@@ -328,10 +340,10 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
 
     use crate::tables::invocation_status::SysInvocationStatusTable;
 
-    const INDEX: &str = "_idx_entry_by_service_created";
-    /// Not migrated, and no Ready index: these partitions scan.
+    const INDEX: &str = "entry_by_created/1";
+    /// Not migrated, and no Complete index: these partitions scan.
     const UNMIGRATED: usize = 5;
-    const UNREADY: usize = 6;
+    const INCOMPLETE: usize = 6;
     /// Holds the service with more handlers than one read merges.
     const MANY: usize = 3;
 
@@ -351,9 +363,9 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
     })
     .await;
     let mut tracking = Configuration::default();
-    tracking.common.experimental.set_track_entry_indexes(true);
-    let mut reset = Configuration::default();
-    reset.common.experimental.set_entry_indexes_reset(true);
+    tracking.common.experimental.set_indexes(true);
+    // Indexes off on that replica: its indexes are dropped at the open.
+    let disabled = Configuration::default();
     Configuration::set(tracking.clone());
 
     const BASE: u64 = 1_744_010_000_000;
@@ -362,11 +374,12 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
     };
     let partitions = fixture.stores.len() as u64;
     for (partition, store) in fixture.stores.iter_mut().enumerate() {
-        let config = if partition == UNREADY {
-            &reset
+        let config = if partition == INCOMPLETE {
+            &disabled
         } else {
             &tracking
         };
+        store.mark_fully_migrated_to_vqueues().await;
         store
             .verify_and_run_migrations(Default::default(), config)
             .await
@@ -408,9 +421,11 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
                 let created = UniqueTimestamp::from_unix_millis_unchecked(created);
                 let key =
                     EntryKey::new(false, created.to_unix_millis(), sequence, EntryId::from(id));
+                let qid = VQueueId::custom(id.partition_key(), "q");
+                let stats = EntryStatistics::new(created, key.run_at());
                 tx.create_vqueue_entry_status(
                     &EntryContext {
-                        qid: &VQueueId::custom(id.partition_key(), "q"),
+                        qid: &qid,
                         target: &target.entry_target_ref(),
                     },
                     EntryStateRef {
@@ -418,7 +433,18 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
                         status,
                         entry_key: &key,
                         metadata: &EntryMetadata::default(),
-                        stats: &EntryStatistics::new(created, key.run_at()),
+                        stats: &stats,
+                    },
+                );
+                // And its stage record, as the scheduler writes it.
+                tx.put_vqueue_inbox(
+                    &qid,
+                    stage,
+                    &key,
+                    &EntryValue {
+                        status,
+                        metadata: EntryMetadata::default(),
+                        stats,
                     },
                 );
             }
@@ -575,12 +601,29 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
             );
         }
         assert_eq!(run(exact).await.0.len(), 51);
+        // A condition on the status reads the status index on every owner,
+        // with the scan's rows.
+        let running = exact.replace("target_service_key IS NOT NULL", "status = 'invoked'");
+        let (rows, accesses) = run(&running).await;
+        assert_eq!(accesses.len(), fixture.stores.len(), "{running}");
+        assert!(
+            accesses.iter().all(|(_, access)| matches!(
+                access,
+                PrimaryRead::Index(index) if index.name() == "entry_by_status_created/1"
+            )),
+            "{running}: {accesses:?}"
+        );
+        assert!(!rows.is_empty(), "{running}");
+        assert_eq!(
+            rows,
+            scanned(&running).await,
+            "parallelism {parallelism}: {running}"
+        );
         for sql in [
             // Ties with another key, which the query orders by.
             "SELECT id, created_at FROM sys_invocation_status WHERE target_service_name = 'Promises' \
              AND target_handler_name = 'promise' ORDER BY created_at DESC NULLS LAST, id LIMIT 40"
                 .to_owned(),
-            exact.replace("target_service_key IS NOT NULL", "status = 'invoked'"),
         ] {
             let (rows, accesses) = run(&sql).await;
             assert_eq!(accesses.len(), fixture.stores.len(), "{sql}");
@@ -611,7 +654,10 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
             rows.sort();
             assert_eq!(
                 rows,
-                [[format!("probe{UNMIGRATED}")], [format!("probe{UNREADY}")]],
+                [
+                    [format!("probe{UNMIGRATED}")],
+                    [format!("probe{INCOMPLETE}")]
+                ],
                 "parallelism {parallelism}: {probes}"
             );
         }
@@ -657,6 +703,26 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
     .into_iter()
     .collect();
     assert_eq!(all.len(), 320);
+    // The UI's finished page on `sys_vqueues`, read from the finished stage
+    // records of every partition: the newest 250 creation times of the finished
+    // entries, ties included, each entry once and a finished one.
+    let finished = include_str!("../ui_queries/vqueues_finished_newest.sql");
+    let found = crate::mocks::rows(
+        session.as_ref(),
+        &finished.replace("v.entry_id AS id", "v.entry_id AS id, v.created_at"),
+    )
+    .await;
+    let newest = crate::mocks::rows(
+        session.as_ref(),
+        "SELECT entry_id, created_at FROM sys_vqueue_entry_status WHERE stage = 'finished' \
+         ORDER BY created_at DESC",
+    )
+    .await;
+    let times = |rows: &[Vec<String>]| rows.iter().map(|row| row[1].clone()).collect::<Vec<_>>();
+    assert_eq!(found.len(), 250);
+    assert_eq!(times(&found), times(&newest[..250]));
+    assert_eq!(found.iter().collect::<BTreeSet<_>>().len(), 250);
+    assert!(found.iter().all(|row| newest.contains(row)));
     let page = crate::mocks::rows(session.as_ref(), DOSS).await.concat();
     assert_eq!(page.len(), 250);
     assert_eq!(page.iter().collect::<BTreeSet<_>>().len(), 250);
@@ -702,10 +768,11 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
         }
     }
 
-    // The newest finished entries, through `finished_entry_by_outcome/1` on
-    // every owner, except the partition whose index was reset, which scans
-    // and sorts: the same rows as a scan, each owner's read shown. Then the
-    // newest active entries, through `active_entry_by_stage/1`, the same way.
+    // The newest finished entries, through `entry_by_status_transitioned/1`'s
+    // Finished lanes on every owner, except the partition whose index was
+    // reset, which scans and sorts: the same rows as a scan, each owner's read
+    // shown. Then the newest active entries, through
+    // `entry_by_status_created/1`'s lanes, the same way.
     // Neither ordered column is ever NULL, so each query reads the same with
     // NULLs placed last, first, or by default (first, for DESC): in the same
     // plan, but for the spelling.
@@ -720,8 +787,8 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
     };
     let unspelled = |plan: String| plan.replace(" NULLS FIRST", "").replace(" NULLS LAST", "");
     for (sql, index) in [
-        (finished, "_idx_finished_entry_by_outcome"),
-        (active, "_idx_active_entry_by_stage"),
+        (finished, "entry_by_status_transitioned/1"),
+        (active, "entry_by_status_created/1"),
     ] {
         let explained = async |sql: &str| {
             let plan = crate::mocks::rows(session.as_ref(), &format!("EXPLAIN {sql}"))
@@ -756,11 +823,60 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
                 3,
                 "{plan}"
             );
-            assert!(plan.contains("entry_index_scans_not_ready=1"), "{plan}");
+            assert!(plan.contains("entry_index_scans_not_complete=1"), "{plan}");
             assert!(
                 !plan.contains("entry_index_reads=0,"),
                 "every owner reads the index somewhere: {plan}"
             );
         }
     }
+
+    // A count of finished entries since a time has two candidates: the
+    // transition index's keys, then the stage tables. The partition whose index
+    // was reset reads the second instead of scanning, over the transport; every
+    // other partition reads the first. The counts equal a scan's.
+    let count = format!(
+        "SELECT status, COUNT(1) AS count FROM sys_vqueue_entry_status \
+         WHERE stage = 'finished' AND transitioned_at >= to_timestamp_millis({}) \
+         GROUP BY status ORDER BY status",
+        BASE - 2_000
+    );
+    let counted = crate::mocks::rows(session.as_ref(), &count).await;
+    let scanned = count.replacen(
+        "FROM sys_vqueue_entry_status",
+        "FROM (SELECT * FROM sys_vqueue_entry_status LIMIT 1000000) AS sys_vqueue_entry_status",
+        1,
+    );
+    assert!(!counted.is_empty());
+    assert_eq!(
+        counted,
+        crate::mocks::rows(session.as_ref(), &scanned).await
+    );
+    let plan = crate::mocks::rows(session.as_ref(), &format!("EXPLAIN ANALYZE {count}"))
+        .await
+        .concat()
+        .join("\n");
+    eprintln!("index candidates\n{plan}");
+    assert!(
+        plan.contains("index=entry_by_status_transitioned/1, alternatives=[vqueue_stages]"),
+        "{plan}"
+    );
+    // Only the reset partition's owner skips a candidate, and reads that
+    // partition's stage records; no partition scans.
+    let skipped: Vec<_> = plan
+        .lines()
+        .filter(|line| line.contains("index_candidates_skipped="))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{plan}");
+    let reset_owner = format!("owner={}", owner(PartitionId::from(INCOMPLETE as u16)));
+    assert!(
+        skipped[0].contains(&reset_owner)
+            && skipped[0].contains("index_candidates_skipped=1")
+            && !skipped[0].contains("stage_keys_visited=0"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("entry_index_scans=0") && !plan.contains("entry_index_scans=1"),
+        "{plan}"
+    );
 }

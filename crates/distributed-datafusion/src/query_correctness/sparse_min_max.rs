@@ -24,6 +24,7 @@ use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::PhysicalExpr;
 use futures::{FutureExt, TryStreamExt};
+use tokio_util::sync::CancellationToken;
 
 use restate_clock::MockClock;
 use restate_core::network::NetworkSender;
@@ -35,8 +36,8 @@ use restate_platform::sync::Mutex;
 use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, ScanVQueueEntryStatusTable, Stage,
-    Status, WriteVQueueTable, filters::ScanEntryIdFilter, stats::EntryStatistics,
+    EntryContext, EntryKey, EntryMetadata, EntryStateRef, Stage, Status, WriteVQueueTable,
+    filters::ScanEntryIdFilter, stats::EntryStatistics,
 };
 use restate_storage_query_api::{QueryEngine, QueryOptions, SessionOptions};
 use restate_storage_query_datafusion as v1;
@@ -271,6 +272,13 @@ impl PreparedPartitionRead for ObservedRead {
             .or_default() += 1;
         self.prepared.execute(context, batch_size, metrics)
     }
+
+    fn usable(
+        &self,
+        context: &crate::table_providers::PartitionReadContext,
+    ) -> anyhow::Result<bool> {
+        self.prepared.usable(context)
+    }
 }
 
 async fn setup() -> Fixture<impl NetworkSender> {
@@ -462,7 +470,7 @@ impl<N: NetworkSender> Fixture<N> {
 
     async fn populate(&mut self, layout: Layout) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
         let mut fixture = Vec::new();
-        let primary = Arc::new(Mutex::new(Vec::new()));
+        let mut primary = Vec::new();
         for (index, store) in self.stores.iter_mut().enumerate() {
             let key = store.partition_key_range().start();
             let qid = VQueueId::custom(key, "sparse-min-max");
@@ -505,12 +513,12 @@ impl<N: NetworkSender> Fixture<N> {
             }
             tx.commit().await.unwrap();
             drop(tx);
-            let output = Arc::clone(&primary);
-            store
-                .for_each_vqueue_entry_status(
+            let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+            snapshot
+                .for_each_vqueue_entry_status_blocking(
                     ScanEntryIdFilter::PartitionKey(KeyRange::FULL),
-                    move |_, header| {
-                        output.lock().push(
+                    |_, header| {
+                        primary.push(
                             header
                                 .stats
                                 .first_attempt_at
@@ -519,11 +527,8 @@ impl<N: NetworkSender> Fixture<N> {
                         ControlFlow::Continue(())
                     },
                 )
-                .unwrap()
-                .await
                 .unwrap();
         }
-        let primary = primary.lock().clone();
         assert_eq!(
             primary, fixture,
             "broad primary scan must match fixture values before SQL"
@@ -568,7 +573,6 @@ fn cases(values: &[Option<i64>]) -> Vec<(Case, Vec<Cell>)> {
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "Known failure: https://github.com/restatedev/restate/issues/5214"]
 async fn issue_5214_sparse_min_max_v1_v2() {
     run_sparse_min_max(true).await;
 }
@@ -701,7 +705,7 @@ async fn run_sparse_min_max(include_v1: bool) {
     let v2_predicates = fixture.v2_predicates.lock();
     eprintln!("issue_5214 v2_scan_predicates={v2_predicates:?}");
     // Current behaviour, to revisit when V2 accepts dynamic filters: no V2 scan
-    // receives one, which is also why V2 doesn't hit #5214 today.
+    // receives one, which is also why V2 didn't hit #5214 before DataFusion 56.
     assert!(
         v2_predicates.keys().all(|predicate| predicate == "<none>"),
         "a V2 scan received a dynamic filter: {v2_predicates:?}"

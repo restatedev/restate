@@ -8,9 +8,6 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
-use std::ops::ControlFlow;
 use std::ops::RangeBounds;
 use std::path::Path;
 use std::sync::{Arc, Once, OnceLock};
@@ -25,19 +22,15 @@ use rocksdb::{
     AsColumnFamilyRef, BoundColumnFamily, DBPinnableSlice, DBRawIteratorWithThreadMode, ReadOptions,
 };
 use static_assertions::const_assert_eq;
-use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
-use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::{Level, instrument, trace, warn};
 
 use restate_core::io::{AdmissionClosed, Gate, IoExecutor};
 use restate_futures_util::overdue::OverdueLoggingExt;
-use restate_rocksdb::reads::ReadIterator;
-use restate_rocksdb::{
-    IoMode, IterAction, Priority, RocksDb, RocksDbManager, RocksError, StorageTaskKind,
-};
+use restate_rocksdb::reads::{OwnedPinnedValue, ReadIterator, ScopedReads};
+use restate_rocksdb::{IoMode, Priority, RocksDb, RocksDbManager};
 use restate_storage_api::fsm_table::{FsmPosition, ReadFsmTable};
 use restate_storage_api::protobuf_types::{PartitionStoreProtobufValue, ProtobufStorageWrapper};
 use restate_storage_api::{Storage, StorageError, Transaction};
@@ -51,10 +44,10 @@ use restate_types::sharding::KeyRange;
 use restate_types::storage::StorageCodec;
 use restate_types::storage::StorageDecode;
 use restate_types::storage::StorageEncode;
+use restate_util_lifecycle::Scope;
 use restate_util_string::ReString;
 
 use crate::PartitionStoreSnapshot;
-use crate::blob_table::BlobReader;
 use crate::features::{LoadedStorageFeatures, StorageFeatures};
 use crate::fsm_table::delete_applied_lsn;
 use crate::fsm_table::get_partition_seal;
@@ -68,9 +61,10 @@ use crate::fsm_table::{
     get_state_machine_features_from_partition_db, get_storage_features_from_partition_db,
     get_storage_version_from_partition_db, is_jc_orphan_cleanup_done, put_jc_orphan_cleanup_done,
 };
-use crate::keys::{EncodeTableKey, EncodeTableKeyPrefix, FixedLengthTableKey, KeyKind};
+use crate::keys::{EncodeTableKey, EncodeTableKeyPrefix, KeyKind};
 use crate::migrations::MigrationError;
-use crate::partition_db::PartitionDb;
+use crate::offloaded_reads::{OffloadedRead, call_cached_or_offload};
+use crate::partition_db::{PartitionDb, PhysicalPartition};
 use crate::registry::PublishedRegistry;
 use crate::scan::PhysicalScan;
 use crate::scan::TableScan;
@@ -338,11 +332,11 @@ impl PartitionStore {
     /// processor writes. A store used without that (tools and tests) loads its
     /// records from disk on first use, with the configured retention for the
     /// jobs that finish. Unreadable registry or walk records are a bug there,
-    /// and panic: writing with no indexes instead would skip the Ready indexes
+    /// and panic: writing with no indexes instead would skip the Complete indexes
     /// and clear the entries' tokens, corrupting the indexes silently, and an open
     /// would have failed on them.
     pub(crate) fn published_registry(&self) -> Arc<PublishedRegistry> {
-        if let Some(published_registry) = self.db.published_registry() {
+        if let Some(published_registry) = self.db.shared_registry().published() {
             return published_registry;
         }
         let (records, _) =
@@ -366,8 +360,27 @@ impl PartitionStore {
             .with_jobs(records.jobs, retention),
         );
         self.db
-            .install_published_registry(Arc::clone(&published_registry));
+            .shared_registry()
+            .publish(Arc::clone(&published_registry));
         published_registry
+    }
+
+    /// Marks the partition fully migrated to vqueues, as the processor does when
+    /// it applies the migration. With indexes enabled, the indexes over the
+    /// vqueue entries then register at the next open, or at the walk driver's
+    /// next step after [`PartitionDb::request_vqueue_indexes`].
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn mark_fully_migrated_to_vqueues(&mut self) {
+        use restate_storage_api::Transaction;
+        use restate_storage_api::fsm_table::WriteFsmTable;
+
+        let mut features =
+            crate::fsm_table::get_state_machine_features_from_partition_db(self.partition_db())
+                .unwrap();
+        features.vqueues = true;
+        let mut tx = self.transaction();
+        tx.put_state_machine_features(&features).unwrap();
+        tx.commit().await.unwrap();
     }
 
     /// Publishes `published_registry` to every handle of this partition, as opening
@@ -376,7 +389,8 @@ impl PartitionStore {
     #[allow(dead_code)] // Consumed when the registry is reconciled at open.
     pub(crate) fn set_published_registry(&mut self, published_registry: PublishedRegistry) {
         self.db
-            .install_published_registry(Arc::new(published_registry));
+            .shared_registry()
+            .publish(Arc::new(published_registry));
     }
 
     /// Overwrites the memoized storage features after their finalization batch commits.
@@ -410,6 +424,7 @@ impl PartitionStore {
         let key_range = self.partition_key_range();
         let snapshot = self.db.read_snapshot()?;
         Ok(PartitionStoreSnapshot::new(
+            self.db.gate(),
             snapshot,
             &mut self.key_buffer,
             storage_features,
@@ -477,220 +492,6 @@ impl PartitionStore {
             .map_err(|error| StorageError::Generic(error.into()))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn iterator_step_filter_map<O: Send + 'static>(
-        tx: mpsc::Sender<Result<O>>,
-        mut f: impl FnMut((&[u8], &[u8])) -> Result<Option<O>> + Send + 'static,
-    ) -> impl FnMut(Result<(&[u8], &[u8]), RocksError>) -> IterAction + Send + 'static {
-        move |item| {
-            let res = match item {
-                // apply the caller's function
-                Ok((key, value)) => match f((key, value)) {
-                    Ok(Some(v)) => v,
-                    Ok(None) => {
-                        if tx.is_closed() {
-                            return IterAction::Stop;
-                        } else {
-                            return IterAction::Next;
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(e));
-                        return IterAction::Stop;
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(StorageError::Generic(e.into())));
-                    return IterAction::Stop;
-                }
-            };
-            if tx.blocking_send(Ok(res)).is_err() {
-                return IterAction::Stop;
-            }
-            // the channel is not closed yet, keep iterating
-            IterAction::Next
-        }
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn iterator_step_for_each(
-        tx: oneshot::Sender<StorageError>,
-        mut f: impl FnMut((&[u8], &[u8])) -> ControlFlow<Result<()>> + Send + 'static,
-    ) -> impl FnMut(Result<(&[u8], &[u8]), RocksError>) -> IterAction + Send {
-        let mut tx = Some(tx);
-        move |item| {
-            let mut must_send = |v| match tx.take() {
-                Some(tx) => tx.send(v),
-                None => panic!("Iterator continued after IterAction::Stop"),
-            };
-
-            match item {
-                // apply the caller's function
-                Ok((key, value)) => match f((key, value)) {
-                    ControlFlow::Continue(()) => match &mut tx {
-                        Some(tx_inner) if tx_inner.is_closed() => {
-                            tx = None;
-                            IterAction::Stop
-                        }
-                        // the channel is not closed yet, keep iterating
-                        Some(_) => IterAction::Next,
-                        None => panic!("Iterator continued after IterAction::Stop"),
-                    },
-                    ControlFlow::Break(Ok(())) => {
-                        // function doesn't need any more items
-                        tx = None;
-                        IterAction::Stop
-                    }
-                    ControlFlow::Break(Err(e)) => {
-                        let _ = must_send(e);
-                        IterAction::Stop
-                    }
-                },
-                Err(e) => {
-                    let _ = must_send(StorageError::Generic(e.into()));
-                    IterAction::Stop
-                }
-            }
-        }
-    }
-
-    pub fn iterator_for_each<K: EncodeTableKeyPrefix>(
-        &self,
-        name: &'static str,
-        priority: Priority,
-        scan: TableScan<K>,
-        f: impl FnMut((&[u8], &[u8])) -> std::ops::ControlFlow<Result<()>> + Send + 'static,
-    ) -> Result<impl Future<Output = Result<()>>, AdmissionClosed> {
-        let mut opts = ReadOptions::default();
-        opts.set_async_io(true);
-        self.iterator_for_each_physical(name, priority, opts, scan.into(), f)
-    }
-
-    /// Looks up the keys of `ids` with batched multi-gets of up to `batch_size` keys on the
-    /// low-priority storage pool, and calls `f` in `ids` order for each id that has a value.
-    ///
-    /// `ids` must be ordered like their encoded keys, since the multi-get assumes sorted input.
-    pub(crate) fn multi_get_for_each<I, K, const N: usize>(
-        &self,
-        name: &'static str,
-        batch_size: NonZeroUsize,
-        ids: BTreeSet<I>,
-        to_key: impl Fn(&I) -> K + Send + 'static,
-        mut f: impl FnMut(&I, &[u8]) -> ControlFlow<Result<()>> + Send + 'static,
-    ) -> impl Future<Output = Result<()>> + Send
-    where
-        I: Send + 'static,
-        K: FixedLengthTableKey<N>,
-    {
-        let db = self.db.clone();
-        async move {
-            let read = db.prepare_read(name, StorageTaskKind::MultiGet, move |raw_db, cfs| {
-                let cf = cfs.get(K::KEY_KIND);
-                let batch_size = batch_size.get();
-
-                let batch_capacity = ids.len().min(batch_size);
-                let mut batch_ids = Vec::with_capacity(batch_capacity);
-                let mut keys = Vec::with_capacity(batch_capacity);
-
-                let mut readopts = ReadOptions::default();
-                // future proofing to make use of parallel L0 reads and async-io
-                // if/when we build rocksdb with COROUTINES=1 and IO-URING support.
-                // by default, this will not do anything.
-                readopts.set_async_io(true);
-                readopts.set_optimize_multiget_for_io(true);
-
-                let mut ids = ids.into_iter().peekable();
-                while ids.peek().is_some() {
-                    batch_ids.clear();
-                    keys.clear();
-                    for id in ids.by_ref().take(batch_size) {
-                        keys.push(to_key(&id).to_bytes());
-                        batch_ids.push(id);
-                    }
-
-                    let results = raw_db.batched_multi_get_cf_opt(cf, &keys, true, &readopts);
-
-                    for (id, result) in batch_ids.iter().zip(results) {
-                        let Some(value) = result.map_err(|e| StorageError::Generic(e.into()))?
-                        else {
-                            continue;
-                        };
-                        if let ControlFlow::Break(result) = f(id, &value) {
-                            return result;
-                        }
-                    }
-                }
-                Ok(())
-            });
-            db.rocksdb()
-                .executor()
-                .low_pri()
-                .spawn(read)
-                .map_err(|_| StorageError::OperationalError)?
-                .await
-                .map_err(|_| StorageError::OperationalError)?
-        }
-    }
-
-    pub fn iterator_filter_map<K: EncodeTableKeyPrefix, O: Send + 'static>(
-        &self,
-        name: &'static str,
-        priority: Priority,
-        scan: TableScan<K>,
-        f: impl FnMut((&[u8], &[u8])) -> Result<Option<O>> + Send + 'static,
-    ) -> Result<ReceiverStream<Result<O>>, AdmissionClosed> {
-        let (tx, rx) = mpsc::channel(8);
-        let on_iter = Self::iterator_step_filter_map(tx, f);
-        let mut opts = ReadOptions::default();
-        opts.set_async_io(true);
-        self.run_iterator_internal(name, priority, opts, scan.into(), on_iter)?;
-        Ok(ReceiverStream::new(rx))
-    }
-
-    /// Starts an iterator from already-encoded bounds without re-encoding them.
-    pub(crate) fn iterator_for_each_physical(
-        &self,
-        name: &'static str,
-        priority: Priority,
-        opts: ReadOptions,
-        scan: PhysicalScan<Bytes>,
-        f: impl FnMut((&[u8], &[u8])) -> ControlFlow<Result<()>> + Send + 'static,
-    ) -> Result<impl Future<Output = Result<()>>, AdmissionClosed> {
-        let (tx, rx) = oneshot::channel();
-        let on_iter = Self::iterator_step_for_each(tx, f);
-        self.run_iterator_internal(name, priority, opts, scan, on_iter)?;
-
-        Ok(async {
-            match rx.await {
-                Ok(storage_err) => Err(storage_err),
-                // The iterator completed without reporting a storage error.
-                Err(_recv_err) => Ok(()),
-            }
-        })
-    }
-
-    fn run_iterator_internal(
-        &self,
-        name: &'static str,
-        priority: Priority,
-        mut opts: ReadOptions,
-        scan: PhysicalScan<Bytes>,
-        on_iter: impl FnMut(Result<(&[u8], &[u8]), RocksError>) -> IterAction + Send + 'static,
-    ) -> Result<(), AdmissionClosed> {
-        scan.configure(&mut opts);
-        RocksDb::run_background_iterator(
-            self.db.physical_scope(),
-            self.db.gate(),
-            scan.key_kind(),
-            name,
-            priority,
-            IterAction::Seek(scan.into_start()),
-            opts,
-            on_iter,
-        )?;
-        Ok(())
-    }
-
     /// Returns a watch of the durably persisted applied LSN, or [`Lsn::INVALID`]
     /// when no durable position is known or the old column family has been removed.
     pub async fn get_durable_lsn(&mut self) -> Result<watch::Receiver<Lsn>> {
@@ -714,7 +515,7 @@ impl PartitionStore {
         // this will fetch the value and cache it.
         let storage_features = self.storage_features();
         let published_registry = self.published_registry();
-        let settings = TransactionSettings::new(&Configuration::pinned().worker, storage_features);
+        let settings = TransactionSettings::new(&Configuration::pinned().worker);
 
         PartitionStoreTransaction {
             write_batch_with_index: Some(rocksdb::WriteBatchWithIndex::new(0, true)),
@@ -935,12 +736,6 @@ impl PartitionStore {
         // below mutates the store.
         self.validate_registry(storage_features.enabled())?;
 
-        // Registered indexes replace the legacy status gauges. Delete them once
-        // every compatibility check above passed, before any family can be
-        // activated below.
-        self.remove_legacy_status_gauges(&mut storage_features)
-            .await?;
-
         // Changes might be empty, but storage_features can still be dirty due to the automatic
         // convergence that happens based on storage-version or if the store is empty.
         let features_to_enable =
@@ -972,10 +767,18 @@ impl PartitionStore {
 
         // Before the processor starts writing: retire, reset and register
         // indexes, start their walks, fence the store, and install the indexes
-        // maintained on writes.
+        // maintained on writes. Families over the vqueue entries register only
+        // once the partition has fully migrated to vqueues.
+        let vqueues_migrated =
+            crate::fsm_table::get_state_machine_features_from_partition_db(self.partition_db())?
+                .vqueues;
         self.reconcile_registry(
             crate::registry::INDEX_DEFINITIONS,
-            &crate::registry::Requests::from_config(crate::registry::FAMILIES, config),
+            &crate::registry::Requests::from_config(
+                crate::registry::FAMILIES,
+                config,
+                vqueues_migrated,
+            ),
             crate::registry::FenceState {
                 features: &mut storage_features,
                 current_version: current_restate_version,
@@ -1063,10 +866,23 @@ impl StorageRead for PartitionStore {
         self.key_buffer.reserve(min_size);
         &mut self.key_buffer
     }
+}
 
-    #[inline]
-    fn blob_reader(&self) -> BlobReader<'_> {
-        self.partition_db().into()
+impl OffloadedRead for PartitionStore {
+    type Value = OwnedPinnedValue<Scope<PhysicalPartition>>;
+
+    fn get_cached_or_offload<'a>(
+        &'a self,
+        name: &'static str,
+        key_kind: KeyKind,
+        key: &'a [u8],
+        executor: &(impl IoExecutor + Sync),
+    ) -> Result<impl Future<Output = Result<Option<Self::Value>>> + Send + 'static> {
+        let read = self
+            .db
+            .physical_scope()
+            .prepare_get(self.db.gate(), key_kind, key);
+        call_cached_or_offload(read, name, executor)
     }
 }
 
@@ -1143,20 +959,18 @@ impl ScanMode {
 pub(crate) struct TransactionSettings {
     /// Probability that a vqueue metadata update is written as a full value instead of a merge.
     pub vqueue_meta_full_write_probability: f64,
-    /// Journal entries with a larger content store it in a blob, if set.
-    pub inline_entry_threshold: Option<usize>,
+    /// Stops storing journal entries in blobs, even if the storage feature is enabled.
+    pub disable_journal_entry_blobs: bool,
 }
 
 impl TransactionSettings {
-    pub fn new(opts: &WorkerOptions, storage_features: StorageFeatures) -> Self {
+    pub fn new(opts: &WorkerOptions) -> Self {
         Self {
             vqueue_meta_full_write_probability: opts
                 .storage
                 .vqueue_meta_full_write_probability
                 .clamp(0.0, 1.0),
-            inline_entry_threshold: storage_features
-                .is_journal_entry_blobs
-                .then(|| opts.inline_journal_entry_threshold.as_usize()),
+            disable_journal_entry_blobs: opts.storage.disable_journal_entry_blobs,
         }
     }
 }
@@ -1679,16 +1493,6 @@ impl StorageRead for PartitionStoreTransaction<'_> {
         self.key_buffer.reserve(min_size);
         self.key_buffer
     }
-
-    /// Reads through the write batch, so it sees the blobs written by this transaction.
-    #[inline]
-    fn blob_reader(&self) -> BlobReader<'_> {
-        // Seeks look for exact keys, so the iterator needs no bounds. A blob key is longer than
-        // the prefix extractor, so each seek checks the prefix filters.
-        let mut opts = ReadOptions::default();
-        opts.set_total_order_seek(false);
-        BlobReader::Batch(self.batch_iterator(self.cf_for_key_kind(KeyKind::Blob), opts))
-    }
 }
 
 impl StorageAccess for PartitionStoreTransaction<'_> {
@@ -1904,9 +1708,6 @@ pub(crate) trait StorageRead {
     /// Reads the value of `key`, whose kind is `key_kind`, without copying it.
     fn get<K: AsRef<[u8]>>(&self, key_kind: KeyKind, key: K)
     -> Result<Option<DBPinnableSlice<'_>>>;
-
-    /// Point reads of blob payloads, see [`BlobReader`].
-    fn blob_reader(&self) -> BlobReader<'_>;
 
     fn cleared_key_buffer_mut(&mut self, min_size: usize) -> &mut BytesMut;
 

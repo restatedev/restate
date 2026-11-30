@@ -40,13 +40,9 @@ use restate_types::sharding::KeyRange;
 use restate_types::state_mut::StateMutationInput;
 use restate_types::vqueues::{EntryId, EntryTargetExt};
 
-use crate::fsm_table::{
-    get_min_restate_version_from_partition_db, get_storage_features_from_partition_db,
-    put_storage_features_json,
-};
 use crate::keys::KeyKind;
 use crate::registry::records::get_registry;
-use crate::registry::{IndexNotReady, IndexStatus, Registry};
+use crate::registry::{DropReason, IndexNotComplete, IndexStatus};
 use crate::stats::aggregated::{
     DeploymentStatsBinding, ServiceStatsBinding, StageStatusCounts, VirtualObjectStatsBinding,
 };
@@ -182,19 +178,6 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
     last.unwrap()
 }
 
-/// Whether `key` is in the persisted tier of this partition's store.
-fn durable(store: &PartitionStore, key: &[u8]) -> bool {
-    let db = store.partition_db();
-    let mut options = ReadOptions::default();
-    options.set_read_tier(rocksdb::ReadTier::Persisted);
-    db.rocksdb()
-        .inner()
-        .as_raw_db()
-        .get_pinned_cf_opt(db.cf_handle(), key, &options)
-        .unwrap()
-        .is_some()
-}
-
 /// The keys of `kind` in this partition's store.
 fn keys(store: &PartitionStore, kind: KeyKind) -> Vec<(Vec<u8>, Vec<u8>)> {
     let db = store.partition_db();
@@ -251,12 +234,12 @@ fn ids(store: &PartitionStore) -> Vec<(u32, IndexStatus)> {
     .to_vec()
 }
 
-fn is_not_ready(err: &StorageError) -> bool {
-    matches!(err, StorageError::Generic(err) if err.downcast_ref::<IndexNotReady>().is_some())
+fn is_not_complete(err: &StorageError) -> bool {
+    matches!(err, StorageError::Generic(err) if err.downcast_ref::<IndexNotComplete>().is_some())
 }
 
 /// The totals of the three statistics tables, as a snapshot read sees them.
-/// `None` when they fail because the gauges are not Ready.
+/// `None` when they fail because the gauges are not Complete.
 async fn totals(store: &PartitionStore) -> Option<[u64; 3]> {
     let (snapshot, _) = store.query_read(CancellationToken::new()).unwrap();
     macro_rules! total {
@@ -278,7 +261,7 @@ async fn totals(store: &PartitionStore) -> Option<[u64; 3]> {
             match scanned {
                 Ok(()) => count,
                 Err(err) => {
-                    assert!(is_not_ready(&err), "{err:?}");
+                    assert!(is_not_complete(&err), "{err:?}");
                     return None;
                 }
             }
@@ -294,6 +277,7 @@ async fn totals(store: &PartitionStore) -> Option<[u64; 3]> {
 /// Opens as a partition does, then runs the walks the open started to their
 /// ends, as the background driver does in time.
 async fn open(store: &mut PartitionStore, config: &Configuration) {
+    store.mark_fully_migrated_to_vqueues().await;
     store
         .verify_and_run_migrations(CancellationToken::new(), config)
         .await
@@ -316,28 +300,28 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     // backfills its gauges over existing entries.
     let mut config = Configuration::default();
     open(&mut store, &config).await;
-    config.common.experimental.set_track_status_gauges(true);
+    config.common.experimental.set_indexes(true);
     open(&mut reference, &config).await;
     let (last_id, last_status) = seed(&mut store).await;
     seed(&mut reference).await;
     assert!(read_all(&store).is_empty());
     assert!(!read_all(&reference).is_empty());
-    assert_eq!(totals(&store).await, None, "absent_gauges_are_not_ready");
+    assert_eq!(totals(&store).await, None, "absent_gauges_are_not_complete");
     // Registered before any entry existed, the reference's gauges had nothing
-    // to backfill and were Ready at once.
+    // to backfill and were Complete at once.
     assert_eq!(
         totals(&reference).await,
         Some([147, 96, 75]),
-        "gauges_of_an_empty_partition_are_ready_at_once"
+        "gauges_of_an_empty_partition_are_complete_at_once"
     );
 
-    config.common.experimental.set_track_status_gauges(true);
+    config.common.experimental.set_indexes(true);
     for store in [&mut store, &mut reference] {
         open(store, &config).await;
         assert!(
             ids(store)
                 .iter()
-                .all(|(_, state)| *state == IndexStatus::Ready)
+                .all(|(_, state)| *state == IndexStatus::Complete)
         );
     }
     let expected = read_all(&reference);
@@ -370,7 +354,7 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     assert_eq!(read_all(&store), read_all(&reference));
     assert_eq!(totals(&store).await, Some([146, 96, 75]));
 
-    // Reopening keeps the Ready gauges.
+    // Reopening keeps the Complete gauges.
     let completed = ids(&store);
     store.partition_db().flush_memtables(true).await.unwrap();
     drop(store);
@@ -380,15 +364,30 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     assert_eq!(ids(&store), completed);
     assert_eq!(read_all(&store), read_all(&reference));
 
-    // Reset deletes the gauges, and queries fail instead of reading nothing.
-    config.common.experimental.set_status_gauges_reset(true);
+    // Turning indexes off deletes the gauges, and queries fail instead of
+    // reading nothing.
+    config.common.experimental.set_indexes(false);
     open(&mut store, &config).await;
     assert!(keys(&store, KeyKind::Stats).is_empty());
-    assert_eq!(totals(&store).await, None, "reset_gauges_are_not_ready");
+    assert_eq!(
+        totals(&store).await,
+        None,
+        "dropped_gauges_are_not_complete"
+    );
+    let registry = get_registry(store.partition_db()).unwrap().unwrap();
+    for (id, _) in &completed {
+        let index = registry.get(*id).unwrap();
+        assert_eq!(index.state, IndexStatus::Dropped);
+        assert_eq!(
+            index.timeline.drop_reason,
+            DropReason::NotEnabled as u32,
+            "dropped_because_indexes_are_off"
+        );
+    }
 
-    // Turned off again, the gauges are rebuilt under fresh IDs, which differ
+    // Turned on again, the gauges are rebuilt under fresh IDs, which differ
     // from the reference replica's without changing what queries read.
-    config.common.experimental.set_status_gauges_reset(false);
+    config.common.experimental.set_indexes(true);
     open(&mut store, &config).await;
     let rebuilt = ids(&store);
     assert!(
@@ -400,108 +399,4 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     assert_ne!(rebuilt, ids(&reference));
     assert_eq!(read_all(&store), read_all(&reference));
     assert_eq!(totals(&store).await, Some([146, 96, 75]));
-}
-
-#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_gauges_are_deleted_before_any_instance_is_built() {
-    RocksDbManager::init();
-    let manager = PartitionStoreManager::create(true).await.unwrap();
-    let mut config = Configuration::default();
-    config.common.experimental.set_track_status_gauges(true);
-    let legacy = |partition: PartitionId, id: u16| {
-        let mut key = crate::features::legacy_status_gauge_key(partition, id);
-        key.extend_from_slice(b"payload");
-        key
-    };
-
-    // A marker only (after a reset by the legacy binary), keys only (an
-    // interrupted legacy backfill), both, and neither. Every legacy key of the
-    // partition is deleted, whatever its statistic ID.
-    for (case, (marker, legacy_keys)) in
-        [(true, false), (false, true), (true, true), (false, false)]
-            .into_iter()
-            .enumerate()
-    {
-        let partition = Partition::new(PartitionId::from(10 + case as u16), KeyRange::FULL);
-        let mut store = manager.open(&partition, None).await.unwrap();
-        // Gauges already registered by an earlier open, and an unknown feature.
-        open(&mut store, &Configuration::default()).await;
-        seed(&mut store).await;
-        open(&mut store, &config).await;
-        let registered = ids(&store);
-        let expected = read_all(&store);
-        let mut ledger = serde_json::to_value(
-            get_storage_features_from_partition_db(store.partition_db())
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        ledger["features"]["future-feature"] = serde_json::json!({"min_required_version": "1.8.0"});
-        let kept = ledger.clone();
-        if marker {
-            ledger["features"]["status-gauges"] = serde_json::json!({
-                "min_required_version": *restate_types::RESTATE_VERSION_1_8_2,
-            });
-        }
-        put_storage_features_json(
-            &mut store,
-            partition.id(),
-            &serde_json::to_vec(&ledger).unwrap(),
-        )
-        .await
-        .unwrap();
-        let raw = store.partition_db().rocksdb().inner().as_raw_db();
-        let cf = store.partition_db().cf_handle();
-        let legacy_ids = if legacy_keys {
-            vec![1, 2, 3, 1023]
-        } else {
-            Vec::new()
-        };
-        for &id in &legacy_ids {
-            raw.put_cf(cf, legacy(partition.id(), id), b"value")
-                .unwrap();
-        }
-        // A gauge of another partition is kept.
-        let kept_keys = [legacy(PartitionId::from(11 + case as u16), 1)];
-        for key in &kept_keys {
-            raw.put_cf(cf, key, b"value").unwrap();
-        }
-        store.partition_db().flush_memtables(true).await.unwrap();
-        assert!(
-            legacy_ids
-                .iter()
-                .all(|id| durable(&store, &legacy(partition.id(), *id)))
-        );
-        let min_version = get_min_restate_version_from_partition_db(store.partition_db()).unwrap();
-
-        let mut reopened = Configuration::default();
-        reopened.common.experimental.set_track_status_gauges(true);
-        open(&mut store, &reopened).await;
-        let ledger = serde_json::to_value(
-            get_storage_features_from_partition_db(store.partition_db())
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(ledger, kept, "only_the_marker_is_removed: case {case}");
-        assert!(!store.storage_features().is_track_status_gauges);
-        #[allow(deprecated)]
-        let remaining = keys(&store, KeyKind::LegacyStats);
-        assert_eq!(
-            remaining,
-            kept_keys.map(|key| (key, b"value".to_vec())),
-            "only_this_partitions_legacy_keys_are_deleted: case {case}"
-        );
-        assert_eq!(
-            get_min_restate_version_from_partition_db(store.partition_db()).unwrap(),
-            min_version
-        );
-        assert_eq!(ids(&store), registered, "instances_are_kept: case {case}");
-        assert_eq!(read_all(&store), expected);
-        assert!(
-            get_registry(store.partition_db())
-                .unwrap()
-                .is_some_and(|registry: Registry| registry.indexes().len() == 3)
-        );
-    }
 }
