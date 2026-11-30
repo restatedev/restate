@@ -10,6 +10,7 @@
 
 mod chunks_size;
 mod client;
+mod metric_definitions;
 mod session;
 
 pub use client::{IngestFuture, IngestionClient, IngestionError};

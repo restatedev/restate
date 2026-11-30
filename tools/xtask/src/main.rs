@@ -111,6 +111,7 @@ async fn generate_rest_api_doc() -> anyhow::Result<()> {
     let node_env = TestCoreEnv::create_with_single_node(1, 1).await;
 
     let ingress_client = IngestionClient::new(
+        "xtask",
         node_env.networking,
         node_env.metadata.updateable_partition_table(),
         PartitionRouting::new(PartitionReplicaSetStates::default(), TaskCenter::current()),

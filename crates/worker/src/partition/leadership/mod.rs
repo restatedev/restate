@@ -1224,6 +1224,7 @@ mod tests {
         let partition_store_manager = PartitionStoreManager::create(true).await?;
 
         let ingress = IngestionClient::new(
+            "testing",
             env.networking.clone(),
             env.metadata.updateable_partition_table(),
             PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
@@ -1362,6 +1363,7 @@ mod tests {
         let replica_set_states = PartitionReplicaSetStates::default();
         let partition_store_manager = PartitionStoreManager::create(true).await?;
         let ingress = IngestionClient::new(
+            "testing",
             env.networking.clone(),
             env.metadata.updateable_partition_table(),
             PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
@@ -1508,6 +1510,7 @@ mod tests {
         let replica_set_states = PartitionReplicaSetStates::default();
         let partition_store_manager = PartitionStoreManager::create(true).await?;
         let ingress = IngestionClient::new(
+            "testing",
             env.networking.clone(),
             env.metadata.updateable_partition_table(),
             PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
