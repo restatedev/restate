@@ -245,7 +245,7 @@ dependencies:
         repo_id: 691172646
     'restatedev/e2e@main':
         ref: 'main'
-        commit: 'sha1-167318ba8820f18ee74c9358d2d3f0640dbb5149'
+        commit: 'sha1-4eabbf8b79e776906a2323fe62ab580faaeb5e0f'
         owner_id: 97341811
         repo_id: 489007488
         uses:
