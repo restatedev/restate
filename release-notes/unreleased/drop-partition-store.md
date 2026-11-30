@@ -72,6 +72,12 @@ is a replica again. Nodes that aren't alive are skipped, and shown as `DEAD`. If
 outcome is unknown, for example because the connection broke, the command stops; running it
 again continues where it left off.
 
+With `--json`, `drop-stale-stores` prints a JSON object listing the stores it dropped (`dropped`,
+with each store's `node`, `partition_id` and `deleted_bytes`), the ones nodes refused to drop
+(`not_dropped`, with the node's `message`), the nodes it skipped because they aren't alive
+(`dead_nodes`), and the partitions it skipped because they have no replica set yet
+(`unplaced_partitions`).
+
 ### Why This Matters
 
 When a node's copy of a partition is ahead of the partition's log, the log has lost data and the
