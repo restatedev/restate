@@ -26,6 +26,7 @@ use restate_partition_store::invocation_status_table::{
 };
 use restate_partition_store::keys::selection::KeySelection;
 use restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
+use restate_storage_api::vqueue_table::Stage;
 use restate_storage_query_api::ordering::NativeOrder;
 use restate_storage_query_api::schema::index::index_restriction;
 use restate_storage_query_api::selection::Selection;
@@ -142,6 +143,24 @@ pub(crate) struct TransitionIndex;
 impl CompleteIndex for TransitionIndex {
     type Index = EntryByStatusTransitioned;
     type Reader = EntryIndexRead;
+
+    /// A finished entry's transition is its invocation's completion: with the
+    /// refined vqueue lifecycle, which every partition holding this index has
+    /// (both require v1.8.2), the entry enters Finished at exactly the
+    /// `completed_at` its status records (`vqueue_finished_at` in the worker's
+    /// state machine). So a query of finished invocations only, such as
+    /// `completed`, `stage = 'finished'` or `effective_status = 'failed'`, reads
+    /// the index for `ORDER BY completed_at` too.
+    ///
+    /// An entry that finished before its partition turned the refined lifecycle
+    /// on keeps the time of the record that completed it, which a node whose
+    /// clock is behind can put before `completed_at`. The index places such an
+    /// entry by that earlier time: off by the clock skew, so a page may misplace
+    /// it among invocations that completed within that much of it. Its
+    /// `completed_at` is still the status's. Likewise, a status from before
+    /// completion times were recorded shows a NULL `completed_at`, but its
+    /// entry is placed by its own time, not where the query puts NULLs.
+    const ORDER_ALIAS: Option<(&'static str, Stage)> = Some(("completed_at", Stage::Finished));
 }
 
 /// The invocations' reader of `entry_by_created/1` merges each creation hour's

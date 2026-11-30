@@ -1245,12 +1245,22 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             ),
         };
         let created = MillisSinceEpoch::new(BASE + n * 10);
+        // Entered their stages in the reverse of their creation order.
+        let transitioned = MillisSinceEpoch::new(BASE + 1_000 - n * 7);
         let creation_seq = (n != 5).then(|| Seq::new(n));
         let (status, stage, entry_status) = match n % 4 {
             0 | 1 => {
                 let mut completed = CompletedInvocation::mock_neo();
                 completed.invocation_target = target.clone();
-                completed.timestamps = StatusTimestamps::init(created);
+                // A finished entry enters Finished when its invocation completes.
+                completed.timestamps = StatusTimestamps::new(
+                    created,
+                    transitioned,
+                    None,
+                    None,
+                    None,
+                    Some(transitioned),
+                );
                 completed.creation_seq = creation_seq;
                 let outcome = if n % 4 == 1 {
                     completed.response_result = ResponseResultRef::Failure(KILLED_INVOCATION_ERROR);
@@ -1293,11 +1303,8 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
         tx.put_invocation_status(&id, &status).unwrap();
         let created = UniqueTimestamp::from_unix_millis_unchecked(created);
         let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
-        // Entered their stages in the reverse of their creation order.
         let mut stats = EntryStatistics::new(created, key.run_at());
-        stats.transitioned_at = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(
-            BASE + 1_000 - n * 7,
-        ));
+        stats.transitioned_at = UniqueTimestamp::from_unix_millis_unchecked(transitioned);
         tx.create_vqueue_entry_status(
             &EntryContext {
                 qid: &VQueueId::custom(id.partition_key(), "q"),
@@ -1420,6 +1427,14 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
     // record, the transition index's keys holding no creation time.
     let killed = "SELECT id, created_at, modified_at, transitioned_at FROM sys_invocation_status \
          WHERE effective_status = 'killed' ORDER BY transitioned_at DESC NULLS LAST LIMIT 100";
+    // The finished ones by when they completed, which their entries entered
+    // Finished at: the transition index serves `completed_at` too, either way.
+    let by_completion = |order: &str| {
+        format!(
+            "SELECT id, completed_at FROM sys_invocation_status WHERE completed \
+             ORDER BY completed_at {order} NULLS LAST LIMIT 100"
+        )
+    };
     for migrated in [false, true] {
         if migrated {
             let mut tx = store.transaction();
@@ -1463,6 +1478,25 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             read.contains("index=entry_by_status_transitioned/1"),
             "{read}"
         );
+        let killed_by_completion = "SELECT id, completed_at FROM sys_invocation_status \
+             WHERE effective_status = 'killed' ORDER BY completed_at DESC NULLS LAST LIMIT 100";
+        for (sql, count) in [
+            (by_completion("DESC"), 20),
+            (by_completion("ASC"), 20),
+            (killed_by_completion.to_owned(), 10),
+        ] {
+            let expected = rows(old.as_ref(), &sql).await;
+            assert_eq!(expected.len(), count, "{sql}");
+            assert_eq!(rows(new.as_ref(), &sql).await, expected, "{sql}");
+            let view = sql.replace("sys_invocation_status", "sys_invocation");
+            assert_eq!(rows(new.as_ref(), &view).await, expected, "{view}");
+            for read in [source(&sql).await, source(&view).await] {
+                assert!(
+                    read.contains("index=entry_by_status_transitioned/1"),
+                    "{read}"
+                );
+            }
+        }
         // The view's page reads the index too.
         let view = killed.replace("sys_invocation_status", "sys_invocation");
         assert_eq!(rows(new.as_ref(), &view).await, expected, "{view}");
