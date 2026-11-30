@@ -1120,7 +1120,10 @@ pub(crate) fn workers_know(
 
 /// A complete finite set of candidate primary keys, including the empty set.
 pub(crate) trait PrimarySelection: Debug + Send + Sync {
-    /// Encodes the nonempty subset owned by this partition. Called during planning.
+    /// Encodes the nonempty subset owned by this partition. Called during
+    /// planning, and on the worker, once per partition read, for the keys of a
+    /// complete dynamic filter: it must stay cheap and must not depend on
+    /// planning-time state.
     fn within(&self, ownership: KeyRange) -> Option<PrimaryKeys>;
 }
 
