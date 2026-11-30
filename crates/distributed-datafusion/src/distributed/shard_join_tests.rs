@@ -1443,16 +1443,12 @@ fn union_in_shard_join(plan: &str) -> bool {
         })
 }
 
-/// A JOIN input that unions a table's layouts, the journal's V1 and V2 tables, is
-/// shard-local when its column is the same sharding column in every layout: each
-/// shard reads both layouts' share of its partitions. Its rows are the global
-/// JOIN's. Each partition's first invocation has three entries in the V2 layout,
-/// and its second invocation two in the V1 layout; at the first one's partition
-/// key, two invocations without a status have entries too, one in each layout,
-/// so that the layouts' rows interleave under one key.
-#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unions_of_a_tables_layouts_join_shard_locally() {
-    let (fixture, _captures) = cross_schema_fixture().await;
+/// Journal entries for [`cross_schema_fixture`]'s partitions: each partition's
+/// first invocation has three entries in the V2 layout, and its second
+/// invocation two in the V1 layout; at the first one's partition key, two
+/// invocations without a status have entries too, one in each layout, so that
+/// the layouts' rows interleave under one key.
+async fn put_journals<N: NetworkSender>(fixture: &MultiFixture<N>) {
     let now = MillisSinceEpoch::new(1_744_010_000_000);
     for mut store in fixture.stores.iter().cloned() {
         let start = store.partition_key_range().start();
@@ -1483,6 +1479,16 @@ async fn unions_of_a_tables_layouts_join_shard_locally() {
         }
         tx.commit().await.unwrap();
     }
+}
+
+/// A JOIN input that unions a table's layouts, the journal's V1 and V2 tables, is
+/// shard-local when its column is the same sharding column in every layout: each
+/// shard reads both layouts' share of its partitions. Its rows are the global
+/// JOIN's, over the entries of [`put_journals`].
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unions_of_a_tables_layouts_join_shard_locally() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    put_journals(&fixture).await;
     let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
     env.register_tables(UserTables::new(
         fixture.partitions.clone(),
@@ -2281,4 +2287,109 @@ async fn dynamic_filters_never_change_a_querys_rows() {
             "small key lists: {sql}"
         );
     }
+}
+
+/// A join's complete filter on invocation IDs names no complete journal keys,
+/// an invocation and an index, but narrows the journal's scan: the journal
+/// reads only the entries of the invocations the filter names, as it would for
+/// the same condition in the query. On the coordinator and within partitions,
+/// the rows are the same as with dynamic filters off.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_filters_narrow_journal_reads_to_their_invocations() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    put_journals(&fixture).await;
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    let metric = |analyzed: &str, table: &str, name: &str| -> u64 {
+        analyzed
+            .lines()
+            .filter(|line| line.contains(&format!("table={table}")))
+            .filter_map(|line| line.split(&format!("{name}=")).nth(1))
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum()
+    };
+    // (query, journal entries read with dynamic filters on), out of the 80 entries
+    // with them off.
+    for (sql, narrowed) in [
+        // On the coordinator: the three oldest invocations, of the first
+        // partition: the first's three entries and the second's two.
+        (
+            "SELECT j.id, j.index FROM sys_journal j WHERE j.id IN \
+             (SELECT s.id FROM sys_invocation_status s ORDER BY s.created_at, s.id LIMIT 3)",
+            5,
+        ),
+        // Within each partition, its four statuses: the same five entries of its
+        // first two invocations, and the three of the invocation without a status
+        // at its first key, of uuid 9. The journal reads every listed partition
+        // key with every listed uuid, and the scoped invocation's uuid is 9 too.
+        // The page is the 7 rows of the four newest statuses: no invocation's
+        // entries are split by the LIMIT, whose order doesn't tell them apart.
+        (
+            "SELECT s.id, j.index FROM sys_invocation_status s LEFT JOIN sys_journal j \
+             ON j.id = s.id ORDER BY s.created_at DESC, s.id LIMIT 7",
+            8 * 8,
+        ),
+    ] {
+        let analyze = async || {
+            rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+                .await
+                .0
+                .join("\n")
+        };
+        let rows = rows_and_warnings(session.as_ref(), sql).await.0;
+        let analyzed = analyze().await;
+        assert_eq!(
+            metric(&analyzed, "sys_journal.v", "read_rows"),
+            narrowed,
+            "{analyzed}"
+        );
+        // Every partition's read of each layout, narrowed.
+        assert_eq!(
+            metric(&analyzed, "sys_journal.v", "dynamic_lookups"),
+            16,
+            "{analyzed}"
+        );
+
+        let mut config = Configuration::pinned().as_ref().clone();
+        config.admin.query_engine.disable_dynamic_filters = true;
+        Configuration::set(config.clone());
+        assert_eq!(
+            rows_and_warnings(session.as_ref(), sql).await.0,
+            rows,
+            "{sql}"
+        );
+        assert_eq!(
+            metric(&analyze().await, "sys_journal.v", "read_rows"),
+            80,
+            "{sql}"
+        );
+        config.admin.query_engine.disable_dynamic_filters = false;
+        Configuration::set(config);
+    }
+    // Journal events have no primary key lookups, and narrow their scan the same
+    // way, by invocation. The fixture has none: the reads are what's checked.
+    let events = "SELECT e.id FROM sys_journal_events e WHERE e.id IN \
+         (SELECT s.id FROM sys_invocation_status s ORDER BY s.created_at, s.id LIMIT 3)";
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {events}"))
+        .await
+        .0
+        .join("\n");
+    assert_eq!(
+        metric(&analyzed, "sys_journal_events", "dynamic_lookups"),
+        8,
+        "{analyzed}"
+    );
 }
