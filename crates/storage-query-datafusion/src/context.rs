@@ -161,7 +161,7 @@ impl QuerySession for RestateQuerySession {
             redacted_sql,
             planning_duration: planning_started.elapsed(),
         };
-        info!(target: "query_engine", session = %metadata.session_id, query_ts = metadata.query_ts.as_u64(), headers = ?metadata.headers, query = %metadata.redacted_sql, "Executing query");
+        info!(target: "query_engine", session = %metadata.session_id, query_ts = metadata.query_ts.as_u64(), engine = QueryEngineVersion::V1.as_str(), headers = ?metadata.headers, query = %metadata.redacted_sql, "Executing query");
         let node_warnings = collect_node_warnings(&physical_plan);
         let execution_started = Instant::now();
         let stream = execute_stream(Arc::clone(&physical_plan), task_ctx)?;
@@ -169,6 +169,8 @@ impl QuerySession for RestateQuerySession {
             stream,
             physical_plan,
             node_warnings,
+            &metadata,
+            QueryEngineVersion::V1,
             planning_started,
             execution_started,
         );

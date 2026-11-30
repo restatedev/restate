@@ -200,8 +200,6 @@ async fn query_with_engine(
     }
     let mut response = async {
         let session = engine.create_session(options)?;
-        tracing::info!(target: "query_engine", session = %session.session_id(),
-            engine = version.as_str(), "Selected query engine");
         query_in_session(session.as_ref(), headers, payload).await
     }
     .await
