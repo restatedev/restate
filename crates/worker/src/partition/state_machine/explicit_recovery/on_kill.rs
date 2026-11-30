@@ -20,7 +20,7 @@ use restate_types::invocation::{
 use restate_types::journal_events::AttemptOutcome;
 
 use super::end_invocation::end_invocation;
-use super::{AttemptEnd, ErEndStorage, event_failure, record_attempt_ended};
+use super::{ErEndStorage, close_attempt};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
 
@@ -50,12 +50,11 @@ where
                     .as_ref()
                     .is_some_and(|er| !er.attempt_ended)
                 {
-                    record_attempt_ended(
+                    close_attempt(
                         ctx,
                         &invocation_id,
                         &mut metadata,
-                        AttemptEnd::new("killed", AttemptOutcome::Killed)
-                            .failure(Some(event_failure(&KILLED_INVOCATION_ERROR))),
+                        AttemptOutcome::Killed,
                         None,
                     )?;
                 }

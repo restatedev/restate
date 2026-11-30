@@ -14,12 +14,12 @@ use restate_storage_api::invocation_status_table::InvocationStatus;
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::client::CancelInvocationResponse;
 use restate_types::invocation::{InvocationMutationResponseSink, TerminationFlavor};
-use restate_types::journal_events::{AttemptCause, WakeUpKind, WokenBy};
-use restate_worker_api::invoker::explicit_recovery::ErToInvoker;
+use restate_types::journal_events::{AttemptCause, WokenBy};
+use restate_types::journal_v2::{BuiltInSignal, SignalId};
 
-use super::{ErEndStorage, er_of, forward, set_wake_up};
+use super::{ErEndStorage, er_of};
 use crate::partition::processor::ProcessorContext;
-use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
+use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
 
 /// The cancel signal. The invocation is cancelled from then on, and the handler decides what
 /// that means: the running attempt gets the signal, a waiting invocation gets a new attempt once.
@@ -64,12 +64,17 @@ where
                     // Counted, and delivered to the running attempt (D34, D60).
                     er.cancelled = true;
                     er.forwarded_notifications += 1;
-                    let attempt = er.attempt;
                     ctx.storage.put_invocation_status(
                         &invocation_id,
                         &InvocationStatus::Invoked(metadata),
                     )?;
-                    forward(ctx, invocation_id, ErToInvoker::Cancel { attempt });
+                    if ctx.is_leader() {
+                        ctx.action_collector.push(Action::ErForwardSignal {
+                            invocation_id,
+                            signal_id: SignalId::for_builtin_signal(BuiltInSignal::Cancel),
+                            index: 0,
+                        });
+                    }
                 }
                 ctx.reply_to_cancel(response_sink, CancelInvocationResponse::Appended);
             }
@@ -81,15 +86,9 @@ where
                 } else {
                     // A waiting invocation gets a new attempt, once, which starts cancelled.
                     er.cancelled = true;
-                    set_wake_up(
-                        &mut metadata,
-                        AttemptCause::WakeUp,
-                        Some(WokenBy {
-                            kind: WakeUpKind::Cancel,
-                            result_id: None,
-                            signal_name: None,
-                        }),
-                    );
+                    er.cause = Some(AttemptCause::WakeUp {
+                        woken_by: WokenBy::Cancel,
+                    });
                     ctx.do_resume_service(invocation_id, metadata).await?;
                 }
                 ctx.reply_to_cancel(response_sink, CancelInvocationResponse::Appended);

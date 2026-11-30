@@ -25,7 +25,7 @@ use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_events::{AttemptCause, AttemptOutcome, Event, PausedEvent};
 use restate_types::vqueues::EntryTargetExt;
 
-use super::{AttemptEnd, record_attempt_ended, set_wake_up};
+use super::{close_attempt, er_of};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::lifecycle::pause_invocation;
 use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
@@ -62,11 +62,11 @@ where
                     .as_ref()
                     .is_some_and(|er| !er.attempt_ended)
                 {
-                    record_attempt_ended(
+                    close_attempt(
                         ctx,
                         &invocation_id,
                         &mut metadata,
-                        AttemptEnd::new("paused", AttemptOutcome::Paused),
+                        AttemptOutcome::Paused { failure: None },
                         None,
                     )?;
                 }
@@ -136,7 +136,7 @@ where
             }
             InvocationStatus::Suspended { mut metadata, .. }
             | InvocationStatus::Paused(mut metadata) => {
-                set_wake_up(&mut metadata, AttemptCause::Resume, None);
+                er_of(&mut metadata).cause = Some(AttemptCause::Resume);
                 ctx.do_resume_service(invocation_id, metadata).await?;
                 ResumeInvocationResponse::Ok
             }

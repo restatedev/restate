@@ -24,7 +24,9 @@ use restate_cli_util::{
     CliContext, c_eprintln, c_indent_table, c_println, c_success, c_warn, exit,
 };
 
-use restate_types::journal_events::{Event, TransientErrorEvent};
+use restate_types::journal_events::{
+    AttemptCause, AttemptOutcome, Event, Payload, RecordedResult, TransientErrorEvent, WokenBy,
+};
 use restate_types::journal_v2::{BuiltInSignal, NotificationId, UnresolvedFuture};
 
 use crate::clients::datafusion_helpers::{
@@ -572,6 +574,19 @@ const STACKTRACE_LINES: usize = 10;
 /// `futureEntries.ts`); awakeables use the ones from here on.
 const FIRST_AWAKEABLE_SIGNAL_INDEX: u32 = 17;
 
+fn describe_recorded_result(result: &RecordedResult) -> String {
+    match result {
+        RecordedResult::Void => "void".to_owned(),
+        RecordedResult::Value(Payload::Summary { length }) => format!("value, {length} bytes"),
+        RecordedResult::Value(Payload::Full { payload }) => {
+            format!("value, {} bytes", payload.len())
+        }
+        RecordedResult::Failure(failure) => {
+            format!("failure [{}] {}", failure.code(), failure.message())
+        }
+    }
+}
+
 /// Human rendering of a journal event: a headline (e.g. `Transient error (retried 3
 /// times) after entry #5`), then detail lines. `retries` is the invocation's retry count;
 /// `completion` describes the command owning an awaited completion id, when known.
@@ -612,45 +627,51 @@ pub fn journal_event_lines(
             ),
         ],
         Event::AttemptStarted(started) => {
-            let cause = match (&started.cause, &started.woken_by) {
-                (Some(cause), Some(woken_by)) => format!(", {cause} by {}", woken_by.kind),
-                (Some(cause), None) => format!(", {cause}"),
-                (None, _) => String::new(),
+            let cause = match &started.cause {
+                AttemptCause::First => "first attempt".to_owned(),
+                AttemptCause::Retry => "retry".to_owned(),
+                AttemptCause::Restart => "restart".to_owned(),
+                AttemptCause::Resume => "resumed".to_owned(),
+                AttemptCause::WakeUp { woken_by } => match woken_by {
+                    WokenBy::Result { result_id } => format!("woken up by result {result_id}"),
+                    WokenBy::Signal { signal_name } => {
+                        format!("woken up by signal '{signal_name}'")
+                    }
+                    WokenBy::Cancel => "woken up by the cancel signal".to_owned(),
+                },
             };
             vec![format!(
-                "Attempt {} started on deployment {} (explicit recovery protocol v{}{cause})",
+                "Attempt {} started on deployment {} (explicit recovery protocol v{}, {cause})",
                 started.attempt, started.deployment_id, started.protocol_version
             )]
         }
         Event::AttemptEnded(ended) => {
-            let mut lines = vec![match ended.outcome {
-                Some(outcome) => format!(
-                    "Attempt {} ended: {outcome} ({})",
-                    ended.attempt, ended.reason
-                ),
-                None => format!("Attempt {} ended: {}", ended.attempt, ended.reason),
-            }];
-            if let Some(failure) = &ended.failure {
-                lines.push(format!("error: [{}] {}", failure.code, failure.message));
+            let (outcome, failure) = match &ended.outcome {
+                AttemptOutcome::Returned { failure } => ("returned", failure.as_ref()),
+                AttemptOutcome::Failed { failure, .. } => ("failed", failure.as_ref()),
+                AttemptOutcome::Restarted => ("restarted", None),
+                AttemptOutcome::Suspended => ("suspended", None),
+                AttemptOutcome::Paused { failure } => ("paused", failure.as_ref()),
+                AttemptOutcome::Killed => ("killed", None),
+                AttemptOutcome::Lost => ("lost", None),
+            };
+            let mut lines = vec![format!("Attempt {} ended: {outcome}", ended.attempt)];
+            if let Some(failure) = failure {
+                lines.push(format!("error: [{}] {}", failure.code(), failure.message()));
             }
-            lines.extend(ended.outstanding.iter().map(|o| {
-                format!(
-                    "waiting on: {} {} (result {})",
-                    o.kind, o.label, o.result_id
-                )
-            }));
             lines
         }
         Event::ActionRecorded(recorded) => {
             let action = &recorded.action;
-            let name = if action.name.is_empty() {
+            let name = if action.name().is_empty() {
                 String::new()
             } else {
-                format!(" [{}]", action.name)
+                format!(" [{}]", action.name())
             };
             vec![format!(
                 "Attempt {}: {}{name}",
-                recorded.attempt, action.kind
+                recorded.attempt,
+                action.kind()
             )]
         }
         Event::SpanStarted(span) => vec![format!(
@@ -659,11 +680,15 @@ pub fn journal_event_lines(
         )],
         Event::SpanEnded(span) => vec![format!(
             "Attempt {}: span {} ended: {}",
-            span.attempt, span.span_id, span.outcome
+            span.attempt,
+            span.span_id,
+            describe_recorded_result(&span.result)
         )],
-        Event::ResultDelivered(delivered) => vec![format!(
-            "Attempt {}: result {} delivered ({})",
-            delivered.attempt, delivered.result_id, delivered.variant
+        Event::ResultReceived(received) => vec![format!(
+            "Attempt {}: result {} received: {}",
+            received.attempt,
+            received.result_id,
+            describe_recorded_result(&received.result)
         )],
         Event::Unknown => vec![format!("{} {anchor}", event.event_type)],
     }

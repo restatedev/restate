@@ -210,7 +210,8 @@ message HeartbeatMessage {
 // 10, and 15 and up.
 message ActionTemplate {
   // The id of the action's result. Each action says whether it is optional,
-  // the semantics of the result, and its allowed variants.
+  // the semantics of the result, and its allowed variants. SpanStart and
+  // SpanEnd do not have it.
   uint32 result_id = 11;
 
   // -- How the action appears in the runtime's record of the attempt. These
@@ -221,7 +222,8 @@ message ActionTemplate {
   // The span the action is inside of. When absent, the action is directly
   // inside the attempt.
   uint32 parent_span_id = 13;
-  // How much of the action the runtime records.
+  // How much of the action the runtime records. SpanStart and SpanEnd do not
+  // have it: a span exists only to be recorded.
   RecordLevel record = 14;
 }
 
@@ -243,7 +245,7 @@ enum RecordLevel {
 // A state key has two parts: a scope, and a key in that scope. The same key
 // in two scopes names two values. In a message that holds a state key, the
 // scope is field 1 and the key is field 2. A state action without a key is
-// about one whole scope.
+// about one whole scope. The key is valid UTF-8.
 
 // The scope of a state key: whose state it is.
 enum StateScope {
@@ -495,8 +497,6 @@ message AtomicGroupActionMessage {
       CallActionMessage call = 4;
       CancelInvocationActionMessage cancel_invocation = 5;
       SendSignalActionMessage send_signal = 6;
-      SpanStartActionMessage span_start = 7;
-      SpanEndActionMessage span_end = 8;
     }
   }
 
@@ -520,15 +520,12 @@ message SpanStartActionMessage {
   // Always present, and not used by another span of this attempt.
   uint32 span_id = 1;
 
-  // Optional: yes.
-  // Semantics: sent once the action is applied.
-  // Allowed result variants: void.
-  uint32 result_id = 11;
-
-  // See ActionTemplate.
+  // See ActionTemplate. A span has no result and no record level: it changes
+  // nothing but the record of the attempt, and it is always recorded.
+  reserved 11;
   string name = 12;
   uint32 parent_span_id = 13;
-  RecordLevel record = 14;
+  reserved 14;
 }
 
 // Type: 0x0451
@@ -542,15 +539,12 @@ message SpanEndActionMessage {
     Failure failure = 4;
   }
 
-  // Optional: yes.
-  // Semantics: sent once the action is applied.
-  // Allowed result variants: void.
-  uint32 result_id = 11;
-
-  // See ActionTemplate.
+  // See ActionTemplate. A span has no result and no record level: it changes
+  // nothing but the record of the attempt, and it is always recorded.
+  reserved 11;
   string name = 12;
   uint32 parent_span_id = 13;
-  RecordLevel record = 14;
+  reserved 14;
 }
 
 // --- Notifications ---

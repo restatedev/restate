@@ -25,7 +25,8 @@ use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
 use restate_worker_api::invoker::invocation_reader::{
-    EagerState, InvocationReader, InvocationReaderTransaction, JournalEntry, JournalKind,
+    EagerState, ErAttemptMetadata, InvocationReader, InvocationReaderTransaction, JournalEntry,
+    JournalKind,
 };
 use restate_worker_api::invoker::{InvokerHandle, JournalMetadata};
 use restate_worker_api::resources::ReservedResources;
@@ -57,6 +58,42 @@ impl InvocationReader for EmptyStorageReader {
         _key: &bytestring::ByteString,
         _budget: &mut LocalMemoryPool,
     ) -> Result<Option<(Bytes, LocalMemoryLease)>, Infallible> {
+        Ok(None)
+    }
+
+    async fn read_er_object_state_keys_budgeted(
+        &mut self,
+        _service_id: &ServiceId,
+        budget: &mut LocalMemoryPool,
+    ) -> Result<(Vec<Bytes>, LocalMemoryLease), Infallible> {
+        Ok((vec![], budget.empty_lease()))
+    }
+
+    async fn read_er_invocation_state_entry_budgeted(
+        &mut self,
+        _invocation_id: &InvocationId,
+        _key: &bytestring::ByteString,
+        _budget: &mut LocalMemoryPool,
+    ) -> Result<Option<(Bytes, LocalMemoryLease)>, Infallible> {
+        Ok(None)
+    }
+
+    async fn read_er_invocation_state_keys_budgeted(
+        &mut self,
+        _invocation_id: &InvocationId,
+        budget: &mut LocalMemoryPool,
+    ) -> Result<(Vec<Bytes>, LocalMemoryLease), Infallible> {
+        Ok((vec![], budget.empty_lease()))
+    }
+
+    async fn read_er_signal_budgeted(
+        &mut self,
+        _invocation_id: &InvocationId,
+        _name: &str,
+        _index: u32,
+        _budget: &mut LocalMemoryPool,
+    ) -> Result<Option<(restate_types::journal_v2::SignalResult, LocalMemoryLease)>, Infallible>
+    {
         Ok(None)
     }
 }
@@ -105,6 +142,39 @@ impl InvocationReaderTransaction for EmptyStorageReaderTransaction {
             futures::stream::empty(),
         )))
     }
+
+    async fn read_er_metadata(
+        &mut self,
+        _invocation_id: &InvocationId,
+    ) -> Result<Option<ErAttemptMetadata>, Self::Error> {
+        Ok(None)
+    }
+
+    async fn read_er_input_budgeted(
+        &mut self,
+        _invocation_id: &InvocationId,
+        _budget: &mut LocalMemoryPool,
+    ) -> Result<
+        Option<(
+            Vec<restate_types::invocation::Header>,
+            Bytes,
+            LocalMemoryLease,
+        )>,
+        Self::Error,
+    > {
+        Ok(None)
+    }
+
+    fn read_er_invocation_state_budgeted<'a>(
+        &'a mut self,
+        _invocation_id: &InvocationId,
+        _eager_state_config: &StatePreloadPolicy,
+        _budget: ClaimedMemoryPool<'a>,
+    ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error> {
+        Ok(EagerState::new_complete(IgnorePinnableMemoryStream::new(
+            futures::stream::empty(),
+        )))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -125,10 +195,24 @@ impl InvokerHandle for MockInvokerHandle {
         Ok(())
     }
 
-    fn notify_explicit_recovery(
+    fn notify_er_applied(&mut self, _invocation_id: InvocationId) -> Result<(), NotRunningError> {
+        Ok(())
+    }
+
+    fn notify_er_result(
         &mut self,
         _invocation_id: InvocationId,
-        _message: restate_worker_api::invoker::explicit_recovery::ErToInvoker,
+        _result_id: u32,
+        _result: restate_types::invocation::ResponseResult,
+    ) -> Result<(), NotRunningError> {
+        Ok(())
+    }
+
+    fn notify_er_signal(
+        &mut self,
+        _invocation_id: InvocationId,
+        _signal_id: restate_types::journal_v2::SignalId,
+        _index: u32,
     ) -> Result<(), NotRunningError> {
         Ok(())
     }
@@ -167,88 +251,5 @@ impl InvokerHandle for MockInvokerHandle {
         _resource: restate_worker_api::invoker::SuspensionResource,
     ) -> Result<(), NotRunningError> {
         Ok(())
-    }
-}
-
-impl restate_worker_api::invoker::explicit_recovery::ExplicitRecoveryReader for EmptyStorageReader {
-    type ErTransaction<'a> = EmptyStorageReaderTransaction;
-
-    fn er_transaction(&mut self) -> Result<Self::ErTransaction<'_>, Self::Error> {
-        Ok(EmptyStorageReaderTransaction)
-    }
-
-    async fn read_object_state(
-        &mut self,
-        _: &ServiceId,
-        _: &Bytes,
-    ) -> Result<Option<Bytes>, Infallible> {
-        Ok(None)
-    }
-
-    async fn read_object_state_keys(&mut self, _: &ServiceId) -> Result<Vec<Bytes>, Infallible> {
-        Ok(vec![])
-    }
-
-    async fn read_invocation_state(
-        &mut self,
-        _: &InvocationId,
-        _: &Bytes,
-    ) -> Result<Option<Bytes>, Infallible> {
-        Ok(None)
-    }
-
-    async fn read_invocation_state_keys(
-        &mut self,
-        _: &InvocationId,
-    ) -> Result<Vec<Bytes>, Infallible> {
-        Ok(vec![])
-    }
-
-    async fn read_signal(
-        &mut self,
-        _: &InvocationId,
-        _: &str,
-        _: u32,
-    ) -> Result<Option<restate_types::journal_v2::SignalResult>, Infallible> {
-        Ok(None)
-    }
-}
-
-impl restate_worker_api::invoker::explicit_recovery::ExplicitRecoveryReaderTransaction
-    for EmptyStorageReaderTransaction
-{
-    type Error = Infallible;
-
-    async fn read_er_metadata(
-        &mut self,
-        _: &InvocationId,
-    ) -> Result<Option<restate_worker_api::invoker::explicit_recovery::ErAttemptMetadata>, Infallible>
-    {
-        Ok(None)
-    }
-
-    async fn read_input(
-        &mut self,
-        _: &InvocationId,
-    ) -> Result<Option<(Vec<restate_types::invocation::Header>, Bytes)>, Infallible> {
-        Ok(None)
-    }
-
-    async fn read_object_state_preload(
-        &mut self,
-        _: &ServiceId,
-        _: &StatePreloadPolicy,
-        _: usize,
-    ) -> Result<(Vec<(Bytes, Bytes)>, bool), Infallible> {
-        Ok((vec![], false))
-    }
-
-    async fn read_invocation_state_preload(
-        &mut self,
-        _: &InvocationId,
-        _: &StatePreloadPolicy,
-        _: usize,
-    ) -> Result<(Vec<(Bytes, Bytes)>, bool), Infallible> {
-        Ok((vec![], false))
     }
 }

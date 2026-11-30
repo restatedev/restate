@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
@@ -25,7 +25,7 @@ use restate_types::invocation::{
     Header, InvocationInput, InvocationTarget, ResponseResult, ServiceInvocation,
     ServiceInvocationResponseSink, ServiceInvocationSpanContext, Source,
 };
-use restate_types::journal_events::{AttemptCause, WokenBy};
+use restate_types::journal_events::{AttemptCause, RecordLevel};
 use restate_types::journal_v2::UnresolvedFuture;
 use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
@@ -502,12 +502,17 @@ pub struct ExplicitRecoveryStatus {
     pub action_applied: bool,
     /// Why the current attempt started; once it ended, why the next one will. `None` before
     /// the first attempt.
-    pub cause: Option<(AttemptCause, Option<WokenBy>)>,
+    pub cause: Option<AttemptCause>,
     /// The end of the current attempt was recorded. An attempt that a new one replaces without
     /// it was lost.
     pub attempt_ended: bool,
     /// When the scheduler ran the current attempt.
     pub run_at: Option<MillisSinceEpoch>,
+    /// The record level of the recorded calls and attaches of the current attempt whose result
+    /// did not arrive yet, by result id. When the result arrives, its event is written at that
+    /// level and the entry is removed. Only for the journal of the attempt: an action that is
+    /// not recorded has no entry. Emptied when a new attempt runs.
+    pub awaited_recorded_results: BTreeMap<NonZeroU32, RecordLevel>,
 }
 
 impl ExplicitRecoveryStatus {
@@ -523,6 +528,7 @@ impl ExplicitRecoveryStatus {
             cause: None,
             attempt_ended: false,
             run_at: None,
+            awaited_recorded_results: BTreeMap::new(),
         }
     }
 }
