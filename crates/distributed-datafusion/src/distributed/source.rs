@@ -731,14 +731,19 @@ impl SourcePlan {
         if matches!(work, SourceWork::MultiGet(_)) && !reader.supports_primary_lookup() {
             return exec_err!("local query source has incompatible primary lookup capability");
         }
+        // A read takes the source's limit only if it always keeps the order the
+        // limit is for. An index read can scan instead, out of order, where the
+        // index isn't usable on the partition, such as while it is built: its
+        // first rows are then any rows, and only the sort that follows, under
+        // the fallback's bound, keeps the right ones. The source's own fetch
+        // still ends an index read in order.
+        let limit = match work {
+            SourceWork::IndexScan(_) => None,
+            _ => limit.map(|limit| limit as usize),
+        };
         let prepare = |access| {
             Arc::clone(&reader)
-                .prepare_read(
-                    access,
-                    Arc::clone(schema),
-                    predicate.clone(),
-                    limit.map(|l| l as usize),
-                )
+                .prepare_read(access, Arc::clone(schema), predicate.clone(), limit)
                 .map_err(external)
         };
         // Scans prepare once from the predicate and share it across partitions;
@@ -894,8 +899,10 @@ impl SourcePlan {
     /// What a partition read checks before it emits a row: the scan's whole
     /// planning-time predicate, if all of it is in the safe subset
     /// ([`emission`]), else nothing. Only for table and index scans without a
-    /// source fetch: the reader stops after that many raw rows, which a later
-    /// filter couldn't make up for.
+    /// source fetch. A fetch reaches a source only where no condition above it
+    /// remains to check, so its rows need no filter; a table scan's reader also
+    /// stops after that many raw rows, which a later filter couldn't make up
+    /// for.
     pub(super) fn emission_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         if self.descriptor.limit.is_some()
             || !matches!(
@@ -1064,8 +1071,10 @@ impl SourcePlan {
             stream,
         ));
         // Enforce the physical fetch contract even for registered readers that
-        // treat their limit as a hint. Production readers also stop materializing
-        // at the bound, rather than relying on cancellation after a full batch.
+        // treat their limit as a hint. Readers of table scans and lookups also
+        // stop materializing at the bound, rather than relying on cancellation
+        // after a full batch. An index read takes no bound (`bind_partition`):
+        // it ends here, a batch or so past it, its batches capped at the fetch.
         // The fetch counts emitted rows, so it follows the emission filter.
         Ok(Box::pin(LimitStream::new(
             match emission {
