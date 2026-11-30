@@ -56,8 +56,8 @@ pub use diagnostics::{
     QueryDiagnostics, QueryMetadata, QueryOperatorStats, QueryStats, QueryStatus,
 };
 pub use engine::{
-    NodeWarning, NodeWarnings, QueryEngine, QueryEngineVersion, QueryOptions, QueryResult,
-    QuerySession, SessionOptions, SessionTable,
+    NodeWarning, NodeWarnings, QUERY_CLIENT_HEADER, QUERY_ORIGIN_HEADER, QueryEngine,
+    QueryEngineVersion, QueryOptions, QueryResult, QuerySession, SessionOptions, SessionTable,
 };
 pub use writer::{RecordBatchWriter, WriteRecordBatchStream};
 
