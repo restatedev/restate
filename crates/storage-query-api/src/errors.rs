@@ -33,6 +33,7 @@ pub enum QueryExecutionError {
 pub fn error_kind(error: &DataFusionError) -> &'static str {
     match error.find_root() {
         DataFusionError::ArrowError(..) => "arrow",
+        DataFusionError::SQL(..) => "sql",
         DataFusionError::IoError(_) => "io",
         DataFusionError::NotImplemented(_) => "not-implemented",
         DataFusionError::Internal(_) => "internal",

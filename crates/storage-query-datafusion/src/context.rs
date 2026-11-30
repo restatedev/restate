@@ -21,11 +21,12 @@ use datafusion::prelude::SessionContext;
 use tokio::time::Instant;
 use tracing::{info, instrument};
 
+use restate_clock::UniqueTimestamp;
 use restate_core::Metadata;
 use restate_storage_query_api::errors::{QueryExecutionError, SessionError};
 use restate_storage_query_api::{
-    NodeWarnings, QueryEngine, QueryEngineTable, QueryEngineVersion, QueryMetadata, QueryOptions,
-    QueryResult, QuerySession, SessionOptions,
+    NodeWarnings, QueryEnd, QueryEngine, QueryEngineTable, QueryEngineVersion, QueryMetadata,
+    QueryOptions, QueryResult, QuerySession, SessionOptions,
 };
 use restate_types::config::{Configuration, ThrottlingOptions};
 use restate_types::errors::GenericError;
@@ -128,12 +129,39 @@ impl QuerySession for RestateQuerySession {
         let planning_started = Instant::now();
         let query_ts = self.query_clock.next();
         tracing::Span::current().record("query_ts", query_ts.as_u64());
+        let result = self.plan_and_execute(sql, query_ts, planning_started).await;
+        // A query's output stream logs its end; one that fails before it has one ends here.
+        if let Err(QueryExecutionError::DataFusion(error)) = &result {
+            QueryEnd::failed_before_output(
+                QueryEngineVersion::V1,
+                &self.session_id,
+                query_ts,
+                planning_started.elapsed(),
+                error,
+            )
+            .log();
+        }
+        result
+    }
+}
+
+impl RestateQuerySession {
+    /// Plans `sql` and starts executing it. The caller logs the query's end when
+    /// this fails.
+    async fn plan_and_execute(
+        &self,
+        sql: &str,
+        query_ts: UniqueTimestamp,
+        planning_started: Instant,
+    ) -> Result<QueryResult, QueryExecutionError> {
         // Attach the timestamp to this execution's state, leaving the reusable
         // session untouched. Planning and task contexts inherit the typed extension.
         let mut state = self.ctx.state();
         state.config_mut().set_extension(Arc::new(query_ts));
         let statement = state.sql_to_statement(sql, &datafusion::config::Dialect::PostgreSQL)?;
         let redacted_sql = redact_statement(&statement);
+        // Logged before planning, so a query stuck in planning shows no end.
+        info!(target: "query_engine", session = %self.session_id, query_ts = query_ts.as_u64(), engine = QueryEngineVersion::V1.as_str(), headers = ?self.opts.headers, query = %redacted_sql, "Executing query");
         let plan = state.statement_to_plan(statement).await?;
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -161,7 +189,6 @@ impl QuerySession for RestateQuerySession {
             redacted_sql,
             planning_duration: planning_started.elapsed(),
         };
-        info!(target: "query_engine", session = %metadata.session_id, query_ts = metadata.query_ts.as_u64(), headers = ?metadata.headers, query = %metadata.redacted_sql, "Executing query");
         let node_warnings = collect_node_warnings(&physical_plan);
         let execution_started = Instant::now();
         let stream = execute_stream(Arc::clone(&physical_plan), task_ctx)?;
@@ -169,6 +196,8 @@ impl QuerySession for RestateQuerySession {
             stream,
             physical_plan,
             node_warnings,
+            &metadata,
+            QueryEngineVersion::V1,
             planning_started,
             execution_started,
         );
