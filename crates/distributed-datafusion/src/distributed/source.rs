@@ -731,14 +731,19 @@ impl SourcePlan {
         if matches!(work, SourceWork::MultiGet(_)) && !reader.supports_primary_lookup() {
             return exec_err!("local query source has incompatible primary lookup capability");
         }
+        // A read takes the source's limit only if it always keeps the order the
+        // limit is for. An index read can scan instead, out of order, where the
+        // index isn't usable on the partition, such as while it is built: its
+        // first rows are then any rows, and only the sort that follows, under
+        // the fallback's bound, keeps the right ones. The source's own fetch
+        // still ends an index read in order.
+        let limit = match work {
+            SourceWork::IndexScan(_) => None,
+            _ => limit.map(|limit| limit as usize),
+        };
         let prepare = |access| {
             Arc::clone(&reader)
-                .prepare_read(
-                    access,
-                    Arc::clone(schema),
-                    predicate.clone(),
-                    limit.map(|l| l as usize),
-                )
+                .prepare_read(access, Arc::clone(schema), predicate.clone(), limit)
                 .map_err(external)
         };
         // Scans prepare once from the predicate and share it across partitions;
