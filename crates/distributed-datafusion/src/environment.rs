@@ -159,10 +159,12 @@ impl DataFusionEnv {
     /// spill-file directory; `None` retains DataFusion's default policy. `default_parallelism`
     /// sets the target partition count, with `None` or zero retaining DataFusion's default.
     ///
-    /// Session defaults enable the information schema, use a batch size of 128, and resolve
-    /// unqualified tables in `restate.public`. `datafusion_options` are applied last and may
-    /// override these settings, including the target partition count, but not
-    /// `datafusion.execution.enable_nlj_coordinated_fallback`, which V2 keeps off.
+    /// Session defaults enable the information schema, use a batch size of 128, let a hash
+    /// join publish up to 10,000 keys (512 KiB) as an `IN` list (`JOIN_KEY_LIST_MAX_VALUES`,
+    /// `JOIN_KEY_LIST_MAX_BYTES`), and resolve unqualified tables in `restate.public`.
+    /// `datafusion_options` are applied last and may override these settings, including the
+    /// target partition count, but not `datafusion.execution.enable_nlj_coordinated_fallback`,
+    /// which V2 keeps off.
     /// Query execution requires the binary's [`restate_clock::ClockUpkeep`] to be running.
     ///
     /// # Errors

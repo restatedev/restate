@@ -182,6 +182,8 @@ pub(super) struct InvocationTaskOutput {
     pub(super) invocation_id: InvocationId,
     pub(super) fencing_token: FencingToken,
     pub(super) inner: InvocationTaskOutputInner,
+    /// When the task produced this output.
+    pub(super) received_at: tokio::time::Instant,
 }
 
 /// Rough weight of the heap allocations of outputs whose payload isn't measured.
@@ -653,6 +655,7 @@ impl<Schemas> InvocationTask<Schemas> {
     /// Send a non-terminal message to the invoker main loop.
     pub(crate) fn send_invoker_tx(&self, invocation_task_output_inner: InvocationTaskOutputInner) {
         self.invoker_tx.send(InvocationTaskOutput {
+            received_at: tokio::time::Instant::now(),
             invocation_id: self.invocation_id,
             fencing_token: self.fencing_token,
             inner: invocation_task_output_inner,

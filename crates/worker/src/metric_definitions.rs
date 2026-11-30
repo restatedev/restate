@@ -56,6 +56,7 @@ pub const USAGE_LEADER_JOURNAL_ENTRY_COUNT: &str = "restate.usage.leader_journal
 pub const USAGE_LEADER_JOURNAL_ENTRY_BYTES: &str = "restate.usage.leader_journal_entry_bytes.total";
 pub const USAGE_LEADER_QUANTIZED_ACTION_COUNT: &str =
     "restate.usage.leader_quantized_action_count.total";
+pub const USAGE_LEADER_HOT_KEY_COUNT: &str = "restate.usage.leader_hot_key_count.total";
 
 pub const NUM_PARTITIONS: &str = "restate.num_partitions";
 pub const NUM_ACTIVE_PARTITIONS: &str = "restate.num_active_partitions";
@@ -73,6 +74,9 @@ pub const PARTITION_SHUFFLE_MESSAGE_COUNT: &str = "restate.partition.shuffle.mes
 pub const PARTITION_SHUFFLE_INFLIGHT_RECORDS: &str = "restate.partition.shuffle.inflight";
 
 pub const SELF_PROPOSER_INFLIGHT: &str = "restate.partition.self_proposer.inflight";
+pub const SELF_PROPOSER_PENDING: &str = "restate.partition.self_proposer.pending";
+pub const SELF_PROPOSER_RECEIVE_TO_PROPOSE: &str =
+    "restate.partition.self_proposer.receive_to_propose.seconds";
 pub const SELF_PROPOSER_CONGESTION_CONTROL_LIMIT: &str =
     "restate.partition.self_proposer.congestion_control_limit";
 pub const SELF_PROPOSER_CONGESTION_CONTROL_GATED: &str =
@@ -83,6 +87,16 @@ pub(crate) fn describe_metrics() {
         SELF_PROPOSER_INFLIGHT,
         Unit::Count,
         "Records admitted by each self-proposer flow awaiting local application acknowledgement"
+    );
+    describe_gauge!(
+        SELF_PROPOSER_PENDING,
+        Unit::Count,
+        "Messages waiting in the invoker-effect or network-event input queue of the self-proposer"
+    );
+    describe_histogram!(
+        SELF_PROPOSER_RECEIVE_TO_PROPOSE,
+        Unit::Seconds,
+        "Time from an invocation task's output, or a network RPC's receipt, until the self-proposer enqueues its records for appending; excludes work that proposed nothing"
     );
     describe_gauge!(
         SELF_PROPOSER_CONGESTION_CONTROL_LIMIT,
@@ -156,6 +170,12 @@ pub(crate) fn describe_metrics() {
         USAGE_LEADER_QUANTIZED_ACTION_COUNT,
         Unit::Count,
         "Count of journal entries processed by partition leaders, where each entry counts as max(1, ceil(size / worker.quantized-action-size)). Only emitted if worker.quantized-action-size is set"
+    );
+
+    describe_counter!(
+        USAGE_LEADER_HOT_KEY_COUNT,
+        Unit::Count,
+        "Count of partition keys that reached worker.hot-key-threshold actions within a one-minute window on partition leaders. A partition key that stays hot counts once per window. Only emitted if worker.hot-key-threshold is set"
     );
 
     describe_histogram!(

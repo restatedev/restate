@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 
 use bytes::Bytes;
 use tokio::sync::{oneshot, watch};
+use tokio::time::Instant;
 
 use restate_platform::memory::EstimatedMemorySize;
 
@@ -31,6 +32,7 @@ pub struct Incoming<M> {
     inner: M,
     peer: GenerationalNodeId,
     metadata_version: PeerMetadataVersion,
+    received_at: Instant,
 }
 
 impl<M> Incoming<M> {
@@ -44,13 +46,20 @@ impl<M> Incoming<M> {
         inner: M,
         peer: GenerationalNodeId,
         metadata_version: PeerMetadataVersion,
+        received_at: Instant,
     ) -> Self {
         Self {
             protocol_version,
             inner,
             peer,
             metadata_version,
+            received_at,
         }
+    }
+
+    /// When this node received the message, kept across message type conversions.
+    pub fn received_at(&self) -> Instant {
+        self.received_at
     }
 
     /// Sender's metadata version if it was set in headers
@@ -295,6 +304,7 @@ impl<S: Service> Incoming<RawSvcRpc<S>> {
             },
             peer: raw.peer,
             metadata_version: raw.metadata_version,
+            received_at: raw.received_at,
         }
     }
 
@@ -311,6 +321,7 @@ impl<S: Service> Incoming<RawSvcRpc<S>> {
             },
             peer: self.peer,
             metadata_version: self.metadata_version,
+            received_at: self.received_at,
         }
     }
 
@@ -354,6 +365,7 @@ impl<S: Service> Incoming<RawSvcRpc<S>> {
             protocol_version: self.protocol_version,
             peer: self.peer,
             metadata_version: self.metadata_version,
+            received_at: self.received_at,
         }
     }
 }
@@ -412,6 +424,7 @@ impl<S: Service> Incoming<RawSvcUnary<S>> {
             },
             peer: raw.peer,
             metadata_version: raw.metadata_version,
+            received_at: raw.received_at,
         }
     }
 
@@ -427,6 +440,7 @@ impl<S: Service> Incoming<RawSvcUnary<S>> {
             },
             peer: self.peer,
             metadata_version: self.metadata_version,
+            received_at: self.received_at,
         }
     }
 
@@ -469,6 +483,7 @@ impl<S: Service> Incoming<RawSvcUnary<S>> {
             protocol_version: self.protocol_version,
             peer: self.peer,
             metadata_version: self.metadata_version,
+            received_at: self.received_at,
         }
     }
 }
@@ -528,6 +543,7 @@ impl<S: Service> Incoming<RawSvcWatch<S>> {
             },
             peer: raw.peer,
             metadata_version: raw.metadata_version,
+            received_at: raw.received_at,
         }
     }
 
@@ -544,6 +560,7 @@ impl<S: Service> Incoming<RawSvcWatch<S>> {
             },
             peer: self.peer,
             metadata_version: self.metadata_version,
+            received_at: self.received_at,
         }
     }
 
@@ -598,6 +615,7 @@ impl<S: Service> Incoming<RawSvcWatch<S>> {
             protocol_version: self.protocol_version,
             peer: self.peer,
             metadata_version: self.metadata_version,
+            received_at: self.received_at,
         }
     }
 }
