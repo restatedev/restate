@@ -9500,6 +9500,7 @@ dependencies = [
  "metrics",
  "opentelemetry",
  "parking_lot 0.12.5",
+ "priority-queue",
  "prost",
  "rand 0.10.2",
  "restate-bifrost",
