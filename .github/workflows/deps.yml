@@ -16,7 +16,7 @@ on:
 jobs:
   advisories:
     timeout-minutes: 10
-    runs-on: warp-ubuntu-latest-x64-2x
+    runs-on: nscloud-ubuntu-24.04-amd64-2x8
     continue-on-error: true
     steps:
     - uses: actions/checkout@v4.4.0
@@ -26,7 +26,7 @@ jobs:
 
   bans:
     timeout-minutes: 10
-    runs-on: warp-ubuntu-latest-x64-2x
+    runs-on: nscloud-ubuntu-24.04-amd64-2x8
     steps:
     - uses: actions/checkout@v4.4.0
     - uses: EmbarkStudios/cargo-deny-action@v2.1.1

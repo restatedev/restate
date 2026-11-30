@@ -23,7 +23,7 @@ env:
 
 jobs:
   release-helm-chart:
-    runs-on: warp-ubuntu-latest-x64-2x
+    runs-on: nscloud-ubuntu-24.04-amd64-2x8
     permissions:
       contents: read
       packages: write

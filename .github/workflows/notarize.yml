@@ -13,7 +13,7 @@ env:
 
 jobs:
   notarize:
-    runs-on: warp-macos-latest-arm64-6x
+    runs-on: nscloud-macos-sequoia-arm64-6x14
     strategy:
       matrix:
         app_name:

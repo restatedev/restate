@@ -16,7 +16,10 @@ permissions:
 
 jobs:
   pullfrog:
-    runs-on: warp-ubuntu-latest-x64-8x
+    runs-on:
+      - nscloud-ubuntu-24.04-amd64-8x32-with-cache
+      - nscloud-cache-size-50gb
+      - nscloud-cache-tag-restate-pullfrog-v1
     permissions:
       id-token: write
       contents: read
@@ -34,10 +37,9 @@ jobs:
           rustflags: ""
           cache: false
       - name: Setup Rust Caching
-        uses: WarpBuilds/rust-cache@v2.9.1 # a fork of Swatinem/rust-cache@v2 that uses warpbuild cache
+        uses: namespacelabs/nscloud-cache-action@v1.7.0
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: "true"
+          cache: rust
       - name: Install protoc
         uses: $/.github/actions/install-protoc
       - name: Install nextest

@@ -15,7 +15,7 @@ jobs:
   release-notes:
     permissions:
       contents: write
-    runs-on: warp-ubuntu-latest-x64-2x
+    runs-on: nscloud-ubuntu-24.04-amd64-2x8
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
