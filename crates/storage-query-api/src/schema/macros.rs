@@ -233,7 +233,8 @@
 /// A declaration may use `row: for<'a> BorrowedRow<'a>, append: append_row,`
 /// to supply a borrowed row family and its projection-aware writer instead.
 /// An optional `internal { column: NativeType, ... }` block adds native columns
-/// without SQL exposure. `primary_key: column,` identifies a complete native key.
+/// without SQL exposure. `primary_key: column,` names the column of a complete
+/// native key and makes the schema a [`PrimarySchema`](crate::schema::index::PrimarySchema).
 /// Exposed columns require an Arrow representation; the selection-only form also
 /// supports aliases and optional Arrow views.
 ///
@@ -696,10 +697,11 @@ macro_rules! define_schema {
                     $($columns)*
                 } $(internal { $($internal)* })?
             );
-            $(impl $crate::schema::index::PrimarySchema for [<$schema:camel>] {
-                type PrimaryKey = <Self as [<$schema:camel ColumnTypes>]>::[<$primary_key:camel>];
-                const PRIMARY_KEY_COLUMN: Self::Column = [<$schema:camel Column>]::[<$primary_key:camel>];
-            })?
+            $(
+                impl $crate::schema::index::PrimarySchema for [<$schema:camel>] {}
+                // The declared key column must exist.
+                const _: [<$schema:camel Column>] = [<$schema:camel Column>]::[<$primary_key:camel>];
+            )?
         }
     };
     (

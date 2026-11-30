@@ -14,88 +14,9 @@ use restate_storage_api::vqueue_table::Stage;
 use restate_types::identifiers::CanonicalEntryId;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::VQueueId;
-use restate_util_string::ReString;
 
 use super::{invocation_status, vqueue_entry_status};
 use crate::schema::index::lane;
-
-crate::define_schema! {
-    /// Persisted entries ordered by stage, service, next transition time, and sequence.
-    pub EntryNextAtByService {
-        #[starts_with]
-        stage: Stage,
-        #[starts_with]
-        service_name: ReString,
-        next_at: MillisSinceEpoch,
-        seq: u64,
-        canonical_id: CanonicalEntryId,
-    }
-}
-
-crate::define_schema! {
-    /// Persisted virtual-object entries ordered by identity, stage, and newest transition.
-    pub EntryByVirtualObject {
-        #[starts_with]
-        service_name: ReString,
-        #[starts_with]
-        scope: Option<ReString>,
-        #[starts_with]
-        key: ReString,
-        #[starts_with]
-        stage: Stage,
-        transitioned_at: MillisSinceEpoch,
-        canonical_id: CanonicalEntryId,
-    }
-}
-
-crate::define_schema! {
-    /// Persisted virtual-object entries ordered by identity, stage, next time, and sequence.
-    pub EntryNextAtByVirtualObject {
-        #[starts_with]
-        service_name: ReString,
-        #[starts_with]
-        scope: Option<ReString>,
-        #[starts_with]
-        key: ReString,
-        #[starts_with]
-        stage: Stage,
-        next_at: MillisSinceEpoch,
-        seq: u64,
-        canonical_id: CanonicalEntryId,
-    }
-}
-
-crate::define_schema! {
-    /// Persisted VQueues ordered by descending non-completed count and recency.
-    pub BusyVQueue {
-        total_non_completed: u64,
-        last_modified: MillisSinceEpoch,
-        #[starts_with]
-        scope: Option<ReString>,
-        vqueue_id: VQueueId,
-    }
-}
-
-crate::define_schema! {
-    /// Persisted entry-index records ordered by stage and newest transition first.
-    pub EntryByStage {
-        #[starts_with]
-        stage: Stage,
-        transitioned_at: MillisSinceEpoch,
-        canonical_id: CanonicalEntryId,
-    }
-}
-
-crate::define_schema! {
-    /// Persisted entry-index records ordered by stage and next transition time.
-    pub EntryNextAtByStage {
-        #[starts_with]
-        stage: Stage,
-        next_at: MillisSinceEpoch,
-        seq: u64,
-        canonical_id: CanonicalEntryId,
-    }
-}
 
 crate::define_schema! {
     /// Vqueue stage entries, the scheduler's per-stage queues, as an index of entry

@@ -41,6 +41,7 @@ mod partition_db;
 mod partition_store;
 mod partition_store_manager;
 mod partition_store_snapshot;
+#[cfg(any(test, feature = "test-util"))]
 pub mod population;
 pub mod promise_table;
 pub mod query_read;

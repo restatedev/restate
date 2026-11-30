@@ -19,15 +19,16 @@
 //! and `None` means "absent", never "unknown". Inserting with `old = None` for a
 //! key that exists would write it a second time.
 //!
-//! For example, an entry moving from `inbox` to `running` in a stage index:
-//! `update_secondary_index_with_id(id, Some(&inbox_key), Some(&running_key))`
-//! single-deletes the first and puts the second. An entry the index does not reflect yet (see
-//! `registry::active`) passes `None` as `old` and only gets its new key.
+//! Each key comes with its value ([`IndexValue`](super::IndexValue)), `()` for an
+//! index of keys only. For example, an entry moving from `inbox` to `running` in
+//! a stage index: `update_secondary_index_entry_with_id(id, Some((&inbox_key,
+//! value)), Some((&running_key, value)))` single-deletes the first and puts the
+//! second. An entry the index does not reflect yet (see `registry::active`)
+//! passes `None` as `old` and only gets its new key.
 //!
-//! An index with a value ([`IndexValue`](super::IndexValue)) passes each key with
-//! its value. Unchanged means the same key and the same encoded value; a new value
-//! under the same key single-deletes the key and puts it again, never a second Put
-//! over the first, which a later SingleDelete would leave behind.
+//! Unchanged means the same key and the same encoded value; a new value under
+//! the same key single-deletes the key and puts it again, never a second Put over
+//! the first, which a later SingleDelete would leave behind.
 
 use crate::keys::header::IndexScope;
 use crate::keys::{IndexKeyPrefix, KeyKind};
@@ -36,23 +37,6 @@ use crate::{PartitionStoreTransaction, StorageRead};
 use super::{IndexValueOf, IndexValueRef, SecondaryIndex, SecondaryIndexKey};
 
 impl PartitionStoreTransaction<'_> {
-    /// Replaces the entry's key in the registered index `id` of this partition:
-    /// removes `old`, writes `new` with an empty value, nothing when both encode
-    /// to the same key. `old` must be the key the index holds now (see the module
-    /// doc); `None` means absent, as for an entry the index does not reflect yet.
-    /// Reads nothing.
-    pub fn update_secondary_index_with_id<K>(&mut self, id: u32, old: Option<&K>, new: Option<&K>)
-    where
-        K: SecondaryIndexKey,
-        K::Index: SecondaryIndex<Scope = IndexScope, Value = ()>,
-    {
-        self.update_secondary_index_entry_with_id(
-            id,
-            old.map(|key| (key, ())),
-            new.map(|key| (key, ())),
-        );
-    }
-
     /// Replaces the entry's key and value in the registered index `id` of this
     /// partition: removes `old`, writes `new`, nothing when both encode to the
     /// same key and value. `old` must be what the index holds now (see the module
@@ -271,14 +255,14 @@ mod tests {
 
         let mut tx = store.transaction();
         let empty_size = tx.estimated_size_in_bytes();
-        tx.update_secondary_index_with_id::<TestIndexKey>(ID, None, None);
+        tx.update_secondary_index_entry_with_id::<TestIndexKey>(ID, None, None);
         assert_eq!(tx.estimated_size_in_bytes(), empty_size);
-        tx.update_secondary_index_with_id(ID, None, Some(&inbox));
-        tx.update_secondary_index_with_id(ID, None, Some(&other));
+        tx.update_secondary_index_entry_with_id(ID, None, Some((&inbox, ())));
+        tx.update_secondary_index_entry_with_id(ID, None, Some((&other, ())));
         let inserted_size = tx.estimated_size_in_bytes();
         // Distinct objects encoding the same key must not issue a second Put.
         let unchanged = TestIndexKey::borrowed(Stage::Inbox, "svc", Reverse(at), id);
-        tx.update_secondary_index_with_id(ID, Some(&inbox), Some(&unchanged));
+        tx.update_secondary_index_entry_with_id(ID, Some((&inbox, ())), Some((&unchanged, ())));
         assert_eq!(tx.estimated_size_in_bytes(), inserted_size);
         assert!(
             tx.get(KeyKind::SecondaryIndex, encoded(&inbox))
@@ -295,8 +279,8 @@ mod tests {
 
         // Two transitions in one batch, including a timestamp-only change.
         let mut tx = store.transaction();
-        tx.update_secondary_index_with_id(ID, Some(&inbox), Some(&running));
-        tx.update_secondary_index_with_id(ID, Some(&running), Some(&newer));
+        tx.update_secondary_index_entry_with_id(ID, Some((&inbox, ())), Some((&running, ())));
+        tx.update_secondary_index_entry_with_id(ID, Some((&running, ())), Some((&newer, ())));
         assert!(
             tx.get(KeyKind::SecondaryIndex, encoded(&inbox))
                 .unwrap()
@@ -313,7 +297,7 @@ mod tests {
                 .is_some()
         );
         let updated_size = tx.estimated_size_in_bytes();
-        tx.update_secondary_index_with_id(ID, Some(&newer), Some(&newer));
+        tx.update_secondary_index_entry_with_id(ID, Some((&newer, ())), Some((&newer, ())));
         assert_eq!(tx.estimated_size_in_bytes(), updated_size);
         assert_eq!(
             index_keys(&observer).await,
@@ -328,7 +312,7 @@ mod tests {
 
         // Uncommitted removal is rolled back by dropping the transaction.
         let mut tx = store.transaction();
-        tx.update_secondary_index_with_id(ID, Some(&newer), None);
+        tx.update_secondary_index_entry_with_id(ID, Some((&newer, ())), None);
         drop(tx);
         assert_eq!(
             index_keys(&observer).await,
@@ -336,8 +320,8 @@ mod tests {
         );
 
         let mut tx = store.transaction();
-        tx.update_secondary_index_with_id(ID, Some(&newer), None);
-        tx.update_secondary_index_with_id(ID, Some(&other), None);
+        tx.update_secondary_index_entry_with_id(ID, Some((&newer, ())), None);
+        tx.update_secondary_index_entry_with_id(ID, Some((&other, ())), None);
         tx.commit().await.unwrap();
         drop(tx);
         assert!(index_keys(&observer).await.is_empty());
@@ -345,8 +329,8 @@ mod tests {
         // Reusing an old key starts a new Put/SingleDelete lifetime, even when both
         // operations are in the same transaction.
         let mut tx = store.transaction();
-        tx.update_secondary_index_with_id(ID, None, Some(&inbox));
-        tx.update_secondary_index_with_id(ID, Some(&inbox), None);
+        tx.update_secondary_index_entry_with_id(ID, None, Some((&inbox, ())));
+        tx.update_secondary_index_entry_with_id(ID, Some((&inbox, ())), None);
         tx.commit().await.unwrap();
         drop(tx);
         assert!(index_keys(&observer).await.is_empty());

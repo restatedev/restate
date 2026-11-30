@@ -123,7 +123,12 @@ fn apply_inbox_index(
     let (old, new) = (before.and_then(project), after.and_then(project));
     if old != new {
         let key = |(at, id)| InboxIndexKey::borrowed(Stage::Inbox, at, id);
-        storage.update_secondary_index_with_id(id, old.map(key).as_ref(), new.map(key).as_ref());
+        let (old, new) = (old.map(key), new.map(key));
+        storage.update_secondary_index_entry_with_id(
+            id,
+            old.as_ref().map(|key| (key, ())),
+            new.as_ref().map(|key| (key, ())),
+        );
     }
 }
 
@@ -316,15 +321,8 @@ async fn untouched_entries_are_adopted_and_touched_ones_maintained() {
     // A Complete index is complete: its pass already indexed the entry.
     let mut tx = store.transaction();
     let canonical = key.to_canonical_entry_id(qid.partition_key());
-    tx.update_secondary_index_with_id(
-        complete,
-        None,
-        Some(&InboxIndexKey::borrowed(
-            Stage::Inbox,
-            Reverse(stats[0].transitioned_at),
-            canonical,
-        )),
-    );
+    let key = InboxIndexKey::borrowed(Stage::Inbox, Reverse(stats[0].transitioned_at), canonical);
+    tx.update_secondary_index_entry_with_id(complete, None, Some((&key, ())));
     tx.commit().await.unwrap();
     drop(tx);
 
@@ -389,9 +387,8 @@ async fn untouched_entries_are_adopted_and_touched_ones_maintained() {
     store.set_published_registry(PublishedRegistry::default());
     let mut tx = store.transaction();
     tx.create_vqueue_entry_status(&context, state(Stage::Inbox, &stats[0]));
-    let key = InboxIndexKey::borrowed(Stage::Inbox, Reverse(stats[0].transitioned_at), canonical);
-    tx.update_secondary_index_with_id(maintaining, None, Some(&key));
-    tx.update_secondary_index_with_id(complete, None, Some(&key));
+    tx.update_secondary_index_entry_with_id(maintaining, None, Some((&key, ())));
+    tx.update_secondary_index_entry_with_id(complete, None, Some((&key, ())));
     tx.commit().await.unwrap();
     drop(tx);
     store.set_published_registry(PublishedRegistry::new(

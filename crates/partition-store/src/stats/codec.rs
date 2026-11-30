@@ -16,8 +16,8 @@ use zerocopy::{TryFromBytes, big_endian};
 use restate_storage_api::StorageError;
 use restate_types::sharding::PartitionId;
 
+use crate::keys::KeyKind;
 use crate::keys::header::{HeaderBounds, IndexScope, KeyHeader};
-use crate::keys::{KeyDecoder, KeyKind};
 use crate::registry::IndexKind;
 use crate::table::ReadMetadata;
 
@@ -129,13 +129,6 @@ impl<T: EncodeStatKey<C>, C: Stat> EncodeStatKey<C> for &T {
     }
 }
 
-/// Decodes a key payload after its fixed prefix has been checked and removed.
-pub trait DecodeStatKey<C: Stat + ?Sized> {
-    fn decode(bytes: &mut &[u8]) -> crate::Result<Self>
-    where
-        Self: Sized;
-}
-
 /// Encoding of a materialized statistic value, distinct from a pending merge operand.
 pub trait StatValueCodec {
     fn serialized_len(&self) -> usize;
@@ -152,20 +145,6 @@ pub trait StatMergeValueCodec {
     fn deserialize_from(bytes: &[u8]) -> crate::Result<Self>
     where
         Self: Sized;
-}
-
-impl<'a, C> KeyDecoder<'a, C, 0> {
-    pub fn try_full_decode<S>(mut self) -> Result<C, StorageError>
-    where
-        C: DecodeStatKey<S>,
-        S: Stat,
-    {
-        let decoded = C::decode(&mut self.remaining)?;
-        if !self.remaining.is_empty() {
-            return Err(StorageError::DataIntegrityError);
-        }
-        Ok(decoded)
-    }
 }
 
 // ** Concrete Implementations for types **

@@ -183,7 +183,7 @@ async fn compound_bounds_skip_keys_and_carry_between_services() {
         // Exercise the public stats path, including value decoding and callbacks.
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         read_stats::<VirtualObjectStats, _, _>(&store, &filter, move |key, _| {
-            let key = key.try_full_decode::<VirtualObjectStats>().unwrap();
+            let key = key.decode_all().unwrap();
             let mut bytes = Vec::new();
             VirtualObjectStats::encode_key(partition, key, &mut bytes);
             sender.send(bytes).unwrap();

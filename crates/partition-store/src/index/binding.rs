@@ -62,9 +62,9 @@
 //!   ([`bucket_source`]); a view's reference is a column of its primary, or the
 //!   view doesn't compile. A column restricts its field
 //!   only through a codec of its own type: a generated selection hands the
-//!   view's hook each field's codec ([`reads_column`] states it by hand); the
-//!   value's field names, types and optionality are destructured in a typed
-//!   function next to each binding.
+//!   view's hook each field's codec (`ColumnField`), which prepares only
+//!   conditions on the codec's own literal type; the value's field names, types
+//!   and optionality are destructured in a typed function next to each binding.
 //! - **A test**, for what types can't say: a codec's direction against its
 //!   bytes, the bucket a write stores against the buckets a read takes, a
 //!   reference assembled from a key against the one its entry has, the stored
@@ -486,35 +486,6 @@ where
 {
     C::try_prepare_value(&ValuePredicate::In(values.to_vec()), literals)
 }
-
-/// A codec through which a column of native type `T` restricts its key field:
-/// its predicates compare `T`s.
-pub trait ReadsColumn<T>: OrderedFieldCodec {}
-
-impl<C: FieldPredicateCodec> ReadsColumn<C::Literal> for C {}
-
-/// Compiles only where codec `C` reads columns of type `T`: a binding calls it
-/// for each column that restricts a key field, as the key's selection does when
-/// it passes the column's predicate to the codec.
-///
-/// ```
-/// use restate_partition_store::index::reads_column;
-/// use restate_partition_store::keys::codecs::ReverseUniqueTimestampCodec;
-/// use restate_types::time::MillisSinceEpoch;
-///
-/// // `created_at`, in milliseconds, restricts a field of reversed times.
-/// const _: () = reads_column::<ReverseUniqueTimestampCodec, MillisSinceEpoch>();
-/// ```
-///
-/// A codec of another type doesn't compile:
-///
-/// ```compile_fail,E0271
-/// # use restate_partition_store::index::reads_column;
-/// # use restate_partition_store::keys::codecs::SeqCodec;
-/// # use restate_types::time::MillisSinceEpoch;
-/// const _: () = reads_column::<SeqCodec, MillisSinceEpoch>();
-/// ```
-pub const fn reads_column<C: ReadsColumn<T>, T>() {}
 
 /// A stored time a [`TimeBucket`] derives its bucket from: the
 /// `UniqueTimestamp` its `write` takes, stored in either direction.
