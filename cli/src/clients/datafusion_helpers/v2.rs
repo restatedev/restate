@@ -304,6 +304,27 @@ pub async fn count_active_invocations_lower_bound(
     Ok(client.run_count_agg_query(count_query).await?)
 }
 
+/// Whether the server reads pages of invocations through its indexes (v1.8.2
+/// and newer, which show `transitioned_at` and `completed`), when ordered by one
+/// timestamp alone: an index orders by one column, so a tie-breaker such as
+/// `inv.id` makes the page a scan.
+pub async fn reads_invocation_pages_by_index(client: &DataFusionHttpClient) -> Result<bool> {
+    Ok(client
+        .check_columns_exists("sys_invocation", &["transitioned_at", "completed"])
+        .await?)
+}
+
+/// `order` with the invocation ID last, so that invocations at the same time
+/// show in the same order every time. For the query that loads a page's
+/// invocations by ID, where sorting them costs nothing.
+fn with_id_tie_breaker(order: &str) -> String {
+    if order.is_empty() || order.trim_end().ends_with("inv.id") {
+        order.to_owned()
+    } else {
+        format!("{order}, inv.id")
+    }
+}
+
 pub async fn find_active_invocations(
     client: &DataFusionHttpClient,
     filter: &str,
@@ -598,7 +619,7 @@ async fn find_active_invocations_post_1_5(
         client,
         id_rows.into_iter().take(limit).map(|row| row.id).collect(),
         filter,
-        order,
+        &with_id_tie_breaker(order),
     )
     .await?;
 
@@ -667,10 +688,17 @@ pub async fn get_service_invocations(
     limit_active: usize,
 ) -> Result<Vec<Invocation>> {
     // Active invocations analysis
+    // The most recently created, which a server that reads pages through its
+    // indexes reads from the service's run of `entry_by_created/1`.
+    let order = if reads_invocation_pages_by_index(client).await? {
+        "ORDER BY inv.created_at DESC"
+    } else {
+        "ORDER BY inv.modified_at DESC, inv.id"
+    };
     Ok(find_active_invocations(
         client,
         &format!("WHERE inv.target_service_name = '{service}'"),
-        "ORDER BY inv.modified_at DESC, inv.id",
+        order,
         limit_active,
     )
     .await?
