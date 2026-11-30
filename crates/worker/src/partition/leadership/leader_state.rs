@@ -400,6 +400,11 @@ impl LeaderState {
         // wakers get registered. Otherwise, we might miss their completion if we return pending.
         while let Poll::Ready(Some(_)) = state.awaiting_rpc_self_propose.poll_next_unpin(cx) {}
 
+        self.self_proposer_scheduler.report_pending(
+            self.invoker_stream.as_ref().len(),
+            self.network_events_stream.as_ref().len(),
+        );
+
         if records_admitted > 0 {
             // Track the committed LSN only for rounds that admitted records.
             self.self_proposer_scheduler.on_round_end(
@@ -797,19 +802,27 @@ impl<T: LeaderEventHandler> FlowPoll<T> {
     fn dispatch(
         self,
         state: &mut LeaderEventHandlerState<'_>,
-        decision: SchedulerDecision<'_>,
+        mut decision: SchedulerDecision<'_>,
     ) -> Result<WrittenRecords, Error> {
         match self {
-            FlowPoll::Ready(handler) => match handler.handle(state) {
-                Ok(result) => {
-                    decision.on_proposal_enqueued(result);
-                    Ok(result)
+            FlowPoll::Ready(handler) => {
+                let received_at = handler.received_at();
+                match handler.handle(state) {
+                    Ok(result) => {
+                        if result.records_written > 0
+                            && let Some(received_at) = received_at
+                        {
+                            decision.record_receive_to_propose(received_at);
+                        }
+                        decision.on_proposal_enqueued(result);
+                        Ok(result)
+                    }
+                    Err(e) => {
+                        decision.on_error();
+                        Err(e)
+                    }
                 }
-                Err(e) => {
-                    decision.on_error();
-                    Err(e)
-                }
-            },
+            }
             FlowPoll::Pending => {
                 decision.on_pending();
                 Ok(NOOP_PROPOSAL)
@@ -831,6 +844,11 @@ impl<T: LeaderEventHandler> FlowPoll<T> {
 }
 
 trait LeaderEventHandler {
+    /// When this node received the work behind this event, if known.
+    fn received_at(&self) -> Option<Instant> {
+        None
+    }
+
     fn handle(self, state: &mut LeaderEventHandlerState<'_>) -> Result<WrittenRecords, Error>;
 }
 
@@ -882,6 +900,10 @@ impl LeaderEventHandler for UpdatePartitionDurabilityCommand {
 }
 
 impl LeaderEventHandler for InvokerEffect {
+    fn received_at(&self) -> Option<Instant> {
+        self.received_at
+    }
+
     fn handle(self, state: &mut LeaderEventHandlerState<'_>) -> Result<WrittenRecords, Error> {
         let invocation_id = self.effect.invocation_id;
         // Fence stale effects at write time: only self-propose if the effect carries
@@ -985,6 +1007,12 @@ impl LeaderEventHandler for Arc<RuleBook> {
 }
 
 impl LeaderEventHandler for NetworkServiceEvent {
+    fn received_at(&self) -> Option<Instant> {
+        let (Self::RpcProposal { received_at, .. } | Self::IngestRecords { received_at, .. }) =
+            self;
+        Some(*received_at)
+    }
+
     fn handle(self, state: &mut LeaderEventHandlerState<'_>) -> Result<WrittenRecords, Error> {
         Ok(match self {
             NetworkServiceEvent::RpcProposal {
@@ -992,11 +1020,13 @@ impl LeaderEventHandler for NetworkServiceEvent {
                 cmd,
                 reply,
                 lease: _lease, // Release the network memory reservation now that we're proposing the command.
+                ..
             } => state.handle_rpc_proposal(keys, cmd, reply),
             NetworkServiceEvent::IngestRecords {
                 records,
                 on_commit,
                 lease: _lease, // Release the network memory reservation now that we're proposing the command.
+                ..
             } => state.forward_many_and_respond_on_commit(records.into_iter(), on_commit),
         })
     }

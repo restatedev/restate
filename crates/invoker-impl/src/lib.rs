@@ -89,10 +89,18 @@ use restate_util_string::ReString;
 ///
 /// The partition processor checks the token against its in-memory `fencing_tokens` map before
 /// self-proposing the effect and then strips it, so the token never reaches Bifrost.
-fn fence(token: FencingToken, effect: Effect) -> FencedEffect {
+///
+/// `received_at` is when the invocation task produced the output the effect comes from, `None` for
+/// effects that don't come from a task output.
+fn fence(
+    token: FencingToken,
+    received_at: Option<tokio::time::Instant>,
+    effect: Effect,
+) -> FencedEffect {
     FencedEffect {
         fencing_token: token,
         effect: Box::new(effect),
+        received_at,
     }
 }
 
@@ -453,7 +461,8 @@ where
                 let InvocationTaskOutput {
                     invocation_id,
                     fencing_token,
-                    inner
+                    inner,
+                    received_at,
                 } = invocation_task_msg;
                 // Fence stale task output: if the invocation was aborted and restarted, the
                 // in-flight state machine has moved to a newer epoch. Output from the old task
@@ -481,6 +490,7 @@ where
                             invocation_id,
                             notification,
                             requested_ack,
+                            received_at,
                         ).await
                     },
                     InvocationTaskOutputInner::AwaitingOn { unresolved_future, suspendable, .. } => {
@@ -492,27 +502,28 @@ where
                         )
                     },
                     InvocationTaskOutputInner::Closed => {
-                        self.handle_invocation_task_closed(invocation_id).await
+                        self.handle_invocation_task_closed(invocation_id, received_at).await
                     },
                     InvocationTaskOutputInner::Failed(e, returned_budget) => {
-                        self.handle_invocation_task_failed(invocation_id, e, returned_budget).await
+                        self.handle_invocation_task_failed(invocation_id, e, returned_budget, received_at).await
                     },
                     InvocationTaskOutputInner::NewCommand { command, command_index, requested_ack } => {
                         self.handle_new_command(
                             invocation_id,
                             command_index,
                             command,
-                            requested_ack
+                            requested_ack,
+                            received_at,
                         ).await
                     }
                     InvocationTaskOutputInner::SuspendedV2(future) => {
-                        self.handle_invocation_task_suspended_v2(invocation_id, future).await
+                        self.handle_invocation_task_suspended_v2(invocation_id, future, received_at).await
                     }
                     InvocationTaskOutputInner::SuspendedV3(future) => {
-                        self.handle_invocation_task_suspended_v3(invocation_id, future).await
+                        self.handle_invocation_task_suspended_v3(invocation_id, future, received_at).await
                     }
                     InvocationTaskOutputInner::ShouldYield { oom, budget } => {
-                        self.handle_invocation_task_should_yield(invocation_id, oom, budget).await
+                        self.handle_invocation_task_should_yield(invocation_id, oom, budget, received_at).await
                     }
                 };
                 }
@@ -709,6 +720,7 @@ where
         invocation_id: InvocationId,
         notification: RawNotification,
         requested_ack: bool,
+        received_at: tokio::time::Instant,
     ) {
         // The SDK made progress, its last reported await point is outdated.
         self.invocation_state_machine_manager
@@ -732,6 +744,7 @@ where
                 let _ = output_tx
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::PinnedDeployment(pinned_deployment),
@@ -742,6 +755,7 @@ where
             let _ = output_tx
                 .send(fence(
                     ism.fencing_token,
+                    Some(received_at),
                     Effect {
                         invocation_id,
                         kind: EffectKind::journal_entry(notification, None),
@@ -769,6 +783,7 @@ where
         command_index: CommandIndex,
         command: RawCommand,
         requested_ack: bool,
+        received_at: tokio::time::Instant,
     ) {
         // The SDK made progress, its last reported await point is outdated.
         self.invocation_state_machine_manager
@@ -788,6 +803,7 @@ where
                 let _ = output_tx
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::PinnedDeployment(pinned_deployment),
@@ -798,6 +814,7 @@ where
             let _ = output_tx
                 .send(fence(
                     ism.fencing_token,
+                    Some(received_at),
                     Effect {
                         invocation_id,
                         kind: EffectKind::journal_entry(command, Some(command_index)),
@@ -914,7 +931,11 @@ where
             restate.invocation.id = %invocation_id,
         )
     )]
-    async fn handle_invocation_task_closed(&mut self, invocation_id: InvocationId) {
+    async fn handle_invocation_task_closed(
+        &mut self,
+        invocation_id: InvocationId,
+        received_at: tokio::time::Instant,
+    ) {
         if let Some((sender, _, ism)) = self
             .invocation_state_machine_manager
             .remove_invocation(&invocation_id)
@@ -938,6 +959,7 @@ where
             let _ = sender
                 .send(fence(
                     ism.fencing_token,
+                    Some(received_at),
                     Effect {
                         invocation_id,
                         kind: EffectKind::End,
@@ -961,6 +983,7 @@ where
         &mut self,
         invocation_id: InvocationId,
         waiting_for_notifications: HashSet<NotificationId>,
+        received_at: tokio::time::Instant,
     ) {
         if let Some((sender, _, ism)) = self
             .invocation_state_machine_manager
@@ -984,6 +1007,7 @@ where
                 let _ = sender
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::Paused {
@@ -1003,6 +1027,7 @@ where
                 let _ = sender
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::SuspendedV2 {
@@ -1029,6 +1054,7 @@ where
         &mut self,
         invocation_id: InvocationId,
         future: UnresolvedFuture,
+        received_at: tokio::time::Instant,
     ) {
         if let Some((sender, _, ism)) = self
             .invocation_state_machine_manager
@@ -1052,6 +1078,7 @@ where
                 let _ = sender
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::Paused {
@@ -1071,6 +1098,7 @@ where
                 let _ = sender
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::SuspendedV3 {
@@ -1098,6 +1126,7 @@ where
         invocation_id: InvocationId,
         error: InvokerError,
         returned_budget: LocalMemoryPool,
+        received_at: tokio::time::Instant,
     ) {
         if let Some((_, _, mut ism)) = self
             .invocation_state_machine_manager
@@ -1105,7 +1134,8 @@ where
         {
             // Stash the budget on the ISM so it can be reused if we retry.
             ism.budget = Some(returned_budget);
-            self.handle_error_event(invocation_id, error, ism).await;
+            self.handle_error_event(invocation_id, error, ism, received_at)
+                .await;
         } else {
             // If no state machine, this might be a result for an aborted invocation.
             trace!("No state machine found for invocation task error signal");
@@ -1124,6 +1154,7 @@ where
         invocation_id: InvocationId,
         oom: InvocationMemoryExhausted,
         mut budget: LocalMemoryPool,
+        received_at: tokio::time::Instant,
     ) {
         if let Some((sender, _, mut ism)) = self
             .invocation_state_machine_manager
@@ -1137,8 +1168,13 @@ where
                     // this error is classified as non-transient.
                     budget.release_excess();
                     ism.budget = Some(budget);
-                    self.handle_error_event(invocation_id, InvokerError::OutOfMemory(oom), ism)
-                        .await;
+                    self.handle_error_event(
+                        invocation_id,
+                        InvokerError::OutOfMemory(oom),
+                        ism,
+                        received_at,
+                    )
+                    .await;
                 }
                 OutOfMemoryKind::PoolExhausted => {
                     // Global pool exhausted — yielding may help because freeing
@@ -1155,6 +1191,7 @@ where
                     let _ = sender
                         .send(fence(
                             ism.fencing_token,
+                            Some(received_at),
                             Effect {
                                 invocation_id,
                                 kind: EffectKind::Yield {
@@ -1224,6 +1261,7 @@ where
                 let _ = sender
                     .send(fence(
                         ism.fencing_token,
+                        None,
                         Effect {
                             invocation_id,
                             kind: EffectKind::Paused {
@@ -1277,6 +1315,7 @@ where
         invocation_id: InvocationId,
         error: InvokerError,
         mut ism: InvocationStateMachine,
+        received_at: tokio::time::Instant,
     ) {
         let attempt_deployment_id = ism.attempt_deployment_id();
 
@@ -1359,6 +1398,7 @@ where
                         .partition_sender()
                         .send(fence(
                             ism.fencing_token,
+                            Some(received_at),
                             Effect {
                                 invocation_id,
                                 kind: EffectKind::JournalEvent {
@@ -1440,6 +1480,7 @@ where
                     .partition_sender()
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::Yield {
@@ -1510,6 +1551,7 @@ where
                     .partition_sender()
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::Paused {
@@ -1539,6 +1581,7 @@ where
                     .partition_sender()
                     .send(fence(
                         ism.fencing_token,
+                        Some(received_at),
                         Effect {
                             invocation_id,
                             kind: EffectKind::Failed(error.into_invocation_error()),
@@ -2128,6 +2171,7 @@ mod tests {
                 invocation_id,
                 InvokerError::SdkV2(SdkInvocationErrorV2::unknown()),
                 LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
             )
             .await;
 
@@ -2168,6 +2212,7 @@ mod tests {
                 invocation_id,
                 InvokerError::SdkV2(SdkInvocationErrorV2::unknown()),
                 LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
             )
             .await;
 
@@ -2200,6 +2245,7 @@ mod tests {
                 .try_as_command()
                 .unwrap(),
                 false,
+                tokio::time::Instant::now(),
             )
             .await;
 
@@ -2260,7 +2306,12 @@ mod tests {
             error: InvocationError::new(codes::INTERNAL, "boom").into(),
         });
         service_inner
-            .handle_invocation_task_failed(invocation_id, error_a, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error_a,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         assert_that!(
             *effects_rx
@@ -2291,6 +2342,7 @@ mod tests {
                 invocation_id,
                 error_a_same,
                 LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
             )
             .await;
         assert!(
@@ -2310,7 +2362,12 @@ mod tests {
             error: InvocationError::new(codes::INTERNAL, "boom-2").into(),
         });
         service_inner
-            .handle_invocation_task_failed(invocation_id, error_b, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error_b,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         assert_that!(
             *effects_rx
@@ -2371,7 +2428,12 @@ mod tests {
             error: InvocationError::new(codes::INTERNAL, "boom").into(),
         });
         service_inner
-            .handle_invocation_task_failed(invocation_id, error, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         assert_that!(
             *effects_rx
@@ -2432,7 +2494,12 @@ mod tests {
             error: InvocationError::new(codes::INTERNAL, "boom").into(),
         });
         service_inner
-            .handle_invocation_task_failed(invocation_id, error, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         assert_that!(
             effects_rx.try_recv().expect("expected a Failed effect"),
@@ -2470,6 +2537,7 @@ mod tests {
                 invocation_id,
                 InvokerError::AbortTimeoutFired(Duration::from_secs(10).into()),
                 LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
             )
             .await;
 
@@ -2517,7 +2585,12 @@ mod tests {
         // First transient error -> schedules retry (because 1 attempt available)
         let error_a = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, error_a, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error_a,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         // There might be an extra transient error event proposed; drain if present
         let _ = effects_rx.try_recv();
@@ -2528,7 +2601,12 @@ mod tests {
         // Second transient error -> retries exhausted and Pause behavior -> expect Paused effect
         let error_b = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, error_b, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error_b,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
 
         let effect = effects_rx
@@ -2615,7 +2693,12 @@ mod tests {
         // First transient failure after pin -> schedules retry
         let err1 = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, err1, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                err1,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         // Drain any proposed event
         effects_rx.try_recv().unwrap();
@@ -2624,7 +2707,12 @@ mod tests {
         // Second transient failure after pin -> schedules retry (attempts now exhausted)
         let err2 = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, err2, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                err2,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         effects_rx.try_recv().unwrap_err();
         service_inner.process_retry_timers(&invoker_options).await;
@@ -2636,7 +2724,12 @@ mod tests {
         // Next failure should hit OnMaxAttempts::Kill immediately (no more retries)
         let err3 = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, err3, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                err3,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
 
         let effect = effects_rx
@@ -2679,7 +2772,12 @@ mod tests {
         // Simulate a transient error to put invocation in WaitingRetry state
         let error = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, error, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         // Drain any proposed event
         let _ = effects_rx.try_recv();
@@ -2752,6 +2850,7 @@ mod tests {
             .handle_invocation_task_suspended_v2(
                 invocation_id,
                 HashSet::new(), // No pending entries
+                tokio::time::Instant::now(),
             )
             .await;
 
@@ -2808,7 +2907,12 @@ mod tests {
         // Simulate the invocation task failing with a transient error
         let error = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, error, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
 
         // Should emit Paused effect (not Kill or ScheduleRetry) with last_failure set
@@ -2858,7 +2962,12 @@ mod tests {
         // Simulate a transient error to put invocation in WaitingRetry state
         let error = InvokerError::SdkV2(SdkInvocationErrorV2::unknown());
         service_inner
-            .handle_invocation_task_failed(invocation_id, error, LocalMemoryPool::unlimited())
+            .handle_invocation_task_failed(
+                invocation_id,
+                error,
+                LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
+            )
             .await;
         // Drain any proposed event
         let _ = effects_rx.try_recv();
@@ -2928,6 +3037,7 @@ mod tests {
                     context: "test",
                 },
                 LocalMemoryPool::unlimited(),
+                tokio::time::Instant::now(),
             )
             .await;
 
@@ -3098,6 +3208,7 @@ mod tests {
                 .try_as_command()
                 .unwrap(),
                 false,
+                tokio::time::Instant::now(),
             )
             .await;
         assert_eq!(
