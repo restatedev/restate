@@ -24,8 +24,9 @@ use restate_partition_store::vqueue_table::{
 use restate_storage_api::vqueue_table::Stage;
 use restate_storage_query_api::tables::index::{
     EntryByCreated, EntryByCreatedDomains, EntryByQueue, EntryByQueueDomains, EntryByStatusCreated,
-    EntryByStatusCreatedDomains, EntryStatusByCreated, EntryStatusByCreatedDomains,
-    EntryStatusByStatusCreated, EntryStatusByStatusCreatedDomains, EntryStatusByStatusTransitioned,
+    EntryByStatusCreatedDomains, EntryByStatusTransitioned, EntryByStatusTransitionedDomains,
+    EntryStatusByCreated, EntryStatusByCreatedDomains, EntryStatusByStatusCreated,
+    EntryStatusByStatusCreatedDomains, EntryStatusByStatusTransitioned,
     EntryStatusByStatusTransitionedDomains,
 };
 use restate_storage_query_api::tables::invocation_status::{
@@ -278,6 +279,34 @@ fn descriptions_state_what_the_planner_hooks_stated() {
             tags(&status_covers(TransitionedAt))
         ),
         "P5"
+    );
+    // P7: `entry_by_status_transitioned/1` for invocations, finished ones: as
+    // P3, with when each entered its stage instead of when it was created.
+    let invocations = EntryByStatusTransitionedDomains {
+        stage: finished(),
+        ..Default::default()
+    };
+    let kept = EntryByStatusTransitionedKey::lanes(&[invocations.to_selection()]).count();
+    assert_eq!(kept, 10);
+    let keys = {
+        use InvocationStatusColumn::*;
+        [
+            Id,
+            PartitionKey,
+            TargetServiceName,
+            TargetHandlerName,
+            Scope,
+            TransitionedAt,
+        ]
+    };
+    assert_eq!(
+        described::<EntryByStatusTransitioned, EntryIndexRead>(invocations.to_selection()),
+        pinned::<StoredStatusTransitioned>(
+            finished_lanes(kept),
+            newest("transitioned_at"),
+            invocation_tags(&[&keys[..], &lanes].concat())
+        ),
+        "P7"
     );
     // P6: the stage tables, as both of their list entries read them: by queue,
     // every stage of it, and by stage, the inbox. Never gated, read since

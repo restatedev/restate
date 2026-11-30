@@ -294,7 +294,9 @@ pub(super) fn append_row(
 
 /// Appends the row of an invocation as an entry index's key holds it: only the
 /// columns the index covers, written as [`append_row`] writes them from the
-/// invocation's status and entry. The caller projects no other column.
+/// invocation's status and entry. The caller projects no other column: the
+/// creation time where the key holds it, and the transition time where it
+/// holds that.
 ///
 /// A status lane's key tells the lane columns, each the value its lane image
 /// shows ([`lane`]), which for every pair that makes an effective status is the
@@ -317,10 +319,15 @@ pub(super) fn append_key_row(
     if let Some(scope) = key.scope {
         row.scope(scope);
     }
-    row.created_at(key.created_at.as_u64() as i64);
+    if let Some(at) = key.created_at {
+        row.created_at(at.as_u64() as i64);
+    }
     let Some(entry) = key.entry else {
         return;
     };
+    if let Some(at) = entry.transitioned_at {
+        row.transitioned_at(at.as_u64() as i64);
+    }
     let lane = (entry.stage, entry.status);
     if let Shows::One(stage) = lane::stage(lane)
         && let Some(name) = stage.name()
