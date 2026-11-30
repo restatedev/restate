@@ -56,7 +56,6 @@ ratatui = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"]}
 serde = { workspace = true }
 serde_json = { workspace = true }
-test-log = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
@@ -72,6 +71,7 @@ restate-local-cluster-runner = { workspace = true }
 restate-test-util = { workspace = true }
 
 googletest = { workspace = true }
+test-log = { workspace = true }
 
 [lints]
 workspace = true
