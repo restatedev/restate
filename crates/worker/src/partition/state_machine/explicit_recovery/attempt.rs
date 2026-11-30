@@ -8,42 +8,43 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! The start and the endings of an attempt that do not complete the invocation: failure,
-//! restart (with the D63 loop bound), suspend (with the D34 count check).
+//! The start of an attempt, and its end as the attempt itself reports it with a terminal
+//! invoker effect: the handler returned, the attempt failed, was shut down and restarts, or
+//! was shut down while waiting and suspends (with the D34 count check).
 
-use tracing::debug;
+use tracing::{debug, warn};
 
-use restate_clock::UniqueTimestamp;
+use restate_clock::{RoughTimestamp, UniqueTimestamp};
 use restate_storage_api::invocation_status_table::{InFlightInvocationMetadata, InvocationStatus};
 use restate_storage_api::vqueue_table::scheduler::YieldReason;
 use restate_storage_api::vqueue_table::{EntryMetadata, EntryStatusHeader};
-use restate_types::errors::InvocationErrorCode;
+use restate_types::errors::InvocationError;
 use restate_types::identifiers::{BaseEntryId, DeploymentId, InvocationId};
 use restate_types::invocation::ResponseResult;
 use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_events::{
-    AttemptCause, AttemptOutcome, AttemptStartedEvent, Event, EventFailure, OutstandingResult,
-    PausedEvent, TransientErrorEvent,
+    AttemptCause, AttemptOutcome, AttemptStartedEvent, Event, TransientErrorEvent,
 };
 use restate_types::journal_v2::{NotificationId, UnresolvedFuture};
 use restate_types::vqueues::EntryTargetExt;
 use restate_util_string::ToReString;
 use restate_vqueues::VQueue;
-use restate_worker_api::invoker::explicit_recovery::{ErFailureOutcome, RestartRule};
 
 use super::end_invocation::end_invocation;
-use super::{AttemptEnd, ErStorage, MAX_IDLE_RESTARTS, er_of, put_event, record_attempt_ended};
+use super::{ErStorage, close_attempt, er_of, put_event};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::lifecycle::{
     ApplyEventCommand, YieldInvocationCommand, pause_invocation,
 };
 use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
+use crate::partition::types::InvokerEffectKind;
 
-/// The attempt picked its deployment. The first attempt pins it (D7).
-pub(super) async fn on_attempt_started<S, P>(
+/// The attempt picked its deployment and negotiated its protocol version. The first attempt
+/// pins the deployment (D7): only then is the status written.
+pub(in crate::partition::state_machine) async fn on_attempt_started<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: InvocationId,
-    mut metadata: InFlightInvocationMetadata,
+    status: InvocationStatus,
     deployment_id: DeploymentId,
     protocol_version: u16,
 ) -> Result<(), Error>
@@ -51,107 +52,94 @@ where
     S: ErStorage,
     P: ProcessorContext,
 {
-    let er = er_of(&mut metadata);
-    let attempt = er.attempt;
-    let scheduled_at = er.run_at.map(|t| t.as_u64());
-    // No cause noted: the first attempt, or a wake-up from outside this module.
-    let (cause, woken_by) = er.cause.clone().unwrap_or(if attempt == 1 {
-        (AttemptCause::First, None)
-    } else {
-        (AttemptCause::Resume, None)
-    });
-    if er.pinned_deployment_id.is_none() {
-        er.pinned_deployment_id = Some(deployment_id);
-        if let Some(header) = ctx
-            .storage
-            .get_vqueue_entry_status(&BaseEntryId::from(invocation_id))
-            .await?
-        {
-            let mut entry_metadata = header.metadata().clone();
-            entry_metadata.deployment = Some(deployment_id.to_restring());
-            VQueue::get(
-                header.vqueue_id(),
-                ctx.storage,
-                ctx.processor.vqueues_mut(),
-                ctx.leader.is_some().then_some(ctx.action_collector),
-            )
-            .await?
-            .expect("pinning in a non-existent vqueue")
-            .update_entry_metadata(
-                &header,
-                &metadata.invocation_target.entry_target_ref(),
-                &entry_metadata,
-            );
-        }
-        metadata.timestamps.update(ctx.record_created_at);
-    }
-
+    let InvocationStatus::Invoked(mut metadata) = status else {
+        return Ok(());
+    };
+    let Some(er) = metadata.explicit_recovery.as_mut() else {
+        not_on_the_family(&invocation_id);
+        return Ok(());
+    };
     let event = Event::AttemptStarted(AttemptStartedEvent {
-        attempt,
+        attempt: er.attempt,
         deployment_id: deployment_id.to_string(),
         protocol_version: u32::from(protocol_version),
-        cause: Some(cause),
-        woken_by: woken_by.filter(|_| cause == AttemptCause::WakeUp),
-        scheduled_at,
+        // No cause noted: the first attempt, or a wake-up from outside this module.
+        cause: er.cause.clone().unwrap_or(if er.attempt == 1 {
+            AttemptCause::First
+        } else {
+            AttemptCause::Resume
+        }),
+        scheduled_at: er.run_at.unwrap_or(ctx.record_created_at),
     });
     put_event(ctx, &invocation_id, &metadata, event)?;
+
+    if er_of(&mut metadata).pinned_deployment_id.is_some() {
+        return Ok(());
+    }
+    er_of(&mut metadata).pinned_deployment_id = Some(deployment_id);
+    if let Some(header) = ctx
+        .storage
+        .get_vqueue_entry_status(&BaseEntryId::from(invocation_id))
+        .await?
+    {
+        let mut entry_metadata = header.metadata().clone();
+        entry_metadata.deployment = Some(deployment_id.to_restring());
+        VQueue::get(
+            header.vqueue_id(),
+            ctx.storage,
+            ctx.processor.vqueues_mut(),
+            ctx.leader.is_some().then_some(ctx.action_collector),
+        )
+        .await?
+        .expect("pinning in a non-existent vqueue")
+        .update_entry_metadata(
+            &header,
+            &metadata.invocation_target.entry_target_ref(),
+            &entry_metadata,
+        );
+    }
+    metadata.timestamps.update(ctx.record_created_at);
     ctx.storage
         .put_invocation_status(&invocation_id, &InvocationStatus::Invoked(metadata))?;
     Ok(())
 }
 
-/// The attempt failed, or an idle restart counts as a failure: retry, pause or fail.
-pub(super) async fn on_failed<S, P>(
+/// The running attempt of an invocation of the family reported its own end, with a terminal
+/// invoker effect: records the end of the attempt, then moves the invocation on.
+///
+/// The effects the family shares with durable execution (`Yield`, `Paused`, `Failed`) come here
+/// too, and then go through the same lifecycle code as for a durable invocation.
+pub(in crate::partition::state_machine) async fn on_attempt_end_effect<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: InvocationId,
-    metadata: InFlightInvocationMetadata,
-    error_event: Option<RawEvent>,
-    outcome: ErFailureOutcome,
+    mut metadata: InFlightInvocationMetadata,
+    effect: InvokerEffectKind,
 ) -> Result<(), Error>
 where
     S: ErStorage,
     P: ProcessorContext,
 {
-    match outcome {
-        ErFailureOutcome::Retry {
-            resume_at,
-            retry_attempts,
-        } => {
-            if let Some(event) = error_event {
-                ApplyEventCommand {
-                    invocation_id: &invocation_id,
-                    invocation_status: &InvocationStatus::Invoked(metadata.clone()),
-                    event,
-                }
-                .apply(ctx)
-                .await?;
-            }
-            YieldInvocationCommand {
-                invocation_id: &invocation_id,
-                invocation_target: Some(&metadata.invocation_target),
-                yield_reason: YieldReason::TransientError {
-                    retry_attempts,
-                    retry_count_since_last_stored_command: 0,
-                },
-                resume_at,
-            }
-            .apply(ctx)
-            .await
-        }
-        ErFailureOutcome::Pause => {
-            let last_failure = error_event.and_then(|event| match event.into_event_or_unknown() {
-                Event::TransientError(failure) => Some(failure),
-                _ => None,
-            });
-            pause_invocation(
+    match effect {
+        InvokerEffectKind::ErEnd { output } => {
+            let failure = match &output {
+                ResponseResult::Success(_) => None,
+                ResponseResult::Failure(error) => Some(error.clone()),
+            };
+            close_attempt(
                 ctx,
                 &invocation_id,
-                metadata,
-                RawEvent::from(Event::Paused(PausedEvent { last_failure })),
-            )
-            .await
+                &mut metadata,
+                AttemptOutcome::Returned { failure },
+                None,
+            )?;
+            end_invocation(ctx, invocation_id, metadata, None, output).await
         }
-        ErFailureOutcome::Fail(error) => {
+        InvokerEffectKind::Failed(error) => {
+            let outcome = AttemptOutcome::Failed {
+                failure: Some(error.clone()),
+                retry_at: None,
+            };
+            close_attempt(ctx, &invocation_id, &mut metadata, outcome, None)?;
             end_invocation(
                 ctx,
                 invocation_id,
@@ -161,128 +149,151 @@ where
             )
             .await
         }
-    }
-}
-
-/// The attempt was shut down and the invocation starts a new attempt, unless it is the fourth
-/// idle restart in a row (D63): then it is a failure.
-pub(super) async fn on_restart<S, P>(
-    ctx: &mut StateMachineApplyContext<'_, S, P>,
-    invocation_id: InvocationId,
-    mut metadata: InFlightInvocationMetadata,
-    rule: RestartRule,
-    idle_fallback: ErFailureOutcome,
-) -> Result<(), Error>
-where
-    S: ErStorage,
-    P: ProcessorContext,
-{
-    let er = er_of(&mut metadata);
-    if rule.may_be_idle() && !er.action_applied {
-        er.idle_restart_streak = er.idle_restart_streak.saturating_add(1);
-        let streak = er.idle_restart_streak;
-        if streak > MAX_IDLE_RESTARTS {
-            debug!(
-                restate.invocation.id = %invocation_id,
-                "Idle restart {streak} in a row: treated as a failure"
-            );
-            let event = TransientErrorEvent {
-                error_code: InvocationErrorCode::from(500u16),
-                error_message: format!(
-                    "the handler was restarted {streak} times in a row without applying any action. Handlers on the explicit recovery protocol must send heartbeats while they work"
+        InvokerEffectKind::Paused { paused_event } => {
+            let failure = match paused_event.clone().into_event_or_unknown() {
+                Event::Paused(paused) => paused.last_failure.map(invocation_error),
+                _ => None,
+            };
+            close_attempt(
+                ctx,
+                &invocation_id,
+                &mut metadata,
+                AttemptOutcome::Paused { failure },
+                None,
+            )?;
+            pause_invocation(ctx, &invocation_id, metadata, paused_event).await
+        }
+        InvokerEffectKind::Yield {
+            reason,
+            error_event,
+            resume_at,
+        } => {
+            let (outcome, next) = match &reason {
+                YieldReason::TransientError { .. } => (
+                    AttemptOutcome::Failed {
+                        failure: error_event.as_ref().and_then(transient_error),
+                        retry_at: resume_at.map(Into::into),
+                    },
+                    AttemptCause::Retry,
                 ),
-                error_stacktrace: None,
-                restate_doc_error_code: None,
-                related_command_index: None,
-                related_command_name: None,
-                related_command_type: None,
+                // Whatever else takes the attempt off its slot: it runs again, and it did not
+                // fail.
+                _ => (AttemptOutcome::Restarted, AttemptCause::Restart),
             };
-            let failure = EventFailure {
-                code: u32::from(u16::from(event.error_code)),
-                message: event.error_message.clone(),
-            };
-            let (end, next) = AttemptEnd::failed("restart loop", Some(failure), &idle_fallback);
-            record_attempt_ended(ctx, &invocation_id, &mut metadata, end, next)?;
-            return on_failed(
+            if let YieldReason::ExplicitRecoveryRestart { idle: true } = reason {
+                let er = er_of(&mut metadata);
+                er.idle_restart_streak = er.idle_restart_streak.saturating_add(1);
+            }
+            yield_attempt(
                 ctx,
                 invocation_id,
                 metadata,
-                Some(RawEvent::from(Event::TransientError(event))),
-                idle_fallback,
+                outcome,
+                next,
+                reason,
+                error_event,
+                resume_at,
             )
-            .await;
+            .await
         }
-        return restart(ctx, invocation_id, metadata, rule).await;
+        InvokerEffectKind::ErSuspend {
+            received_notifications,
+        } => on_suspend(ctx, invocation_id, metadata, received_notifications).await,
+        other => {
+            warn!(
+                restate.invocation.id = %invocation_id,
+                "Dropping an invoker effect that no attempt of the explicit recovery protocol ends with: {other:?}"
+            );
+            Ok(())
+        }
     }
-    restart(ctx, invocation_id, metadata, rule).await
 }
 
-async fn restart<S, P>(
+/// Closes the attempt and gives the invocation back to the scheduler. The status stays invoked:
+/// nothing else writes it, so it is stored here.
+#[allow(clippy::too_many_arguments)]
+async fn yield_attempt<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: InvocationId,
     mut metadata: InFlightInvocationMetadata,
-    rule: RestartRule,
+    outcome: AttemptOutcome,
+    next: AttemptCause,
+    reason: YieldReason,
+    error_event: Option<RawEvent>,
+    resume_at: Option<RoughTimestamp>,
 ) -> Result<(), Error>
 where
     S: ErStorage,
     P: ProcessorContext,
 {
-    record_attempt_ended(
-        ctx,
-        &invocation_id,
-        &mut metadata,
-        AttemptEnd::new(
-            format!("restart (rule {})", rule as u8),
-            AttemptOutcome::Restarted,
-        )
-        .rule(rule as u32),
-        Some(AttemptCause::Restart),
-    )?;
-    // A restart is not a failure: the yield resets the retry counters (D46).
+    close_attempt(ctx, &invocation_id, &mut metadata, outcome, Some(next))?;
+    let status = InvocationStatus::Invoked(metadata);
+    ctx.storage.put_invocation_status(&invocation_id, &status)?;
+    if let Some(event) = error_event {
+        ApplyEventCommand {
+            invocation_id: &invocation_id,
+            invocation_status: &status,
+            event,
+        }
+        .apply(ctx)
+        .await?;
+    }
     YieldInvocationCommand {
         invocation_id: &invocation_id,
-        invocation_target: Some(&metadata.invocation_target),
-        yield_reason: YieldReason::ExplicitRecoveryRestart,
-        resume_at: None,
+        invocation_target: status.invocation_target(),
+        yield_reason: reason,
+        resume_at,
     }
     .apply(ctx)
     .await
 }
 
 /// The attempt was shut down while waiting. Suspends, unless a notification forwarded to the
-/// attempt did not reach it (D34): then restarts.
-pub(super) async fn on_suspend<S, P>(
+/// attempt did not reach it (D34): then the invocation restarts.
+async fn on_suspend<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: InvocationId,
     mut metadata: InFlightInvocationMetadata,
     received_notifications: u32,
-    idle_fallback: ErFailureOutcome,
-    outstanding: Vec<OutstandingResult>,
 ) -> Result<(), Error>
 where
     S: ErStorage,
     P: ProcessorContext,
 {
-    let forwarded = er_of(&mut metadata).forwarded_notifications;
+    let er = er_of(&mut metadata);
+    let forwarded = er.forwarded_notifications;
     if received_notifications != forwarded {
         debug!(
             restate.invocation.id = %invocation_id,
             "Restarting instead of suspending: the attempt received {received_notifications} notifications, {forwarded} were forwarded"
         );
-        return on_restart(
+        // Idle like a restart the invoker asks for: the invoker bounds the streak.
+        let idle = !er.action_applied;
+        if idle {
+            er.idle_restart_streak = er.idle_restart_streak.saturating_add(1);
+        }
+        // A restart is not a failure: the yield resets the retry counters (D46).
+        return yield_attempt(
             ctx,
             invocation_id,
             metadata,
-            RestartRule::Unprocessed,
-            idle_fallback,
+            AttemptOutcome::Restarted,
+            AttemptCause::Restart,
+            YieldReason::ExplicitRecoveryRestart { idle },
+            None,
+            None,
         )
         .await;
     }
 
     // Why the next attempt starts is known once something wakes the invocation.
-    let mut end = AttemptEnd::new("suspend", AttemptOutcome::Suspended).rule(6);
-    end.outstanding = outstanding;
-    record_attempt_ended(ctx, &invocation_id, &mut metadata, end, None)?;
+    close_attempt(
+        ctx,
+        &invocation_id,
+        &mut metadata,
+        AttemptOutcome::Suspended,
+        None,
+    )?;
 
     let entry_id = BaseEntryId::from(invocation_id);
     if let Some(header) = ctx.storage.get_vqueue_entry_status(&entry_id).await? {
@@ -336,4 +347,27 @@ where
         },
     )?;
     Ok(())
+}
+
+/// The failure a transient error event of the invoker describes.
+fn transient_error(event: &RawEvent) -> Option<InvocationError> {
+    match event.clone().into_event_or_unknown() {
+        Event::TransientError(error) => Some(invocation_error(error)),
+        _ => None,
+    }
+}
+
+fn invocation_error(event: TransientErrorEvent) -> InvocationError {
+    let error = InvocationError::new(event.error_code, event.error_message);
+    match event.error_stacktrace {
+        Some(stacktrace) => error.with_stacktrace(stacktrace),
+        None => error,
+    }
+}
+
+pub(super) fn not_on_the_family(invocation_id: &InvocationId) {
+    warn!(
+        restate.invocation.id = %invocation_id,
+        "Dropping an effect of the explicit recovery protocol: the invocation is not on that protocol"
+    );
 }

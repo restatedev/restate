@@ -1977,6 +1977,42 @@ mod tests {
                 futures::stream::empty(),
             )))
         }
+
+        async fn read_er_metadata(
+            &mut self,
+            _invocation_id: &InvocationId,
+        ) -> Result<
+            Option<restate_worker_api::invoker::invocation_reader::ErAttemptMetadata>,
+            Self::Error,
+        > {
+            Ok(None)
+        }
+
+        async fn read_er_input_budgeted(
+            &mut self,
+            _invocation_id: &InvocationId,
+            _budget: &mut restate_memory::LocalMemoryPool,
+        ) -> Result<
+            Option<(
+                Vec<restate_types::invocation::Header>,
+                Bytes,
+                LocalMemoryLease,
+            )>,
+            Self::Error,
+        > {
+            Ok(None)
+        }
+
+        fn read_er_invocation_state_budgeted<'a>(
+            &'a mut self,
+            _invocation_id: &InvocationId,
+            _eager_state_config: &StatePreloadPolicy,
+            _budget: ClaimedMemoryPool<'a>,
+        ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error> {
+            Ok(EagerState::new_complete(IgnorePinnableMemoryStream::new(
+                futures::stream::empty(),
+            )))
+        }
     }
 
     #[tokio::test(start_paused = true)]

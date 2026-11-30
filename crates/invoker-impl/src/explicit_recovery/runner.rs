@@ -17,6 +17,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
+use bytestring::ByteString;
 use futures::{Stream, StreamExt};
 use http::HeaderValue;
 use http_body::Frame;
@@ -24,6 +25,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, trace};
 
+use restate_memory::LocalMemoryLease;
 use restate_service_protocol_explicit_recovery::CONTENT_TYPE_V1;
 use restate_service_protocol_explicit_recovery::codec::{Message, encode};
 use restate_service_protocol_explicit_recovery::proto::{
@@ -32,38 +34,38 @@ use restate_service_protocol_explicit_recovery::proto::{
 };
 use restate_types::errors::InvocationError;
 use restate_types::invocation::ResponseResult;
-use restate_types::journal_events::ResultVariant;
+use restate_types::journal_events::{Event, RecordLevel, ResultReceivedEvent};
 use restate_types::journal_v2::SignalResult;
 use restate_types::schema::invocation_target::InvocationTargetResolver;
-use restate_worker_api::invoker::explicit_recovery::{
-    ErEffectKind, ErRecord, ErStateScope, ErToInvoker,
-};
+use restate_worker_api::invoker::ErStateScope;
 
 use super::actions::{
-    ActionContext, Classified, Read, from_response_result, from_signal_result, state_keys,
-    to_invocation_error, value, void,
+    ActionContext, Classified, Read, from_response_result, from_signal_result, recorded_signal,
+    state_keys, to_invocation_error, value, void,
 };
 use super::book::AttemptBook;
-use super::decision::{Decision, ShutdownFacts, decide};
-use super::{EffectSink, ErTaskOutput, InputItem};
+use super::decision::{Decision, RestartRule, ShutdownFacts, decide};
+use super::{EffectSink, ErNotification, ErTaskOutput, InputItem};
 use crate::error::{InvokerError, RequestedErrorBehavior, SdkInvocationErrorV2};
+use crate::invocation_task::leased_frame;
 
-/// Reads of the latest committed state, served to the attempt after the barrier.
+/// Reads of the latest committed state, served to the attempt after the barrier. What is read
+/// comes with the lease of the memory it takes, held until it is written to the stream.
 pub(crate) trait ErReads {
     fn get_state(
         &mut self,
         scope: ErStateScope,
-        key: &Bytes,
-    ) -> impl Future<Output = Result<Option<Bytes>, InvokerError>> + Send;
+        key: &ByteString,
+    ) -> impl Future<Output = Result<Option<(Bytes, LocalMemoryLease)>, InvokerError>>;
     fn get_state_keys(
         &mut self,
         scope: ErStateScope,
-    ) -> impl Future<Output = Result<Vec<Bytes>, InvokerError>> + Send;
+    ) -> impl Future<Output = Result<(Vec<Bytes>, LocalMemoryLease), InvokerError>>;
     fn read_signal(
         &mut self,
         name: &str,
         index: u32,
-    ) -> impl Future<Output = Result<Option<SignalResult>, InvokerError>> + Send;
+    ) -> impl Future<Output = Result<Option<(SignalResult, LocalMemoryLease)>, InvokerError>>;
 }
 
 /// Where the runner writes the frames of the request body.
@@ -116,12 +118,16 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
         }
     }
 
-    /// Writes a message to the SDK. Returns false when the runtime's side is closed.
-    fn write(&mut self, message: Message) -> bool {
+    /// Writes a message to the SDK. `lease` is released once the bytes are on the wire. Returns
+    /// false when the runtime's side is closed.
+    fn write(&mut self, message: Message, lease: Option<LocalMemoryLease>) -> bool {
         let Some(body) = &self.body else {
             return false;
         };
-        if body.send(Ok(Frame::data(encode(&message)))).is_err() {
+        if body
+            .send(Ok(leased_frame(encode(&message), lease)))
+            .is_err()
+        {
             // The request body is gone: what the SDK did not get counts as not sent.
             return false;
         }
@@ -130,21 +136,27 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
     }
 
     /// Writes a notification: counted in `sent`, or, after the close, in `notified_after_close`.
-    fn notify(&mut self, message: Message) {
-        if self.write(message) {
+    fn notify(&mut self, message: Message, lease: Option<LocalMemoryLease>) {
+        if self.write(message, lease) {
             self.book.sent += 1;
         } else {
             self.notified_after_close = true;
         }
     }
 
-    fn write_result(&mut self, result_id: u32, result: NotificationResult) {
+    fn write_result(
+        &mut self,
+        result_id: u32,
+        result: NotificationResult,
+        lease: Option<LocalMemoryLease>,
+    ) {
         self.notify(
             ResultNotificationMessage {
                 result_id,
                 result: Some(result),
             }
             .into(),
+            lease,
         );
     }
 
@@ -154,28 +166,26 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
         self.closed_at = Some(Instant::now());
     }
 
-    fn propose(&mut self, seq: u64, kind: ErEffectKind) {
-        self.effects.effect(seq, kind);
-    }
-
-    /// Proposes something only the record keeps.
-    fn record(&mut self, record: ErRecord, internal: Vec<(u32, NotificationResult)>) {
-        let seq = self.book.propose(internal, []);
-        self.propose(seq, ErEffectKind::Record(record));
-    }
-
-    /// Writes the result of an action the attempt waited for, and records its delivery when the
-    /// action is recorded and the result can still reach the SDK.
-    fn deliver(&mut self, result_id: u32, result: NotificationResult) {
-        if self.book.delivered(result_id) && self.body.is_some() {
-            let variant = match &result {
-                NotificationResult::Void(_) => ResultVariant::Void,
-                NotificationResult::Failure(_) => ResultVariant::Failure,
-                _ => ResultVariant::Value,
-            };
-            self.record(ErRecord::ResultDelivered { result_id, variant }, vec![]);
+    /// Writes what a signal read gets. The invoker answers it itself, so it also generates the
+    /// event of the result, when the read is recorded and the result can still reach the SDK.
+    fn deliver_signal(
+        &mut self,
+        result_id: u32,
+        record: Option<RecordLevel>,
+        result: SignalResult,
+        lease: Option<LocalMemoryLease>,
+    ) {
+        if let Some(level) = record
+            && self.body.is_some()
+        {
+            self.effects
+                .journal_event(Event::ResultReceived(ResultReceivedEvent {
+                    attempt: self.ctx.attempt,
+                    result_id,
+                    result: recorded_signal(&result, level),
+                }));
         }
-        self.write_result(result_id, result);
+        self.write_result(result_id, from_signal_result(result), lease);
     }
 
     async fn serve(&mut self, read: Read) -> Result<(), InvokerError> {
@@ -185,42 +195,35 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
                 scope,
                 key,
                 result_id,
-            } => {
-                let result = self
-                    .reads
-                    .get_state(scope, &key)
-                    .await?
-                    .map(value)
-                    .unwrap_or_else(void);
-                self.write_result(result_id, result);
-            }
+            } => match self.reads.get_state(scope, &key).await? {
+                Some((content, lease)) => self.write_result(result_id, value(content), Some(lease)),
+                None => self.write_result(result_id, void(), None),
+            },
             Read::GetStateKeys { scope, result_id } => {
-                let keys = self.reads.get_state_keys(scope).await?;
-                self.write_result(result_id, state_keys(keys));
+                let (keys, lease) = self.reads.get_state_keys(scope).await?;
+                self.write_result(result_id, state_keys(keys), Some(lease));
             }
             Read::Signal {
                 name,
                 index,
                 result_id,
+                record,
             } => match self.reads.read_signal(&name, index).await? {
-                Some(result) => self.deliver(result_id, from_signal_result(result)),
-                None => self.book.wait_signal(name, index, result_id),
-            },
-            Read::Barrier { result_id } => {
-                if result_id != 0 {
-                    self.write_result(result_id, void());
+                Some((result, lease)) => {
+                    self.deliver_signal(result_id, record, result, Some(lease))
                 }
-            }
+                None => self.book.wait_signal(name, index, result_id, record),
+            },
+            Read::Barrier { result_id } => self.write_result(result_id, void(), None),
         }
         Ok(())
     }
 
-    async fn on_notification(&mut self, notification: ErToInvoker) -> Result<(), ErTaskOutput> {
+    async fn on_notification(&mut self, notification: ErNotification) -> Result<(), ErTaskOutput> {
         match notification {
-            ErToInvoker::Applied { seq, .. } => {
-                for (result_id, result) in self.book.applied(seq) {
-                    // Only a call's failure for a target that cannot be invoked is recorded.
-                    self.deliver(result_id, result);
+            ErNotification::Applied => {
+                for (result_id, result) in self.book.applied() {
+                    self.write_result(result_id, result, None);
                 }
                 if self.book.all_applied()
                     && let Some(read) = self.blocked.take()
@@ -228,32 +231,53 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
                     self.serve(read).await.map_err(ErTaskOutput::Failed)?;
                 }
             }
-            ErToInvoker::Result {
-                result_id, result, ..
-            } => {
+            ErNotification::Result { result_id, result } => {
                 if self.book.on_result_forward(result_id) {
-                    self.deliver(result_id, from_response_result(result));
+                    self.write_result(result_id, from_response_result(result), None);
                 } else {
                     trace!("Dropping result {result_id}: the attempt does not wait for it");
                 }
             }
-            ErToInvoker::Signal {
-                name,
-                index,
-                result,
-                ..
-            } => {
-                for result_id in self.book.on_signal_forward(&name, index) {
-                    self.deliver(result_id, from_signal_result(result.clone()));
+            ErNotification::Signal { name, index } => {
+                // Counted whether or not a read waits for it (D34).
+                let waiters = self.book.on_signal_forward(&name, index);
+                if waiters.is_empty() {
+                    return Ok(());
+                }
+                if self.body.is_none() {
+                    // After the close nothing can be sent: the reads stay unanswered.
+                    self.notified_after_close = true;
+                    return Ok(());
+                }
+                // The value is stored before the notification is sent: read it now that a read
+                // waits for it.
+                let (result, lease) = self
+                    .reads
+                    .read_signal(&name, index)
+                    .await
+                    .map_err(ErTaskOutput::Failed)?
+                    .ok_or_else(|| {
+                        ErTaskOutput::Failed(InvokerError::ErMissingSignal {
+                            name: name.to_string(),
+                            index,
+                        })
+                    })?;
+                // The lease goes with the last frame that carries the value.
+                let mut lease = Some(lease);
+                let last = waiters.len() - 1;
+                for (i, (result_id, record)) in waiters.into_iter().enumerate() {
+                    let lease = if i == last { lease.take() } else { None };
+                    self.deliver_signal(result_id, record, result.clone(), lease);
                 }
             }
-            ErToInvoker::Cancel { .. } => {
+            ErNotification::Cancel => {
                 if self.book.on_cancel_forward() {
                     self.notify(
                         SignalNotificationMessage {
                             signal_id: BuiltInSignal::Cancel.into(),
                         }
                         .into(),
+                        None,
                     );
                 }
             }
@@ -272,6 +296,13 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
         }
     }
 
+    /// A restart is idle when the attempt proposed no action, under a rule that may be idle.
+    fn restart(&self, rule: RestartRule) -> ErTaskOutput {
+        ErTaskOutput::Restart {
+            idle: rule.may_be_idle() && !self.book.proposed_any(),
+        }
+    }
+
     fn decided(&self, answered: bool, processed: u32) -> ErTaskOutput {
         let facts = ShutdownFacts {
             closed_for_inactivity: self.closed_at.is_some(),
@@ -286,12 +317,11 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
         let decision = decide(&facts);
         debug!(?facts, ?decision, "Attempt shut down");
         match decision {
-            Decision::Restart(rule) => ErTaskOutput::Restart(rule),
+            Decision::Restart(rule) => self.restart(rule),
             Decision::Suspend {
                 received_notifications,
             } => ErTaskOutput::Suspend {
                 received_notifications,
-                outstanding: self.book.outstanding(),
             },
             Decision::Violation(v) => ErTaskOutput::Failed(InvokerError::ErProtocolViolation(v)),
         }
@@ -306,9 +336,7 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
                 self.body = None;
                 if !closed {
                     // Unasked: a shutdown not for inactivity (D51).
-                    return Some(ErTaskOutput::Restart(
-                        restate_worker_api::invoker::explicit_recovery::RestartRule::OwnReason,
-                    ));
+                    return Some(self.restart(RestartRule::OwnReason));
                 }
                 Some(self.decided(true, m.processed_notifications))
             }
@@ -374,41 +402,38 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
                     Err(v) => Some(ErTaskOutput::Failed(InvokerError::ErProtocolViolation(v.0))),
                     Ok(Classified::Propose {
                         action,
-                        highest_result_id,
                         internal,
                         external,
-                        record,
+                        events,
                     }) => {
-                        let seq = self.book.propose(internal, external);
-                        self.propose(
-                            seq,
-                            ErEffectKind::Action {
-                                action,
-                                highest_result_id,
-                                record,
-                            },
-                        );
+                        for event in events {
+                            self.effects.journal_event(event);
+                        }
+                        self.book.propose(internal, external);
+                        self.effects.action(action);
                         None
                     }
-                    Ok(Classified::Record { record, internal }) => {
-                        let seq = self.book.propose(internal, []);
-                        self.propose(seq, ErEffectKind::Record(record));
+                    Ok(Classified::Events { events, internal }) => {
+                        for event in events {
+                            self.effects.journal_event(event);
+                        }
+                        // Nothing to apply: what it owes waits only for what came before.
+                        for (result_id, result) in self.book.owe(internal) {
+                            self.write_result(result_id, result, None);
+                        }
                         None
                     }
                     Ok(Classified::Answer(results)) => {
                         for (result_id, result) in results {
-                            self.write_result(result_id, result);
+                            self.write_result(result_id, result, None);
                         }
                         None
                     }
-                    Ok(Classified::Read { read, record }) => {
-                        // A recorded read is proposed for the record; the read itself waits only
-                        // for what came before it.
-                        let ready = self.book.all_applied();
-                        if let Some(record) = record {
-                            self.record(ErRecord::Action(record), vec![]);
+                    Ok(Classified::Read { read, event }) => {
+                        if let Some(event) = event {
+                            self.effects.journal_event(event);
                         }
-                        if ready {
+                        if self.book.all_applied() {
                             self.serve(read).await.err().map(ErTaskOutput::Failed)
                         } else {
                             // Stop reading until every earlier action is applied (G6).
@@ -425,7 +450,7 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
     pub(crate) async fn run<S>(
         mut self,
         input: &mut S,
-        mut notifications: mpsc::UnboundedReceiver<ErToInvoker>,
+        mut notifications: mpsc::UnboundedReceiver<ErNotification>,
     ) -> ErTaskOutput
     where
         S: Stream<Item = Result<InputItem, InvokerError>> + Unpin,
@@ -521,6 +546,8 @@ impl<'a, RD: ErReads, RS: InvocationTargetResolver> Runner<'a, RD, RS> {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::num::NonZeroUsize;
     use std::rc::Rc;
 
@@ -529,49 +556,71 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
+    use restate_memory::LocalMemoryPool;
     use restate_service_protocol_explicit_recovery::codec::Decoder;
     use restate_types::identifiers::InvocationId;
     use restate_types::invocation::{
         InvocationTarget, InvocationTargetType, ServiceInvocationSpanContext, ServiceType,
         VirtualObjectHandlerType,
     };
+    use restate_types::journal_events::{
+        ActionRecordedEvent, Payload, RecordedAction, RecordedResult, SpanStartedEvent,
+    };
     use restate_types::schema::invocation_target::InvocationTargetMetadata;
     use restate_types::schema::invocation_target::test_util::MockInvocationTargetResolver;
-    use restate_worker_api::invoker::explicit_recovery::RestartRule;
+    use restate_worker_api::invoker::EffectKind;
 
     use crate::explicit_recovery::{ErTaskEvent, ErTaskMessage};
     use crate::fair_channel;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    struct FakeReads;
+    /// The signals in storage, shared with the test.
+    type Signals = Rc<RefCell<HashMap<(String, u32), SignalResult>>>;
+
+    struct FakeReads {
+        pool: LocalMemoryPool,
+        signals: Signals,
+    }
 
     impl ErReads for FakeReads {
         async fn get_state(
             &mut self,
             _: ErStateScope,
-            _: &Bytes,
-        ) -> Result<Option<Bytes>, InvokerError> {
-            Ok(Some(Bytes::from_static(b"stored")))
+            _: &ByteString,
+        ) -> Result<Option<(Bytes, LocalMemoryLease)>, InvokerError> {
+            Ok(Some((
+                Bytes::from_static(b"stored"),
+                self.pool.empty_lease(),
+            )))
         }
-        async fn get_state_keys(&mut self, _: ErStateScope) -> Result<Vec<Bytes>, InvokerError> {
-            Ok(vec![])
+        async fn get_state_keys(
+            &mut self,
+            _: ErStateScope,
+        ) -> Result<(Vec<Bytes>, LocalMemoryLease), InvokerError> {
+            Ok((vec![], self.pool.empty_lease()))
         }
         async fn read_signal(
             &mut self,
-            _: &str,
-            _: u32,
-        ) -> Result<Option<SignalResult>, InvokerError> {
-            Ok(None)
+            name: &str,
+            index: u32,
+        ) -> Result<Option<(SignalResult, LocalMemoryLease)>, InvokerError> {
+            Ok(self
+                .signals
+                .borrow()
+                .get(&(name.to_owned(), index))
+                .cloned()
+                .map(|result| (result, self.pool.empty_lease())))
         }
     }
 
     struct Harness {
         input: mpsc::UnboundedSender<Result<InputItem, InvokerError>>,
-        notifications: mpsc::UnboundedSender<ErToInvoker>,
+        notifications: mpsc::UnboundedSender<ErNotification>,
         effects: fair_channel::Receiver<ErTaskMessage>,
         body: mpsc::UnboundedReceiver<Result<Frame<Bytes>, Infallible>>,
         decoder: Decoder,
+        signals: Signals,
     }
 
     impl Harness {
@@ -581,15 +630,27 @@ mod tests {
                 .unwrap();
         }
 
-        fn notify(&self, notification: ErToInvoker) {
+        fn notify(&self, notification: ErNotification) {
             self.notifications.send(notification).unwrap();
         }
 
-        async fn effect(&mut self) -> (u64, ErEffectKind) {
+        async fn effect(&mut self) -> EffectKind {
             match self.effects.recv().await.event {
-                ErTaskEvent::Effect { seq, kind } => (seq, kind),
+                ErTaskEvent::Effect { effect, .. } => effect.kind,
                 other => panic!("unexpected {other:?}"),
             }
+        }
+
+        /// The next effect, which is a journal event the invoker generated.
+        async fn journal_event(&mut self) -> Event {
+            match self.effect().await {
+                EffectKind::JournalEvent { event } => event.into_event_or_unknown(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        fn no_effect(&mut self) -> bool {
+            self.effects.recv().now_or_never().is_none()
         }
 
         /// The next message written to the SDK, `None` once the runtime closed its side.
@@ -602,9 +663,20 @@ mod tests {
                 self.decoder.push(frame.into_data().unwrap());
             }
         }
+
+        /// The next message written to the SDK is the result with this id.
+        async fn written_result(&mut self) -> (u32, NotificationResult) {
+            match self.written().await {
+                Some(Message::ResultNotification(ResultNotificationMessage {
+                    result_id,
+                    result: Some(result),
+                })) => (result_id, result),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
-    /// Runs `driver` against a runner of a virtual object's exclusive handler.
+    /// Runs `driver` against a runner of attempt 1 of a virtual object's exclusive handler.
     async fn with_runner<F: Future<Output = ()>>(
         driver: impl FnOnce(Harness) -> F,
     ) -> ErTaskOutput {
@@ -635,15 +707,20 @@ mod tests {
         let effects_rx = fair_channel::Receiver::default();
         let effects_tx = Rc::new(effects_rx.sender(NonZeroUsize::new(capacity).unwrap()));
         let (body_tx, body_rx) = mpsc::unbounded_channel();
+        let signals = Signals::default();
         let runner = Runner::new(
             ActionContext {
                 invocation_id,
                 invocation_target: &target,
                 span_context: &span_context,
+                attempt: 1,
             },
             &resolver,
-            FakeReads,
-            AttemptBook::new(1, false, 2),
+            FakeReads {
+                pool: LocalMemoryPool::unlimited(),
+                signals: Rc::clone(&signals),
+            },
+            AttemptBook::new(1, false),
             EffectSink {
                 tx: effects_tx,
                 invocation_id,
@@ -659,6 +736,7 @@ mod tests {
             effects: effects_rx,
             body: body_rx,
             decoder: Decoder::new(usize::MAX),
+            signals,
         };
         let (output, ()) = join(
             async move {
@@ -675,13 +753,13 @@ mod tests {
         output
     }
 
-    fn call() -> proto::CallActionMessage {
+    fn call(service_name: &str, id: u32) -> proto::CallActionMessage {
         proto::CallActionMessage {
-            service_name: "callee".into(),
+            service_name: service_name.into(),
             handler_name: "h".into(),
             key: "k".into(),
-            invocation_id_result_id: 1,
-            result_id: 2,
+            invocation_id_result_id: id,
+            result_id: id + 1,
             ..Default::default()
         }
     }
@@ -698,24 +776,23 @@ mod tests {
         }
     }
 
+    fn end() -> proto::EndMessage {
+        proto::EndMessage {
+            output: Some(proto::end_message::Output::Value(proto::Value::default())),
+        }
+    }
+
     /// A call, its id; then silence: the runtime closes, everything was processed, the call's
     /// result is outstanding: suspend, reporting the forwards taken.
     #[tokio::test(start_paused = true)]
     async fn silence_then_suspend() {
         let output = with_runner(|mut h| async move {
-            h.send(call());
-            assert_eq!(h.effect().await.0, 2);
-            h.notify(ErToInvoker::Applied { attempt: 1, seq: 2 });
-            assert!(matches!(
-                h.written().await,
-                Some(Message::ResultNotification(ResultNotificationMessage {
-                    result_id: 1,
-                    ..
-                }))
-            ));
+            h.send(call("callee", 1));
+            assert!(matches!(h.effect().await, EffectKind::ErAction { .. }));
+            h.notify(ErNotification::Applied);
+            assert_eq!(h.written_result().await.0, 1);
             // A result for an id the attempt did not send: counted, not delivered.
-            h.notify(ErToInvoker::Result {
-                attempt: 1,
+            h.notify(ErNotification::Result {
                 result_id: 99,
                 result: ResponseResult::Success(Bytes::new()),
             });
@@ -730,32 +807,59 @@ mod tests {
             matches!(
                 output,
                 ErTaskOutput::Suspend {
-                    received_notifications: 1,
-                    ref outstanding,
-                } if outstanding.len() == 1 && outstanding[0].result_id == 2
+                    received_notifications: 1
+                }
             ),
             "{output:?}"
         );
     }
 
-    /// An action after the close crossed the shutdown: it is still proposed, then restart.
+    /// An action after the close crossed the shutdown (rule 4): it is still proposed, then
+    /// restart. A restart is idle only when the attempt proposed no action, under rules 2 to 5:
+    /// here rule 5, then rule 1.
     #[tokio::test(start_paused = true)]
-    async fn crossed_shutdown_restarts() {
+    async fn restarts_and_which_are_idle() {
         let output = with_runner(|mut h| async move {
-            h.send(call());
-            assert_eq!(h.effect().await.0, 2);
-            h.notify(ErToInvoker::Applied { attempt: 1, seq: 2 });
+            h.send(call("callee", 1));
+            h.effect().await;
+            h.notify(ErNotification::Applied);
             h.written().await.unwrap();
             assert!(h.written().await.is_none());
             h.send(set_state(0));
-            assert!(matches!(h.effect().await, (3, ErEffectKind::Action { .. })));
+            assert!(matches!(h.effect().await, EffectKind::ErAction { .. }));
             h.send(proto::ShutdownMessage {
                 processed_notifications: 1,
             });
         })
         .await;
         assert!(
-            matches!(output, ErTaskOutput::Restart(RestartRule::Crossed)),
+            matches!(output, ErTaskOutput::Restart { idle: false }),
+            "{output:?}"
+        );
+
+        // Only a span, then silence with nothing to wait for: idle.
+        let output = with_runner(|mut h| async move {
+            h.send(proto::SpanStartActionMessage {
+                span_id: 1,
+                ..Default::default()
+            });
+            h.journal_event().await;
+            assert!(h.written().await.is_none());
+            h.send(proto::ShutdownMessage::default());
+        })
+        .await;
+        assert!(
+            matches!(output, ErTaskOutput::Restart { idle: true }),
+            "{output:?}"
+        );
+
+        // A shutdown the runtime did not ask for is never idle.
+        let output = with_runner(|h| async move {
+            h.send(proto::ShutdownMessage::default());
+        })
+        .await;
+        assert!(
+            matches!(output, ErTaskOutput::Restart { idle: false }),
             "{output:?}"
         );
     }
@@ -768,51 +872,65 @@ mod tests {
             h.send(set_state(0));
             h.send(set_state(0));
             tokio::time::sleep(TIMEOUT * 2).await;
-            assert_eq!(h.effect().await.0, 2);
-            assert!(h.effects.recv().now_or_never().is_none());
+            h.effect().await;
+            assert!(h.no_effect());
             assert!(matches!(h.body.try_recv(), Err(TryRecvError::Empty)));
-            assert_eq!(h.effect().await.0, 3);
-            h.notify(ErToInvoker::Applied { attempt: 1, seq: 3 });
-            h.send(proto::EndMessage {
-                output: Some(proto::end_message::Output::Value(proto::Value::default())),
-            });
+            h.effect().await;
+            h.send(end());
         })
         .await;
         assert!(matches!(output, ErTaskOutput::End(_)), "{output:?}");
     }
 
     /// A read after a write waits for the write to be applied, and nothing the SDK sent after
-    /// the read is proposed before the read's result.
+    /// the read is proposed before the read's result. Only actions are acked: a span between
+    /// them takes no ack.
     #[tokio::test(start_paused = true)]
     async fn read_waits_for_applied() {
         let output = with_runner(|mut h| async move {
-            h.send(set_state(0));
-            assert_eq!(h.effect().await.0, 2);
+            h.send(set_state(1));
+            assert!(matches!(h.effect().await, EffectKind::ErAction { .. }));
+            h.send(proto::SpanStartActionMessage {
+                span_id: 1,
+                name: "thinking".into(),
+                ..Default::default()
+            });
+            assert!(matches!(
+                h.journal_event().await,
+                Event::SpanStarted(SpanStartedEvent {
+                    attempt: 1,
+                    span_id: 1,
+                    ..
+                })
+            ));
+            h.send(set_state(2));
+            assert!(matches!(h.effect().await, EffectKind::ErAction { .. }));
             h.send(proto::GetStateActionMessage {
                 scope: proto::StateScope::Invocation.into(),
                 key: Bytes::from_static(b"k"),
-                result_id: 1,
+                result_id: 3,
                 ..Default::default()
             });
-            h.send(set_state(2));
-            // Neither the read's result nor the second write while the first is not applied.
+            h.send(set_state(4));
+            // Neither a result nor the third write while the first two are not applied.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            assert!(h.effects.recv().now_or_never().is_none());
+            assert!(h.no_effect());
             assert!(h.decoder.consume_next().unwrap().is_none());
             assert!(h.body.try_recv().is_err());
 
-            h.notify(ErToInvoker::Applied { attempt: 1, seq: 2 });
+            // The first ack is for the first write, the second for the second: then the read.
+            h.notify(ErNotification::Applied);
+            assert_eq!(h.written_result().await.0, 1);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(h.no_effect() && h.body.try_recv().is_err());
+            h.notify(ErNotification::Applied);
+            assert_eq!(h.written_result().await.0, 2);
             assert!(matches!(
-                h.written().await,
-                Some(Message::ResultNotification(ResultNotificationMessage {
-                    result_id: 1,
-                    result: Some(NotificationResult::Value(_)),
-                }))
+                h.written_result().await,
+                (3, NotificationResult::Value(_))
             ));
-            assert_eq!(h.effect().await.0, 3);
-            h.send(proto::EndMessage {
-                output: Some(proto::end_message::Output::Value(proto::Value::default())),
-            });
+            assert!(matches!(h.effect().await, EffectKind::ErAction { .. }));
+            h.send(end());
         })
         .await;
         // The last message wins: the attempt ends with the output.
@@ -822,10 +940,12 @@ mod tests {
         );
     }
 
-    /// A recorded signal read is proposed for the record and waits; a span is proposed for the
-    /// record only; the signal's arrival is delivered, and its delivery recorded.
+    /// A recorded signal read is proposed for the journal and waits; when the signal arrives its
+    /// value is read from storage, delivered, and its result recorded at the read's level. A
+    /// call to a target that cannot be invoked is answered by the invoker, once what came
+    /// before is applied.
     #[tokio::test(start_paused = true)]
-    async fn records_reads_spans_and_deliveries() {
+    async fn signals_and_calls_the_invoker_answers() {
         let output = with_runner(|mut h| async move {
             h.send(proto::ReadSignalActionMessage {
                 signal_name: "s".into(),
@@ -834,94 +954,90 @@ mod tests {
                 ..Default::default()
             });
             assert!(matches!(
-                h.effect().await,
-                (2, ErEffectKind::Record(ErRecord::Action(r))) if r.kind == "ReadSignal" && r.result_id == Some(1)
+                h.journal_event().await,
+                Event::ActionRecorded(ActionRecordedEvent {
+                    attempt: 1,
+                    action: RecordedAction::ReadSignal { result_id: 1, .. }
+                })
             ));
-            // The read waits for the attempt start (seq 1); then for the signal.
-            h.notify(ErToInvoker::Applied { attempt: 1, seq: 2 });
-            h.send(proto::SpanStartActionMessage {
-                span_id: 1,
-                name: "thinking".into(),
-                ..Default::default()
+            // A signal nobody reads is only counted. The one the read waits for is read from
+            // storage when its notification comes.
+            h.notify(ErNotification::Signal {
+                name: "other".into(),
+                index: 0,
             });
-            assert!(matches!(
-                h.effect().await,
-                (3, ErEffectKind::Record(ErRecord::SpanStart { span_id: 1, .. }))
-            ));
-            h.notify(ErToInvoker::Signal {
-                attempt: 1,
+            h.signals.borrow_mut().insert(
+                ("s".to_owned(), 0),
+                SignalResult::Success(Bytes::from_static(b"yes")),
+            );
+            h.notify(ErNotification::Signal {
                 name: "s".into(),
                 index: 0,
-                result: SignalResult::Success(Bytes::from_static(b"yes")),
             });
             assert!(matches!(
-                h.effect().await,
-                (
-                    4,
-                    ErEffectKind::Record(ErRecord::ResultDelivered {
-                        result_id: 1,
-                        variant: ResultVariant::Value
-                    })
-                )
-            ));
-            assert!(matches!(
-                h.written().await,
-                Some(Message::ResultNotification(ResultNotificationMessage {
+                h.journal_event().await,
+                Event::ResultReceived(ResultReceivedEvent {
+                    attempt: 1,
                     result_id: 1,
-                    ..
-                }))
+                    result: RecordedResult::Value(Payload::Summary { length: 3 }),
+                })
             ));
-
-            // D22: the failure of a call to a target that cannot be invoked comes once the call
-            // is applied, and is recorded as delivered when the call is recorded.
-            for (record, first_seq) in [(proto::RecordLevel::RecordDefault, 5), (proto::RecordLevel::RecordNone, 7)] {
-                let id = first_seq as u32 - 3;
-                h.send(proto::CallActionMessage {
-                    service_name: "unknown".into(),
-                    handler_name: "h".into(),
-                    invocation_id_result_id: id,
-                    result_id: id + 1,
-                    record: record.into(),
-                    ..Default::default()
-                });
-                assert!(matches!(
-                    h.effect().await,
-                    (seq, ErEffectKind::Action { .. }) if seq == first_seq
-                ));
-                h.notify(ErToInvoker::Applied { attempt: 1, seq: first_seq });
-                assert!(matches!(
-                    h.written().await,
-                    Some(Message::ResultNotification(ResultNotificationMessage {
-                        result: Some(NotificationResult::InvocationId(_)),
-                        ..
-                    }))
-                ));
-                assert!(matches!(
-                    h.written().await,
-                    Some(Message::ResultNotification(ResultNotificationMessage {
-                        result_id,
-                        result: Some(NotificationResult::Failure(_)),
-                    })) if result_id == id + 1
-                ));
-                if record == proto::RecordLevel::RecordDefault {
-                    assert!(matches!(
-                        h.effect().await,
-                        (
-                            6,
-                            ErEffectKind::Record(ErRecord::ResultDelivered {
-                                result_id: 3,
-                                variant: ResultVariant::Failure
-                            })
-                        )
-                    ));
-                    h.notify(ErToInvoker::Applied { attempt: 1, seq: 6 });
-                }
-            }
-            // Nothing is recorded of the `RECORD_NONE` call's result.
-            assert!(h.effects.recv().now_or_never().is_none());
-            h.send(proto::EndMessage {
-                output: Some(proto::end_message::Output::Value(proto::Value::default())),
+            assert!(matches!(
+                h.written_result().await,
+                (1, NotificationResult::Value(_))
+            ));
+            // Already there, and not recorded: served at once, nothing proposed.
+            h.send(proto::ReadSignalActionMessage {
+                signal_name: "s".into(),
+                result_id: 2,
+                ..Default::default()
             });
+            assert_eq!(h.written_result().await.0, 2);
+            assert!(h.no_effect());
+
+            // D22. Recorded: the call's event and its result's, and no action. The id and the
+            // failure wait for the write before them.
+            h.send(set_state(0));
+            assert!(matches!(h.effect().await, EffectKind::ErAction { .. }));
+            h.send(call("unknown", 3));
+            assert!(matches!(
+                h.journal_event().await,
+                Event::ActionRecorded(ActionRecordedEvent {
+                    action: RecordedAction::Call {
+                        result_id: Some(4),
+                        ..
+                    },
+                    ..
+                })
+            ));
+            assert!(matches!(
+                h.journal_event().await,
+                Event::ResultReceived(ResultReceivedEvent {
+                    result_id: 4,
+                    result: RecordedResult::Failure(_),
+                    ..
+                })
+            ));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(h.body.try_recv().is_err());
+            h.notify(ErNotification::Applied);
+            assert!(matches!(
+                h.written_result().await,
+                (3, NotificationResult::InvocationId(_))
+            ));
+            assert!(matches!(
+                h.written_result().await,
+                (4, NotificationResult::Failure(_))
+            ));
+            // Not recorded, nothing before it to apply: answered at once, nothing proposed.
+            h.send(proto::CallActionMessage {
+                record: proto::RecordLevel::RecordNone.into(),
+                ..call("unknown", 5)
+            });
+            assert_eq!(h.written_result().await.0, 5);
+            assert_eq!(h.written_result().await.0, 6);
+            assert!(h.no_effect());
+            h.send(end());
         })
         .await;
         assert!(matches!(output, ErTaskOutput::End(_)), "{output:?}");

@@ -10,8 +10,8 @@
 
 mod actions;
 mod entries;
-mod hot_keys;
 mod explicit_recovery;
+mod hot_keys;
 mod lifecycle;
 mod retire_journal_v1;
 mod utils;
@@ -595,16 +595,6 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     .into_typed::<commands::InvokerEffectCommand>()
                     .into_inner()?;
                 self.try_invoker_effect(inner.into()).await
-            }
-            CommandKind::ExplicitRecoveryEffect => {
-                let inner = envelope
-                    .into_typed::<commands::ExplicitRecoveryEffectCommand>()
-                    .into_inner()?;
-                explicit_recovery::OnExplicitRecoveryEffect {
-                    effect: inner.into(),
-                }
-                .apply(self)
-                .await
             }
             CommandKind::Timer => {
                 let inner = envelope
@@ -2693,6 +2683,9 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             + WriteLockTable
             + WriteJournalEventsTable
             + WriteBlobTable
+            + ReadInboxTable
+            + ReadVirtualObjectStatusTable
+            + ReadExplicitRecoveryTable
             + WriteExplicitRecoveryTable,
     {
         let status = self
@@ -2729,6 +2722,9 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             + WriteVQueueTable
             + WriteLockTable
             + WriteBlobTable
+            + ReadInboxTable
+            + ReadVirtualObjectStatusTable
+            + ReadExplicitRecoveryTable
             + WriteExplicitRecoveryTable,
     {
         if matches!(
@@ -2749,6 +2745,23 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             self.do_send_abort_invocation_to_invoker(effect.invocation_id);
             return Ok(());
         }
+
+        // An attempt of an invocation on the explicit recovery protocol reported its own end:
+        // that is recorded in one place, for every effect that ends an attempt.
+        let invocation_status = match invocation_status {
+            InvocationStatus::Invoked(metadata)
+                if effect.kind.is_terminal() && metadata.explicit_recovery.is_some() =>
+            {
+                return explicit_recovery::on_attempt_end_effect(
+                    self,
+                    effect.invocation_id,
+                    metadata,
+                    effect.kind,
+                )
+                .await;
+            }
+            invocation_status => invocation_status,
+        };
 
         match effect.kind {
             InvokerEffectKind::PinnedDeployment(pinned_deployment) => {
@@ -2928,6 +2941,30 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 }
                 .apply(self)
                 .await?;
+            }
+            InvokerEffectKind::ErAttemptStarted {
+                deployment_id,
+                protocol_version,
+            } => {
+                explicit_recovery::on_attempt_started(
+                    self,
+                    effect.invocation_id,
+                    invocation_status,
+                    deployment_id,
+                    protocol_version,
+                )
+                .await?;
+            }
+            InvokerEffectKind::ErAction { action } => {
+                explicit_recovery::on_action(self, effect.invocation_id, invocation_status, action)
+                    .await?;
+            }
+            InvokerEffectKind::ErEnd { .. } | InvokerEffectKind::ErSuspend { .. } => {
+                // Handled above for an invocation on the explicit recovery protocol.
+                warn!(
+                    restate.invocation.id = %effect.invocation_id,
+                    "Dropping the end of an explicit recovery attempt: the invocation is not on that protocol"
+                );
             }
         }
 

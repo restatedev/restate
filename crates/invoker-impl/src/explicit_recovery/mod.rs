@@ -22,26 +22,31 @@ pub(crate) use task::ErTask;
 use std::rc::Rc;
 use std::time::Duration;
 
+use bytestring::ByteString;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
+use restate_memory::NonZeroByteCount;
 use restate_service_protocol_explicit_recovery::codec::Message;
 use restate_types::clock::RoughTimestamp;
 use restate_types::errors::InvocationError;
-use restate_types::identifiers::InvocationId;
+use restate_types::identifiers::{DeploymentId, InvocationId};
 use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
-use restate_types::journal_events::OutstandingResult;
+use restate_types::journal_events::raw::RawEvent;
+use restate_types::journal_events::{Event, Payload, RecordedAction, RecordedResult};
 use restate_types::journal_v2::SignalResult;
 use restate_types::retries::RetryIter;
 use restate_types::schema::invocation_target::OnMaxAttempts;
 use restate_types::time::MillisSinceEpoch;
-use restate_worker_api::invoker::explicit_recovery::{
-    ErAction, ErEffectKind, ErFailureOutcome, ErToInvoker, RestartRule,
-};
+use restate_worker_api::invoker::{Effect, EffectKind, ErAction};
 use restate_worker_api::resources::ReservedResources;
 
 use crate::error::{InvokerError, RequestedErrorBehavior};
 use crate::fair_channel;
+
+/// Restarts in a row of attempts that applied no action, after which the next one is reported
+/// as a failure (D63).
+pub(crate) const MAX_IDLE_RESTARTS: u32 = 3;
 
 /// What the SDK's side of the stream yields.
 #[derive(Debug)]
@@ -52,24 +57,43 @@ pub(crate) enum InputItem {
     Partial,
 }
 
+/// What the partition processor tells a running attempt. Main loop -> task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ErNotification {
+    /// One more action of the attempt is applied: the next in the order proposed.
+    Applied,
+    /// The result of an action of the attempt: a callee's answer, or an attach's.
+    Result {
+        result_id: u32,
+        result: ResponseResult,
+    },
+    /// The invocation received a signal by name. Its value is read from storage.
+    Signal { name: ByteString, index: u32 },
+    /// The invocation received the cancel signal.
+    Cancel,
+}
+
 /// How an attempt ended, as the task sees it.
 #[derive(Debug)]
 pub(crate) enum ErTaskOutput {
     End(ResponseResult),
-    Restart(RestartRule),
+    /// `idle`: the attempt proposed no action, and was shut down under a rule that may be idle.
+    Restart {
+        idle: bool,
+    },
     Suspend {
         received_notifications: u32,
-        outstanding: Vec<OutstandingResult>,
     },
     Failed(InvokerError),
 }
 
 #[derive(Debug)]
 pub(crate) enum ErTaskEvent {
-    /// A non-terminal effect, with its seq.
+    /// A non-terminal effect: the attempt start, an action, a journal event. `payload_weight`
+    /// is the size of what the deployment controls in it.
     Effect {
-        seq: u64,
-        kind: ErEffectKind,
+        effect: Box<Effect>,
+        payload_weight: usize,
     },
     Terminal(ErTaskOutput),
 }
@@ -91,30 +115,64 @@ impl fair_channel::Weight for ErTaskMessage {
         // the deployment controls are measured.
         size_of::<Self>()
             + match &self.event {
-                ErTaskEvent::Effect {
-                    kind: ErEffectKind::Action { action, .. },
-                    ..
-                } => action_weight(action),
+                ErTaskEvent::Effect { payload_weight, .. } => *payload_weight,
                 ErTaskEvent::Terminal(ErTaskOutput::End(ResponseResult::Success(output))) => {
                     output.len()
                 }
-                _ => UNMEASURED_PAYLOAD_WEIGHT,
+                ErTaskEvent::Terminal(_) => UNMEASURED_PAYLOAD_WEIGHT,
             }
     }
 }
 
 fn action_weight(action: &ErAction) -> usize {
     match action {
-        ErAction::SetState { key, value, .. } => key.len() + value.len(),
-        ErAction::ClearState { key, .. } => key.len(),
-        ErAction::Call { request, .. } => request.parameter.len(),
+        ErAction::SetState {
+            key, value, name, ..
+        } => key.len() + value.len() + name.len(),
+        ErAction::ClearState { key, name, .. } => key.len() + name.len(),
+        ErAction::Call { request, name, .. } => request.parameter.len() + name.len(),
         ErAction::SendSignal {
             result: SignalResult::Success(value),
+            name,
             ..
-        } => value.len(),
-        ErAction::Group(actions) => actions.iter().map(action_weight).sum(),
-        _ => UNMEASURED_PAYLOAD_WEIGHT,
+        } => value.len() + name.len(),
+        ErAction::Group { actions, name, .. } => {
+            actions.iter().map(action_weight).sum::<usize>() + name.len()
+        }
+        ErAction::ClearAllState { name, .. }
+        | ErAction::Attach { name, .. }
+        | ErAction::CancelInvocation { name, .. }
+        | ErAction::SendSignal { name, .. } => UNMEASURED_PAYLOAD_WEIGHT + name.len(),
     }
+}
+
+fn payload_weight(payload: &Payload) -> usize {
+    match payload {
+        Payload::Summary { .. } => 0,
+        Payload::Full { payload } => payload.len(),
+    }
+}
+
+fn result_weight(result: &RecordedResult) -> usize {
+    match result {
+        RecordedResult::Void => 0,
+        RecordedResult::Value(payload) => payload_weight(payload),
+        RecordedResult::Failure(failure) => failure.message().len(),
+    }
+}
+
+/// The size of what the deployment controls in a journal event the invoker generates.
+fn event_weight(event: &Event) -> usize {
+    UNMEASURED_PAYLOAD_WEIGHT
+        + match event {
+            Event::ActionRecorded(e) => match &e.action {
+                RecordedAction::Call { parameter, .. } => payload_weight(parameter),
+                _ => 0,
+            },
+            Event::SpanEnded(e) => result_weight(&e.result),
+            Event::ResultReceived(e) => result_weight(&e.result),
+            _ => 0,
+        }
 }
 
 /// Sends the task's events to the invoker's main loop, through the attempt's bounded queue.
@@ -126,8 +184,41 @@ pub(crate) struct EffectSink {
 }
 
 impl EffectSink {
-    pub(crate) fn effect(&self, seq: u64, kind: ErEffectKind) {
-        self.send(ErTaskEvent::Effect { seq, kind })
+    pub(crate) fn attempt_started(&self, deployment_id: DeploymentId, protocol_version: u16) {
+        self.effect(
+            EffectKind::ErAttemptStarted {
+                deployment_id,
+                protocol_version,
+            },
+            UNMEASURED_PAYLOAD_WEIGHT,
+        );
+    }
+
+    /// An action for the partition processor to apply: the only effect it acks.
+    pub(crate) fn action(&self, action: ErAction) {
+        let payload_weight = action_weight(&action);
+        self.effect(EffectKind::ErAction { action }, payload_weight);
+    }
+
+    /// An event of the journal of the attempt that the invoker generates. Not acked.
+    pub(crate) fn journal_event(&self, event: Event) {
+        let payload_weight = event_weight(&event);
+        self.effect(
+            EffectKind::JournalEvent {
+                event: RawEvent::from(event),
+            },
+            payload_weight,
+        );
+    }
+
+    fn effect(&self, kind: EffectKind, payload_weight: usize) {
+        self.send(ErTaskEvent::Effect {
+            effect: Box::new(Effect {
+                invocation_id: self.invocation_id,
+                kind,
+            }),
+            payload_weight,
+        });
     }
 
     pub(crate) fn terminal(&self, output: ErTaskOutput) {
@@ -155,6 +246,23 @@ impl EffectSink {
     }
 }
 
+/// What to do with an invocation whose attempt failed.
+#[derive(Debug, Clone)]
+pub(crate) enum FailureOutcome {
+    /// Start a new attempt, not before `resume_at`, with this many consecutive failures.
+    Retry {
+        resume_at: Option<RoughTimestamp>,
+        retry_attempts: u32,
+    },
+    Pause,
+    Fail(InvocationError),
+    /// The global memory pool is exhausted: yield, so that the scheduler runs the invocation
+    /// again once `needed` is available.
+    YieldForMemory {
+        needed: NonZeroByteCount,
+    },
+}
+
 /// The invoker's state of a running attempt.
 pub(crate) struct ErInvocationStateMachine {
     pub _permit: ReservedResources,
@@ -163,60 +271,37 @@ pub(crate) struct ErInvocationStateMachine {
     pub attempt: u32,
     pub retry_iter: RetryIter<'static>,
     pub on_max_attempts: OnMaxAttempts,
-    pub notifications_tx: mpsc::UnboundedSender<ErToInvoker>,
+    pub notifications_tx: mpsc::UnboundedSender<ErNotification>,
     pub abort_handle: AbortHandle,
 }
 
 impl ErInvocationStateMachine {
     /// What to do with the invocation after the attempt failed with `error`. Every retry goes
     /// through the scheduler, with any delay.
-    pub(crate) fn on_task_error(&mut self, error: &InvokerError) -> ErFailureOutcome {
-        Self::outcome(
-            &mut self.retry_iter,
-            self.on_max_attempts,
-            error.is_transient(),
-            error.requested_error_behavior(),
-            || InvocationError::from_invoker(error),
-        )
-    }
-
-    /// What a failure would do now, computed on a copy of the retry iterator (D63).
-    pub(crate) fn idle_fallback(&self) -> ErFailureOutcome {
-        Self::outcome(
-            &mut self.retry_iter.clone(),
-            self.on_max_attempts,
-            true,
-            RequestedErrorBehavior::Retry,
-            || {
-                InvocationError::internal(
-                    "the handler was restarted too many times in a row without applying any action",
-                )
-            },
-        )
-    }
-
-    fn outcome(
-        retry_iter: &mut RetryIter<'static>,
-        on_max_attempts: OnMaxAttempts,
-        transient: bool,
-        behavior: RequestedErrorBehavior,
-        error: impl FnOnce() -> InvocationError,
-    ) -> ErFailureOutcome {
-        let override_delay = match behavior {
-            RequestedErrorBehavior::Pause => return ErFailureOutcome::Pause,
-            RequestedErrorBehavior::Fail => return ErFailureOutcome::Fail(error()),
+    pub(crate) fn on_task_error(&mut self, error: &InvokerError) -> FailureOutcome {
+        if let InvokerError::OutOfMemory(oom) = error
+            && oom.kind == restate_memory::OutOfMemoryKind::PoolExhausted
+        {
+            // Not a failure of the attempt: freeing the slot lets others return their memory.
+            return FailureOutcome::YieldForMemory { needed: oom.needed };
+        }
+        let override_delay = match error.requested_error_behavior() {
+            RequestedErrorBehavior::Pause => return FailureOutcome::Pause,
+            RequestedErrorBehavior::Fail => return FailureOutcome::Fail(from_invoker(error)),
             RequestedErrorBehavior::Retry => None,
             RequestedErrorBehavior::RetryWithIntervalOverride(delay) => Some(delay),
         };
-        if transient && let Some(delay) = override_delay.or_else(|| retry_iter.next()) {
-            return ErFailureOutcome::Retry {
+        if error.is_transient()
+            && let Some(delay) = override_delay.or_else(|| self.retry_iter.next())
+        {
+            return FailureOutcome::Retry {
                 resume_at: resume_at(delay),
-                retry_attempts: u32::try_from(retry_iter.attempts()).unwrap_or(u32::MAX),
+                retry_attempts: u32::try_from(self.retry_iter.attempts()).unwrap_or(u32::MAX),
             };
         }
-        match on_max_attempts {
-            OnMaxAttempts::Pause => ErFailureOutcome::Pause,
-            OnMaxAttempts::Kill => ErFailureOutcome::Fail(error()),
+        match self.on_max_attempts {
+            OnMaxAttempts::Pause => FailureOutcome::Pause,
+            OnMaxAttempts::Kill => FailureOutcome::Fail(from_invoker(error)),
         }
     }
 }
@@ -226,15 +311,9 @@ fn resume_at(delay: Duration) -> Option<RoughTimestamp> {
         .then(|| RoughTimestamp::from_unix_millis_ceil(MillisSinceEpoch::now() + delay))
 }
 
-trait FromInvoker {
-    fn from_invoker(error: &InvokerError) -> Self;
-}
-
-impl FromInvoker for InvocationError {
-    fn from_invoker(error: &InvokerError) -> Self {
-        match error {
-            InvokerError::SdkV2(sdk) => (*sdk.error).clone(),
-            other => InvocationError::internal(other.to_string()),
-        }
+fn from_invoker(error: &InvokerError) -> InvocationError {
+    match error {
+        InvokerError::SdkV2(sdk) => (*sdk.error).clone(),
+        other => InvocationError::internal(other.to_string()),
     }
 }

@@ -845,7 +845,7 @@ where
                     false,
                 )
             }
-            YieldReason::ExplicitRecoveryRestart => {
+            YieldReason::ExplicitRecoveryRestart { .. } => {
                 // A restart is not a failure (D46): the retry counters start over.
                 let current_metadata = header.metadata().clone();
                 (

@@ -16,6 +16,7 @@ proto = ["dep:prost", "dep:bytes"]
 [dependencies]
 restate-workspace-hack = { workspace = true }
 
+base64 = { workspace = true }
 bytes = { workspace = true, optional = true }
 http = { workspace = true }
 http-serde = { workspace = true }

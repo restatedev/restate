@@ -8,53 +8,67 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+//! Applies the actions of an attempt, and derives from each what the journal of the attempt
+//! keeps of it.
+
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use tracing::warn;
 
-use restate_storage_api::invocation_status_table::{
-    ExplicitRecoveryStatus, InFlightInvocationMetadata, InvocationStatus,
-    WriteInvocationStatusTable,
-};
-use restate_storage_api::journal_events::WriteJournalEventsTable;
+use restate_storage_api::invocation_status_table::{InFlightInvocationMetadata, InvocationStatus};
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::{
-    AttachInvocationRequest, NotifySignalRequest, ServiceInvocation, ServiceInvocationResponseSink,
-    Source,
+    AttachInvocationRequest, InvocationQuery, NotifySignalRequest, ResponseResult,
+    ServiceInvocation, ServiceInvocationResponseSink, Source,
 };
 use restate_types::journal_events::{
-    ActionRecordedEvent, Event, RecordedAction, ResultDeliveredEvent, SpanEndedEvent,
-    SpanStartedEvent,
+    ActionRecordedEvent, Event, Payload, RecordLevel, RecordedAction, RecordedResult,
+    RecordedScope, RecordedTarget,
 };
 use restate_types::journal_v2::{BuiltInSignal, CallRequest, Signal, SignalId, SignalResult};
 use restate_wal_protocol::v2::commands;
-use restate_worker_api::invoker::explicit_recovery::{ErAction, ErRecord, ErStateScope};
+use restate_worker_api::invoker::{ErAction, ErStateScope};
 
+use super::attempt::not_on_the_family;
 use super::{ErStorage, RESULT_ID_BLOCK, er_of, put_event};
 use crate::partition::processor::ProcessorContext;
-use crate::partition::state_machine::{Error, StateMachineApplyContext};
+use crate::partition::state_machine::{Action, Error, StateMachineApplyContext};
 
-/// Applies an action of the current attempt: a single one, or a group in order. The whole
-/// action is applied in this record, so it is applied all or none (G3).
-pub(super) async fn on_action<S, P>(
+/// Applies an action of the running attempt: a single one, or a group in order. The whole action
+/// is applied in this record, so it is applied all or none (G3). Then acks it to the attempt.
+pub(in crate::partition::state_machine) async fn on_action<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: InvocationId,
-    mut metadata: InFlightInvocationMetadata,
+    status: InvocationStatus,
     action: ErAction,
-    highest_result_id: Option<NonZeroU32>,
-    record: Option<Box<RecordedAction>>,
 ) -> Result<(), Error>
 where
     S: ErStorage,
     P: ProcessorContext,
 {
-    apply_action(ctx, &invocation_id, &metadata, action).await?;
-    if let Some(record) = record {
-        on_record(ctx, &invocation_id, &metadata, ErRecord::Action(record))?;
+    let InvocationStatus::Invoked(mut metadata) = status else {
+        return Ok(());
+    };
+    if metadata.explicit_recovery.is_none() {
+        not_on_the_family(&invocation_id);
+        return Ok(());
     }
 
+    // What the journal keeps of the action is taken from it before it is applied, and the
+    // recorded calls and attaches are noted: their results are recorded when they arrive.
+    let mut awaited = Awaited::new();
+    let recorded = recorded_action(&action, &mut awaited);
+    let highest_result_id = action.highest_result_id();
+
+    apply_action(ctx, &invocation_id, &metadata, action).await?;
+
     let er = er_of(&mut metadata);
-    let mut changed = note_applied(er);
+    // D63: an applied action ends the streak of idle restarts.
+    let mut changed = !er.action_applied || er.idle_restart_streak != 0 || !awaited.is_empty();
+    er.action_applied = true;
+    er.idle_restart_streak = 0;
+    er.awaited_recorded_results.append(&mut awaited);
     if let Some(highest) = highest_result_id
         && highest >= er.next_result_id
     {
@@ -62,87 +76,184 @@ where
         er.next_result_id = highest.saturating_add(1).saturating_add(RESULT_ID_BLOCK);
         changed = true;
     }
+    if let Some(action) = recorded {
+        let event = Event::ActionRecorded(ActionRecordedEvent {
+            attempt: er.attempt,
+            action,
+        });
+        put_event(ctx, &invocation_id, &metadata, event)?;
+    }
     if changed {
         ctx.storage
             .put_invocation_status(&invocation_id, &InvocationStatus::Invoked(metadata))?;
     }
+    if ctx.is_leader() {
+        ctx.action_collector
+            .push(Action::ErAckApplied { invocation_id });
+    }
     Ok(())
 }
 
-/// D63: an action of the attempt was applied, which ends the streak of idle restarts. Every
-/// action the partition processor applies counts; reads and `Flush`, which change nothing, do
-/// not, even when recorded. Returns whether the status changed.
-fn note_applied(er: &mut ExplicitRecoveryStatus) -> bool {
-    let changed = !er.action_applied || er.idle_restart_streak != 0;
-    er.action_applied = true;
-    er.idle_restart_streak = 0;
-    changed
-}
+/// The record level of the recorded calls and attaches of an action, by result id.
+type Awaited = BTreeMap<NonZeroU32, RecordLevel>;
 
-/// Applies a record proposed alone: a recorded read or `Flush`, a span, or a delivered result.
-/// None of them is an applied action for the idle-restart streak (D63): reads and `Flush` change
-/// nothing durable, and spans are for display only, whatever their record level.
-pub(super) fn on_record_effect<S, P>(
-    ctx: &mut StateMachineApplyContext<'_, S, P>,
-    invocation_id: &InvocationId,
-    metadata: InFlightInvocationMetadata,
-    record: ErRecord,
-) -> Result<(), Error>
-where
-    S: WriteJournalEventsTable + WriteInvocationStatusTable,
-{
-    on_record(ctx, invocation_id, &metadata, record)
-}
-
-/// Writes what the record of the attempt keeps of an action, a span or a delivered result: one
-/// event, also for an atomic group (its members are in it).
-pub(super) fn on_record<S, P>(
-    ctx: &mut StateMachineApplyContext<'_, S, P>,
-    invocation_id: &InvocationId,
-    metadata: &InFlightInvocationMetadata,
-    record: ErRecord,
-) -> Result<(), Error>
-where
-    S: WriteJournalEventsTable,
-{
-    let attempt = metadata
-        .explicit_recovery
-        .as_ref()
-        .expect("explicit recovery invocation")
-        .attempt;
-    let event = match record {
-        ErRecord::Action(action) => Event::ActionRecorded(ActionRecordedEvent { attempt, action }),
-        ErRecord::SpanStart {
-            span_id,
-            parent_span_id,
-            name,
-        } => Event::SpanStarted(SpanStartedEvent {
-            attempt,
-            span_id,
-            parent_span_id,
-            name,
-        }),
-        ErRecord::SpanEnd {
-            span_id,
-            outcome,
+/// What the journal of the attempt keeps of the action: `None` when it is not recorded. A
+/// group is one event that holds its recorded members; a group that is not recorded shows
+/// nothing, its members included.
+fn recorded_action(action: &ErAction, awaited: &mut Awaited) -> Option<RecordedAction> {
+    Some(match action {
+        ErAction::SetState {
+            scope,
+            key,
             value,
-            failure,
-        } => Event::SpanEnded(SpanEndedEvent {
-            attempt,
-            span_id,
-            outcome,
-            value,
-            failure,
-        }),
-        ErRecord::ResultDelivered { result_id, variant } => {
-            Event::ResultDelivered(ResultDeliveredEvent {
-                attempt,
-                result_id,
-                variant,
-            })
+            name,
+            parent_span_id,
+            record,
+        } => RecordedAction::SetState {
+            scope: recorded_scope(*scope),
+            key: key.to_string(),
+            value: Payload::new((*record)?, value.clone()),
+            name: name.clone(),
+            parent_span_id: parent_span_id.map(NonZeroU32::get),
+        },
+        ErAction::ClearState {
+            scope,
+            key,
+            name,
+            parent_span_id,
+            record,
+        } => {
+            (*record)?;
+            RecordedAction::ClearState {
+                scope: recorded_scope(*scope),
+                key: key.to_string(),
+                name: name.clone(),
+                parent_span_id: parent_span_id.map(NonZeroU32::get),
+            }
         }
-    };
-    put_event(ctx, invocation_id, metadata, event)
+        ErAction::ClearAllState {
+            scope,
+            name,
+            parent_span_id,
+            record,
+        } => {
+            (*record)?;
+            RecordedAction::ClearAllState {
+                scope: recorded_scope(*scope),
+                name: name.clone(),
+                parent_span_id: parent_span_id.map(NonZeroU32::get),
+            }
+        }
+        ErAction::Call {
+            request,
+            result_id,
+            invocation_id_result_id,
+            name,
+            parent_span_id,
+            record,
+            ..
+        } => {
+            let level = (*record)?;
+            if let Some(result_id) = result_id {
+                awaited.insert(*result_id, level);
+            }
+            let target = &request.invocation_target;
+            RecordedAction::Call {
+                target: RecordedTarget {
+                    service: target.service_name().to_string(),
+                    handler: target.handler_name().to_string(),
+                    key: target.key().map(ToString::to_string),
+                },
+                invocation_id: request.invocation_id,
+                result_id: result_id.map(NonZeroU32::get),
+                invocation_id_result_id: invocation_id_result_id.map(NonZeroU32::get),
+                parameter: Payload::new(level, request.parameter.clone()),
+                name: name.clone(),
+                parent_span_id: parent_span_id.map(NonZeroU32::get),
+            }
+        }
+        ErAction::Attach {
+            target,
+            result_id,
+            name,
+            parent_span_id,
+            record,
+        } => {
+            awaited.insert(*result_id, (*record)?);
+            RecordedAction::AttachInvocation {
+                invocation_id: *target,
+                result_id: result_id.get(),
+                name: name.clone(),
+                parent_span_id: parent_span_id.map(NonZeroU32::get),
+            }
+        }
+        ErAction::CancelInvocation {
+            target,
+            name,
+            parent_span_id,
+            record,
+        } => {
+            (*record)?;
+            RecordedAction::CancelInvocation {
+                invocation_id: *target,
+                name: name.clone(),
+                parent_span_id: parent_span_id.map(NonZeroU32::get),
+            }
+        }
+        ErAction::SendSignal {
+            target,
+            signal_name,
+            result,
+            name,
+            parent_span_id,
+            record,
+        } => RecordedAction::SendSignal {
+            invocation_id: *target,
+            signal_name: signal_name.to_string(),
+            result: match (result, (*record)?) {
+                (SignalResult::Void, _) => RecordedResult::Void,
+                (SignalResult::Success(value), level) => {
+                    RecordedResult::Value(Payload::new(level, value.clone()))
+                }
+                (SignalResult::Failure(failure), _) => {
+                    RecordedResult::Failure(failure.clone().into())
+                }
+            },
+            name: name.clone(),
+            parent_span_id: parent_span_id.map(NonZeroU32::get),
+        },
+        ErAction::Group {
+            actions,
+            name,
+            parent_span_id,
+            record,
+        } => {
+            (*record)?;
+            RecordedAction::AtomicGroup {
+                members: actions
+                    .iter()
+                    .filter_map(|member| recorded_action(member, awaited))
+                    .collect(),
+                name: name.clone(),
+                parent_span_id: parent_span_id.map(NonZeroU32::get),
+            }
+        }
+    })
+}
+
+fn recorded_scope(scope: ErStateScope) -> RecordedScope {
+    match scope {
+        ErStateScope::Object => RecordedScope::Object,
+        ErStateScope::Invocation => RecordedScope::Invocation,
+    }
+}
+
+/// What the journal of the attempt keeps, at `level`, of the result of a call or an attach.
+pub(super) fn recorded_result(level: RecordLevel, result: &ResponseResult) -> RecordedResult {
+    match result {
+        ResponseResult::Success(value) => RecordedResult::Value(Payload::new(level, value.clone())),
+        ResponseResult::Failure(error) => RecordedResult::Failure(error.clone()),
+    }
 }
 
 async fn apply_action<S, P>(
@@ -156,32 +267,36 @@ where
     P: ProcessorContext,
 {
     match action {
-        ErAction::SetState { scope, key, value } => match scope {
+        ErAction::SetState {
+            scope, key, value, ..
+        } => match scope {
             ErStateScope::Object => {
                 let Some(service_id) = metadata.invocation_target.as_keyed_service_id() else {
                     warn!("Ignoring an object state write of a target without a key");
                     return Ok(());
                 };
-                ctx.storage.put_user_state(&service_id, &key, &value)?;
+                ctx.storage
+                    .put_user_state(&service_id, key.as_bytes(), &value)?;
             }
             ErStateScope::Invocation => {
                 ctx.storage
-                    .put_invocation_state(invocation_id, &key, &value)?;
+                    .put_invocation_state(invocation_id, key.as_bytes(), &value)?;
             }
         },
-        ErAction::ClearState { scope, key } => match scope {
+        ErAction::ClearState { scope, key, .. } => match scope {
             ErStateScope::Object => {
                 let Some(service_id) = metadata.invocation_target.as_keyed_service_id() else {
                     warn!("Ignoring an object state write of a target without a key");
                     return Ok(());
                 };
-                ctx.storage.delete_user_state(&service_id, &key)?;
+                ctx.storage.delete_user_state(&service_id, key.as_bytes())?;
             }
             ErStateScope::Invocation => {
-                ctx.storage.delete_invocation_state(invocation_id, &key)?;
+                ctx.storage
+                    .delete_invocation_state(invocation_id, key.as_bytes())?;
             }
         },
-        ErAction::ClearAllState { scope } => match scope {
+        ErAction::ClearAllState { scope, .. } => match scope {
             ErStateScope::Object => {
                 let Some(service_id) = metadata.invocation_target.as_keyed_service_id() else {
                     warn!("Ignoring an object state write of a target without a key");
@@ -197,13 +312,8 @@ where
             request,
             execution_time,
             result_id,
-            uninvokable,
+            ..
         } => {
-            if uninvokable.is_some() {
-                // A target that cannot be invoked is a failed invocation: the attempt answers the
-                // call itself, and nothing is enqueued (D22, step 1).
-                return Ok(());
-            }
             let CallRequest {
                 invocation_id: callee_id,
                 invocation_target,
@@ -240,10 +350,12 @@ where
             };
             ctx.do_enqueue_into_outbox(commands::InvokeCommand::from(service_invocation))?;
         }
-        ErAction::Attach { query, result_id } => {
+        ErAction::Attach {
+            target, result_id, ..
+        } => {
             ctx.do_enqueue_into_outbox(commands::AttachInvocationCommand::from(
                 AttachInvocationRequest {
-                    invocation_query: query,
+                    invocation_query: InvocationQuery::Invocation(target),
                     block_on_inflight: true,
                     response_sink: ServiceInvocationResponseSink::partition_processor(
                         *invocation_id,
@@ -252,7 +364,7 @@ where
                 },
             ))?;
         }
-        ErAction::CancelInvocation { target } => {
+        ErAction::CancelInvocation { target, .. } => {
             ctx.do_enqueue_into_outbox(commands::NotifySignalCommand::from(NotifySignalRequest {
                 invocation_id: target,
                 signal: Signal::new(
@@ -263,16 +375,17 @@ where
         }
         ErAction::SendSignal {
             target,
-            name,
+            signal_name,
             result,
+            ..
         } => {
             ctx.do_enqueue_into_outbox(commands::NotifySignalCommand::from(NotifySignalRequest {
                 invocation_id: target,
-                signal: Signal::new(SignalId::for_name(name), result),
+                signal: Signal::new(SignalId::for_name(signal_name), result),
             }))?;
         }
-        ErAction::Group(members) => {
-            for member in members {
+        ErAction::Group { actions, .. } => {
+            for member in actions {
                 Box::pin(apply_action(ctx, invocation_id, metadata, member)).await?;
             }
         }

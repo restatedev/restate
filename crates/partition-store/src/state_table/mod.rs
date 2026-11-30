@@ -39,7 +39,7 @@ use restate_types::{Scope, ServiceName};
 use restate_util_string::ReString;
 
 use crate::TableKind::State;
-use crate::budgeted_reads::{MAX_INLINE_ROWS, budgeted_get};
+use crate::budgeted_reads::{MAX_INLINE_ROWS, budgeted_get, budgeted_keys};
 use crate::features::StorageFeatures;
 use crate::keys::{DecodeTableKey, EncodeTableKey, KeyKind, OptionalScope, define_table_key};
 use crate::offloaded_reads::OffloadedRead;
@@ -435,6 +435,29 @@ impl PartitionStoreSnapshot<'_> {
             },
         )
         .run_cached_then_offload(MAX_INLINE_ROWS, executor)
+    }
+}
+
+impl PartitionStoreSnapshot<'_> {
+    /// Budget-gated list of the state keys of a service that have a value, in
+    /// key order, with one [`LocalMemoryLease`] for all of them. It is acquired
+    /// from `budget` **before** the keys are copied out.
+    ///
+    /// Waits for reclaimable memory when the reservation is feasible, and
+    /// returns a budget error otherwise.
+    pub async fn get_user_state_keys_budgeted(
+        &self,
+        service_id: &ServiceId,
+        budget: &mut LocalMemoryPool,
+    ) -> std::result::Result<(Vec<Bytes>, LocalMemoryLease), BudgetedReadError> {
+        self.assert_partition_key(service_id)?;
+        let storage_features = self.storage_features();
+        budgeted_keys(
+            || Ok(get_all_user_states_for_service(self, storage_features, service_id)?.iter),
+            budget,
+            user_state_key_from_slice,
+        )
+        .await
     }
 }
 
