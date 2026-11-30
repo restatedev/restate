@@ -34,6 +34,8 @@ pub(crate) const SNAPSHOT_DOWNLOAD_FALLBACK: &str =
     "restate.partition_store.snapshots.download.fallback.total";
 pub(crate) const SNAPSHOT_FAST_FORWARD_FAILED: &str =
     "restate.partition_store.snapshots.fast_forward.failed.total";
+pub(crate) const QUERY_SNAPSHOTS: &str = "restate.query.snapshots";
+pub(crate) const QUERY_SNAPSHOT_MAX_AGE: &str = "restate.query.snapshot_max_age.seconds";
 
 pub(crate) fn describe_metrics() {
     describe_counter!(
@@ -118,5 +120,18 @@ pub(crate) fn describe_metrics() {
         SNAPSHOT_FAST_FORWARD_FAILED,
         Unit::Count,
         "Number of failed fast-forwards from trim gap (no suitable snapshot available)"
+    );
+
+    describe_gauge!(
+        QUERY_SNAPSHOTS,
+        Unit::Count,
+        "RocksDB snapshots that query reads hold on this node's partition stores"
+    );
+
+    describe_gauge!(
+        QUERY_SNAPSHOT_MAX_AGE,
+        Unit::Seconds,
+        "How long ago the oldest snapshot a query read holds on this node's partition stores \
+        was taken; 0 when none is open"
     );
 }

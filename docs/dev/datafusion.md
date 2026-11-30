@@ -198,6 +198,21 @@ In engine V2, each node reports the query tasks it runs for coordinators, itself
 - `restate_query_task_requests`: the requests and closings the node serves now, including those
   of tasks already closed or reaped.
 
+A query read takes a RocksDB snapshot of each partition it reads when the partition's processor
+admits it, and holds it until its last cursor or storage job is dropped. While a snapshot lives,
+compactions keep every version it sees in its database: every partition of the node in the
+single-database layout, or only its own partition in the multi-db layout
+(`worker.use-multi-db-layout`). Each node reports, over all of its partitions:
+
+- `restate_query_snapshots`: the snapshots query reads hold now.
+- `restate_query_snapshot_max_age_seconds`: how long ago the oldest of them was taken, or 0.
+
+Each partition-store database also reports `restate_rocksdb_num_snapshots` and
+`restate_rocksdb_snapshot_max_age_seconds`, which count every snapshot, the node's own included, as
+`db="db"`, or as `db="db-<partition>"` in the multi-db layout. Other databases don't report them.
+When the oldest query snapshot is as old as the oldest snapshot of the node's partition stores, a
+query read holds it; in the multi-db layout, that database's `db` label names the partition.
+
 ### SQL diagnostics
 
 The session parses SQL once with DataFusion's PostgreSQL dialect. A copy of that AST is visited

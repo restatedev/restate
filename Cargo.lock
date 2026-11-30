@@ -8661,6 +8661,7 @@ dependencies = [
  "rand 0.10.2",
  "restate-admin",
  "restate-bifrost",
+ "restate-clock",
  "restate-core",
  "restate-distributed-datafusion",
  "restate-futures-util",
