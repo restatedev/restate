@@ -1347,3 +1347,56 @@ async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
     assert!(scan(None).dynamic_lookup(&manager).is_some());
     assert!(scan(Some(3)).dynamic_lookup(&manager).is_none());
 }
+
+/// A partition read passes the filters above it, a join's or a Top-K's, into
+/// its template only without a fetch: the fetch takes the first rows its copies
+/// return, and a filter below it would change which.
+#[test]
+fn partition_reads_pass_filters_down_only_without_a_fetch() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::filter_pushdown::{FilterPushdownPhase, PushedDown};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let template = SourcePlan::new(
+        SourceDescriptor {
+            table: StateTable::identity(),
+            owner: None,
+            ordering: Vec::new(),
+            limit: None,
+            orders: Vec::new(),
+            work: SourceWork::TableScan(PartitionWork::from_reads(
+                Default::default(),
+                vec![PartitionScan {
+                    partition: PartitionId::MIN,
+                }],
+            )),
+        },
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .into_plan();
+    let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![col("k", &schema).unwrap()],
+        lit(true),
+    ));
+    let passed = |fetch| -> Vec<bool> {
+        PartitionReadExec::new(vec![Arc::clone(&template)], 1, fetch)
+            .unwrap()
+            .gather_filters_for_pushdown(
+                FilterPushdownPhase::Post,
+                vec![Arc::clone(&filter)],
+                &ConfigOptions::default(),
+            )
+            .unwrap()
+            .parent_filters()[0]
+            .iter()
+            .map(|filter| matches!(filter.discriminant, PushedDown::Yes))
+            .collect()
+    };
+    assert_eq!(passed(None), [true]);
+    assert_eq!(passed(Some(5)), [false]);
+}

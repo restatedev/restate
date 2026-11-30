@@ -1936,7 +1936,7 @@ async fn join_filters_stay_within_each_partition() {
         .find(|line| line.contains("table=sys_vqueue_entry_status"))
         .unwrap_or_else(|| panic!("a probe read: {plan}"));
     assert!(plan.contains("HashJoinExec"), "{plan}");
-    assert!(probe.contains("dynamic_filter=DynamicFilter"), "{plan}");
+    assert!(probe.contains("dynamic_filters=1"), "{plan}");
     for _ in 0..10 {
         assert_eq!(
             rows_of_execution(session.as_ref(), &page).await.0,
@@ -1978,12 +1978,100 @@ async fn join_filters_stay_within_each_partition() {
         .0
         .join("\n");
     assert!(plan.contains("HashJoinExec"), "{plan}");
-    assert!(!plan.contains("dynamic_filter="), "{plan}");
+    assert!(!plan.contains("dynamic_filters="), "{plan}");
     assert_eq!(
         rows_of_execution(session.as_ref(), &page).await.0,
         all[..20],
         "{page}"
     );
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+}
+
+/// A join on the coordinator, which a subquery's LIMIT forces, relays its
+/// build keys to the owners: each owner's source reads them by key once the
+/// join has its build side, instead of every entry. With
+/// `disable-dynamic-filters`, nothing is relayed, and the rows are the same.
+///
+/// A relayed filter can reach sources that read its column at different
+/// positions, here `scope` through both sides of a join on it: each must
+/// evaluate it on its own columns.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn coordinator_joins_relay_their_keys_to_the_owners() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    const QUERY: &str = "SELECT e.entry_id, e.stage FROM sys_vqueue_entry_status e \
+         WHERE e.entry_id IN (SELECT e2.entry_id FROM sys_vqueue_entry_status e2 \
+         ORDER BY e2.entry_id LIMIT 3)";
+    const SCOPES: &str = "SELECT a.partition_key, a.id, b.scope \
+         FROM sys_invocation_status a JOIN sys_invocation_status b ON a.scope = b.scope \
+         WHERE a.scope IN (SELECT scope FROM sys_invocation_status \
+         WHERE scope IS NOT NULL ORDER BY scope LIMIT 3) ORDER BY a.id";
+    // The keys each owner's source read by key, at run time.
+    let keyed = || -> usize {
+        fixture
+            .reads
+            .lock()
+            .accesses
+            .iter()
+            .map(|(_, access)| match access {
+                PrimaryRead::MultiGet(keys) => keys.len(),
+                _ => 0,
+            })
+            .sum()
+    };
+    let explain = async || {
+        rows_of_execution(session.as_ref(), &format!("EXPLAIN {QUERY}"))
+            .await
+            .0
+            .join("\n")
+    };
+    let plan = explain().await;
+    assert!(plan.contains("RelayFiltersExec"), "{plan}");
+    let before = keyed();
+    let (rows, _) = rows_and_warnings(session.as_ref(), QUERY).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(keyed() - before, 3, "{plan}");
+    // The owners' reports describe their stages: the sources show how many
+    // filters they read, not the filters' state, which only the owners see
+    // complete.
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {QUERY}"))
+        .await
+        .0
+        .join("\n");
+    assert!(!analyzed.contains("metrics_shape_mismatch"), "{analyzed}");
+    let lookups: usize = analyzed
+        .lines()
+        .filter_map(|line| line.split("dynamic_lookups=").nth(1))
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .sum();
+    assert!(lookups > 0, "{analyzed}");
+    let (scopes, _) = rows_and_warnings(session.as_ref(), SCOPES).await;
+    assert!(!scopes.is_empty());
+
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let plan = explain().await;
+    assert!(!plan.contains("RelayFiltersExec"), "{plan}");
+    let before = keyed();
+    assert_eq!(rows_and_warnings(session.as_ref(), QUERY).await.0, rows);
+    assert_eq!(keyed(), before, "{plan}");
+    assert_eq!(rows_and_warnings(session.as_ref(), SCOPES).await.0, scopes);
     config.admin.query_engine.disable_dynamic_filters = false;
     Configuration::set(config);
 }

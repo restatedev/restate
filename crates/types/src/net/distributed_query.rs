@@ -132,6 +132,26 @@ pub struct QueryTaskExecute {
     pub partition_start: u64,
     #[bilrost(3)]
     pub partition_end: u64,
+    /// Complete dynamic filters published on the coordinator that the task's
+    /// sources read, such as the keys a join's build side holds: the task
+    /// applies them before it starts.
+    #[bilrost(4)]
+    pub filters: Vec<QueryTaskFilter>,
+}
+
+/// A complete dynamic filter, for the sources that read the filter of the same
+/// id.
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct QueryTaskFilter {
+    #[bilrost(1)]
+    pub expression_id: u64,
+    /// The publishing operator's dynamic filter, a `datafusion-proto` physical
+    /// expression, with its final expression in the operator's columns.
+    #[bilrost(2)]
+    pub expression: Bytes,
+    /// The encoded Arrow schema the filter's columns refer to.
+    #[bilrost(3)]
+    pub schema: Bytes,
 }
 
 /// Asks for the next batch of output partition `partition`.

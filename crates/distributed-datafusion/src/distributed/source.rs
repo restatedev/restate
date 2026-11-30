@@ -1495,8 +1495,16 @@ macro_rules! impl_access_exec {
                 if let Some(predicate) = &source.predicate {
                     write!(f, ", predicate={predicate}")?;
                 }
-                for filter in &source.dynamic {
-                    write!(f, ", dynamic_filter={filter}")?;
+                // Their number, not their state: it changes while the query runs,
+                // and a task's report must describe the plan the coordinator
+                // sent (`analyze::identity`, which hashes this line).
+                if !source.dynamic.is_empty() {
+                    write!(f, ", dynamic_filters={}", source.dynamic.len())?;
+                }
+                if matches!(format, DisplayFormatType::Verbose) {
+                    for filter in &source.dynamic {
+                        write!(f, ", dynamic_filter={filter}")?;
+                    }
                 }
                 Ok(())
             }
