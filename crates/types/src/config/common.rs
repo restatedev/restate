@@ -1035,32 +1035,24 @@ macro_rules! experimental {
 // `is_<name>_enabled()` / `set_<name>()` accessors, and the entry exposed (under the bare
 // name, without the `experimental_enable_` prefix) by the admin `/version` API.
 experimental! {
-    /// # Query engine V2
+    /// # Default to query engine V2
     ///
-    /// Runs the experimental distributed query engine (V2) next to the default
-    /// one (V1): starts the query task service, and lets admin `/query` requests
-    /// select V2 with the header `X-Restate-Query-Engine: v2`. Off by default.
-    /// Enable it on every node that coordinates or serves queries, once all nodes
-    /// run v1.8.2 or newer, and restart them.
+    /// Every node runs the experimental distributed query engine (V2) next to
+    /// the default one (V1), and admin `/query` requests select it with the
+    /// header `X-Restate-Query-Engine: v2`. This option makes V2 the engine for
+    /// queries that don't select one: admin `/query` requests without an
+    /// `X-Restate-Query-Engine` header, which includes the `restate` CLI's
+    /// commands, and the queries `restatectl` sends to the cluster controller,
+    /// from `restatectl sql` without `--engine` and from its preview `status`,
+    /// `partitions list` and `logs list`. An explicit `v1` or `v2` still wins.
+    /// Read when the node starts; restart to change it.
     ///
+    /// Enable it only once every node runs v1.8.2 or newer: V2 runs parts of a
+    /// query on other nodes, and a query fails on a node too old to run them.
     /// V2 serves most but not all of V1's tables; query the others with
     /// `X-Restate-Query-Engine: v1`. V2 doesn't bound the bytes of a batch yet: a
     /// query over large rows, such as big journal entries or state values, can
     /// fail when a batch exceeds `networking.message-size-limit`.
-    ///
-    /// Since v1.8.2
-    query_engine_v2,
-
-    /// # Default to query engine V2
-    ///
-    /// Uses V2 for queries that don't select an engine: admin `/query` requests
-    /// without an `X-Restate-Query-Engine` header, which includes the `restate`
-    /// CLI's commands, and the queries `restatectl` sends to the cluster
-    /// controller, from `restatectl sql` without `--engine` and from its preview
-    /// `status`, `partitions list` and `logs list`. An explicit `v1` or `v2`
-    /// still wins. Also enables V2 on the node, as
-    /// `experimental-enable-query-engine-v2` does. Read when the node starts;
-    /// restart to change it.
     ///
     /// Since v1.8.2
     query_engine_v2_default,
@@ -1332,14 +1324,6 @@ experimental! {
     ///
     /// Since v1.8.2
     write_blob_table,
-}
-
-impl Experimental {
-    /// Whether this node runs query engine V2: enabled directly, or by making it
-    /// the default for admin queries, which implies it.
-    pub fn is_query_engine_v2_running(&self) -> bool {
-        self.is_query_engine_v2_enabled() || self.is_query_engine_v2_default_enabled()
-    }
 }
 
 serde_with::with_prefix!(pub prefix_tokio_console "tokio_console_");

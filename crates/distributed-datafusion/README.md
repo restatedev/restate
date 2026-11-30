@@ -18,15 +18,14 @@ Distributed query tasks require network protocol V7 or later. The network fabric
 negotiates compatibility; the coordinator rejects an unsupported node before
 sending tasks, and workers reject tasks arriving on older connections. Installation
 also checks the output schema. Rejection fails the query and leaves the connection
-between the nodes open. Keep the engine off during upgrades, and turn it on after
-all participating nodes have been upgraded.
+between the nodes open. During upgrades, select V2 only once all participating
+nodes have been upgraded.
 
-For staging A/B requests, start participating nodes with
-`experimental-enable-query-engine-v2 = true`, then select the engine on
-`POST /query` with `X-Restate-Query-Engine: v1` or `v2` (or
-`restate sql --engine v2`). Set `experimental-enable-query-engine-v2-default =
-true` on admin nodes to use V2 for requests without the header; it enables V2 on
-the node too, and an explicit header still wins. Both engines share the node's
+Every node runs both engines. Select one on `POST /query` with
+`X-Restate-Query-Engine: v1` or `v2` (or `restate sql --engine v2`), for example
+for staging A/B requests. Set `experimental-enable-query-engine-v2-default =
+true` on admin nodes to use V2 for requests without the header, once every node
+runs a version with V2; an explicit header still wins. Both engines share the node's
 query memory pool and `/query` rate limit. Responses name the engine that served the query in the same
 header, and the planning time in `Server-Timing`. Use `EXPLAIN VERBOSE` and
 `EXPLAIN ANALYZE VERBOSE` to inspect plans and execution.

@@ -38,8 +38,7 @@ const QUERY_ENGINE_HEADER: &str = "x-restate-query-engine";
 pub enum QueryEngine {
     /// The default query engine
     V1,
-    /// The experimental distributed query engine. Requires
-    /// `experimental-enable-query-engine-v2` on the server
+    /// The experimental distributed query engine, which servers run from v1.8.2
     V2,
 }
 
