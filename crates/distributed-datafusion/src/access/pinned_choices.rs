@@ -272,8 +272,9 @@ async fn planners() -> (Planner, Planner) {
 /// either NULL placement; any rows (`LIMIT` alone); none (no `LIMIT`); with
 /// the index's keys holding every column the query reads, or not.
 ///
-/// `sys_invocation_status` declares `entry_by_status_created/1`, then
-/// `entry_by_created/1`; `sys_vqueue_entry_status` the stage tables by queue
+/// `sys_invocation_status` declares `entry_by_status_created/1`,
+/// `entry_by_status_transitioned/1`, then `entry_by_created/1`;
+/// `sys_vqueue_entry_status` the stage tables by queue
 /// (`vqueue_stages`), `entry_by_status_created/1`,
 /// `entry_by_status_transitioned/1`, the stage tables by stage, then
 /// `entry_by_created/1`. `sys_vqueues` is a view of the entries' table, its
@@ -313,6 +314,19 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
         ("SELECT id WHERE NOT completed ORDER BY created_at DESC NULLS LAST LIMIT 5",
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5"),
+        // Finished invocations by transition time, when they finished: the
+        // transition index alone, in its order or its exact reverse.
+        ("SELECT id WHERE completed ORDER BY transitioned_at DESC NULLS LAST LIMIT 5",
+            "entry_by_status_transitioned/1 (transitioned_at DESC NULLS LAST); bound 5"),
+        ("SELECT id WHERE completed ORDER BY transitioned_at DESC NULLS FIRST LIMIT 5",
+            "entry_by_status_transitioned/1 (transitioned_at DESC NULLS FIRST); bound 5"),
+        ("SELECT id WHERE completed ORDER BY transitioned_at ASC NULLS FIRST LIMIT 5",
+            "entry_by_status_transitioned/1 (transitioned_at ASC NULLS FIRST); bound 5"),
+        ("SELECT id WHERE effective_status = 'failed' ORDER BY transitioned_at ASC NULLS LAST LIMIT 5",
+            "entry_by_status_transitioned/1 (transitioned_at ASC NULLS LAST); bound 5"),
+        // Every invocation by transition time keeps all of its lanes: scan.
+        ("SELECT id ORDER BY transitioned_at DESC NULLS LAST LIMIT 5",
+            "scan"),
         // Another order, or a longer one, isn't an index's: scan, unless the
         // keys alone since a time hold every column read, for the plan to sort.
         ("SELECT id WHERE stage = 'finished' ORDER BY modified_at DESC NULLS LAST LIMIT 5",
@@ -334,9 +348,9 @@ async fn each_table_chooses_its_index_reads_as_today() {
         ("SELECT id, canonical_id WHERE created_at >= T1 LIMIT 5",
             "entry_by_created/1"),
         ("SELECT id WHERE effective_status = 'failed' LIMIT 5",
-            "entry_by_status_created/1"),
+            "entry_by_status_created/1, entry_by_status_transitioned/1"),
         ("SELECT id WHERE stage = 'inbox' AND target_service_name = 'Utils' LIMIT 5",
-            "entry_by_status_created/1, entry_by_created/1"),
+            "entry_by_status_created/1, entry_by_status_transitioned/1, entry_by_created/1"),
         // No rows asked for, an ORDER BY without a LIMIT included: scan, but
         // the status index's keys alone where they hold every column read and
         // the time is bounded from below ("since T"). Not for `canonical_id`.
@@ -348,6 +362,10 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_status_created/1"),
         ("SELECT count(*) WHERE effective_status = 'failed' AND created_at >= T1",
             "entry_by_status_created/1"),
+        ("SELECT count(*) WHERE completed AND transitioned_at >= T1",
+            "entry_by_status_transitioned/1"),
+        ("SELECT id WHERE transitioned_at >= T1 LIMIT 5",
+            "entry_by_status_transitioned/1"),
         ("SELECT canonical_id WHERE stage = 'finished' AND created_at >= T1",
             "scan"),
     ];
@@ -516,11 +534,13 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
         // entries never.
         (count, "created_at >= T1", "created_at >= T1", "",
             "entry_by_status_created/1, entry_by_created/1", Differ("entry_by_status_created/1")),
-        // Entries' transition index, which invocations lack, is read for any
-        // rows too, after its creation sibling.
+        // The transition index is read for any rows too, after its creation
+        // sibling.
         (ids, "stage = 'finished'", "stage = 'finished'", "LIMIT 5",
-            "entry_by_status_created/1",
-            Differ("entry_by_status_created/1, entry_by_status_transitioned/1")),
+            "entry_by_status_created/1, entry_by_status_transitioned/1", Alike),
+        // And for the newest finished, by when they finished.
+        (ids, "completed", "stage = 'finished'", "ORDER BY transitioned_at DESC NULLS LAST LIMIT 5",
+            "entry_by_status_transitioned/1 (transitioned_at DESC NULLS LAST); bound 5", Alike),
         // Both read a status index's keys alone; entries the stage tables'
         // records too.
         (count, "stage = 'finished' AND created_at >= T1", "stage = 'finished' AND created_at >= T1", "",

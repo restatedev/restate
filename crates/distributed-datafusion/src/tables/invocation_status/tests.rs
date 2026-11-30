@@ -1293,6 +1293,11 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
         tx.put_invocation_status(&id, &status).unwrap();
         let created = UniqueTimestamp::from_unix_millis_unchecked(created);
         let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+        // Entered their stages in the reverse of their creation order.
+        let mut stats = EntryStatistics::new(created, key.run_at());
+        stats.transitioned_at = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(
+            BASE + 1_000 - n * 7,
+        ));
         tx.create_vqueue_entry_status(
             &EntryContext {
                 qid: &VQueueId::custom(id.partition_key(), "q"),
@@ -1303,7 +1308,7 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
                 status: entry_status,
                 entry_key: &key,
                 metadata: &EntryMetadata::default(),
-                stats: &EntryStatistics::new(created, key.run_at()),
+                stats: &stats,
             },
         );
     }
@@ -1355,12 +1360,32 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
              ORDER BY created_at {order} NULLS LAST LIMIT 100"
         )
     };
+    // The finished ones by when they finished, which their entries' keys in
+    // the transition index hold instead of when they were created.
+    let by_transition = |order: &str| {
+        format!(
+            "SELECT id, partition_key, target_service_name, target_handler_name, scope, stage, \
+             effective_status, completed, status, completion_result, transitioned_at \
+             FROM sys_invocation_status WHERE completed \
+             ORDER BY transitioned_at {order} NULLS LAST LIMIT 100"
+        )
+    };
     // (query, the index read first)
     let covered = [
         (by_created("DESC"), "entry_by_created/1"),
         (by_created("ASC"), "entry_by_created/1"),
         (by_status("DESC"), "entry_by_status_created/1"),
         (by_status("ASC"), "entry_by_status_created/1"),
+        (by_transition("DESC"), "entry_by_status_transitioned/1"),
+        (by_transition("ASC"), "entry_by_status_transitioned/1"),
+        (
+            format!(
+                "SELECT count(*) FROM sys_invocation_status \
+                 WHERE completed AND transitioned_at >= to_timestamp_millis({})",
+                BASE + 900
+            ),
+            "entry_by_status_transitioned/1",
+        ),
         (
             format!(
                 "SELECT count(*) FROM sys_invocation_status \
@@ -1390,6 +1415,11 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
     };
     let canonical = "SELECT id, canonical_id FROM sys_invocation_status ORDER BY created_at DESC NULLS LAST \
          LIMIT 100";
+    // The killed ones by when they were killed, with what only their statuses
+    // hold: each status is fetched, and checked against its entry's creation
+    // record, the transition index's keys holding no creation time.
+    let killed = "SELECT id, created_at, modified_at, transitioned_at FROM sys_invocation_status \
+         WHERE effective_status = 'killed' ORDER BY transitioned_at DESC NULLS LAST LIMIT 100";
     for migrated in [false, true] {
         if migrated {
             let mut tx = store.transaction();
@@ -1423,6 +1453,28 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
         assert_eq!(
             metric(&read, "entry_index_statuses"),
             Some(if migrated { 40 } else { 0 }),
+            "{read}"
+        );
+        let expected = rows(old.as_ref(), killed).await;
+        assert_eq!(expected.len(), 10);
+        assert_eq!(rows(new.as_ref(), killed).await, expected);
+        let read = source(killed).await;
+        assert!(
+            read.contains("index=entry_by_status_transitioned/1"),
+            "{read}"
+        );
+        // The view's page reads the index too.
+        let view = killed.replace("sys_invocation_status", "sys_invocation");
+        assert_eq!(rows(new.as_ref(), &view).await, expected, "{view}");
+        assert_eq!(rows(old.as_ref(), &view).await, expected, "V1: {view}");
+        let read = source(&view).await;
+        assert!(
+            read.contains("index=entry_by_status_transitioned/1"),
+            "{read}"
+        );
+        assert_eq!(
+            metric(&read, "entry_index_statuses"),
+            Some(if migrated { 10 } else { 0 }),
             "{read}"
         );
     }
