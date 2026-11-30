@@ -66,21 +66,21 @@ contents = "write"
 protobuf = "*"
 
 [dist.github-custom-runners.global]
-runner = "warp-ubuntu-latest-arm64-2x"
+runner = "nscloud-ubuntu-24.04-arm64-2x8"
 
 [dist.github-custom-runners.aarch64-apple-darwin]
-runner = "warp-macos-latest-arm64-6x"
+runner = "nscloud-macos-sequoia-arm64-6x14"
 
 [dist.github-custom-runners.x86_64-apple-darwin]
-runner = "warp-macos-latest-arm64-6x"
+runner = "nscloud-macos-sequoia-arm64-6x14"
 host = "aarch64-apple-darwin"
 
 [dist.github-custom-runners.aarch64-unknown-linux-musl]
-runner = "warp-ubuntu-latest-arm64-32x"
+runner = "nscloud-ubuntu-24.04-arm64-32x128"
 container = { image = "ghcr.io/restatedev/dev-tools:1.20.0", host = "aarch64-unknown-linux-musl" }
 
 [dist.github-custom-runners.x86_64-unknown-linux-musl ]
-runner = "warp-ubuntu-latest-x64-32x"
+runner = "nscloud-ubuntu-24.04-amd64-32x128"
 container = { image = "ghcr.io/restatedev/dev-tools:1.20.0", host = "x86_64-unknown-linux-musl" }
 
 # download-artifact < v6 can silently leave a truncated file behind when a download stalls

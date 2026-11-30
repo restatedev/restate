@@ -23,7 +23,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    runs-on: warp-ubuntu-latest-x64-16x
+    runs-on: nscloud-ubuntu-24.04-amd64-16x64
     timeout-minutes: 70
 
     steps:
@@ -40,32 +40,13 @@ jobs:
         if: ${{ hashFiles('.config/hakari.toml') != '' }}
         run: cargo hakari disable
 
-      # this is needed to be able to load and push a multiplatform image in one step
-      - name: Set up Docker containerd snapshotter
-        uses: depot/use-containerd-snapshotter-action@v1.1.1
+      - name: Set up Namespace
+        uses: namespacelabs/nscloud-setup@v0.0.12
 
+      # Builds run on Namespace's remote builders, whose layer cache and sccache cache
+      # mount persist between builds.
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3.12.0
-        with:
-          # https://docs.warpbuild.com/cache/docker-layer-caching#step-1-set-up-docker-buildx-action
-          driver-opts: |
-            network=host
-
-      - name: Cache sccache
-        id: cache
-        uses: WarpBuilds/cache@v1.4.13
-        with:
-          path: sccache-cache
-          key: ${{ runner.os }}-sccache-tools-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Inject sccache-cache into Docker
-        uses: reproducible-containers/buildkit-cache-dance@v3.1.2
-        with:
-          cache-map: |
-            {
-              "sccache-cache": "/var/cache/sccache"
-            }
-          skip-extraction: ${{ steps.cache.outputs.cache-hit }}
+        uses: namespacelabs/nscloud-setup-buildx-action@v0.0.23
 
       - name: Log into GitHub container registry
         uses: docker/login-action@v3.7.0
@@ -111,6 +92,3 @@ jobs:
           outputs: type=registry
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/arm64,linux/amd64
-          network: host
-          cache-from: type=gha,url=http://127.0.0.1:49160/,version=1
-          cache-to: type=gha,url=http://127.0.0.1:49160/,mode=max,version=1

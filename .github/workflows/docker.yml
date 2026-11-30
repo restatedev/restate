@@ -52,25 +52,15 @@ on:
         required: false
         default: "restate-server"
         type: string
-      cacheOnly:
-        description: "only build the dependency (builder) stage to warm the build cache; no image is pushed"
-        required: false
-        default: false
-        type: boolean
-      cacheReadOnly:
-        description: "read the build cache but don't export to it (always the case for manually dispatched runs)"
-        required: false
-        default: false
-        type: boolean
-      cacheImageTarball:
-        description: "also save the `uploadImageAsTarball` tarball to the WarpBuild cache; its key is the `tarballCacheKey` output"
+      pushToNamespaceRegistry:
+        description: "also push the image to the Namespace registry under a per-run tag; the reference is the `namespaceImage` output"
         required: false
         default: false
         type: boolean
     outputs:
-      tarballCacheKey:
-        description: "WarpBuild cache key of the image tarball (restored with `path: restate.tar`), or empty"
-        value: ${{ jobs.build-and-push-image.outputs.tarballCacheKey }}
+      namespaceImage:
+        description: "Namespace registry reference of the image (pull it with `docker pull`), or empty"
+        value: ${{ jobs.build-and-push-image.outputs.namespaceImage }}
 
   workflow_dispatch:
     inputs:
@@ -137,10 +127,10 @@ jobs:
     permissions:
       contents: read
       packages: write
-    runs-on: ${{ inputs.runnerSize == '32x' && 'warp-ubuntu-latest-x64-32x' || inputs.runnerSize == '16x' && 'warp-ubuntu-latest-x64-16x' || inputs.parca && 'warp-ubuntu-latest-x64-32x' || 'warp-ubuntu-latest-x64-16x' }}
+    runs-on: ${{ inputs.runnerSize == '32x' && 'nscloud-ubuntu-24.04-amd64-32x128' || inputs.runnerSize == '16x' && 'nscloud-ubuntu-24.04-amd64-16x64' || inputs.parca && 'nscloud-ubuntu-24.04-amd64-32x128' || 'nscloud-ubuntu-24.04-amd64-16x64' }}
     timeout-minutes: ${{ inputs.parca && 140 || 70 }}
     outputs:
-      tarballCacheKey: ${{ steps.cache-tarball.outcome == 'success' && steps.cache-tarball-key.outputs.key || '' }}
+      namespaceImage: ${{ steps.namespace-image.outputs.ref }}
 
     steps:
       - name: Checkout repository
@@ -156,39 +146,15 @@ jobs:
         if: ${{ hashFiles('.config/hakari.toml') != '' }}
         run: cargo hakari disable
 
-      # this is needed to be able to load and push a multiplatform image in one step
-      - name: Set up Docker containerd snapshotter
-        uses: depot/use-containerd-snapshotter-action@v1.1.1
+      - name: Set up Namespace
+        id: nscloud
+        uses: namespacelabs/nscloud-setup@v0.0.12
 
+      # Builds run on Namespace's remote builders (native amd64 and arm64). Their layer cache
+      # and the Dockerfile's sccache cache mount persist between builds, so nothing is
+      # imported or exported here.
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3.12.0
-        with:
-          # https://docs.warpbuild.com/cache/docker-layer-caching#step-1-set-up-docker-buildx-action
-          driver-opts: |
-            network=host
-
-      # Objects are only reusable within one profile, so key on it. The restore-keys
-      # fallback lets a Cargo.lock change start from the previous cache instead of an
-      # empty one. The builder stage doesn't use sccache, so cache-only builds skip it.
-      - name: Cache sccache
-        id: cache
-        if: ${{ !inputs.cacheOnly }}
-        uses: WarpBuilds/cache@v1.4.13
-        with:
-          path: sccache-cache
-          key: ${{ runner.os }}-sccache-${{ inputs.profile }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-sccache-${{ inputs.profile }}-
-
-      - name: Inject sccache-cache into Docker
-        if: ${{ !inputs.cacheOnly }}
-        uses: reproducible-containers/buildkit-cache-dance@v3.1.2
-        with:
-          cache-map: |
-            {
-              "sccache-cache": "/var/cache/sccache"
-            }
-          skip-extraction: ${{ steps.cache.outputs.cache-hit }}
+        uses: namespacelabs/nscloud-setup-buildx-action@v0.0.23
 
       - name: Log into GitHub container registry
         uses: docker/login-action@v3.7.0
@@ -306,6 +272,12 @@ jobs:
           echo "version=${IMAGE_VERSION}" >> $GITHUB_OUTPUT
           echo "OCI image version: ${IMAGE_VERSION}"
 
+      # The tag is per run, so a re-run of only the test jobs still finds the image
+      - name: Compute Namespace registry image
+        id: namespace-image
+        if: ${{ inputs.pushToNamespaceRegistry }}
+        run: echo "ref=${{ steps.nscloud.outputs.registry-address }}/${IMAGE_NAME}:ci-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+
       - name: Build${{(inputs.uploadImageAsTarball == '' || github.ref == 'refs/heads/main') && ' and push ' || ' '}}Docker image
         id: build
         uses: docker/build-push-action@v6.19.2
@@ -314,13 +286,11 @@ jobs:
           file: "docker/Dockerfile"
           # push if we aren't uploading as a tarball, or if this is main'
           tags: ${{ steps.meta.outputs.tags }}
-          # cache-only builds stop at the builder stage and export nothing but the cache
-          target: ${{ inputs.cacheOnly && 'builder' || '' }}
           # push if we aren't uploading as a tarball, or if this is main
           outputs: |
-            ${{ inputs.cacheOnly && 'type=cacheonly' || '' }}
-            ${{ !inputs.cacheOnly && (inputs.uploadImageAsTarball == '' || github.ref == 'refs/heads/main') && 'type=registry' || '' }}
-            ${{ !inputs.cacheOnly && inputs.uploadImageAsTarball != '' && 'type=oci,dest=restate.tar' || '' }}
+            ${{ (inputs.uploadImageAsTarball == '' || github.ref == 'refs/heads/main') && 'type=registry' || '' }}
+            ${{ inputs.uploadImageAsTarball != '' && 'type=oci,dest=restate.tar' || '' }}
+            ${{ steps.namespace-image.outputs.ref && format('type=image,name={0},push=true', steps.namespace-image.outputs.ref) || '' }}
           labels: |
             ${{ steps.meta.outputs.labels }}
             org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
@@ -329,9 +299,8 @@ jobs:
           annotations: |
             index:org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
             manifest:org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
-          # on main, always push both platforms (unless only warming the cache), otherwise use platform input
-          platforms: ${{ github.ref == 'refs/heads/main' && !inputs.cacheOnly && 'linux/arm64,linux/amd64' || (inputs.platforms || 'linux/arm64,linux/amd64') }}
-          network: host
+          # on main, always push both platforms, otherwise use platform input
+          platforms: ${{ github.ref == 'refs/heads/main' && 'linux/arm64,linux/amd64' || (inputs.platforms || 'linux/arm64,linux/amd64') }}
           build-args: |
             CARGO_PROFILE=${{ inputs.profile }}
             BUILD_INDIVIDUALLY=${{ inputs.buildIndividually }}
@@ -339,14 +308,6 @@ jobs:
             RESTATE_FEATURES=${{ inputs.features || '' }}
           secrets: |
             parca=${{ secrets.PARCA_TOKEN }}
-          # One cache scope per profile, so builds of different profiles on the same ref don't
-          # overwrite each other's cache index. `release` keeps the default scope.
-          cache-from: type=gha,url=http://127.0.0.1:49160/,version=1,scope=${{ inputs.profile == 'release' && 'buildkit' || format('buildkit-{0}', inputs.profile) }}
-          # Don't cache parca builds, they're too big. Manual runs only read the cache: they
-          # mostly build feature branches, whose cache scope nothing else reads, and the export
-          # can take as long as the build. The check also covers callers that were
-          # dispatched manually, since a reusable workflow sees its caller's event.
-          cache-to: ${{ !inputs.parca && !inputs.cacheReadOnly && github.event_name != 'workflow_dispatch' && format('type=gha,url=http://127.0.0.1:49160/,mode=max,version=1,scope={0}', inputs.profile == 'release' && 'buildkit' || format('buildkit-{0}', inputs.profile)) || '' }}
 
       - name: Upload docker image tar as artifact
         if: ${{ inputs.uploadImageAsTarball != '' }}
@@ -357,22 +318,6 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      # Test jobs restore the tarball from here instead of downloading the artifact. Artifact
-      # downloads use a single connection and took from seconds to over 6 minutes; the WarpBuild
-      # cache restores at a few hundred MB/s. Restoring needs the same `path` (it is part of the
-      # cache version). The key is per run, so a re-run of only the test jobs still finds it.
-      - name: Compute image tarball cache key
-        id: cache-tarball-key
-        if: ${{ inputs.uploadImageAsTarball != '' && inputs.cacheImageTarball }}
-        run: echo "key=docker-image-${{ inputs.uploadImageAsTarball }}-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
-      - name: Save docker image tar to the WarpBuild cache
-        id: cache-tarball
-        if: ${{ inputs.uploadImageAsTarball != '' && inputs.cacheImageTarball }}
-        uses: WarpBuilds/cache/save@v1.4.13
-        with:
-          path: restate.tar
-          key: ${{ steps.cache-tarball-key.outputs.key }}
-
       - name: Extract debug symbols
         if: ${{ inputs.parca }}
         uses: docker/build-push-action@v6.19.2
@@ -381,7 +326,6 @@ jobs:
           file: "docker/Dockerfile"
           target: debug-symbols
           platforms: ${{ github.ref == 'refs/heads/main' && 'linux/arm64,linux/amd64' || (inputs.platforms || 'linux/arm64,linux/amd64') }}
-          network: host
           outputs: type=local,dest=./debug-symbols
           build-args: |
             CARGO_PROFILE=${{ inputs.profile }}

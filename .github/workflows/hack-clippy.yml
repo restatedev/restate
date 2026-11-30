@@ -11,7 +11,10 @@ jobs:
   hack-clippy:
     if: github.repository == 'restatedev/restate'
     name: Build and test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on:
+      - ${{ matrix.os }}-with-cache
+      - nscloud-cache-size-100gb
+      - nscloud-cache-tag-restate-hack-clippy-v1
     permissions:
       contents: read
       packages: read
@@ -19,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [warp-ubuntu-latest-x64-16x]
+        os: [nscloud-ubuntu-24.04-amd64-16x64]
     env:
       RUST_BACKTRACE: full
     steps:
@@ -33,9 +36,9 @@ jobs:
           cache: false
 
       - name: Setup Rust Caching
-        uses: WarpBuilds/rust-cache@v2.9.1 # a fork of Swatinem/rust-cache@v2 that uses warpbuild cache
+        uses: namespacelabs/nscloud-cache-action@v1.7.0
         with:
-          cache-on-failure: "true"
+          cache: rust
 
       - name: Install cargo-hakari and cargo-hack
         uses: taiki-e/install-action@v2.88.0
