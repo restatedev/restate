@@ -25,6 +25,7 @@ use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryValue, Stage, Status,
     WriteVQueueTable, stats::EntryStatistics,
 };
+use restate_types::config::Configuration;
 use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionKey, WithPartitionKey};
 use restate_types::journal::CompletionResult;
 use restate_types::journal_events::raw::RawEvent;
@@ -1895,4 +1896,67 @@ async fn id_joins_merge_on_native_orders() {
             "same_rows_as_hashed: {merged}"
         );
     }
+}
+
+/// A shard-local hash join publishes its build keys as a dynamic filter, and
+/// the probe side's source of the same partition reads it. Each partition's
+/// copy of the template has its own filter: with several copies running at
+/// once, a shared one would drop a partition's matches by another partition's
+/// keys, and the page would show NULL where an entry exists. With
+/// `disable-dynamic-filters`, the probe source takes none, and the page is the
+/// same.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_filters_stay_within_each_partition() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    // Several lanes per owner, and batches of one row, so copies interleave.
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    const PAGE: &str = "SELECT s.id, e.stage FROM sys_invocation_status s \
+         LEFT JOIN sys_vqueue_entry_status e ON s.id = e.entry_id \
+         ORDER BY s.created_at DESC, s.id";
+    // Every row, merged on ID order without a filter; the page is its first 20.
+    let (all, ..) = rows_of_execution(session.as_ref(), PAGE).await;
+    assert_eq!(all.len(), 32);
+    assert_eq!(all.iter().filter(|row| !row.ends_with('|')).count(), 8);
+    let page = format!("{PAGE} LIMIT 20");
+    let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {page}"))
+        .await
+        .0
+        .join("\n");
+    let probe = plan
+        .lines()
+        .find(|line| line.contains("table=sys_vqueue_entry_status"))
+        .unwrap_or_else(|| panic!("a probe read: {plan}"));
+    assert!(plan.contains("HashJoinExec"), "{plan}");
+    assert!(probe.contains("dynamic_filter=DynamicFilter"), "{plan}");
+    for _ in 0..10 {
+        assert_eq!(
+            rows_of_execution(session.as_ref(), &page).await.0,
+            all[..20],
+            "{page}"
+        );
+    }
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {page}"))
+        .await
+        .0
+        .join("\n");
+    assert!(plan.contains("HashJoinExec"), "{plan}");
+    assert!(!plan.contains("dynamic_filter="), "{plan}");
+    assert_eq!(
+        rows_of_execution(session.as_ref(), &page).await.0,
+        all[..20],
+        "{page}"
+    );
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
 }

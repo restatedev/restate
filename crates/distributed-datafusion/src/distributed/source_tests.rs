@@ -294,6 +294,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: old.encode_to_vec(),
         schema: encode_schema(&schema),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     assert!(
@@ -318,6 +319,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: descriptor(keys).encode_to_vec(),
             schema: encode_schema(&schema),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec();
         assert!(
@@ -337,6 +339,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: duplicate.encode_to_vec(),
         schema: encode_schema(&schema),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     assert!(
@@ -376,6 +379,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: malformed.encode_to_vec(),
             schema: encode_schema(&SysVqueueEntryStatusBuilder::schema()),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec();
         assert!(
@@ -408,6 +412,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: read.encode_to_vec(),
             schema: encode_schema(&VqueueMeta::arrow_schema()),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec()
     };
@@ -452,6 +457,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: outside.encode_to_vec(),
         schema: encode_schema(&SysVqueueEntryStatusBuilder::schema()),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     let decoded = SourceCodec {
@@ -1166,4 +1172,130 @@ fn key_ordered_reads_declare_their_orders() {
         assert_eq!(orderings, declared, "{columns:?}");
     }
     assert_eq!(orders.columns(), ["partition_key"]);
+}
+
+/// Each copy of a template gets filters of its own, linked between the operator
+/// that publishes them and the copy's sources that read them:
+/// - A join's: a filter's id comes from a counter of the process that created
+///   it, and a copy's new filter can get the id of a filter decoded from the
+///   coordinator, as here, where the join's filter carries the id this process
+///   gives its next filter. The copy still gets its own filter, holding that id.
+/// - A Top-K's: resetting a sort already gives it a new filter, which the
+///   copy's source must read instead of the template's.
+#[test]
+fn copies_get_their_own_filters() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::NullEquality;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::execution_plan::reset_plan_states;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion_proto::physical_plan::{
+        DefaultPhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
+    };
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let key = col("k", &schema).unwrap();
+    let filter_on_key = || {
+        Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&key)],
+            lit(true),
+        ))
+    };
+    let holds = |filter: &Arc<dyn PhysicalExpr>, expected: bool| {
+        let filter = filter.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert_eq!(
+            filter.current().unwrap().to_string(),
+            lit(expected).to_string()
+        );
+    };
+
+    let created: Arc<dyn PhysicalExpr> = filter_on_key();
+    let next = created.expression_id().unwrap() + 1;
+    let (converter, codec) = (
+        DefaultPhysicalProtoConverter {},
+        DefaultPhysicalExtensionCodec {},
+    );
+    let mut encoded = converter.physical_expr_to_proto(&created, &codec).unwrap();
+    encoded.expr_id = Some(next);
+    let context = TaskContext::default();
+    let decoded = converter
+        .proto_to_physical_expr(
+            &encoded,
+            &schema,
+            &PhysicalPlanDecodeContext::new(&context, &codec),
+        )
+        .unwrap();
+    let decoded = Arc::downcast::<DynamicFilterPhysicalExpr>(decoded).unwrap();
+    let side = || Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+    let join = HashJoinExec::try_new(
+        side(),
+        side(),
+        vec![(Arc::clone(&key), Arc::clone(&key))],
+        None,
+        &datafusion::common::JoinType::Inner,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .unwrap();
+    #[expect(deprecated, reason = "a join holding a decoded filter")]
+    let join: Arc<dyn ExecutionPlan> =
+        Arc::new(join.with_dynamic_filter_expr(Arc::clone(&decoded)).unwrap());
+    let owned = own_dynamic_filters(&join, reset_plan_states(Arc::clone(&join)).unwrap()).unwrap();
+    let [produced] = &owned.dynamic_expressions_produced()[..] else {
+        panic!("one filter");
+    };
+    assert_eq!(produced.expression_id(), Some(next));
+    decoded.update(lit(false)).unwrap();
+    holds(produced, true);
+
+    // A Top-K over a source that reads its filter.
+    let topk = filter_on_key();
+    let mut source = SourcePlan::new(
+        SourceDescriptor {
+            table: StateTable::identity(),
+            owner: None,
+            ordering: Vec::new(),
+            limit: None,
+            orders: Vec::new(),
+            work: SourceWork::TableScan(PartitionWork::from_reads(
+                Default::default(),
+                vec![PartitionScan {
+                    partition: PartitionId::MIN,
+                }],
+            )),
+        },
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    source.dynamic = vec![Arc::clone(&topk) as Arc<dyn PhysicalExpr>];
+    let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap();
+    #[expect(deprecated, reason = "a Top-K whose filter the source reads")]
+    let sort: Arc<dyn ExecutionPlan> = Arc::new(
+        SortExec::new(ordering, source.into_plan())
+            .with_fetch(Some(2))
+            .with_dynamic_filter_expr(Arc::clone(&topk))
+            .unwrap(),
+    );
+    let owned = own_dynamic_filters(&sort, reset_plan_states(Arc::clone(&sort)).unwrap()).unwrap();
+    let [produced] = &owned.dynamic_expressions_produced()[..] else {
+        panic!("one filter");
+    };
+    let [read] = &source_plan(owned.children()[0].as_ref()).unwrap().dynamic[..] else {
+        panic!("one filter read");
+    };
+    assert_ne!(produced.expression_id(), topk.expression_id());
+    assert_eq!(read.expression_id(), produced.expression_id());
+    produced
+        .downcast_ref::<DynamicFilterPhysicalExpr>()
+        .unwrap()
+        .update(lit(false))
+        .unwrap();
+    holds(read, false);
+    holds(&(topk as Arc<dyn PhysicalExpr>), true);
 }
