@@ -124,6 +124,8 @@ impl QuerySession for RestateQuerySession {
         // session untouched. Planning and task contexts inherit the typed extension.
         let mut state = self.ctx.state();
         state.config_mut().set_extension(Arc::new(query_ts));
+        // The switch for dynamic filters, read once for the whole query.
+        crate::distributed::source::DynamicFilterDecision::take(state.config_mut().options_mut());
         let statement = state.sql_to_statement(sql, &datafusion::config::Dialect::PostgreSQL)?;
         let redacted_sql = redact_statement(&statement);
         let plan = state.statement_to_plan(statement).await?;

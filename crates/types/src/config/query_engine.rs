@@ -124,7 +124,8 @@ pub struct QueryEngineOptions {
     /// `datafusion-options` turns those off, at the node's next start.
     ///
     /// Takes effect for the next query planned on this node, also in existing
-    /// sessions.
+    /// sessions. A query follows the setting of the node that planned it, as
+    /// it was when the query started, including its reads on other nodes.
     ///
     /// Since v1.8.2
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

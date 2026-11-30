@@ -2075,3 +2075,210 @@ async fn coordinator_joins_relay_their_keys_to_the_owners() {
     config.admin.query_engine.disable_dynamic_filters = false;
     Configuration::set(config);
 }
+
+/// Dynamic filters never change a query's rows. Each query runs with them off,
+/// which is the reference, and must return the same rows with them on, twice,
+/// with several lanes per owner and one-row batches so that partition copies
+/// interleave, and once with key lists of at most 2 values, so that larger
+/// build sides publish a hash lookup instead, of which only the bounds reach
+/// the sources. The queries cover the join shapes: kept rows on either or both
+/// sides, semi and anti joins, keys of two columns, computed and nullable keys,
+/// empty build sides, two filters on one source, a view, and joins on the
+/// coordinator whose filters are relayed. With them off, no source reads a
+/// filter and nothing is relayed; with them on, the shapes they serve do.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dynamic_filters_never_change_a_querys_rows() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    let small_lists = engine
+        .create_session(SessionOptions {
+            allow_statements: true,
+            ..Default::default()
+        })
+        .unwrap();
+    rows_of_execution(
+        small_lists.as_ref(),
+        "SET datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values = 2",
+    )
+    .await;
+    const STATUS_ENTRY: &str =
+        "sys_invocation_status s {} sys_vqueue_entry_status e ON s.id = e.entry_id";
+    let none = "TIMESTAMP '2000-01-01T00:00:00Z'";
+    // (query, whether a source reads a filter with them on). Joins on IDs alone
+    // merge on their native order, and a merge join publishes no filter.
+    let cases: Vec<(String, bool)> = vec![
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {} ORDER BY s.created_at DESC, s.id LIMIT 20",
+                STATUS_ENTRY.replace("{}", "LEFT JOIN")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {} ORDER BY s.id LIMIT 5",
+                STATUS_ENTRY.replace("{}", "LEFT JOIN")
+            ),
+            true,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {}",
+                STATUS_ENTRY.replace("{}", "JOIN")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.entry_id FROM {}",
+                STATUS_ENTRY.replace("{}", "RIGHT JOIN")
+            ),
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.entry_id FROM {}",
+                STATUS_ENTRY.replace("{}", "FULL JOIN")
+            ),
+            false,
+        ),
+        (
+            "SELECT s.id FROM sys_invocation_status s \
+             WHERE s.id IN (SELECT entry_id FROM sys_vqueue_entry_status)"
+                .to_owned(),
+            false,
+        ),
+        (
+            "SELECT s.id FROM sys_invocation_status s \
+             WHERE s.id NOT IN (SELECT entry_id FROM sys_vqueue_entry_status)"
+                .to_owned(),
+            false,
+        ),
+        (
+            "SELECT s.id FROM sys_invocation_status s WHERE NOT EXISTS \
+             (SELECT 1 FROM sys_vqueue_entry_status e WHERE e.entry_id = s.id)"
+                .to_owned(),
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id, e.stage FROM {} AND s.partition_key = e.partition_key",
+                STATUS_ENTRY.replace("{}", "JOIN")
+            ),
+            false,
+        ),
+        (
+            "SELECT s.id, e.stage FROM sys_invocation_status s \
+             JOIN sys_vqueue_entry_status e ON concat(s.id, '') = e.entry_id"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT a.id, b.id FROM sys_invocation_status a \
+             JOIN sys_invocation_status b ON a.scope = b.scope"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT a.id, b.id FROM sys_invocation_status a \
+             LEFT JOIN sys_invocation_status b ON a.scope = b.scope AND a.id <> b.id"
+                .to_owned(),
+            true,
+        ),
+        (
+            format!(
+                "SELECT e.entry_id FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+                 (SELECT id FROM sys_invocation_status WHERE created_at < {none})"
+            ),
+            false,
+        ),
+        (
+            "SELECT e.entry_id, e.stage FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+             (SELECT s.id FROM sys_invocation_status s ORDER BY s.created_at DESC, s.id LIMIT 3)"
+                .to_owned(),
+            true,
+        ),
+        (
+            format!(
+                "SELECT e.entry_id FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+                 (SELECT s.id FROM sys_invocation_status s WHERE s.created_at < {none} \
+                 ORDER BY s.id LIMIT 3)"
+            ),
+            true,
+        ),
+        (
+            "SELECT a.partition_key, a.id, b.scope FROM sys_invocation_status a \
+             JOIN sys_invocation_status b ON a.scope = b.scope WHERE a.scope IN \
+             (SELECT scope FROM sys_invocation_status WHERE scope IS NOT NULL \
+             ORDER BY scope LIMIT 3)"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT e.entry_id FROM sys_vqueue_entry_status e WHERE e.entry_id IN \
+             (SELECT id FROM sys_invocation_status ORDER BY created_at DESC, id LIMIT 12) \
+             AND e.entry_id IN \
+             (SELECT id FROM sys_invocation_status ORDER BY created_at, id LIMIT 30)"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT id, status FROM sys_invocation ORDER BY created_at DESC, id LIMIT 10"
+                .to_owned(),
+            true,
+        ),
+        (
+            "SELECT v.entry_id FROM sys_vqueues v WHERE v.id IN \
+             (SELECT vm.id FROM sys_vqueue_meta vm ORDER BY vm.id LIMIT 3)"
+                .to_owned(),
+            true,
+        ),
+    ];
+    let explain = async |sql: &str| {
+        rows_of_execution(session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .0
+            .join("\n")
+    };
+    let reads_filters =
+        |plan: &str| plan.contains("dynamic_filters=") || plan.contains("RelayFiltersExec");
+
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let mut expected = Vec::with_capacity(cases.len());
+    for (sql, _) in &cases {
+        let plan = explain(sql).await;
+        assert!(!reads_filters(&plan), "{sql}\n{plan}");
+        expected.push(rows_and_warnings(session.as_ref(), sql).await.0);
+    }
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+
+    for ((sql, filtered), expected) in cases.iter().zip(&expected) {
+        let plan = explain(sql).await;
+        if *filtered {
+            assert!(reads_filters(&plan), "{sql}\n{plan}");
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                &rows_and_warnings(session.as_ref(), sql).await.0,
+                expected,
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            &rows_and_warnings(small_lists.as_ref(), sql).await.0,
+            expected,
+            "small key lists: {sql}"
+        );
+    }
+}

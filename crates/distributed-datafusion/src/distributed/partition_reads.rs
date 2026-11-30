@@ -337,14 +337,17 @@ impl ExecutionPlan for PartitionReadExec {
         &self,
         phase: FilterPushdownPhase,
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
-        _: &datafusion::common::config::ConfigOptions,
+        options: &datafusion::common::config::ConfigOptions,
     ) -> Result<FilterDescription> {
         // Only the last pushdown's, dynamic, filters, and none below a fetch: the
         // fetch takes the first rows its copies return, and a filter below it
         // would change which. DataFusion's `SortExec` refuses them for the same
         // reason.
         Ok(FilterDescription::new().with_child(
-            if phase == FilterPushdownPhase::Post && self.fetch.is_none() {
+            if phase == FilterPushdownPhase::Post
+                && self.fetch.is_none()
+                && crate::distributed::source::dynamic_filters_enabled(options)
+            {
                 ChildFilterDescription::from_child(&parent_filters, &self.input)?
             } else {
                 ChildFilterDescription::all_unsupported(&parent_filters)

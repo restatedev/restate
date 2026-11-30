@@ -20,7 +20,7 @@ use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::cast::as_boolean_array;
-use datafusion::common::config::ConfigOptions;
+use datafusion::common::config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics, exec_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -868,11 +868,9 @@ impl SourcePlan {
         &self,
         phase: FilterPushdownPhase,
         filters: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>,
+        options: &ConfigOptions,
     ) -> Result<(Vec<PushedDown>, Option<Self>)> {
-        let enabled = !Configuration::pinned()
-            .admin
-            .query_engine
-            .disable_dynamic_filters;
+        let enabled = dynamic_filters_enabled(options);
         let mut accepted = Vec::new();
         let mut pushed = Vec::new();
         for filter in filters {
@@ -1254,6 +1252,78 @@ fn sorted(
         .execute(0, context)
 }
 
+/// Whether a query runs dynamic filters through V2's sources
+/// (`admin.query-engine.disable-dynamic-filters`). Only the node that plans a
+/// query reads the switch, once, when the query starts
+/// ([`DynamicFilterDecision`]), and every planning step reads that decision:
+/// with the switch on, the plan's sources hold no filters, and no relay is
+/// planned, so the nodes that run the query's tasks get none, whatever their
+/// own setting. A plan made outside a query's execution reads the switch as
+/// it is.
+pub(crate) fn dynamic_filters_enabled(options: &ConfigOptions) -> bool {
+    options
+        .extensions
+        .get::<DynamicFilterDecision>()
+        .map_or_else(DynamicFilterDecision::node_setting, |decision| {
+            decision.enabled
+        })
+}
+
+/// A query's decision whether to run dynamic filters, taken once when it
+/// starts, from this node's `disable-dynamic-filters`: a configuration change
+/// during planning can't split one query between the two. Lives in the query's
+/// options, which every planning step sees; SQL can't set it, and tasks don't
+/// carry it, as their plans carry its effect.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DynamicFilterDecision {
+    enabled: bool,
+}
+
+impl DynamicFilterDecision {
+    /// Takes the decision for the query planned with `options`.
+    pub(crate) fn take(options: &mut ConfigOptions) {
+        options.extensions.insert(Self {
+            enabled: Self::node_setting(),
+        });
+    }
+
+    fn node_setting() -> bool {
+        !Configuration::pinned()
+            .admin
+            .query_engine
+            .disable_dynamic_filters
+    }
+}
+
+impl ExtensionOptions for DynamicFilterDecision {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn cloned(&self) -> Box<dyn ExtensionOptions> {
+        Box::new(*self)
+    }
+
+    fn set(&mut self, key: &str, _: &str) -> Result<()> {
+        datafusion::common::config_err!(
+            "{}.{key} follows admin.query-engine.disable-dynamic-filters and can't be set",
+            Self::PREFIX
+        )
+    }
+
+    fn entries(&self) -> Vec<ConfigEntry> {
+        Vec::new()
+    }
+}
+
+impl ConfigExtension for DynamicFilterDecision {
+    const PREFIX: &'static str = "restate_dynamic_filters";
+}
+
 fn source_plan(plan: &dyn ExecutionPlan) -> Option<&SourcePlan> {
     plan.downcast_ref::<TableScanExec>()
         .map(|plan| &plan.0)
@@ -1287,6 +1357,9 @@ fn source_plan(plan: &dyn ExecutionPlan) -> Option<&SourcePlan> {
 /// copy's operators are paired with the template's by position, not by the ids
 /// of their filters, which differ for a Top-K.
 ///
+/// A copy in which nothing reads its operators' filters is returned as it is,
+/// as with dynamic filters off: a filter that is only written can be shared.
+///
 /// Fails if anything but a source of the copy reads a replaced filter: that
 /// reader would keep reading the shared one.
 pub(super) fn own_dynamic_filters(
@@ -1316,7 +1389,11 @@ pub(super) fn own_dynamic_filters(
     }
     let mut template_filters = Vec::new();
     produced(template, &mut template_filters)?;
-    if template_filters.is_empty() {
+    let produced_ids: BTreeSet<u64> = template_filters
+        .iter()
+        .filter_map(|filter| filter.expression_id())
+        .collect();
+    if !reads_any(template, &produced_ids)? {
         return Ok(copy);
     }
     let mut copy_filters = Vec::new();
@@ -1421,6 +1498,37 @@ pub(super) fn own_dynamic_filters(
         })
     })?;
     Ok(owned)
+}
+
+/// Whether a node of `plan` reads one of the dynamic filters `ids`, other than
+/// the operator that publishes it.
+fn reads_any(plan: &Arc<dyn ExecutionPlan>, ids: &BTreeSet<u64>) -> Result<bool> {
+    let mut read = false;
+    if ids.is_empty() {
+        return Ok(read);
+    }
+    plan.apply(|node| {
+        let own: BTreeSet<u64> = node
+            .dynamic_expressions_produced()
+            .iter()
+            .filter_map(|expr| expr.expression_id())
+            .collect();
+        node.apply_expressions(&mut |expr| {
+            expr.apply(|expr| {
+                read |= expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
+                    && expr
+                        .expression_id()
+                        .is_some_and(|id| ids.contains(&id) && !own.contains(&id));
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(if read {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(read)
 }
 
 /// Shared source discovery for placement, stage construction and transport.
@@ -1543,7 +1651,7 @@ macro_rules! impl_access_exec {
                 &self,
                 phase: FilterPushdownPhase,
                 child_pushdown_result: ChildPushdownResult,
-                _: &ConfigOptions,
+                options: &ConfigOptions,
             ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
                 let (filters, source) = self.0.accept_dynamic_filters(
                     phase,
@@ -1551,6 +1659,7 @@ macro_rules! impl_access_exec {
                         .parent_filters
                         .into_iter()
                         .map(|filter| filter.filter),
+                    options,
                 )?;
                 let propagation = FilterPushdownPropagation::with_parent_pushdown_result(filters);
                 Ok(match source {
