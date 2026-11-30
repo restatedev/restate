@@ -534,6 +534,7 @@ impl StatusRead {
                         index,
                         fallback,
                         execution,
+                        transitions: row::reads_transitions(&projection),
                     }
                 }
             };
