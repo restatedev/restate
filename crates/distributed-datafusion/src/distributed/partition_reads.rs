@@ -339,12 +339,15 @@ impl ExecutionPlan for PartitionReadExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _: &datafusion::common::config::ConfigOptions,
     ) -> Result<FilterDescription> {
-        Ok(FilterDescription::new().with_child(match phase {
-            FilterPushdownPhase::Post => {
+        Ok(FilterDescription::new().with_child(
+            if phase == FilterPushdownPhase::Post
+                && crate::distributed::source::dynamic_filters_enabled()
+            {
                 ChildFilterDescription::from_child(&parent_filters, &self.input)?
-            }
-            FilterPushdownPhase::Pre => ChildFilterDescription::all_unsupported(&parent_filters),
-        }))
+            } else {
+                ChildFilterDescription::all_unsupported(&parent_filters)
+            },
+        ))
     }
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let fetch = self.fetch.into_iter().chain(fetch).min();

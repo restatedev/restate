@@ -867,10 +867,7 @@ impl SourcePlan {
         phase: FilterPushdownPhase,
         filters: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>,
     ) -> Result<(Vec<PushedDown>, Option<Self>)> {
-        let enabled = !Configuration::pinned()
-            .admin
-            .query_engine
-            .disable_dynamic_filters;
+        let enabled = dynamic_filters_enabled();
         let mut accepted = Vec::new();
         let mut pushed = Vec::new();
         for filter in filters {
@@ -1253,6 +1250,18 @@ fn sorted(
         .execute(0, context)
 }
 
+/// Whether queries this node plans run dynamic filters through V2's sources
+/// (`admin.query-engine.disable-dynamic-filters`). Only the node that plans a
+/// query reads the switch, while it plans it: with it on, the plan's sources
+/// hold no filters, and no relay is planned, so the nodes that run the query's
+/// tasks get none, whatever their own setting.
+pub(crate) fn dynamic_filters_enabled() -> bool {
+    !Configuration::pinned()
+        .admin
+        .query_engine
+        .disable_dynamic_filters
+}
+
 fn source_plan(plan: &dyn ExecutionPlan) -> Option<&SourcePlan> {
     plan.downcast_ref::<TableScanExec>()
         .map(|plan| &plan.0)
@@ -1279,6 +1288,9 @@ fn source_plan(plan: &dyn ExecutionPlan) -> Option<&SourcePlan> {
 /// shares with the template in place, so the copy's gets a new one. The
 /// copy's operators are paired with the template's by position, not by the ids
 /// of their filters, which differ for a Top-K.
+///
+/// A copy in which nothing reads its operators' filters is returned as it is,
+/// as with dynamic filters off: a filter that is only written can be shared.
 ///
 /// Fails if anything but a source of the copy reads a replaced filter: that
 /// reader would keep reading the shared one.
@@ -1309,7 +1321,11 @@ pub(super) fn own_dynamic_filters(
     }
     let mut template_filters = Vec::new();
     produced(template, &mut template_filters)?;
-    if template_filters.is_empty() {
+    let produced_ids: BTreeSet<u64> = template_filters
+        .iter()
+        .filter_map(|filter| filter.expression_id())
+        .collect();
+    if !reads_any(template, &produced_ids)? {
         return Ok(copy);
     }
     let mut copy_filters = Vec::new();
@@ -1414,6 +1430,37 @@ pub(super) fn own_dynamic_filters(
         })
     })?;
     Ok(owned)
+}
+
+/// Whether a node of `plan` reads one of the dynamic filters `ids`, other than
+/// the operator that publishes it.
+fn reads_any(plan: &Arc<dyn ExecutionPlan>, ids: &BTreeSet<u64>) -> Result<bool> {
+    let mut read = false;
+    if ids.is_empty() {
+        return Ok(read);
+    }
+    plan.apply(|node| {
+        let own: BTreeSet<u64> = node
+            .dynamic_expressions_produced()
+            .iter()
+            .filter_map(|expr| expr.expression_id())
+            .collect();
+        node.apply_expressions(&mut |expr| {
+            expr.apply(|expr| {
+                read |= expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
+                    && expr
+                        .expression_id()
+                        .is_some_and(|id| ids.contains(&id) && !own.contains(&id));
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(if read {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(read)
 }
 
 /// Shared source discovery for placement, stage construction and transport.

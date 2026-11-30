@@ -1175,7 +1175,8 @@ fn key_ordered_reads_declare_their_orders() {
 }
 
 /// Each copy of a template gets filters of its own, linked between the operator
-/// that publishes them and the copy's sources that read them:
+/// that publishes them and the copy's sources that read them, unless nothing
+/// reads them:
 /// - A join's: a filter's id comes from a counter of the process that created
 ///   it, and a copy's new filter can get the id of a filter decoded from the
 ///   coordinator, as here, where the join's filter carries the id this process
@@ -1229,9 +1230,34 @@ fn copies_get_their_own_filters() {
         .unwrap();
     let decoded = Arc::downcast::<DynamicFilterPhysicalExpr>(decoded).unwrap();
     let side = || Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+    // A source that reads `filter`.
+    let reading = |filter: Arc<dyn PhysicalExpr>| {
+        let mut source = SourcePlan::new(
+            SourceDescriptor {
+                table: StateTable::identity(),
+                owner: None,
+                ordering: Vec::new(),
+                limit: None,
+                orders: Vec::new(),
+                work: SourceWork::TableScan(PartitionWork::from_reads(
+                    Default::default(),
+                    vec![PartitionScan {
+                        partition: PartitionId::MIN,
+                    }],
+                )),
+            },
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        source.dynamic = vec![filter];
+        source.into_plan()
+    };
     let join = HashJoinExec::try_new(
         side(),
-        side(),
+        reading(Arc::clone(&decoded) as _),
         vec![(Arc::clone(&key), Arc::clone(&key))],
         None,
         &datafusion::common::JoinType::Inner,
@@ -1248,41 +1274,35 @@ fn copies_get_their_own_filters() {
     let [produced] = &owned.dynamic_expressions_produced()[..] else {
         panic!("one filter");
     };
+    let [read] = &source_plan(owned.children()[1].as_ref()).unwrap().dynamic[..] else {
+        panic!("one filter read");
+    };
     assert_eq!(produced.expression_id(), Some(next));
+    assert_eq!(read.expression_id(), Some(next));
     decoded.update(lit(false)).unwrap();
     holds(produced, true);
+    holds(read, true);
+
+    let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap();
+    // A Top-K whose filter nothing reads: its copy is returned as it is.
+    let unread: Arc<dyn ExecutionPlan> =
+        Arc::new(SortExec::new(ordering.clone(), side()).with_fetch(Some(2)));
+    assert_eq!(unread.dynamic_expressions_produced().len(), 1);
+    let copy = reset_plan_states(Arc::clone(&unread)).unwrap();
+    assert!(Arc::ptr_eq(
+        &own_dynamic_filters(&unread, Arc::clone(&copy)).unwrap(),
+        &copy
+    ));
 
     // A Top-K over a source that reads its filter.
-    let mut source = SourcePlan::new(
-        SourceDescriptor {
-            table: StateTable::identity(),
-            owner: None,
-            ordering: Vec::new(),
-            limit: None,
-            orders: Vec::new(),
-            work: SourceWork::TableScan(PartitionWork::from_reads(
-                Default::default(),
-                vec![PartitionScan {
-                    partition: PartitionId::MIN,
-                }],
-            )),
-        },
-        Arc::clone(&schema),
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap();
     let sort = SortExec::new(ordering, side()).with_fetch(Some(2));
     let [topk] = &sort.dynamic_expressions_produced()[..] else {
         panic!("one filter");
     };
     let topk = Arc::clone(topk);
-    source.dynamic = vec![Arc::clone(&topk)];
     let sort = Arc::new(sort)
         .replace_children(
-            vec![source.into_plan()],
+            vec![reading(Arc::clone(&topk))],
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )
         .unwrap();
