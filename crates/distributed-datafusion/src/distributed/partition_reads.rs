@@ -23,6 +23,9 @@ use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, SchedulingType, reset_plan_states,
 };
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, FilterDescription, FilterPushdownPhase,
+};
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
@@ -324,6 +327,24 @@ impl ExecutionPlan for PartitionReadExec {
         _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+    /// Passes the filters operators above publish while the query runs, a
+    /// join's build keys or a Top-K's threshold, to the template's sources:
+    /// they hold for every partition, so every copy reads the same one. The last
+    /// filter pushdown offers only those; the earlier one's static filters stay
+    /// above, where access selection planned them.
+    fn gather_filters_for_pushdown(
+        &self,
+        phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _: &datafusion::common::config::ConfigOptions,
+    ) -> Result<FilterDescription> {
+        Ok(FilterDescription::new().with_child(match phase {
+            FilterPushdownPhase::Post => {
+                ChildFilterDescription::from_child(&parent_filters, &self.input)?
+            }
+            FilterPushdownPhase::Pre => ChildFilterDescription::all_unsupported(&parent_filters),
+        }))
     }
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let fetch = self.fetch.into_iter().chain(fetch).min();

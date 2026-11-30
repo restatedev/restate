@@ -46,6 +46,7 @@ use crate::decode_schema;
 
 use super::analyze::{Arrival, ReportRegistry};
 use super::ipc;
+use super::relay::RelayedFilters;
 use super::report::{digest, read_report};
 
 type Tasks = Arc<Mutex<HashMap<TaskKey, RemoteTask>>>;
@@ -394,10 +395,26 @@ impl WorkerChannel for RestateWorkerChannel {
         {
             return exec_err!("invalid task output partition range");
         }
+        // The filters of the coordinator's joins that the task's sources read,
+        // once complete: a join completes its filter after reading its build
+        // side, which it reads before it polls the task.
+        let filters = match ctx.session_config().get_extension::<RelayedFilters>() {
+            Some(relayed)
+                if ctx
+                    .session_config()
+                    .options()
+                    .optimizer
+                    .enable_join_dynamic_filter_pushdown =>
+            {
+                relayed.completed().await?
+            }
+            _ => Vec::new(),
+        };
         let execute = QueryTaskExecute {
             id: task.id.clone(),
             partition_start: request.target_partition_start as u64,
             partition_end: request.target_partition_end as u64,
+            filters,
         };
         if !matches!(
             rpc(&task.connection, QueryTaskRequest::Execute(execute)).await?,

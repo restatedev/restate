@@ -827,6 +827,8 @@ impl InstalledTask {
             }
             started.extend(start..end);
         }
+        // The coordinator's complete filters, before any source reads.
+        super::relay::apply_filters(&self.plan, &request.filters, &self.context)?;
         let (streams, context) = self
             .while_running(async {
                 #[cfg(test)]
