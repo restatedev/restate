@@ -468,9 +468,10 @@ struct KeptKey {
 enum Hands {
     /// Its status, fetched with its window's.
     Status,
-    /// Its status and its entry: a status lane's from its keys, any other's
-    /// fetched with the statuses.
-    StatusAndEntry,
+    /// Its status and its entry: a status lane's from its keys, unless the
+    /// read hands out the entries' transition times, which the keys don't
+    /// hold; any other's fetched with the statuses.
+    StatusAndEntry { transitions: bool },
     /// Its key alone, fetching nothing ([`EntryIndexCursor::current_key`]).
     Key,
 }
@@ -514,6 +515,7 @@ impl Source {
                     entry: Some(InvocationEntry {
                         stage: key.stage,
                         status: key.status,
+                        transitioned_at: None,
                     }),
                 }
             }
@@ -569,6 +571,9 @@ pub(super) struct EntryIndexCursor {
     /// The window's entries, if the read asked for them: a status lane's from
     /// its keys, any other's fetched with the statuses.
     entries: Option<Vec<Option<InvocationEntry>>>,
+    /// Whether the read hands out the entries' transition times, which only
+    /// the entries hold: it fetches them even where a lane's keys tell the rest.
+    transitions: bool,
     key_buf: Vec<u8>,
     results: Option<OwnedPinnedBatch<RocksReadSnapshot<PhysicalPartition>>>,
     /// The bytes of the fetched statuses, charged while they're held.
@@ -625,21 +630,21 @@ impl EntryIndexCursor {
         read: &EntryIndexRead,
         execution: &EntryIndexExecution,
     ) -> Result<Option<Self>> {
-        Self::open_with(snapshot, read, execution, false)
+        Self::open_with(snapshot, read, execution, None)
     }
 
-    /// [`Self::open`], also reading each invocation's entry if `entries`
-    /// ([`Self::entry`]).
+    /// [`Self::open`], also reading each invocation's entry if `entries` is
+    /// `Some(transitions)` ([`Self::entry`]), with its transition time if
+    /// `transitions`.
     pub(super) fn open_with(
         snapshot: &ReadSnapshot,
         read: &EntryIndexRead,
         execution: &EntryIndexExecution,
-        entries: bool,
+        entries: Option<bool>,
     ) -> Result<Option<Self>> {
-        let hands = if entries {
-            Hands::StatusAndEntry
-        } else {
-            Hands::Status
+        let hands = match entries {
+            Some(transitions) => Hands::StatusAndEntry { transitions },
+            None => Hands::Status,
         };
         Self::open_as(snapshot, read, execution, hands)
     }
@@ -728,7 +733,7 @@ impl EntryIndexCursor {
             read.retained_bytes()
                 + match hands {
                     Hands::Status => window,
-                    Hands::StatusAndEntry => {
+                    Hands::StatusAndEntry { .. } => {
                         window + WINDOW * std::mem::size_of::<Option<InvocationEntry>>()
                     }
                     Hands::Key => 0,
@@ -783,7 +788,9 @@ impl EntryIndexCursor {
             conditions,
             window: Vec::with_capacity(window),
             next: None,
-            entries: (hands == Hands::StatusAndEntry).then(|| Vec::with_capacity(WINDOW)),
+            entries: matches!(hands, Hands::StatusAndEntry { .. })
+                .then(|| Vec::with_capacity(WINDOW)),
+            transitions: hands == Hands::StatusAndEntry { transitions: true },
             key_buf: Vec::with_capacity(window * KEY_LEN),
             results: None,
             results_bytes: 0,
@@ -916,7 +923,9 @@ impl EntryIndexCursor {
                     self.window
                         .push((id, key.canonical_id.seq(), key.created_at));
                     if let Some(entries) = &mut self.entries {
-                        entries.push(key.entry);
+                        // Without its transition time, a lane's key tells only part of
+                        // the entry: `fetch_entries` reads it then.
+                        entries.push(key.entry.filter(|_| !self.transitions));
                     }
                 }
             }
@@ -958,7 +967,8 @@ impl EntryIndexCursor {
     }
 
     /// Fetches the window's entries with one multi-get, if the read asked for
-    /// them and its index keys didn't tell them (`entry_by_created/1`'s don't).
+    /// them and its index keys didn't tell them: `entry_by_created/1`'s don't,
+    /// and a lane's don't tell their transition times.
     fn fetch_entries(&mut self) -> Result<()> {
         const ENTRY_KEY_LEN: usize = EntryStatusKey::serialized_length_fixed();
         let Some(entries) = &mut self.entries else {

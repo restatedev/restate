@@ -4,24 +4,26 @@
 
 ### What Changed
 
-`sys_invocation_status` and `sys_invocation` have three new columns that tell what an invocation is
-doing now, with the same values `sys_vqueue_entry_status` shows for the invocation's entry:
+`sys_invocation_status` and `sys_invocation` have four new columns that tell what an invocation is
+doing now and since when, with the same values `sys_vqueue_entry_status` shows for the invocation's
+entry:
 
 | Column             | Values                                                                                                                                  |
 |--------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
 | `stage`            | `inbox`, `running`, `suspended`, `paused`, `finished`                                                                                   |
 | `effective_status` | in the inbox: `new`, `scheduled`, `ready`, `backing-off`, `yielded`; then `running`, `suspended`, `paused`; finished: `succeeded`, `failed`, `killed`, `cancelled` |
 | `completed`        | `true` once the invocation finished                                                                                                     |
+| `transitioned_at`  | when the invocation entered its stage; for a finished invocation, when it finished                                                      |
 
 ```sql
-SELECT id, stage, effective_status, completed FROM sys_invocation WHERE target_service_name = 'Greeter';
+SELECT id, stage, effective_status, completed, transitioned_at FROM sys_invocation WHERE target_service_name = 'Greeter';
 ```
 
 ```text
-id            stage      effective_status  completed
-inv_1a…       running    running           false
-inv_1b…       inbox      backing-off       false
-inv_1c…       finished   killed            true
+id            stage      effective_status  completed  transitioned_at
+inv_1a…       running    running           false      2026-11-29T10:15:02.120Z
+inv_1b…       inbox      backing-off       false      2026-11-29T10:14:58.007Z
+inv_1c…       finished   killed            true       2026-11-29T09:02:41.530Z
 ```
 
 The `status` and `completion_result` columns of both tables are **deprecated**: use
@@ -53,13 +55,14 @@ and `sys_vqueue_entry_status` always agree.
 
 ### Impact on Users
 
-- Queries that select columns by name are unaffected. The three columns come last in both tables;
-  tools that read `SELECT *` results by position need to account for them.
+- Queries that select columns by name are unaffected. The four columns come last in
+  `sys_invocation_status`, and in `sys_invocation` just before `completion_failure_code`; tools
+  that read `SELECT *` results by position need to account for them.
 - `sys_invocation.status` no longer depends on the invoker's live state: `running` means the
   invocation is in the running stage, and `backing-off` that it waits in the inbox to retry.
 - Where the server finds no entry for an invocation, or can't recognize its stage, `stage` and
   `effective_status` show NULL, `status` and `completion_result` show the stored values as before,
-  and `completed` follows `status`.
+  and `completed` follows `status`. `transitioned_at` is NULL only without an entry.
 - Queries that show or filter on `status`, `completion_result` or the new columns also read each
   invocation's entry. Lookups and paged lists are unaffected; scans over all invocations take
   about 15% longer.
@@ -67,7 +70,8 @@ and `sys_vqueue_entry_status` always agree.
   - queries on `sys_invocation` that show `status`, including `SELECT *`, fail for partitions led by
     nodes on an older version. This includes `restate invocations` commands and the UI's invocation
     pages. `status` now needs a column older nodes don't have;
-  - queries that use `stage`, `effective_status` or `completed` fail the same way;
+  - queries that use `stage`, `effective_status`, `completed` or `transitioned_at` fail the same
+    way;
   - `sys_invocation_status.status` and `completion_result` keep working, but partitions led by older
     nodes show the stored values instead of the derived ones.
 

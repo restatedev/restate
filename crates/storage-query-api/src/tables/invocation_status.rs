@@ -175,6 +175,11 @@ define_schema! {
             /// effective status, or for an invocation without one, its stored status.
             /// Since v1.8.2.
             completed: bool => DataType::Boolean,
+            /// When the invocation's vqueue entry entered its current stage, as
+            /// `sys_vqueue_entry_status.transitioned_at` shows it: for a finished invocation,
+            /// when it finished. NULL for an invocation without an entry.
+            /// Since v1.8.2.
+            transitioned_at: MillisSinceEpoch => TimestampMillisecond,
         }
     }
 }

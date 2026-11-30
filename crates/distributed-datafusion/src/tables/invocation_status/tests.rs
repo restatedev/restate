@@ -1436,13 +1436,19 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
     );
 }
 
+/// How long after it was created an invocation's entry entered its stage, in
+/// milliseconds: NULL without an entry.
+const TRANSITIONED_AFTER: &str =
+    "CAST(transitioned_at AS BIGINT) - CAST(created_at AS BIGINT) AS transitioned_after";
+
 /// The entry tells an invocation's `status` and `completion_result`, in the
 /// table and in the view, whatever the invocation stored: each effective
 /// status maps to one of each. Without an entry, or with a stored pair that
 /// makes no effective status, the stored ones show, `inboxed` as `pending`
-/// and `invoked` as `ready` in the view's status. V1 shows the same. Reads of
-/// the status index return exactly the invocations a scan finds with that
-/// status, result or `completed`.
+/// and `invoked` as `ready` in the view's status. V1 shows the same, and both
+/// show when the entry entered its stage, NULL without one. Reads of the status
+/// index return exactly the invocations a scan finds with that status, result
+/// or `completed`, with their entries' transition times if asked.
 #[restate_core::test]
 async fn status_follows_the_entry() {
     RocksDbManager::init();
@@ -1605,6 +1611,11 @@ async fn status_follows_the_entry() {
                 let qid = VQueueId::custom(id.partition_key(), "q");
                 let created = UniqueTimestamp::from_unix_millis_unchecked(created);
                 let key = EntryKey::new(false, created.to_unix_millis(), index, EntryId::from(id));
+                // Entered its stage 500ms after it was created.
+                let mut stats = EntryStatistics::new(created, key.run_at());
+                stats.transitioned_at = UniqueTimestamp::from_unix_millis_unchecked(
+                    MillisSinceEpoch::new(created.to_unix_millis().as_u64() + 500),
+                );
                 tx.create_vqueue_entry_status(
                     &EntryContext {
                         qid: &qid,
@@ -1615,7 +1626,7 @@ async fn status_follows_the_entry() {
                         status: entry_status,
                         entry_key: &key,
                         metadata: &EntryMetadata::default(),
-                        stats: &EntryStatistics::new(created, key.run_at()),
+                        stats: &stats,
                     },
                 );
             }
@@ -1635,6 +1646,7 @@ async fn status_follows_the_entry() {
             effective,
             result,
             table == "completed",
+            if entry.is_some() { "500" } else { "" },
         ));
     }
     tx.put_state_machine_features(&PersistedFeatures {
@@ -1650,7 +1662,7 @@ async fn status_follows_the_entry() {
         let mut rows: Vec<Vec<String>> = expected
             .iter()
             .map(
-                |(id, table, in_view, stage, effective, result, completed)| {
+                |(id, table, in_view, stage, effective, result, completed, transitioned)| {
                     vec![
                         id.clone(),
                         if view { in_view } else { table }.to_string(),
@@ -1658,6 +1670,7 @@ async fn status_follows_the_entry() {
                         stage.to_string(),
                         effective.to_string(),
                         completed.to_string(),
+                        transitioned.to_string(),
                     ]
                 },
             )
@@ -1667,8 +1680,8 @@ async fn status_follows_the_entry() {
     };
     for (table, view) in [("sys_invocation_status", false), ("sys_invocation", true)] {
         let sql = format!(
-            "SELECT id, status, completion_result, stage, effective_status, completed \
-             FROM {table} ORDER BY id"
+            "SELECT id, status, completion_result, stage, effective_status, completed, \
+             {TRANSITIONED_AFTER} FROM {table} ORDER BY id"
         );
         assert_eq!(rows(new.as_ref(), &sql).await, shown(view), "{sql}");
         assert_eq!(rows(old.as_ref(), &sql).await, shown(view), "V1: {sql}");
@@ -1703,7 +1716,8 @@ async fn status_follows_the_entry() {
         "NOT completed".to_owned(),
     ]);
     // Read for the IDs alone, the keys answer; with `modified_at`, which they
-    // don't hold, each status is fetched.
+    // don't hold, each status is fetched, and with `transitioned_at`, which the
+    // keys don't hold either, each entry too.
     let without = |rows: Vec<Vec<String>>, skipped: &HashSet<String>| {
         let mut ids: Vec<_> = rows
             .into_iter()
@@ -1721,7 +1735,8 @@ async fn status_follows_the_entry() {
             )
         };
         let (keys, fetched) = (page("id"), page("id, modified_at"));
-        for page in [&keys, &fetched] {
+        let transitioned = page(&format!("id, {TRANSITIONED_AFTER}"));
+        for page in [&keys, &fetched, &transitioned] {
             let plan = rows(new.as_ref(), &format!("EXPLAIN {page}"))
                 .await
                 .concat()
@@ -1742,6 +1757,12 @@ async fn status_follows_the_entry() {
         let read = without(rows(new.as_ref(), &fetched).await, &orphans);
         assert!(!read.is_empty(), "{fetched}");
         assert_eq!(read, without(scanned.clone(), &orphans), "{fetched}");
+        let with_transitions = rows(new.as_ref(), &transitioned).await;
+        assert!(
+            with_transitions.iter().all(|row| row[1] == "500"),
+            "{transitioned}: {with_transitions:?}"
+        );
+        assert_eq!(without(with_transitions, &orphans), read, "{transitioned}");
         // The keys alone show NULL where the sentinel's fetched row shows its
         // stored status and result (below): there, a condition on them selects
         // the sentinel's invocation only when fetched.
