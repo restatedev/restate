@@ -65,6 +65,8 @@ define_table!(
 
         /// State-machine features currently enabled on the partition processor.
         /// Query membership with `array_has(enabled_features, 'vqueues')`.
+        /// Deprecated since v1.8.2: use `partition_features`.
+        // TODO: remove in v1.9.0.
         enabled_features: Utf8List,
 
         /// Why the node gave up on running this partition processor, if it did.
@@ -72,6 +74,8 @@ define_table!(
         broken_reason: DataType::Utf8,
 
         /// Partition-store on-disk local storage features.
+        /// Deprecated since v1.8.2: use `partition_features`.
+        // TODO: remove in v1.9.0.
         enabled_storage_features: Utf8List,
 
         /// LSN of the record that turned byte offsets on for the partition, which they count

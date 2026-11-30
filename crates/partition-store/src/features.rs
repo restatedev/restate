@@ -348,6 +348,27 @@ impl PersistedEnabledFeatures {
     pub(crate) fn names(&self) -> impl Iterator<Item = &ReString> {
         self.features.keys()
     }
+
+    /// The enabled features, including ones this binary doesn't know, each with the oldest
+    /// Restate version that can open the store with it and, if recorded, the version that
+    /// enabled it.
+    pub(crate) fn barriers(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &ReString,
+            &SemanticRestateVersion,
+            Option<&SemanticRestateVersion>,
+        ),
+    > {
+        self.features.iter().map(|(name, barrier)| {
+            (
+                name,
+                &barrier.min_required_version,
+                barrier.enabled_by_version.as_ref(),
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -24,6 +24,7 @@ use crate::loglet_worker::LogletWorkersTable;
 use crate::migration_records::{MigrationJobsTable, RegistryTable};
 use crate::node::schema::NodeTable;
 use crate::partition::schema::PartitionTable;
+use crate::partition_features::PartitionFeaturesTable;
 use crate::partition_replica_set::schema::PartitionReplicaSetTable;
 use crate::partition_state::schema::PartitionStateTable;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
@@ -126,6 +127,16 @@ impl RegisterTable for ClusterTables {
             "cluster",
             "migration_jobs",
             MigrationJobsTable::create_provider(
+                metadata.clone(),
+                self.remote_scanner_manager.clone(),
+            ),
+        )?;
+        // Worker nodes register their scanner of it separately
+        // (`partition_features::create_local_scanner`).
+        inventory.add::<PartitionFeaturesTable>(
+            "cluster",
+            "partition_features",
+            PartitionFeaturesTable::create_provider(
                 metadata.clone(),
                 self.remote_scanner_manager.clone(),
             ),

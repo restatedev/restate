@@ -20,6 +20,7 @@ use crate::tables::loglet_workers::LogletWorkersTable;
 use crate::tables::logs::LogsTable;
 use crate::tables::migration_records::{MigrationJobsTable, RegistryTable};
 use crate::tables::nodes::NodesTable;
+use crate::tables::partition_features::PartitionFeaturesTable;
 use crate::tables::partition_replica_set::PartitionReplicaSetTable;
 use crate::tables::partition_state::PartitionStateTable;
 use crate::tables::partitions::PartitionsTable;
@@ -132,6 +133,13 @@ impl RegisterTable for ClusterTables {
             "cluster",
             "migration_jobs",
             MigrationJobsTable::create_provider(Metadata::current(), self.sources.clone()),
+        )?;
+        // Worker nodes register their scanner of it separately
+        // (`restate_storage_query_datafusion::partition_features::create_local_scanner`).
+        inventory.add::<PartitionFeaturesTable>(
+            "cluster",
+            "partition_features",
+            PartitionFeaturesTable::create_provider(Metadata::current(), self.sources.clone()),
         )
     }
 }

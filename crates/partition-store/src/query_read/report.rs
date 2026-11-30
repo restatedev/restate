@@ -189,7 +189,8 @@ impl ReplicaMigrations {
 pub struct UnreadableReplica {
     pub partition_id: PartitionId,
     /// Which record: `registry`, `walk` or `job`, or `key` or `records` when a
-    /// key or the scan itself failed.
+    /// key or the scan itself failed; in a feature report, `state_machine_features`
+    /// or `storage_features`.
     pub record: &'static str,
     pub error: String,
 }
