@@ -27,6 +27,7 @@ use datafusion_distributed::{
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
 use http::{HeaderMap, HeaderName, HeaderValue};
+use metrics::{counter, gauge};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -52,6 +53,9 @@ use restate_util_string::ReString;
 
 use crate::encode_schema;
 use crate::environment::DataFusionEnv;
+use crate::metric_definitions::{
+    STATE_LABEL, TASK_MAX_AGE, TASK_MAX_BUSY, TASK_REQUESTS, TASKS, TASKS_REAPED, describe_metrics,
+};
 use crate::source_registry::SourceRegistry;
 
 use super::analyze::{AnalyzeCollector, Shape, build_report, shape};
@@ -187,6 +191,7 @@ impl DistributedQueryServer {
         scanners: SourceRegistry,
         router: &mut MessageRouterBuilder,
     ) -> Self {
+        describe_metrics();
         // The pool holds a request only until `run` takes it off the queue, and
         // `run` waits for nothing but an installation, which doesn't wait for
         // IO. So the pool stays nearly empty, and a request is never shed: a
@@ -224,6 +229,8 @@ impl DistributedQueryServer {
         // Each request's task, which yields the key of a closing it ended.
         let mut requests: JoinSet<Option<(GenerationalNodeId, QueryTaskId)>> = JoinSet::new();
         let mut reap = tokio::time::interval(Duration::from_secs(60));
+        let mut report = tokio::time::interval(REPORT_INTERVAL);
+        report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
@@ -234,11 +241,16 @@ impl DistributedQueryServer {
                             .idle_for()
                             .is_none_or(|idle| idle < IDLE_TIMEOUT);
                         if !keep {
+                            counter!(TASKS_REAPED).increment(1);
                             // The same closing as a Close's; nobody waits for the report.
                             close_unwaited(task, &mut requests);
                         }
                         keep
                     });
+                }
+                _ = report.tick() => {
+                    TaskGauges::of(tasks.values().map(|task| (task.installed, task.activity.as_ref())))
+                        .submit(requests.len());
                 }
                 Some(result) = requests.join_next(), if !requests.is_empty() => {
                     match result {
@@ -568,6 +580,47 @@ fn protocol_error(message: impl Into<restate_util_string::ReString>) -> DataFusi
 /// How long a task may sit idle before the server cancels and removes it.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How often the server updates the gauges of its tasks.
+const REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The installed tasks, as the server's gauges show them.
+#[derive(Debug, Default, PartialEq)]
+struct TaskGauges {
+    busy: usize,
+    idle: usize,
+    /// Since the oldest task was installed.
+    max_age: Duration,
+    /// The longest any task has served requests without a pause.
+    max_busy: Duration,
+}
+
+impl TaskGauges {
+    /// Of the tasks installed at these times, with these activities.
+    fn of<'a>(tasks: impl IntoIterator<Item = (Instant, &'a Activity)>) -> Self {
+        let mut gauges = Self::default();
+        for (installed, activity) in tasks {
+            gauges.max_age = gauges.max_age.max(installed.elapsed());
+            match activity.busy_for() {
+                Some(busy) => {
+                    gauges.busy += 1;
+                    gauges.max_busy = gauges.max_busy.max(busy);
+                }
+                None => gauges.idle += 1,
+            }
+        }
+        gauges
+    }
+
+    /// Sets the gauges, with the `requests` the server's tasks serve now.
+    fn submit(&self, requests: usize) {
+        gauge!(TASKS, STATE_LABEL => "busy").set(self.busy as f64);
+        gauge!(TASKS, STATE_LABEL => "idle").set(self.idle as f64);
+        gauge!(TASK_MAX_AGE).set(self.max_age.as_secs_f64());
+        gauge!(TASK_MAX_BUSY).set(self.max_busy.as_secs_f64());
+        gauge!(TASK_REQUESTS).set(requests as f64);
+    }
+}
+
 /// When a task was last used, and how many requests it serves now. A task
 /// serving a request is never idle, however long the request takes, for example
 /// a sort that reads its whole input before its first batch.
@@ -578,14 +631,18 @@ struct ActivityState {
     active: usize,
     /// When the last request was dispatched or answered.
     last_used: Instant,
+    /// When the task last went from serving no request to serving one.
+    busy_since: Instant,
 }
 
 impl Activity {
     fn new() -> Self {
+        let now = Instant::now();
         Self(
             Mutex::new(ActivityState {
                 active: 0,
-                last_used: Instant::now(),
+                last_used: now,
+                busy_since: now,
             }),
             tokio::sync::Notify::new(),
         )
@@ -594,8 +651,12 @@ impl Activity {
     /// Marks a request in flight until the returned guard drops.
     fn begin(self: &Arc<Self>) -> InFlight {
         let mut state = self.0.lock();
+        let now = Instant::now();
+        if state.active == 0 {
+            state.busy_since = now;
+        }
         state.active += 1;
-        state.last_used = Instant::now();
+        state.last_used = now;
         InFlight(Arc::clone(self))
     }
 
@@ -603,6 +664,13 @@ impl Activity {
     fn idle_for(&self) -> Option<Duration> {
         let state = self.0.lock();
         (state.active == 0).then(|| state.last_used.elapsed())
+    }
+
+    /// How long the task has been busy, serving requests without a pause: `None`
+    /// while it serves none.
+    fn busy_for(&self) -> Option<Duration> {
+        let state = self.0.lock();
+        (state.active > 0).then(|| state.busy_since.elapsed())
     }
 
     /// Waits until the task serves no request, or until `deadline`. Whether it
@@ -641,6 +709,7 @@ const SETTLE_DEADLINE: Duration = Duration::from_secs(1);
 struct InstalledTask {
     worker: Worker,
     key: TaskKey,
+    installed: Instant,
     context: Arc<TaskContext>,
     plan: Arc<dyn ExecutionPlan>,
     /// How the task's batches are compressed, as configured when it was installed.
@@ -815,6 +884,7 @@ impl InstalledTask {
         Ok(Self {
             worker,
             key,
+            installed: Instant::now(),
             context: channel.task_ctx,
             shape: collector.as_ref().and_then(|_| shape(&plan)),
             plan,
@@ -1200,5 +1270,42 @@ mod tests {
         );
         tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
         assert!(activity.idle_for().unwrap() > IDLE_TIMEOUT, "then reaped");
+    }
+
+    /// A task is busy from its first request until it serves none; overlapping
+    /// requests don't restart that time.
+    #[restate_core::test(start_paused = true)]
+    async fn gauges_show_how_long_tasks_were_installed_and_busy() {
+        let secs = Duration::from_secs;
+        let installed = Instant::now();
+        let (idle, busy) = (Arc::new(Activity::new()), Arc::new(Activity::new()));
+        tokio::time::advance(secs(30)).await;
+        let first = busy.begin();
+        tokio::time::advance(secs(60)).await;
+        let gauges = || TaskGauges::of([(installed, &*idle), (installed + secs(30), &*busy)]);
+        assert_eq!(
+            gauges(),
+            TaskGauges {
+                busy: 1,
+                idle: 1,
+                max_age: secs(90),
+                max_busy: secs(60),
+            }
+        );
+
+        let second = busy.begin();
+        drop(first);
+        tokio::time::advance(secs(10)).await;
+        assert_eq!(gauges().max_busy, secs(70));
+        drop(second);
+        assert_eq!(
+            gauges(),
+            TaskGauges {
+                busy: 0,
+                idle: 2,
+                max_age: secs(100),
+                max_busy: Duration::ZERO,
+            }
+        );
     }
 }

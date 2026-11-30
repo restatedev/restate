@@ -174,6 +174,45 @@ The snapshot API is the foundation for opt-in metrics delivery. The JSON/Arrow r
 and gRPC messages do not yet carry metrics; defining the request flag and wire representation
 is a separate step. Existing gRPC node warnings are read through the diagnostics handle.
 
+A query logs "Executing query" once its SQL parses, and "Query finished" exactly once when it ends,
+under the `query_engine` target. In between, the node's metrics count it as running:
+
+- `restate_query_running`: the queries this node coordinates that run now, whether planning,
+  executing or waiting for their consumer.
+- `restate_query_running_max_age_seconds`: how long the oldest of them has run, or 0. A query that
+  never ends, stuck in the engine or held by a consumer that stopped reading, keeps growing it.
+- `restate_query_duration_seconds`: how long finished queries ran, by `status` (`completed`,
+  `failed` or `cancelled`). SQL that doesn't parse ends as `failed` without running.
+
+The gauges are computed when the metrics endpoint is scraped.
+
+In engine V2, each node reports the query tasks it runs for coordinators, itself included, every
+10 seconds:
+
+- `restate_query_tasks`: the tasks installed now, by `state`: `busy` serving a coordinator's
+  request, or `idle`. A coordinator closes its tasks when its query ends; a task idle for 5 minutes
+  is closed too, and counted in `restate_query_tasks_reaped_total`.
+- `restate_query_task_max_age_seconds`: since the oldest task was installed.
+- `restate_query_task_max_busy_seconds`: the longest a task has served requests without a pause.
+  A busy task is never reaped, so one stuck in a request keeps growing it.
+- `restate_query_task_requests`: the requests and closings the node serves now, including those
+  of tasks already closed or reaped.
+
+A query read takes a RocksDB snapshot of each partition it reads when the partition's processor
+admits it, and holds it until its last cursor or storage job is dropped. While a snapshot lives,
+compactions keep every version it sees in its database: every partition of the node in the
+single-database layout, or only its own partition in the multi-db layout
+(`worker.use-multi-db-layout`). Each node reports, over all of its partitions:
+
+- `restate_query_snapshots`: the snapshots query reads hold now.
+- `restate_query_snapshot_max_age_seconds`: how long ago the oldest of them was taken, or 0.
+
+`restate_rocksdb_num_snapshots` and `restate_rocksdb_snapshot_max_age_seconds` count every
+snapshot of each database, the node's own included. Partition stores report as `db="db"`, or as
+`db="db-<partition>"` in the multi-db layout. When the oldest query snapshot is as old as the oldest
+snapshot of the node's partition stores, a query read holds it; in the multi-db layout, that
+database's `db` label names the partition.
+
 ### SQL diagnostics
 
 The session parses SQL once with DataFusion's PostgreSQL dialect. A copy of that AST is visited

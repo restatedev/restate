@@ -26,6 +26,7 @@
 mod diagnostics;
 mod engine;
 pub mod errors;
+mod metric_definitions;
 pub mod ordering;
 pub mod scan;
 pub mod schema;
@@ -52,14 +53,17 @@ pub use datafusion::physical_plan::metrics;
 
 use restate_util_string::ReString;
 
+#[cfg(any(test, feature = "test-util"))]
+pub use diagnostics::running_queries_of;
 pub use diagnostics::{
     OperatorMetrics, PendingQueryEnd, QueryDiagnostics, QueryEnd, QueryMetadata,
-    QueryOperatorStats, QueryStats, QueryStatus,
+    QueryOperatorStats, QueryStats, QueryStatus, submit_metrics,
 };
 pub use engine::{
     NodeWarning, NodeWarnings, QUERY_CLIENT_HEADER, QUERY_ORIGIN_HEADER, QueryEngine,
     QueryEngineVersion, QueryOptions, QueryResult, QuerySession, SessionOptions, SessionTable,
 };
+pub use metric_definitions::describe_metrics;
 pub use writer::{RecordBatchWriter, WriteRecordBatchStream};
 
 /// A marker identifying a query source independently of its session-local SQL name.

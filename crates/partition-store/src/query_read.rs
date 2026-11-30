@@ -39,14 +39,18 @@
 //! instead submits a bounded, cooperative scan to the query-owned [`QueryIoExecutor`],
 //! where a typed consumer can await output capacity while borrowing a record.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeSet;
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use metrics::gauge;
 use rocksdb::ReadOptions;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use zerocopy::IntoBytes;
 
 use restate_core::io::{Cancelled, FutureTask, Gate, OwnedLease, TrackedTask};
+use restate_platform::sync::Mutex;
 use restate_rocksdb::RocksDbPerfExt;
 use restate_storage_api::StorageError;
 use restate_storage_api::scan::{RowConsumer, ScanOutcome};
@@ -60,6 +64,7 @@ use crate::features::StorageFeatures;
 use crate::fsm_table::state_machine_features_key;
 use crate::job::{MigrationJob, MigrationJobId, MigrationJobStatus};
 use crate::keys::KeyKind;
+use crate::metric_definitions::{QUERY_SNAPSHOT_MAX_AGE, QUERY_SNAPSHOTS};
 use crate::registry::records::RecordKey;
 use crate::registry::{Index, IndexKind, IndexNotComplete, IndexStatus, Registry};
 use crate::scan::PhysicalScan;
@@ -84,6 +89,8 @@ pub struct ReadSnapshot {
 struct QuerySnapshot {
     // Release the snapshot before its database/CF, then notify the owner.
     snapshot: PartitionReadSnapshot,
+    /// Counts the snapshot as open until it's released, just above.
+    _open: OpenQuerySnapshot,
     features: StorageFeatures,
     /// The registry as of `snapshot`, decoded on first use.
     registry: OnceLock<std::result::Result<Option<Registry>, String>>,
@@ -105,6 +112,58 @@ impl Drop for ReadCompletion {
     fn drop(&mut self) {
         self.0.cancel();
     }
+}
+
+/// The snapshots that admitted reads hold on this node's partitions, by when they
+/// were taken. A snapshot keeps compactions from dropping any version it sees, so
+/// the node reports how many are open and how old the oldest is.
+static OPEN_QUERY_SNAPSHOTS: LazyLock<Mutex<OpenSnapshots>> = LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct OpenSnapshots {
+    next: u64,
+    taken: BTreeSet<(Instant, u64)>,
+}
+
+impl OpenSnapshots {
+    fn open(&mut self, taken: Instant) -> (Instant, u64) {
+        let key = (taken, self.next);
+        self.next += 1;
+        self.taken.insert(key);
+        key
+    }
+
+    /// How many snapshots are open, and how long before `now` the oldest of them
+    /// was taken.
+    fn at(&self, now: Instant) -> (usize, Duration) {
+        let oldest = self.taken.first().map_or(Duration::ZERO, |(taken, _)| {
+            now.saturating_duration_since(*taken)
+        });
+        (self.taken.len(), oldest)
+    }
+}
+
+/// A query snapshot, counted in [`OPEN_QUERY_SNAPSHOTS`] until it's dropped.
+struct OpenQuerySnapshot((Instant, u64));
+
+impl OpenQuerySnapshot {
+    fn new() -> Self {
+        Self(OPEN_QUERY_SNAPSHOTS.lock().open(Instant::now()))
+    }
+}
+
+impl Drop for OpenQuerySnapshot {
+    fn drop(&mut self) {
+        OPEN_QUERY_SNAPSHOTS.lock().taken.remove(&self.0);
+    }
+}
+
+/// Sets the gauges of the query snapshots open on this node now. The node calls it
+/// for each metrics scrape.
+pub fn submit_metrics() {
+    let (open, oldest) = OPEN_QUERY_SNAPSHOTS.lock().at(Instant::now());
+    gauge!(QUERY_SNAPSHOTS).set(open as f64);
+    gauge!(QUERY_SNAPSHOT_MAX_AGE).set(oldest.as_secs_f64());
 }
 
 impl std::fmt::Debug for ReadSnapshot {
@@ -133,6 +192,7 @@ impl ReadSnapshot {
         Ok(Self {
             inner: Arc::new(QuerySnapshot {
                 snapshot,
+                _open: OpenQuerySnapshot::new(),
                 features,
                 registry: OnceLock::new(),
                 cancel,
@@ -528,6 +588,48 @@ mod tests {
     use crate::state_table::{ScopedStateKey, ScopedStateTable, StateKey, StateTable};
 
     use super::*;
+
+    /// A query read's snapshot counts as open from its admission until its last
+    /// holder releases it.
+    #[restate_core::test]
+    async fn a_query_snapshot_is_open_until_its_last_holder_releases_it() {
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let store = manager
+            .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+            .await
+            .unwrap();
+        let (read, closed) = store.query_read(CancellationToken::new()).unwrap();
+        let key = read.inner._open.0;
+        let is_open = || OPEN_QUERY_SNAPSHOTS.lock().taken.contains(&key);
+        let clone = read.clone();
+        drop(read);
+        assert!(is_open(), "a clone holds it");
+        drop(clone);
+        closed.await;
+        assert!(!is_open());
+    }
+
+    #[test]
+    fn the_oldest_open_snapshot_is_the_first_one_taken() {
+        let secs = Duration::from_secs;
+        let start = Instant::now();
+        let now = start + secs(8);
+        let mut open = OpenSnapshots::default();
+        assert_eq!(open.at(now), (0, Duration::ZERO));
+        let first = open.open(start);
+        let alongside = open.open(start);
+        open.open(start + secs(5));
+        assert_eq!(open.at(now), (3, secs(8)));
+        open.taken.remove(&first);
+        assert_eq!(
+            open.at(now),
+            (2, secs(8)),
+            "one taken alongside it is as old"
+        );
+        open.taken.remove(&alongside);
+        assert_eq!(open.at(now), (1, secs(3)));
+    }
 
     #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
     async fn query_binding_sql_preserves_residual_limit_and_snapshot_cancellation() {

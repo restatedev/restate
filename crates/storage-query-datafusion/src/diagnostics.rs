@@ -145,7 +145,7 @@ impl QueryDiagnosticStream {
                     .sum(),
                 plan: Some(self.diagnostics.plan.as_ref()),
             }
-            .log();
+            .report();
         }
     }
 }

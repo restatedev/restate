@@ -9,6 +9,8 @@
 // by the Apache License, Version 2.0.
 
 use std::fmt::Write;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use metrics_exporter_prometheus::formatting;
@@ -16,7 +18,7 @@ use rocksdb::statistics::{Histogram, Ticker};
 use tracing::warn;
 
 use restate_core::task_center::TaskCenterMonitoring;
-use restate_rocksdb::{CfName, RocksDbManager};
+use restate_rocksdb::{CfName, RocksDb, RocksDbManager};
 
 use crate::network_server::prometheus_helpers::{
     MetricUnit, format_rocksdb_histogram_for_prometheus, format_rocksdb_property_for_prometheus,
@@ -183,6 +185,7 @@ const ROCKSDB_DB_PROPERTIES: &[(&str, MetricUnit)] = &[
     ("rocksdb.is-write-stopped", MetricUnit::Count),
     ("rocksdb.num-running-compactions", MetricUnit::Count),
     ("rocksdb.num-running-flushes", MetricUnit::Count),
+    ("rocksdb.num-snapshots", MetricUnit::Count),
 ];
 
 // Per column-family properties
@@ -223,8 +226,6 @@ const ROCKSDB_CF_PROPERTIES: &[(&str, MetricUnit)] = &[
 // -- Direct HTTP Handlers --
 
 pub async fn render_metrics(State(state): State<NodeCtrlHandlerState>) -> String {
-    static DEFAULT_CF_NAME: CfName = CfName::from_static("default");
-
     // Getting tickers and properties is blocking, rocksdb needs to collect tickers from all cores
     // and holds a lock during the aggregation. This is exaggerated by the fact that we perform
     // this many times per database/cf. A potentially better approach is to expose getTickerMap via
@@ -240,6 +241,9 @@ pub async fn render_metrics(State(state): State<NodeCtrlHandlerState>) -> String
             super::jemalloc::submit_metrics();
             // Memory Pools
             state.task_center.memory_controller().submit_metrics();
+            // Queries this node coordinates, and the snapshots query reads hold
+            restate_storage_query_api::submit_metrics();
+            restate_partition_store::query_read::submit_metrics();
             // Internal system metrics
             let _ = write!(&mut out, "{}", prometheus_handle.render());
         }
@@ -321,12 +325,23 @@ pub async fn render_metrics(State(state): State<NodeCtrlHandlerState>) -> String
                     &labels,
                     *unit,
                     property,
-                    db.inner()
-                        .get_property_int_cf(&DEFAULT_CF_NAME, property)
-                        .unwrap_or_default()
-                        .unwrap_or_default(),
+                    db_property(db, property),
                 );
             }
+
+            // How long ago the database's oldest snapshot was taken, or 0 without one.
+            // Compactions keep every version a snapshot sees, in all column families,
+            // for as long as it lives.
+            format_rocksdb_property_for_prometheus(
+                &mut out,
+                &labels,
+                MetricUnit::Seconds,
+                "rocksdb.snapshot-max-age",
+                snapshot_age(
+                    db_property(db, "rocksdb.oldest-snapshot-time"),
+                    SystemTime::now(),
+                ),
+            );
         }
 
         for db in &all_dbs {
@@ -360,5 +375,71 @@ pub async fn render_metrics(State(state): State<NodeCtrlHandlerState>) -> String
             warn!("Failed to render metrics: {}", e);
             String::default()
         }
+    }
+}
+
+/// A database-wide property of `db`, or 0 if it can't be read. Every database has a
+/// default column family to read it through, a partition's own database too.
+fn db_property(db: &Arc<RocksDb>, property: &str) -> u64 {
+    static DEFAULT_CF_NAME: CfName = CfName::from_static("default");
+    db.inner()
+        .get_property_int_cf(&DEFAULT_CF_NAME, property)
+        .unwrap_or_default()
+        .unwrap_or_default()
+}
+
+/// Seconds from `taken`, RocksDB's `rocksdb.oldest-snapshot-time` (Unix seconds, or
+/// 0 without a snapshot), to `now`.
+fn snapshot_age(taken: u64, now: SystemTime) -> u64 {
+    if taken == 0 {
+        return 0;
+    }
+    now.duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs().saturating_sub(taken))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use restate_partition_store::PartitionStoreManager;
+    use restate_types::partitions::Partition;
+    use restate_types::sharding::{KeyRange, PartitionId};
+
+    use super::*;
+
+    /// A partition's database reports the snapshots taken on it, whether all
+    /// partitions share one database or each has its own.
+    #[restate_core::test]
+    async fn each_partition_database_reports_its_snapshots() {
+        RocksDbManager::init();
+        for multi_db in [false, true] {
+            let manager = PartitionStoreManager::create(multi_db).await.unwrap();
+            let partition = Partition::new(
+                PartitionId::from(if multi_db { 4 } else { 2 }),
+                KeyRange::FULL,
+            );
+            let mut store = manager.open(&partition, None).await.unwrap();
+            let db = RocksDbManager::get()
+                .get_db(restate_rocksdb::DbName::from(partition.db_name(multi_db)))
+                .expect("the partition's database");
+            let snapshots = |db: &Arc<RocksDb>| db_property(db, "rocksdb.num-snapshots");
+            let before = snapshots(&db);
+
+            let snapshot = store.snapshot().unwrap();
+            assert_eq!(snapshots(&db), before + 1, "multi_db={multi_db}");
+            assert_ne!(db_property(&db, "rocksdb.oldest-snapshot-time"), 0);
+            drop(snapshot);
+            assert_eq!(snapshots(&db), before, "multi_db={multi_db}");
+        }
+    }
+
+    #[test]
+    fn a_database_without_snapshots_has_no_snapshot_age() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        assert_eq!(snapshot_age(0, now), 0);
+        assert_eq!(snapshot_age(900, now), 100);
+        // Taken a moment after `now` was read.
+        assert_eq!(snapshot_age(1_001, now), 0);
     }
 }

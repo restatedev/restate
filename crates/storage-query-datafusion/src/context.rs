@@ -298,6 +298,7 @@ mod tests {
     use restate_core::MetadataKind;
     use restate_core::test_env::TestCoreEnv;
     use restate_storage_query_api::errors::SessionError;
+    use restate_storage_query_api::running_queries_of;
     use restate_storage_query_api::test_util::QueryLog;
     use restate_storage_query_api::{
         QueryEngine, QueryEngineVersion, QueryOperatorStats, QueryOptions, QuerySession,
@@ -544,6 +545,8 @@ mod tests {
             .await
             .unwrap();
         let completed_ts = result.metadata.query_ts.as_u64().to_string();
+        // It runs until its output ends.
+        assert_eq!(running_queries_of(session.session_id()), 1);
         let batches: Vec<_> = result.stream.try_collect().await.unwrap();
         assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
         assert!(
@@ -553,6 +556,11 @@ mod tests {
                 .is_err()
         );
         assert!(session.execute("SELEC 1", QueryOptions {}).await.is_err());
+        assert_eq!(
+            running_queries_of(session.session_id()),
+            0,
+            "each end stops counting its query"
+        );
 
         // Each start line has one end line with its `query_ts`. SQL that doesn't
         // parse has only an end line.
