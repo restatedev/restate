@@ -8,22 +8,43 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use restate_partition_store::vqueue_table::EntryTarget;
 use restate_storage_api::vqueue_table::RawStatusHeaderRef;
 use restate_types::identifiers::BaseEntryId;
 use restate_types::vqueues::EffectiveStatus;
 
 use super::schema::SysVqueueEntryStatusBuilder;
 
+/// Appends the row of entry `id` from its status `header`, with its `target` if
+/// the scan resolves them.
 #[inline]
 pub(crate) fn append_vqueue_entry_status_row(
     builder: &mut SysVqueueEntryStatusBuilder,
     id: &BaseEntryId,
     header: &RawStatusHeaderRef<'_>,
+    target: Option<&EntryTarget>,
 ) {
     let stats = &header.stats;
     let metadata = &header.metadata;
 
     let mut row = builder.row();
+    if let Some(target) = target {
+        if row.is_target_service_name_defined()
+            && let Some(service) = &target.service
+        {
+            row.target_service_name(service);
+        }
+        if row.is_target_handler_name_defined()
+            && let Some(handler) = &target.handler
+        {
+            row.target_handler_name(handler);
+        }
+        if row.is_scope_defined()
+            && let Some(scope) = &target.scope
+        {
+            row.scope(scope);
+        }
+    }
 
     if row.is_partition_key_defined() {
         row.partition_key(id.partition_key());

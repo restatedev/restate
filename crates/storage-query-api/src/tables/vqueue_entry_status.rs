@@ -130,6 +130,17 @@ define_schema! {
             /// Canonical identifier of the entry: its resource ID followed by `_` and
             /// its sequence number.
             canonical_id: CanonicalEntryId => DataType::LargeUtf8,
+            /// The service the entry targets: the invoked service for an invocation,
+            /// the virtual object whose state a state mutation changes. As
+            /// `target_service_name` in `sys_invocation_status`. Since v1.8.2.
+            target_service_name: ReString => DataType::LargeUtf8,
+            /// The handler the entry invokes, for an invocation; NULL for a state
+            /// mutation, which invokes none. Since v1.8.2.
+            target_handler_name: Option<ReString> => DataType::LargeUtf8,
+            /// The scope of the entry's target: an invocation's scope, or the scope of
+            /// the virtual object a state mutation changes; NULL when unscoped. Since
+            /// v1.8.2.
+            scope: Option<ReString> => DataType::LargeUtf8,
         }
     }
 }

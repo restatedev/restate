@@ -13,7 +13,9 @@
 //! descriptions, for every (index × table) pair, pinned here: the order, the
 //! columns a read writes from the index alone, the first release that reads it,
 //! and whether reads wait for index reads to be switched on. Since then, the
-//! invocations' reader writes the columns their keys hold from the keys alone.
+//! invocations' reader writes the columns their keys hold from the keys alone,
+//! and entries show their targets, which every entry index's keys and values
+//! hold.
 
 use restate_partition_store::index::RegisteredIndex;
 use restate_partition_store::invocation_status_table::EntryIndexRead;
@@ -126,19 +128,26 @@ const INVOCATION_COVERS: &[InvocationStatusColumn] = {
     ]
 };
 
-/// The columns of a status index's keys, `time` being the index's.
-fn status_covers(time: VqueueEntryStatusColumn) -> [VqueueEntryStatusColumn; 8] {
+/// The columns every entry index's keys and values hold of an entry: what its
+/// reference gives, and its target.
+const ENTRY_COVERS: &[VqueueEntryStatusColumn] = {
     use VqueueEntryStatusColumn::*;
-    [
+    &[
         PartitionKey,
         EntryId,
         CanonicalId,
         SequenceNumber,
         EntryKind,
-        Stage,
-        Status,
-        time,
+        TargetServiceName,
+        TargetHandlerName,
+        Scope,
     ]
+};
+
+/// The columns of a status index's keys and values, `time` being the index's.
+fn status_covers(time: VqueueEntryStatusColumn) -> Vec<VqueueEntryStatusColumn> {
+    use VqueueEntryStatusColumn::*;
+    [ENTRY_COVERS, &[Stage, Status, time]].concat()
 }
 
 /// The columns a stage record holds exactly as its entry status does: its
@@ -185,8 +194,7 @@ const STAGE_COVERS: &[VqueueEntryStatusColumn] = {
 
 #[test]
 fn descriptions_state_what_the_planner_hooks_stated() {
-    use VqueueEntryStatusColumn::{CanonicalId, CreatedAt, EntryId, EntryKind, PartitionKey};
-    use VqueueEntryStatusColumn::{SequenceNumber, TransitionedAt};
+    use VqueueEntryStatusColumn::{CreatedAt, TargetServiceName, TransitionedAt};
     use restate_partition_store::vqueue_table::{
         EntryByCreated as StoredCreated, EntryByStatusCreated as StoredStatusCreated,
         EntryByStatusTransitioned as StoredStatusTransitioned,
@@ -215,14 +223,7 @@ fn descriptions_state_what_the_planner_hooks_stated() {
         pinned::<StoredCreated>(
             None,
             newest("created_at"),
-            tags(&[
-                PartitionKey,
-                EntryId,
-                CanonicalId,
-                SequenceNumber,
-                EntryKind,
-                CreatedAt
-            ]),
+            tags(&[ENTRY_COVERS, &[CreatedAt]].concat()),
         ),
         "P2"
     );
@@ -340,7 +341,8 @@ fn descriptions_state_what_the_planner_hooks_stated() {
 
     // What the rules read besides: the queue restricts the stage tables' first
     // field to one point and opens every stage; the inbox opens the inbox alone;
-    // a creation window restricts the creation index's hour and time from below.
+    // a creation window restricts the creation index's hour and time from below,
+    // and a service its runs.
     let by_queue = describe::<EntryByQueue, StageReads>(&queue.to_selection().into());
     assert_eq!(
         by_queue.fields[0],
@@ -363,6 +365,7 @@ fn descriptions_state_what_the_planner_hooks_stated() {
             datafusion::logical_expr::Operator::GtEq,
             restate_types::time::MillisSinceEpoch::new(1_744_010_000_000),
         ),
+        target_service_name: Domain::values(["Utils".into()]),
         ..Default::default()
     };
     let window = Some(Restriction::Range {
@@ -377,8 +380,8 @@ fn descriptions_state_what_the_planner_hooks_stated() {
                 restriction: window,
             },
             FieldRestriction {
-                column: None,
-                restriction: None,
+                column: Some(TargetServiceName),
+                restriction: Some(Restriction::Points(1)),
             },
             FieldRestriction {
                 column: Some(CreatedAt),

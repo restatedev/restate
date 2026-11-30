@@ -33,8 +33,8 @@
 //!   view names the column, so storage can check that it buckets the same one;
 //! - a **lane** ([`Shown::Lane`]): a leading field with few values, which the
 //!   view restricts by what each value shows, never by name;
-//! - **hidden** ([`Shown::Hidden`]): no column of this table shows the field,
-//!   like the service on entries; nothing restricts it;
+//! - **hidden** ([`Shown::Hidden`]): no column of this table shows the field;
+//!   nothing restricts it;
 //! - the **reference** ([`Shown::Reference`]): the last field, the row's identity.
 //!
 //! Besides the key, a view names the stored value fields that equal columns of
@@ -46,13 +46,15 @@
 //! `ViewBinding`); nothing here claims an order a read delivers.
 //!
 //! For example, `entry_by_created/1` stores `created_hour ↓ │ target_service_name
-//! │ created_at ↓ │ canonical_id`. `sys_vqueue_entry_status` reads it as
+//! │ created_at ↓ │ canonical_id`, with a handler and a scope in each value.
+//! `sys_vqueue_entry_status` reads it as
 //!
 //! ```text
 //! created_hour         bucket of created_at
-//! target_service_name  hidden: entries show no service
+//! target_service_name  target_service_name, asc
 //! created_at           created_at, desc
 //! canonical_id         the reference: gives partition_key, entry_id, …
+//! value                handler: target_handler_name; scope: scope
 //! ```
 //!
 //! The index form of [`define_schema!`](crate::define_schema) declares all of
@@ -137,11 +139,11 @@ pub type PrimaryColumnOf<V> = <<V as IndexSchema>::Primary as SelectionSchema>::
 /// ```ignore
 /// key {
 ///     created_hour        => bucket(created_at),
-///     target_service_name => hidden, // entries show no service
+///     target_service_name => asc,
 ///     created_at          => desc,
 ///     canonical_id        => ref gives { partition_key, entry_id, canonical_id, … },
 /// }
-/// stored {} // the value holds a handler and a scope; entries show neither
+/// stored { handler => target_handler_name, scope => scope }
 /// ```
 ///
 /// which generates
@@ -150,11 +152,14 @@ pub type PrimaryColumnOf<V> = <<V as IndexSchema>::Primary as SelectionSchema>::
 /// impl IndexView for EntryStatusByCreated {
 ///     const KEY: &'static [KeyField<Self::Column>] = &[
 ///         KeyField::bucket("created_hour", CreatedAt, "created_at"),
-///         KeyField::hidden("target_service_name"),
+///         KeyField::column("target_service_name", TargetServiceName, Asc),
 ///         KeyField::column("created_at", CreatedAt, Desc),
 ///         KeyField::reference("canonical_id"),
 ///     ];
-///     const STORED: &'static [Stored<VqueueEntryStatusColumn>] = &[];
+///     const STORED: &'static [Stored<VqueueEntryStatusColumn>] = &[
+///         Stored::new("handler", &[TargetHandlerName]),
+///         Stored::new("scope", &[Scope]),
+///     ];
 ///     const REFERENCE: Reference<VqueueEntryStatusColumn> =
 ///         Reference::new(CanonicalId, "canonical_id");
 ///     const GIVES: &'static [VqueueEntryStatusColumn] =

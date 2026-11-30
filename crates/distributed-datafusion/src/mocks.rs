@@ -338,6 +338,40 @@ impl PartitionLocator for LocalPartition {
 pub(crate) async fn differential_sessions(
     manager: &Arc<PartitionStoreManager>,
 ) -> [Arc<dyn QuerySession>; 2] {
+    differential_sessions_over(
+        manager,
+        vec![(
+            PartitionId::MIN,
+            Partition::new(PartitionId::MIN, KeyRange::FULL),
+        )],
+    )
+    .await
+}
+
+/// Some partitions of a store, all of them local.
+#[derive(Clone, Debug)]
+struct Partitions(Vec<(PartitionId, Partition)>);
+
+#[async_trait]
+impl SelectPartitions for Partitions {
+    async fn get_live_partitions(&self) -> Result<Vec<(PartitionId, Partition)>, GenericError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[async_trait]
+impl v1::context::SelectPartitions for Partitions {
+    async fn get_live_partitions(&self) -> Result<Vec<(PartitionId, Partition)>, GenericError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// [`differential_sessions`] over `partitions` of `manager`.
+pub(crate) async fn differential_sessions_over(
+    manager: &Arc<PartitionStoreManager>,
+    partitions: Vec<(PartitionId, Partition)>,
+) -> [Arc<dyn QuerySession>; 2] {
+    let partitions = Partitions(partitions);
     let metadata = restate_core::MetadataBuilder::default().to_metadata();
     let options = HashMap::from([("datafusion.execution.batch_size".to_owned(), "1".to_owned())]);
     let old = v1::DataFusionEnv::new(64 * 1024 * 1024, None, Some(2), &options)
@@ -352,13 +386,15 @@ pub(crate) async fn differential_sessions(
         &old_sources,
     );
     v1::local_scanners::register_live_scanners(
-        Arc::new(restate_worker_api::OfflinePartitionQueryAccess::new([(
-            PartitionId::MIN,
-            KeyRange::FULL,
-        )])),
+        Arc::new(restate_worker_api::OfflinePartitionQueryAccess::new(
+            partitions
+                .0
+                .iter()
+                .map(|(id, partition)| (*id, partition.key_range)),
+        )),
         &old_sources,
     );
-    old.register_tables(v1::UserTables::new(LocalPartition, old_sources))
+    old.register_tables(v1::UserTables::new(partitions.clone(), old_sources))
         .await
         .unwrap();
     let new = DataFusionEnv::new(64 * 1024 * 1024, None, Some(2), &options)
@@ -368,7 +404,7 @@ pub(crate) async fn differential_sessions(
     let new_sources = SourceRegistry::new(Arc::new(LocalPartition), metadata, Default::default());
     register_partition_scanners(Arc::clone(manager), crate::mocks::query_io(), &new_sources);
     register_live_scanners(&new_sources);
-    new.register_tables(UserTables::new(LocalPartition, new_sources))
+    new.register_tables(UserTables::new(partitions, new_sources))
         .await
         .unwrap();
     [
@@ -388,16 +424,6 @@ pub(crate) async fn v2_session(
     partitions: Vec<(PartitionId, Partition)>,
     parallelism: usize,
 ) -> Arc<dyn QuerySession> {
-    #[derive(Clone, Debug)]
-    struct Partitions(Vec<(PartitionId, Partition)>);
-
-    #[async_trait]
-    impl SelectPartitions for Partitions {
-        async fn get_live_partitions(&self) -> Result<Vec<(PartitionId, Partition)>, GenericError> {
-            Ok(self.0.clone())
-        }
-    }
-
     let metadata = restate_core::MetadataBuilder::default().to_metadata();
     let env = DataFusionEnv::new(64 * 1024 * 1024, None, Some(parallelism), &HashMap::new())
         .unwrap()

@@ -10,12 +10,15 @@
 
 use std::fmt::Display;
 
+use restate_partition_store::vqueue_table::EntryTarget;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{EntryKey, EntryValue, RawStatusHeaderRef, Stage, Status};
 use restate_types::vqueues::{CanonicalEntryId, EffectiveStatus, VQueueId};
 
-use super::schema::SysVqueuesBuilder;
+use super::schema::{SysVqueuesBuilder, SysVqueuesRowBuilder};
 
+/// Appends the row of an entry of `qid`'s `stage` table, with its `target` if
+/// the scan resolves them.
 #[inline]
 pub(crate) fn append_vqueues_row<'a>(
     builder: &mut SysVqueuesBuilder,
@@ -23,10 +26,13 @@ pub(crate) fn append_vqueues_row<'a>(
     stage: Stage,
     entry_key: &'a EntryKey,
     entry: &'a EntryValue,
+    target: Option<&EntryTarget>,
 ) {
     let canonical_id = entry_key.to_canonical_entry_id(qid.partition_key());
+    let mut row = builder.row();
+    append_target(&mut row, target);
     append_vqueues_row_inner(
-        builder,
+        &mut row,
         qid,
         stage,
         entry.status,
@@ -38,14 +44,19 @@ pub(crate) fn append_vqueues_row<'a>(
     );
 }
 
+/// Appends the row of entry `id` from its status `header`, with its `target` if
+/// the scan resolves them.
 #[inline]
 pub(crate) fn append_vqueues_status_row(
     builder: &mut SysVqueuesBuilder,
     id: &CanonicalEntryId,
     header: &RawStatusHeaderRef<'_>,
+    target: Option<&EntryTarget>,
 ) {
+    let mut row = builder.row();
+    append_target(&mut row, target);
     append_vqueues_row_inner(
-        builder,
+        &mut row,
         &header.qid,
         header.stage,
         header.status,
@@ -57,9 +68,30 @@ pub(crate) fn append_vqueues_status_row(
     );
 }
 
+fn append_target(row: &mut SysVqueuesRowBuilder<'_>, target: Option<&EntryTarget>) {
+    let Some(target) = target else {
+        return;
+    };
+    if row.is_target_service_name_defined()
+        && let Some(service) = &target.service
+    {
+        row.target_service_name(service);
+    }
+    if row.is_target_handler_name_defined()
+        && let Some(handler) = &target.handler
+    {
+        row.target_handler_name(handler);
+    }
+    if row.is_scope_defined()
+        && let Some(scope) = &target.scope
+    {
+        row.scope(scope);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_vqueues_row_inner(
-    builder: &mut SysVqueuesBuilder,
+    row: &mut SysVqueuesRowBuilder<'_>,
     qid: impl Display,
     stage: Stage,
     status: Status,
@@ -69,8 +101,6 @@ fn append_vqueues_row_inner(
     stats: &EntryStatistics,
     deployment: Option<&str>,
 ) {
-    let mut row = builder.row();
-
     row.partition_key(id.partition_key());
     if row.is_id_defined() {
         row.fmt_id(qid);

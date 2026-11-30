@@ -11,23 +11,28 @@
 //! A fixed list of the scheduler's changes to two entries, for tests that check
 //! what the indexes hold after each kind of change: this crate's checks of the
 //! index records, and distributed-datafusion's of the columns a read rebuilds
-//! from them.
+//! from them. Each entry is in a queue of its own target, as the scheduler puts
+//! it, whose metadata names the target's service and scope.
 
 use restate_clock::UniqueTimestamp;
 use restate_clock::time::MillisSinceEpoch;
+use restate_limiter::LimitKey;
 use restate_storage_api::Transaction;
+use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryValue, ReadVQueueTable, Stage,
     Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId};
+use restate_types::{LockName, Scope, ServiceName};
 use restate_util_string::ReString;
 
 use crate::PartitionStore;
 
-/// One change, in the order [`Change::ALL`] applies them to an invocation and a
-/// state mutation of the queue `7/q`.
+/// One change, in the order [`Change::ALL`] applies them to an invocation of the
+/// scoped service `Utils`, in the queue `7/q`, and to a state mutation of the
+/// virtual object `Counter/k`, in the queue `7/counter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     /// Both enter the inbox, new.
@@ -55,13 +60,13 @@ impl Change {
     /// Writes the change to `store`, in one transaction, as the scheduler writes
     /// it: the entry status, which maintains the indexes, and the stage record.
     pub async fn apply(self, store: &mut PartitionStore) {
-        let qid = VQueueId::custom(7, "q");
+        let (qid, object) = (VQueueId::custom(7, "q"), VQueueId::custom(7, "counter"));
         let at = |millis: u64| {
             UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(1_744_010_000_000 + millis))
                 .unwrap()
         };
         let invocation = EntryTargetRef::Service {
-            scope: None,
+            scope: Some("tenant"),
             service: "Utils",
             handler: "run",
         };
@@ -100,16 +105,41 @@ impl Change {
         };
         let none = EntryMetadata::default();
         let context = |target| EntryContext { qid: &qid, target };
+        let object_context = |target| EntryContext {
+            qid: &object,
+            target,
+        };
 
         let mut tx = store.transaction();
         let header = |key: &EntryKey| key.entry_id().to_base_id(qid.partition_key());
         match self {
             Change::Create => {
-                for (target, key) in [(&invocation, &invoked), (&mutation, &mutated)] {
+                tx.create_vqueue(
+                    &qid,
+                    &VQueueMeta::new(
+                        at(0),
+                        Some(Scope::try_non_interned("tenant").unwrap()),
+                        LimitKey::None,
+                        VQueueLink::Service(ServiceName::new("Utils")),
+                    ),
+                );
+                tx.create_vqueue(
+                    &object,
+                    &VQueueMeta::new(
+                        at(0),
+                        None,
+                        LimitKey::None,
+                        VQueueLink::Lock(LockName::parse("Counter/k").unwrap()),
+                    ),
+                );
+                for (context, key) in [
+                    (context(&invocation), &invoked),
+                    (object_context(&mutation), &mutated),
+                ] {
                     let new = value(Status::New, 0, &none);
-                    tx.put_vqueue_inbox(&qid, Stage::Inbox, key, &new);
+                    tx.put_vqueue_inbox(context.qid, Stage::Inbox, key, &new);
                     tx.create_vqueue_entry_status(
-                        &context(target),
+                        &context,
                         EntryStateRef::from_value(Stage::Inbox, key, &new),
                     );
                 }
@@ -165,9 +195,9 @@ impl Change {
                     .await
                     .unwrap()
                     .unwrap();
-                tx.delete_vqueue_inbox(&qid, Stage::Inbox, &mutated);
+                tx.delete_vqueue_inbox(&object, Stage::Inbox, &mutated);
                 tx.delete_vqueue_entry_status(
-                    &context(&mutation),
+                    &object_context(&mutation),
                     StoredEntryRef::from_header(&before),
                 );
             }

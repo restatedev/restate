@@ -223,6 +223,9 @@ pub fn sys_vqueues_table_docs() -> TableDocs {
             ColumnDocs { name: "first_runnable_at", column_type: "TimestampMillisecond", description: " The realistic earliest time at which this entry can run its first attempt.".to_owned() },
             ColumnDocs { name: "deployment", column_type: "Utf8", description: " If set, the entry's pinned deployment identifier. Due to quirks in DataFusion, this should remain `LargeUtf8` to match `id` in `sys_deployment` for dynamic filter pushdown.".to_owned() },
             ColumnDocs { name: "canonical_id", column_type: "Utf8", description: " Canonical identifier of the entry: its resource ID followed by `_` and its sequence number.".to_owned() },
+            ColumnDocs { name: "target_service_name", column_type: "Utf8", description: " The service the entry targets: the invoked service for an invocation, the virtual object whose state a state mutation changes. As `target_service_name` in `sys_invocation_status`. Since v1.8.2.".to_owned() },
+            ColumnDocs { name: "target_handler_name", column_type: "Utf8", description: " The handler the entry invokes, for an invocation; NULL for a state mutation, which invokes none. Since v1.8.2.".to_owned() },
+            ColumnDocs { name: "scope", column_type: "Utf8", description: " The scope of the entry's target: an invocation's scope, or the scope of the virtual object a state mutation changes; NULL when unscoped. Since v1.8.2.".to_owned() },
         ],
     }
 }
