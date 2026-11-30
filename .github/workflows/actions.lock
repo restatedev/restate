@@ -226,12 +226,18 @@ dependencies:
     'namespacelabs/nscloud-cache-action@v1.7.0':
         ref: 'v1.7.0'
         commit: 'sha1-1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
+        owner_id: 90391633
+        repo_id: 661707400
     'namespacelabs/nscloud-setup-buildx-action@v0.0.23':
         ref: 'v0.0.23'
         commit: 'sha1-d059ed7184f0bc7c8b27e8810cea153d02bcc6dd'
+        owner_id: 90391633
+        repo_id: 613929575
     'namespacelabs/nscloud-setup@v0.0.12':
         ref: 'v0.0.12'
         commit: 'sha1-df198f982fcecfb8264bea3f1274b56a61b6dfdc'
+        owner_id: 90391633
+        repo_id: 610758328
     'pullfrog/pullfrog@v0.1.110':
         ref: 'v0.1.110'
         commit: 'sha1-895164fc90f5c493e72693c919c6cf269af158eb'
