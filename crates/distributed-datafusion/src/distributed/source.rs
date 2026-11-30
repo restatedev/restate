@@ -59,6 +59,7 @@ use restate_types::GenerationalNodeId;
 use restate_types::config::Configuration;
 use restate_types::identifiers::PartitionId;
 use restate_types::partition_table::Partition;
+use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
 
 use crate::access::{
@@ -829,6 +830,30 @@ impl SourcePlan {
         Some(source)
     }
 
+    /// How this source reads by primary key the keys a complete dynamic filter
+    /// names, if it can: a scan of a whole partition, without conditions of its
+    /// own, of a source that reads by primary key. A scan with conditions may
+    /// already read only a few of the partition's rows, such as one virtual
+    /// object's, fewer than the join's keys: it keeps its read, and checks the
+    /// filter on every row. So does a scan with a limit: the limit takes the
+    /// first rows of the scan, where a read by key would take the first of the
+    /// rows that match.
+    fn dynamic_lookup(&self, manager: &SourceRegistry) -> Option<DynamicLookup> {
+        if self.dynamic.is_empty()
+            || self.predicate.is_some()
+            || self.descriptor.limit.is_some()
+            || !matches!(self.descriptor.work, SourceWork::TableScan(_))
+        {
+            return None;
+        }
+        Some(DynamicLookup {
+            filters: self.dynamic.clone(),
+            select: manager.primary_access(&self.descriptor.table)?,
+            reader: manager.local_partition_scanner(&self.descriptor.table)?,
+            schema: Arc::clone(&self.schema),
+        })
+    }
+
     /// Takes the dynamic filters among the `filters` the last filter pushdown
     /// offers: a hash join's keys, a Top-K's threshold. Each is rebound to the
     /// source's columns by name, as V1's sources do. `None` if it took none.
@@ -968,6 +993,9 @@ impl SourcePlan {
             SourceWork::IndexScan(IndexWork { bound, .. }) => bound.map(|bound| bound as usize),
             _ => None,
         };
+        let lookup = self.dynamic_lookup(&manager);
+        let dynamic_lookups = MetricBuilder::new(&self.metrics).counter("dynamic_lookups", lane);
+        let schema = Arc::clone(&self.schema);
         let stream = stream::once(async move {
             if !matches!(
                 manager
@@ -977,6 +1005,26 @@ impl SourcePlan {
             ) {
                 return exec_err!("storage ownership changed for partition {partition}");
             }
+            // A hash join above has read its build side before it reads this one:
+            // if it published the keys that can match, read those by key.
+            let (prepared, num_keys) = match (&lookup, &scope.snapshot) {
+                (Some(lookup), Some(snapshot)) => {
+                    match lookup.keyed(snapshot.partition_key_range())? {
+                        Keyed::Scan => (prepared, num_keys),
+                        Keyed::Nothing => {
+                            dynamic_lookups.add(1);
+                            let rows: SendableRecordBatchStream =
+                                Box::pin(RecordBatchStreamAdapter::new(schema, stream::empty()));
+                            return Ok(rows);
+                        }
+                        Keyed::Keys(read, keys) => {
+                            dynamic_lookups.add(1);
+                            (read, keys)
+                        }
+                    }
+                }
+                _ => (prepared, num_keys),
+            };
             requests.add(1);
             requested_keys.add(num_keys);
             let scope = scope
@@ -1024,6 +1072,62 @@ impl SourcePlan {
             self.descriptor.limit.map(|l| l as usize),
             metrics,
         )))
+    }
+}
+
+/// A table scan's alternative read: by primary key, of the keys a complete
+/// dynamic filter names. A hash join publishes its build side's keys as such a
+/// filter, an `IN` list when they are few (DataFusion's
+/// `hash_join_inlist_pushdown_max_distinct_values`), before it reads its probe
+/// side; every probe row with another key would be dropped by the join.
+struct DynamicLookup {
+    filters: Vec<Arc<dyn PhysicalExpr>>,
+    select: crate::access::SelectPrimary,
+    reader: Arc<dyn ScanPartition>,
+    schema: SchemaRef,
+}
+
+/// How a table scan with dynamic filters reads a partition.
+enum Keyed {
+    /// As planned: no filter names a finite set of its keys yet.
+    Scan,
+    /// Nothing: a filter names keys, none of them in the partition.
+    Nothing,
+    /// The keys a filter names in the partition, by primary key, and how many.
+    Keys(Arc<dyn PreparedPartitionRead>, usize),
+}
+
+impl DynamicLookup {
+    /// The read of the partition of `range`. Only a complete filter counts: an
+    /// incomplete one may still admit more keys. A filter the source's primary
+    /// access can't read keys from, such as a hash table lookup for a large
+    /// build side, leaves the scan, with the filter checked on every row.
+    fn keyed(&self, range: KeyRange) -> Result<Keyed> {
+        for filter in &self.filters {
+            let Some(dynamic) = filter.downcast_ref::<DynamicFilterPhysicalExpr>() else {
+                continue;
+            };
+            if !dynamic.is_complete() {
+                continue;
+            }
+            let Some(selection) = (self.select)(&[dynamic.current()?]).map_err(external)? else {
+                continue;
+            };
+            let Some(keys) = selection.within(range) else {
+                return Ok(Keyed::Nothing);
+            };
+            let count = keys.len();
+            let read = Arc::clone(&self.reader)
+                .prepare_read(
+                    PrimaryRead::MultiGet(Arc::new(keys)),
+                    Arc::clone(&self.schema),
+                    None,
+                    None,
+                )
+                .map_err(external)?;
+            return Ok(Keyed::Keys(read, count));
+        }
+        Ok(Keyed::Scan)
     }
 }
 

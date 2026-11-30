@@ -42,6 +42,10 @@ pub struct SourceRegistry {
     #[debug(skip)]
     partition_locator: Arc<dyn PartitionLocator>,
     partition_sources: Arc<Mutex<BTreeMap<ReString, Arc<dyn ScanPartition>>>>,
+    /// How each declared source with primary lookups finds the keys a
+    /// condition names, for a worker that learns keys while a query runs.
+    #[debug(skip)]
+    primary_access: Arc<Mutex<BTreeMap<ReString, SelectPrimary>>>,
     node_sources: Arc<Mutex<BTreeMap<ReString, Arc<dyn Scan>>>>,
     #[debug(skip)]
     metadata: Metadata,
@@ -207,6 +211,7 @@ impl SourceRegistry {
             partition_reads: Default::default(),
             partition_locator,
             partition_sources: Default::default(),
+            primary_access: Default::default(),
             node_sources: Default::default(),
             metadata,
             cluster_state,
@@ -317,7 +322,16 @@ impl SourceRegistry {
             }),
             "a declared index can't be newer than this binary"
         );
+        if let Some(select) = T::PRIMARY_ACCESS {
+            self.primary_access.lock().insert(T::identity(), select);
+        }
         self.register_partition_scanner::<T>(scanner);
+    }
+
+    /// How the local source `table` finds the primary keys a condition names,
+    /// if it reads by primary key.
+    pub(crate) fn primary_access(&self, table: &str) -> Option<SelectPrimary> {
+        self.primary_access.lock().get(table).copied()
     }
 
     pub fn register_partition_scanner<T: QuerySource>(&self, scanner: Arc<dyn ScanPartition>) {

@@ -1307,3 +1307,43 @@ fn copies_get_their_own_filters() {
     holds(read, false);
     holds(&topk, true);
 }
+
+/// A table scan reads the keys of a complete join filter by key only without a
+/// limit: its limit takes the first rows of the scan, where a read by key would
+/// take the first of the rows that match.
+#[restate_core::test]
+async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
+    use datafusion::physical_expr::expressions::lit;
+
+    let core = TestCoreEnv::create_with_single_node(1, 1).await;
+    let manager = SourceRegistry::local_only(core.metadata.clone());
+    manager.register_declared_scanner::<SysVqueueMetaTable>(Arc::new(
+        SysVqueueMetaTable::create_local_scanner(),
+    ));
+    let scan = |limit| {
+        let mut source = SourcePlan::new(
+            SourceDescriptor {
+                table: SysVqueueMetaTable::identity(),
+                owner: Some(core.metadata.my_node_id()),
+                ordering: vec![],
+                limit,
+                orders: Vec::new(),
+                work: SourceWork::TableScan(PartitionWork::from_reads(
+                    Default::default(),
+                    vec![PartitionScan {
+                        partition: PartitionId::MIN,
+                    }],
+                )),
+            },
+            VqueueMeta::arrow_schema(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        source.dynamic = vec![Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)))];
+        source
+    };
+    assert!(scan(None).dynamic_lookup(&manager).is_some());
+    assert!(scan(Some(3)).dynamic_lookup(&manager).is_none());
+}

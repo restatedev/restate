@@ -466,14 +466,12 @@ async fn setup_with_scanners(
             inner: Arc::new(LookupScanner::<ScopedStateBinding>::new()),
             reads: Arc::clone(&reads),
         }));
-        scanners.register_partition_scanner::<SysVqueueEntryStatusTable>(Arc::new(
-            CheckedScanner {
-                node,
-                check_owner: true,
-                inner: Arc::new(SysVqueueEntryStatusTable::create_local_scanner()),
-                reads: Arc::clone(&reads),
-            },
-        ));
+        scanners.register_declared_scanner::<SysVqueueEntryStatusTable>(Arc::new(CheckedScanner {
+            node,
+            check_owner: true,
+            inner: Arc::new(SysVqueueEntryStatusTable::create_local_scanner()),
+            reads: Arc::clone(&reads),
+        }));
         scanners.register_node_scanner::<NodeRows>(Arc::new(NodeRows {
             node,
             reads: Arc::clone(&node_reads),
