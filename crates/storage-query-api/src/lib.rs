@@ -53,7 +53,8 @@ pub use datafusion::physical_plan::metrics;
 use restate_util_string::ReString;
 
 pub use diagnostics::{
-    QueryDiagnostics, QueryMetadata, QueryOperatorStats, QueryStats, QueryStatus,
+    OperatorMetrics, QueryDiagnostics, QueryEnd, QueryMetadata, QueryOperatorStats, QueryStats,
+    QueryStatus,
 };
 pub use engine::{
     NodeWarning, NodeWarnings, QUERY_CLIENT_HEADER, QUERY_ORIGIN_HEADER, QueryEngine,

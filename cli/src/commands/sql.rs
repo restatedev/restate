@@ -30,7 +30,7 @@ use restate_cli_util::ui::stylesheet::Style;
 use restate_cli_util::ui::watcher::Watch;
 
 use crate::cli_env::CliEnv;
-use crate::clients::{DataFusionHttpClient, QueryEngine};
+use crate::clients::{DataFusionHttpClient, QueryEngine, QueryOrigin};
 use crate::error::RestateCliError;
 use crate::ui::fmt::{Field, Formatter, IfEmpty, IncludeFormatting, OutputFormatter};
 
@@ -171,7 +171,8 @@ fn ensure_engine(requested: Option<QueryEngine>, reported: Option<&str>) -> Resu
 async fn run_query(env: &CliEnv, sql_opts: &Sql, query: &str) -> Result<()> {
     let client = DataFusionHttpClient::new(env)
         .await?
-        .with_query_engine(sql_opts.engine);
+        .with_query_engine(sql_opts.engine)
+        .with_query_origin(QueryOrigin::User);
     let start_time = Instant::now();
     let resp = client.run_arrow_query(query.to_owned()).await?;
     ensure_engine(sql_opts.engine, resp.engine.as_deref())?;

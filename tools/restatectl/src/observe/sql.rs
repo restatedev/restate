@@ -25,11 +25,9 @@ use serde_json::Value;
 use tonic::transport::Channel;
 
 use restate_cli_util::CliContext;
-use restate_core::protobuf::cluster_ctrl_svc::{
-    QueryRequest, QueryWarning, new_cluster_ctrl_client,
-};
+use restate_core::protobuf::cluster_ctrl_svc::{QueryWarning, new_cluster_ctrl_client};
 
-use crate::commands::sql::RecordBatchStream;
+use crate::commands::sql::{QueryOrigin, RecordBatchStream, query_request};
 
 /// The tables the views read once per snapshot.
 pub const SETTLED: &[&str] = &["partitions"];
@@ -195,9 +193,7 @@ fn rows<T: DeserializeOwned>(
 /// about nodes whose rows are missing.
 async fn query(channel: Channel, sql: &str) -> anyhow::Result<(Vec<Value>, Vec<QueryWarning>)> {
     let response = new_cluster_ctrl_client(channel, &CliContext::get().network)
-        .query(QueryRequest {
-            query: sql.to_owned(),
-        })
+        .query(query_request(sql.to_owned(), QueryOrigin::BuiltIn))
         .await?
         .into_inner();
 
