@@ -30,6 +30,8 @@ define_schema! {
             entry_id: BaseEntryId,
             vqueue_id: VQueueId,
             canonical_id: CanonicalEntryId,
+            // A scoped entry's partition key is its scope's hash.
+            scope: Scope,
         },
         primary_key: entry_id,
         columns {
@@ -130,6 +132,74 @@ define_schema! {
             /// Canonical identifier of the entry: its resource ID followed by `_` and
             /// its sequence number.
             canonical_id: CanonicalEntryId => DataType::LargeUtf8,
+            /// The service the entry targets: the invoked service for an invocation,
+            /// the virtual object whose state a state mutation changes. As
+            /// `target_service_name` in `sys_invocation_status`. Since v1.8.2.
+            target_service_name: ReString => DataType::LargeUtf8,
+            /// The handler the entry invokes, for an invocation; NULL for a state
+            /// mutation, which invokes none. Since v1.8.2.
+            target_handler_name: Option<ReString> => DataType::LargeUtf8,
+            /// The scope of the entry's target: an invocation's scope, or the scope of
+            /// the virtual object a state mutation changes; NULL when unscoped. Since
+            /// v1.8.2.
+            scope: Option<ReString> => DataType::LargeUtf8,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{IsNullExpr, binary, col, lit};
+    use datafusion::physical_plan::PhysicalExpr;
+
+    use restate_types::identifiers::partitioner::HashPartitioner;
+
+    use crate::LogicalSchema;
+    use crate::schema::sharding::PartitionKeySharding;
+    use crate::tables::invocation_status::InvocationStatus;
+
+    use super::*;
+
+    /// The partitions a query with these conditions reads, `None` for every one:
+    /// an equality on each column, or `IS NULL` for `None`.
+    fn shard_keys<S: LogicalSchema<Sharding = PartitionKeySharding>>(
+        conditions: &[(&str, Option<&str>)],
+    ) -> Option<Vec<PartitionKey>> {
+        let schema = S::arrow_schema();
+        let filters: Vec<Arc<dyn PhysicalExpr>> = conditions
+            .iter()
+            .map(|(column, value)| {
+                let column = col(column, &schema).unwrap();
+                match value {
+                    Some(value) => binary(column, Operator::Eq, lit(*value), &schema).unwrap(),
+                    None => Arc::new(IsNullExpr::new(column)),
+                }
+            })
+            .collect();
+        S::candidate_shard_keys(&filters).unwrap().into_values()
+    }
+
+    #[test]
+    fn entries_are_routed_like_their_invocations() {
+        let hash = HashPartitioner::compute_partition_key;
+        for (conditions, expected) in [
+            (&[("scope", Some("tenant"))][..], Some(vec![hash("tenant")])),
+            // An unscoped entry is anywhere.
+            (&[("scope", None)], None),
+        ] {
+            assert_eq!(
+                shard_keys::<VqueueEntryStatus>(conditions),
+                expected,
+                "{conditions:?}"
+            );
+            assert_eq!(
+                shard_keys::<InvocationStatus>(conditions),
+                expected,
+                "{conditions:?}"
+            );
         }
     }
 }

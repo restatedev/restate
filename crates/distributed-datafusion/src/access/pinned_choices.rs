@@ -233,17 +233,35 @@ impl Planner {
     /// The lanes `index`'s candidate for `condition` keeps, as the policy sees
     /// them.
     fn lanes(&self, index: &str, condition: &str) -> Option<LaneChoice> {
+        self.candidate(index, &[], condition).lanes
+    }
+
+    /// `index`'s candidate for a query of `columns` and `condition`, which
+    /// the source reads.
+    fn candidate(&self, index: &str, columns: &[&str], condition: &str) -> Candidate {
         let declared = self
             .source
             .indexes
             .iter()
             .find(|declared| declared.identity() == index)
             .unwrap();
+        let condition = self.condition(condition);
+        let mut read: Vec<_> = collect_columns(&condition)
+            .into_iter()
+            .map(|column| column.name().to_owned())
+            .chain(columns.iter().map(|&column| column.to_owned()))
+            .collect();
+        read.sort();
+        read.dedup();
+        let projection = Schema::new(
+            read.iter()
+                .map(|name| self.arrow.field_with_name(name).unwrap().clone())
+                .collect::<Vec<_>>(),
+        );
         declared
-            .candidate(&[self.condition(condition)], &Schema::empty())
+            .candidate(&[condition], &projection)
             .unwrap()
             .unwrap()
-            .lanes
     }
 }
 
@@ -571,9 +589,11 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
         // An impossible condition reads complete primary keys, none of them,
         // before any index is considered; nor would an index get a restriction
         // (below). So no index needs to check for an empty list of services.
-        // Entries have no services: an impossible stage.
-        (ids, "target_service_name = 'A' AND target_service_name = 'B'", "stage = 'inbox' AND stage = 'running'", page,
+        (ids, "target_service_name = 'A' AND target_service_name = 'B'", "target_service_name = 'A' AND target_service_name = 'B'", page,
             "primary", Alike),
+        // A service and a stage: the status index with the service's runs.
+        (ids, "target_service_name = 'Utils' AND stage = 'inbox'", "target_service_name = 'Utils' AND stage = 'inbox'", page,
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5", Alike),
     ];
     let query = |select: &str, condition: &str, rest: &str| {
         format!("SELECT {select} WHERE {condition} {rest}")
@@ -656,5 +676,73 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
                 .is_none(),
             "{condition}"
         );
+    }
+}
+
+/// A service restricts the runs of the entry indexes' keys, which hold it, so
+/// a page of a service's entries seeks to its runs: the UI's page of a
+/// service's inbox, newest created first, and a page of some services'
+/// finished entries read the status index, then the creation index, each
+/// with the service restricted. Every entry index's keys and values hold an
+/// entry's target, so a read of a status index's keys alone covers the
+/// target's columns with the stage, but not the deployment, which no key holds.
+#[restate_core::test]
+async fn a_service_narrows_the_entry_indexes() {
+    let (_, entries) = planners().await;
+    let ui = "target_service_name = 'Utils' AND stage = 'inbox'";
+    let finished = "stage = 'finished' AND target_service_name IN ('Utils', 'Counter')";
+    let since = "stage = 'finished' AND created_at >= T1";
+    #[rustfmt::skip]
+    let rows = [
+        (format!("SELECT entry_id WHERE {ui} ORDER BY created_at DESC NULLS LAST LIMIT 250"),
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 250"),
+        (format!("SELECT entry_id WHERE {finished} ORDER BY created_at DESC NULLS LAST LIMIT 250"),
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 250"),
+        // No rows asked for: the status index's keys alone, which hold the
+        // targets, as for `count(*)` (above), but not the stage tables'.
+        (format!("SELECT entry_id, target_service_name, target_handler_name, scope WHERE {since}"),
+            "entry_by_status_created/1"),
+        (format!("SELECT entry_id, deployment WHERE {since}"),
+            "scan"),
+    ];
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(sql, chosen)| (sql.as_str(), *chosen))
+        .collect();
+    let mismatches = entries.mismatches(&rows);
+    assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
+
+    let targets = [
+        "entry_id",
+        "created_at",
+        "target_service_name",
+        "target_handler_name",
+        "scope",
+    ];
+    for (condition, services) in [(ui, 1), (finished, 2)] {
+        for index in ["entry_by_status_created/1", "entry_by_created/1"] {
+            let candidate = entries.candidate(index, &targets, condition);
+            // The fields after the lanes: the hour, the service, the time.
+            assert_eq!(
+                candidate.fields[1],
+                FieldRestriction {
+                    column: Some("target_service_name"),
+                    restriction: Some(Restriction::Points(services)),
+                },
+                "{index}: {condition}"
+            );
+            // The status index's keys hold the condition's stage too, so they
+            // alone cover the query; the creation index's don't hold it.
+            assert_eq!(
+                candidate.covered,
+                index == "entry_by_status_created/1",
+                "{index}: {condition}"
+            );
+            assert!(
+                !entries
+                    .candidate(index, &["entry_id", "deployment"], condition)
+                    .covered
+            );
+        }
     }
 }

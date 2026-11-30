@@ -17,15 +17,16 @@ use datafusion::catalog::TableProvider;
 use restate_partition_store::keys::selection::KeySelection;
 use restate_partition_store::keys::{KeyDecode, KeyDecoder, KeyKind};
 use restate_partition_store::vqueue_table::{
-    EntryStatusRecords, EntryStatusScan, FinishedIndexTable, InboxIndexTable, PausedIndexTable,
-    RunningIndexTable, SuspendedIndexTable,
+    EntryRef, EntryStatusRecords, EntryStatusScan, EntryStatusTargetRecords, EntryTargets,
+    FinishedIndexTable, InboxIndexTable, PausedIndexTable, RunningIndexTable, SuspendedIndexTable,
+    TargetSource,
 };
 use restate_partition_store::{PartitionStoreManager, QueryIoExecutor, ReadSnapshot};
 use restate_storage_api::StorageError;
 use restate_storage_api::scan::ScanOutcome;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_api::vqueue_table::{EntryKey, EntryValue, Stage};
-use restate_types::vqueues::VQueueId;
+use restate_types::vqueues::{VQueueId, VQueueIdRef};
 
 use crate::context::SelectPartitions;
 use crate::filter::{FirstMatchingPartitionKeyExtractor, VQueueFilter};
@@ -86,30 +87,51 @@ impl ScanLocalPartition for VQueuesScanner {
         filter: VQueueFilter,
         mut rows: Rows<Self::Builder>,
     ) -> restate_storage_api::Result<ScanOutcome<Rows<Self::Builder>>> {
+        // Only a scan that shows an entry's target resolves them.
+        let targets = rows.builder().reads_targets();
         if let Some(entry_ids) = filter.entry_ids {
             let stages = filter.stages;
-            return rows
-                .read::<EntryStatusRecords>(
+            let in_stages =
+                move |stage: Stage| stages.as_ref().is_none_or(|stages| stages.contains(&stage));
+            let request = Arc::new(EntryStatusScan::from(ScanEntryIdFilter::EntryIdSet(
+                entry_ids.ids,
+            )));
+            return if targets {
+                rows.read::<EntryStatusTargetRecords>(
                     snapshot,
                     executor,
                     "df-vqueues-status",
-                    Arc::new(EntryStatusScan::from(ScanEntryIdFilter::EntryIdSet(
-                        entry_ids.ids,
-                    ))),
-                    move |builder, (id, header)| {
-                        if stages
-                            .as_ref()
-                            .is_some_and(|stages| !stages.contains(&header.stage))
-                        {
-                            return Ok(());
+                    request,
+                    move |builder, (id, header, target)| {
+                        if in_stages(header.stage) {
+                            let canonical_id = id.canonicalize(header.seq);
+                            append_vqueues_status_row(
+                                builder,
+                                &canonical_id,
+                                &header,
+                                Some(target),
+                            );
                         }
-
-                        let canonical_id = id.canonicalize(header.seq);
-                        append_vqueues_status_row(builder, &canonical_id, &header);
                         Ok(())
                     },
                 )
-                .await;
+                .await
+            } else {
+                rows.read::<EntryStatusRecords>(
+                    snapshot,
+                    executor,
+                    "df-vqueues-status",
+                    request,
+                    move |builder, (id, header)| {
+                        if in_stages(header.stage) {
+                            let canonical_id = id.canonicalize(header.seq);
+                            append_vqueues_status_row(builder, &canonical_id, &header, None);
+                        }
+                        Ok(())
+                    },
+                )
+                .await
+            };
         }
 
         // Carry the same output and snapshot through the stages. A stop or error
@@ -128,6 +150,8 @@ impl ScanLocalPartition for VQueuesScanner {
             {
                 continue;
             }
+            // The stage tables are grouped by queue: one queue lookup per run.
+            let mut targets = targets.then(|| EntryTargets::new(snapshot.clone()));
             macro_rules! read_stage {
                 ($table:ty) => {
                     rows.read::<$table>(
@@ -135,7 +159,9 @@ impl ScanLocalPartition for VQueuesScanner {
                         executor,
                         "df-vqueues",
                         Arc::new(KeySelection::all().restrict_scope(filter.partition_keys)),
-                        move |builder, record| append_stage(builder, stage, record),
+                        move |builder, record| {
+                            append_stage(builder, stage, record, targets.as_mut())
+                        },
                     )
                     .await?
                 };
@@ -157,10 +183,13 @@ impl ScanLocalPartition for VQueuesScanner {
     }
 }
 
+/// Appends a stage record's row, with its entry's target if `targets` resolves
+/// them.
 fn append_stage<K>(
     builder: &mut SysVqueuesBuilder,
     stage: Stage,
     (key, value): (KeyDecoder<'_, K>, &[u8]),
+    targets: Option<&mut EntryTargets>,
 ) -> restate_storage_api::Result<()> {
     // The stage physical tables retain the full legacy key. Decode the same
     // queue/entry tuple and transition-time value the V1 table has always shown.
@@ -169,6 +198,14 @@ fn append_stage<K>(
     let qid = <VQueueId as KeyDecode>::decode(&mut key)?;
     let entry_key = <EntryKey as KeyDecode>::decode(&mut key)?;
     let entry = EntryValue::decode(value).map_err(StorageError::BilrostDecode)?;
-    append_vqueues_row(builder, &qid, stage, &entry_key, &entry);
+    let target = match targets {
+        Some(targets) => Some(targets.resolve(TargetSource::Entry(EntryRef {
+            qid: VQueueIdRef::from(&qid),
+            id: entry_key.to_canonical_entry_id(qid.partition_key()),
+            created_at: entry.stats.created_at,
+        }))?),
+        None => None,
+    };
+    append_vqueues_row(builder, &qid, stage, &entry_key, &entry, target);
     Ok(())
 }

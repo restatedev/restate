@@ -99,4 +99,29 @@ define_table!(
     /// Canonical identifier of the entry: its resource ID followed by `_` and
     /// its sequence number.
     canonical_id: DataType::LargeUtf8,
+
+    /// The service the entry targets: the invoked service for an invocation,
+    /// the virtual object whose state a state mutation changes. As
+    /// `target_service_name` in `sys_invocation_status`. Since v1.8.2.
+    target_service_name: DataType::LargeUtf8,
+
+    /// The handler the entry invokes, for an invocation; NULL for a state
+    /// mutation, which invokes none. Since v1.8.2.
+    target_handler_name: DataType::LargeUtf8,
+
+    /// The scope of the entry's target: an invocation's scope, or the scope of
+    /// the virtual object a state mutation changes; NULL when unscoped. Since
+    /// v1.8.2.
+    scope: DataType::LargeUtf8,
 ));
+
+impl SysVqueuesBuilder {
+    /// Whether the scan shows an entry's target, which it then resolves for
+    /// each entry. Filters stay above the scan (inexact), so a filter's columns
+    /// are shown too.
+    pub(crate) fn reads_targets(&self) -> bool {
+        self.arrays.target_service_name.is_some()
+            || self.arrays.target_handler_name.is_some()
+            || self.arrays.scope.is_some()
+    }
+}

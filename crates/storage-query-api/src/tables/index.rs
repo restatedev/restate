@@ -273,15 +273,18 @@ crate::define_schema! {
 }
 
 crate::define_schema! {
-    /// Every vqueue entry by creation hour and service, newest created first:
-    /// the entry index `entry_by_created/1`, read instead of scanning
-    /// `sys_vqueue_entry_status` for the newest or oldest entries. The services
-    /// split each hour into runs, so no column orders the index as a whole; a
-    /// read merges an hour's runs into creation order. Not shown as a table.
+    /// Every vqueue entry by creation hour and service, newest created first,
+    /// each with its handler and scope: the entry index `entry_by_created/1`,
+    /// read instead of scanning `sys_vqueue_entry_status` for the newest or
+    /// oldest entries, or a service's. The services split each hour into runs,
+    /// so no column orders the index as a whole; a read merges an hour's runs
+    /// into creation order. Not shown as a table.
     entry_status_by_created {
         name: "entry_by_created/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
         columns {
+            /// The service the entry targets.
+            target_service_name => DataType::LargeUtf8,
             /// When the entry was created. The index keeps its full timestamp;
             /// this column compares at millisecond precision.
             created_at => TimestampMillisecond,
@@ -290,20 +293,20 @@ crate::define_schema! {
         }
         key {
             created_hour        => bucket(created_at),
-            target_service_name => hidden, // entries show no service
+            target_service_name => asc,
             created_at          => desc,
             canonical_id        => ref gives {
                 partition_key, entry_id, canonical_id, sequence_number, entry_kind,
             },
         }
-        stored {} // the value holds a handler and a scope; entries show neither
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 
 crate::define_schema! {
     /// Vqueue entries in a known stage by stage, status, creation hour and
-    /// service, newest created first: the entry index
-    /// `entry_by_status_created/1`, read instead of scanning
+    /// service, newest created first, each with its handler and scope: the
+    /// entry index `entry_by_status_created/1`, read instead of scanning
     /// `sys_vqueue_entry_status` for the entries of some stages and statuses.
     /// Each stage and status is newest created first; no column orders the
     /// index as a whole. Not shown as a table.
@@ -315,6 +318,8 @@ crate::define_schema! {
             stage => DataType::LargeUtf8,
             /// The entry's stored status.
             status => DataType::LargeUtf8,
+            /// The service the entry targets.
+            target_service_name => DataType::LargeUtf8,
             /// When the entry was created. The index keeps its full timestamp;
             /// this column compares at millisecond precision.
             created_at => TimestampMillisecond,
@@ -327,24 +332,24 @@ crate::define_schema! {
                 status => lane::effective_status, // an entry's status is its effective status
             },
             created_hour        => bucket(created_at),
-            target_service_name => hidden, // entries show no service
+            target_service_name => asc,
             created_at          => desc,
             canonical_id        => ref gives {
                 partition_key, entry_id, canonical_id, sequence_number, entry_kind,
             },
         }
-        stored {} // the value holds a handler and a scope; entries show neither
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 
 crate::define_schema! {
     /// Vqueue entries in a known stage by stage, status, transition hour and
-    /// service, newest transitioned first: the entry index
-    /// `entry_by_status_transitioned/1`, read instead of scanning
-    /// `sys_vqueue_entry_status` for the entries of some stages and statuses
-    /// in a window of transition times. Each stage and status is newest
-    /// transitioned first; no column orders the index as a whole. Not shown as
-    /// a table.
+    /// service, newest transitioned first, each with its handler and scope:
+    /// the entry index `entry_by_status_transitioned/1`, read instead of
+    /// scanning `sys_vqueue_entry_status` for the entries of some stages and
+    /// statuses in a window of transition times. Each stage and status is
+    /// newest transitioned first; no column orders the index as a whole. Not
+    /// shown as a table.
     entry_status_by_status_transitioned {
         name: "entry_by_status_transitioned/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
@@ -353,6 +358,8 @@ crate::define_schema! {
             stage => DataType::LargeUtf8,
             /// The entry's stored status.
             status => DataType::LargeUtf8,
+            /// The service the entry targets.
+            target_service_name => DataType::LargeUtf8,
             /// When the entry entered its stage. The index keeps its full
             /// timestamp; this column compares at millisecond precision.
             transitioned_at => TimestampMillisecond,
@@ -365,13 +372,13 @@ crate::define_schema! {
                 status => lane::effective_status, // an entry's status is its effective status
             },
             transitioned_hour   => bucket(transitioned_at),
-            target_service_name => hidden, // entries show no service
+            target_service_name => asc,
             transitioned_at     => desc,
             canonical_id        => ref gives {
                 partition_key, entry_id, canonical_id, sequence_number, entry_kind,
             },
         }
-        stored {} // the value holds a handler and a scope; entries show neither
+        stored { handler => target_handler_name, scope => scope }
     }
 }
 

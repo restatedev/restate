@@ -301,8 +301,8 @@
 ///   hour; a condition on the column restricts the buckets that can hold its
 ///   values, and the column stays to be checked. Storage checks that it derives
 ///   the field from the key field of the column's name.
-/// - `field => hidden`: no column of this table shows the field, like the service
-///   on entries; nothing restricts it.
+/// - `field => hidden`: no column of this table shows the field; nothing
+///   restricts it.
 /// - `field, … => lanes { column => image, … }`: leading fields with few values,
 ///   whose pairs are the index's lanes. A view never restricts them by name: the
 ///   same stored status means different things to different tables. Each

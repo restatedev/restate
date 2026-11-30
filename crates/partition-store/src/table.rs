@@ -156,6 +156,8 @@ pub(crate) struct KeyBatchCursor<I: BatchKey, It: ExactSizeIterator<Item = I>> {
     next: usize,
     /// The batch index of the current record, if the last step produced one.
     current: Option<usize>,
+    /// Multi-gets so far.
+    fetches: u64,
     /// Last: the fetched batch above is dropped before the query snapshot, so
     /// the read's completion is signalled only once the batch released its
     /// storage, however the cursor ends.
@@ -180,6 +182,7 @@ impl<I: BatchKey, It: ExactSizeIterator<Item = I>> KeyBatchCursor<I, It> {
             results: None,
             next: 0,
             current: None,
+            fetches: 0,
             snapshot,
         }
     }
@@ -215,6 +218,25 @@ impl<I: BatchKey, It: ExactSizeIterator<Item = I>> KeyBatchCursor<I, It> {
     /// The snapshot the cursor reads.
     pub(crate) fn snapshot(&self) -> &ReadSnapshot {
         &self.snapshot
+    }
+
+    /// Multi-gets so far: each fetched a batch.
+    pub(crate) fn fetches(&self) -> u64 {
+        self.fetches
+    }
+
+    /// The records the last multi-get fetched, with their keys.
+    pub(crate) fn fetched(&self) -> impl Iterator<Item = Result<(&I, &[u8])>> {
+        self.batch.iter().enumerate().filter_map(|(index, key)| {
+            let value = self.results().and_then(|results| {
+                results
+                    .get(index)
+                    .map_err(|error| StorageError::Generic(error.into()))
+            });
+            value
+                .transpose()
+                .map(|value| value.map(|value| (key, value)))
+        })
     }
 
     /// The current record's key, its stored bytes and its stored value.
@@ -273,6 +295,7 @@ impl<I: BatchKey, It: ExactSizeIterator<Item = I>> KeyBatchCursor<I, It> {
                 .map_err(|error| StorageError::Generic(error.into()))?
                 .into_owned(),
         );
+        self.fetches += 1;
         Ok(())
     }
 }
@@ -328,6 +351,18 @@ impl<T: MultiGetTable> MultiGetCursor<T> {
     pub(crate) fn current(&self) -> Result<(T::Id, &[u8])> {
         let (id, _, value) = self.0.current()?;
         Ok((id.0.clone(), value))
+    }
+
+    /// Multi-gets so far.
+    pub(crate) fn fetches(&self) -> u64 {
+        self.0.fetches()
+    }
+
+    /// The records the last multi-get fetched: their IDs and stored values.
+    pub(crate) fn fetched(&self) -> impl Iterator<Item = Result<(T::Id, &[u8])>> {
+        self.0
+            .fetched()
+            .map(|record| record.map(|(id, value)| (id.0.clone(), value)))
     }
 }
 

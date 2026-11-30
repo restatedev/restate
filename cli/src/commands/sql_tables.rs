@@ -169,6 +169,9 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "total_blocked_on_lock", ty: "DurationMillisecond", description: "Total time spent waiting to acquire a virtual object lock across all attempts." },
         SqlColumnDoc { name: "total_blocked_on_deployment_concurrency", ty: "DurationMillisecond", description: "Total time spent blocked on deployment concurrency capacity across all attempts." },
         SqlColumnDoc { name: "canonical_id", ty: "Utf8", description: "Canonical identifier of the entry: its resource ID followed by `_` and its sequence number." },
+        SqlColumnDoc { name: "target_service_name", ty: "Utf8", description: "The service the entry targets: the invoked service for an invocation, the virtual object whose state a state mutation changes. As `target_service_name` in `sys_invocation_status`. Since v1.8.2." },
+        SqlColumnDoc { name: "target_handler_name", ty: "Utf8", description: "The handler the entry invokes, for an invocation; NULL for a state mutation, which invokes none. Since v1.8.2." },
+        SqlColumnDoc { name: "scope", ty: "Utf8", description: "The scope of the entry's target: an invocation's scope, or the scope of the virtual object a state mutation changes; NULL when unscoped. Since v1.8.2." },
     ] },
     SqlTableDoc { name: "sys_vqueue_meta", description: "Metadata and statistics of each vqueue. Number of entries per stage, latest activity timestamps, and moving averages of wait, run and blocking times.", columns: &[
         SqlColumnDoc { name: "partition_key", ty: "UInt64", description: "Internal column that is used for partitioning. Can be ignored." },
@@ -221,6 +224,9 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "first_runnable_at", ty: "TimestampMillisecond", description: "The realistic earliest time at which this entry can run its first attempt." },
         SqlColumnDoc { name: "deployment", ty: "Utf8", description: "If set, the entry's pinned deployment identifier. Due to quirks in DataFusion, this should remain `LargeUtf8` to match `id` in `sys_deployment` for dynamic filter pushdown." },
         SqlColumnDoc { name: "canonical_id", ty: "Utf8", description: "Canonical identifier of the entry: its resource ID followed by `_` and its sequence number." },
+        SqlColumnDoc { name: "target_service_name", ty: "Utf8", description: "The service the entry targets: the invoked service for an invocation, the virtual object whose state a state mutation changes. As `target_service_name` in `sys_invocation_status`. Since v1.8.2." },
+        SqlColumnDoc { name: "target_handler_name", ty: "Utf8", description: "The handler the entry invokes, for an invocation; NULL for a state mutation, which invokes none. Since v1.8.2." },
+        SqlColumnDoc { name: "scope", ty: "Utf8", description: "The scope of the entry's target: an invocation's scope, or the scope of the virtual object a state mutation changes; NULL when unscoped. Since v1.8.2." },
     ] },
     SqlTableDoc { name: "sys_invocation", description: "All invocations, whatever their status. One row per invocation, with its target and caller, lifecycle timestamps, and the retry and failure details of the current attempt.", columns: &[
         SqlColumnDoc { name: "id", ty: "Utf8", description: "[Invocation ID](/services/invocation/managing-invocations#invocation-id)." },

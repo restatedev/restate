@@ -646,6 +646,9 @@ async fn vqueues_view_matches_v1_stage_reads() {
 /// stages, or wants another order, reads another way.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finished_entries_read_through_the_transition_index_match_the_scan() {
+    use restate_limiter::LimitKey;
+    use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
+    use restate_types::LockName;
     use restate_types::vqueues::HandlerRef;
 
     RocksDbManager::init();
@@ -665,7 +668,11 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
     Configuration::set(config.clone());
 
     const BASE: u64 = 1_744_010_000_000;
-    let qid = VQueueId::custom(7, "q");
+    // Each virtual object's entries are in its own queue, as the scheduler
+    // puts them, whose metadata names it.
+    let services = ["Utils", "Promises", "Counter"];
+    let queue = |service: &str| VQueueId::custom(7, service);
+    let qid = queue("Utils");
     let statuses = [
         (Stage::Finished, Status::Succeeded),
         (Stage::Finished, Status::Failed),
@@ -683,6 +690,17 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
         .unwrap();
     for store in [&mut store, &mut unready] {
         let mut tx = store.transaction();
+        for service in services {
+            tx.create_vqueue(
+                &queue(service),
+                &VQueueMeta::new(
+                    UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(BASE)),
+                    None,
+                    LimitKey::None,
+                    VQueueLink::Lock(LockName::parse(&format!("{service}/k")).unwrap()),
+                ),
+            );
+        }
         for n in 0..140u64 {
             let (stage, status) = statuses[(n % 7) as usize];
             let created =
@@ -704,7 +722,8 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
             );
             let mut stats = EntryStatistics::new(created, key.run_at());
             stats.transitioned_at = transitioned;
-            let service = ["Utils", "Promises", "Counter"][(n % 3) as usize];
+            let service = services[(n % 3) as usize];
+            let qid = queue(service);
             let handler = if kind == EntryKind::StateMutation {
                 HandlerRef::StateMutation
             } else {
@@ -1162,7 +1181,7 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
     let mut expected = scanned(&by_queue).await;
     read.sort();
     expected.sort();
-    assert_eq!(read.len(), 140);
+    assert_eq!(read.len(), 47);
     assert_eq!(read, expected);
 
     // More runs than one read merges in its first hour, 260 services in one
@@ -2196,5 +2215,255 @@ async fn the_stage_index_covers_both_tables() {
             .as_ref()
             .is_err_and(|error| error.contains("Divide by zero"))),
         "{read:?} {scan:?}"
+    );
+}
+
+/// Each entry shows its target, its service, handler and scope, the same in
+/// both engines whichever way V2 reads it: the UI's page of a service's inbox
+/// through an entry index, from its keys alone or fetching statuses; queues
+/// through the stage tables; every entry by a scan; some by their IDs. A
+/// state mutation shows its virtual object and no handler.
+///
+/// Partition 0 keeps the entry indexes and stores no invocation status, so
+/// the handler of an entry read without an index can only come from the
+/// creation index. Partition 1 keeps no index, so its index reads scan, and
+/// every handler comes from the invocation's status.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entries_show_their_targets_in_both_engines() {
+    use restate_limiter::LimitKey;
+    use restate_storage_api::invocation_status_table::{
+        InFlightInvocationMetadata, InvocationStatus, WriteInvocationStatusTable,
+    };
+    use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
+    use restate_types::identifiers::PartitionKey;
+    use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType};
+    use restate_types::vqueues::{EntryTargetExt, HandlerRef};
+    use restate_types::{LockName, Scope, ServiceName};
+
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    let partitions = vec![
+        (PartitionId::MIN, KeyRange::new(0, 99)),
+        (PartitionId::from(1), KeyRange::new(100, PartitionKey::MAX)),
+    ];
+    const BASE: u64 = 1_744_010_000_000;
+    let at =
+        |millis: u64| UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(millis));
+    let tenant = Scope::try_non_interned("tenant-1").unwrap();
+    // (queue, its service's link and scope)
+    let queues = [
+        (
+            "utils",
+            VQueueLink::Service(ServiceName::new("Utils")),
+            None,
+        ),
+        (
+            "greeter",
+            VQueueLink::Service(ServiceName::new("Greeter")),
+            Some(tenant.clone()),
+        ),
+        (
+            "counter",
+            VQueueLink::Lock(LockName::parse("Counter/k").unwrap()),
+            None,
+        ),
+    ];
+    let utils = |handler| InvocationTarget::service("Utils", handler);
+    let greeter = InvocationTarget::service("Greeter", "greet").with_scope(Some(tenant));
+    let counter = InvocationTarget::virtual_object(
+        "Counter",
+        "k",
+        "add",
+        VirtualObjectHandlerType::Exclusive,
+    );
+    // (queue, target, stage, status); `None`: a state mutation of `Counter/k`.
+    let entries = [
+        ("utils", Some(utils("call")), Stage::Inbox, Status::New),
+        ("utils", Some(utils("run")), Stage::Inbox, Status::New),
+        ("utils", Some(utils("run")), Stage::Running, Status::Started),
+        (
+            "utils",
+            Some(utils("call")),
+            Stage::Finished,
+            Status::Succeeded,
+        ),
+        ("greeter", Some(greeter.clone()), Stage::Inbox, Status::New),
+        ("greeter", Some(greeter), Stage::Finished, Status::Failed),
+        ("counter", Some(counter), Stage::Inbox, Status::New),
+        ("counter", None, Stage::Inbox, Status::New),
+    ];
+    let mut ids = Vec::new();
+    let mut greeters = Vec::new();
+    for (index, (partition, keys)) in partitions.iter().enumerate() {
+        let mut store = manager
+            .open(&Partition::new(*partition, *keys), None)
+            .await
+            .unwrap();
+        if index == 0 {
+            store.mark_fully_migrated_to_vqueues().await;
+            store
+                .verify_and_run_migrations(CancellationToken::new(), &config)
+                .await
+                .unwrap();
+        }
+        let partition_key = keys.start() + 7;
+        let qid = |queue: &str| VQueueId::custom(partition_key, queue);
+        greeters.push(qid("greeter").to_string());
+        let mut tx = store.transaction();
+        for (queue, link, scope) in &queues {
+            tx.create_vqueue(
+                &qid(queue),
+                &VQueueMeta::new(at(BASE), scope.clone(), LimitKey::None, link.clone()),
+            );
+        }
+        for (n, (queue, target, stage, status)) in entries.iter().enumerate() {
+            let n = n as u64;
+            let kind = match target {
+                Some(_) => EntryKind::Invocation,
+                None => EntryKind::StateMutation,
+            };
+            let entry_id = EntryId::new(kind, [n as u8 + 1; 16]);
+            let created = at(BASE + n);
+            let key = EntryKey::new(false, created.to_unix_millis(), n + 1, entry_id);
+            let value = EntryValue {
+                status: *status,
+                metadata: EntryMetadata::default(),
+                stats: EntryStatistics::new(created, key.run_at()),
+            };
+            let entry_target = match target {
+                Some(target) => target.entry_target_ref(),
+                None => EntryTargetRef::VirtualObject {
+                    scope: None,
+                    service: "Counter",
+                    key: "k",
+                    handler: HandlerRef::StateMutation,
+                },
+            };
+            tx.put_vqueue_inbox(&qid(queue), *stage, &key, &value);
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &qid(queue),
+                    target: &entry_target,
+                },
+                EntryStateRef::from_value(*stage, &key, &value),
+            );
+            let id = entry_id.to_base_id(partition_key);
+            if let Some(target) = target
+                && index == 1
+            {
+                tx.put_invocation_status(
+                    &id.to_invocation_id().unwrap(),
+                    &InvocationStatus::Invoked(InFlightInvocationMetadata {
+                        invocation_target: target.clone(),
+                        ..InFlightInvocationMetadata::mock()
+                    }),
+                )
+                .unwrap();
+            }
+            ids.push(id.to_string());
+        }
+        tx.commit().await.unwrap();
+    }
+    // The planner reads the index only where it's maintained.
+    Configuration::set(config);
+    let partitions: Vec<_> = partitions
+        .into_iter()
+        .map(|(id, keys)| (id, Partition::new(id, keys)))
+        .collect();
+    let [old, new] = differential_sessions_over(&manager, partitions.clone()).await;
+    // V2 with its default batch size, which fetches windows of many statuses:
+    // their targets are looked up at once.
+    let batched = v2_session(&manager, partitions, 2).await;
+
+    // What each entry shows, in both engines, in each partition.
+    let shown = |service: &str, handler: &str, scope: &str| {
+        [service, handler, scope].map(str::to_owned).to_vec()
+    };
+    let expected = [
+        shown("Utils", "call", ""),
+        shown("Utils", "run", ""),
+        shown("Utils", "run", ""),
+        shown("Utils", "call", ""),
+        shown("Greeter", "greet", "tenant-1"),
+        shown("Greeter", "greet", "tenant-1"),
+        shown("Counter", "add", ""),
+        shown("Counter", "", ""),
+    ];
+    let targets = "target_service_name, target_handler_name, scope";
+    let every = format!("SELECT {targets} FROM sys_vqueues ORDER BY partition_key, created_at");
+    for session in [&old, &new] {
+        assert_eq!(
+            rows(session.as_ref(), &every).await,
+            [expected.clone(), expected.clone()].concat()
+        );
+    }
+
+    // Each read path of V2 returns V1's rows.
+    let page = |columns: &str| {
+        format!(
+            "SELECT {columns} FROM sys_vqueues WHERE target_service_name = 'Utils' \
+             AND stage = 'inbox' ORDER BY created_at DESC NULLS LAST LIMIT 250"
+        )
+    };
+    for (sql, access) in [
+        // The UI's page, from the status index's keys alone, then fetching
+        // a column they don't hold.
+        (
+            page(&format!("entry_id, {targets}")),
+            "index=entry_by_status_created/1",
+        ),
+        (
+            page(&format!("entry_id, num_attempts, {targets}")),
+            "index=entry_by_status_created/1",
+        ),
+        (
+            format!(
+                "SELECT entry_id, stage, {targets} FROM sys_vqueues WHERE id IN ('{}', '{}') \
+                 ORDER BY entry_id",
+                greeters[0], greeters[1]
+            ),
+            "index=vqueue_stages",
+        ),
+        (
+            "SELECT * FROM sys_vqueues ORDER BY canonical_id".to_owned(),
+            "TableScanExec",
+        ),
+        (
+            "SELECT * FROM sys_vqueue_entry_status ORDER BY canonical_id".to_owned(),
+            "TableScanExec",
+        ),
+        (
+            format!(
+                "SELECT entry_id, {targets} FROM sys_vqueue_entry_status \
+                 WHERE entry_id IN ('{}', '{}', '{}') ORDER BY entry_id",
+                ids[0], ids[6], ids[15]
+            ),
+            "MultiGetExec",
+        ),
+    ] {
+        let read = rows(old.as_ref(), &sql).await;
+        assert!(!read.is_empty(), "{sql}");
+        assert_eq!(rows(new.as_ref(), &sql).await, read, "{sql}");
+        assert_eq!(rows(batched.as_ref(), &sql).await, read, "{sql}");
+        let plan = rows(new.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert!(plan.contains(access), "{sql}: {plan}");
+    }
+    // The page reads the index in partition 0 and scans partition 1.
+    let analyzed = rows(
+        new.as_ref(),
+        &format!("EXPLAIN ANALYZE {}", page("entry_id")),
+    )
+    .await
+    .concat()
+    .join("\n");
+    assert!(
+        analyzed.contains("entry_index_reads=1")
+            && analyzed.contains("entry_index_scans_not_complete=1"),
+        "{analyzed}"
     );
 }

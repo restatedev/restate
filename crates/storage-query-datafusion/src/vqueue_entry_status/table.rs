@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use datafusion::catalog::TableProvider;
 
-use restate_partition_store::vqueue_table::{EntryStatusRecords, EntryStatusScan};
+use restate_partition_store::vqueue_table::{
+    EntryStatusRecords, EntryStatusScan, EntryStatusTargetRecords,
+};
 use restate_partition_store::{PartitionStoreManager, QueryIoExecutor, ReadSnapshot};
 use restate_storage_api::scan::ScanOutcome;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
@@ -86,17 +88,33 @@ impl ScanLocalPartition for VQueueEntryStatusScanner {
         filter: VQueueEntryIdFilter,
         rows: Rows<Self::Builder>,
     ) -> restate_storage_api::Result<ScanOutcome<Rows<Self::Builder>>> {
-        rows.read::<EntryStatusRecords>(
-            snapshot,
-            executor,
-            "df-vqueue-entry-status",
-            Arc::new(EntryStatusScan::from(ScanEntryIdFilter::from(filter))),
-            |builder, (id, header)| {
-                append_vqueue_entry_status_row(builder, &id, &header);
-                Ok(())
-            },
-        )
-        .await
+        let request = Arc::new(EntryStatusScan::from(ScanEntryIdFilter::from(filter)));
+        // Only a scan that shows an entry's target resolves them.
+        if rows.builder().reads_targets() {
+            rows.read::<EntryStatusTargetRecords>(
+                snapshot,
+                executor,
+                "df-vqueue-entry-status",
+                request,
+                |builder, (id, header, target)| {
+                    append_vqueue_entry_status_row(builder, &id, &header, Some(target));
+                    Ok(())
+                },
+            )
+            .await
+        } else {
+            rows.read::<EntryStatusRecords>(
+                snapshot,
+                executor,
+                "df-vqueue-entry-status",
+                request,
+                |builder, (id, header)| {
+                    append_vqueue_entry_status_row(builder, &id, &header, None);
+                    Ok(())
+                },
+            )
+            .await
+        }
     }
 }
 

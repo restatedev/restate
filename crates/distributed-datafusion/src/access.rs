@@ -263,11 +263,12 @@ pub const fn check_reader<V: ViewBinding, R: ViewReader<V>>() {
 /// ```text
 /// index       entry_by_status_created/1, read since v1.8.2, with index reads on
 /// lanes       1 of 50: (finished, failed)
-/// fields      created_hour: created_at, unrestricted; target_service_name: hidden;
-///             created_at: unrestricted
+/// fields      created_hour: created_at, unrestricted; target_service_name:
+///             unrestricted; created_at: unrestricted
 /// order       created_at DESC, never NULL: the reader merges the lanes and their runs
 /// covers      partition_key, entry_id, canonical_id, sequence_number, entry_kind,
-///             stage, status, created_at
+///             stage, status, created_at, target_service_name,
+///             target_handler_name, scope
 /// drops rows  no
 /// ```
 ///
@@ -348,10 +349,9 @@ pub struct Delivered<C> {
 ///   where `R` shows NULL there, [`ViewReader::SENTINEL_AS_NULL`]), each stored
 ///   value field's columns, and the columns the reference gives.
 ///
-/// So `entry_by_created/1`'s description for entries covers `created_at` and
-/// what its reference gives, and its description for invocations covers
-/// `created_at`, the service, the handler and the scope, and what its
-/// reference gives.
+/// So `entry_by_created/1`'s description covers `created_at`, the service,
+/// the handler and the scope, and what its reference gives, for entries and
+/// invocations alike.
 pub fn describe<V, R>(restriction: &IndexRestriction<V>) -> Description<PrimaryColumnOf<V>>
 where
     V: ViewBinding,
