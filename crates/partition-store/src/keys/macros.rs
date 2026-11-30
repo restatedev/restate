@@ -90,8 +90,7 @@
 ///   the result inexact; the caller keeps them as a residual filter on the rows.
 ///
 /// A key declared without `schema:` can be bound separately with
-/// [`define_key_selection!`], which also allows `field => non_null` for a nullable
-/// column stored in a field that never holds NULL.
+/// [`define_key_selection!`].
 macro_rules! define_ordered_key {
     (
         $(#[$meta:meta])*
@@ -366,11 +365,9 @@ macro_rules! define_ordered_key_decoder {
 /// listing the fields to bind by name:
 ///
 /// ```ignore
-/// define_key_selection!(RecordKey; [Record]; sequence, category => non_null, name, kind);
+/// define_key_selection!(RecordKey; [Record]; sequence, category, name, kind);
 /// ```
 ///
-/// `field => non_null` binds a nullable logical column to a field that stores no
-/// NULLs: `IS NULL` matches nothing and NULL drops out of IN lists and ranges.
 /// `field => present` binds a column that is never NULL to a nullable field: the
 /// predicate matches the field's present values only.
 /// Encoding, validation and nullability belong to the field's
@@ -438,9 +435,6 @@ macro_rules! define_key_selection {
     };
     (@prepare [] [$codec:ty] $predicate:ident, $literals:ident) => {
         <$codec as crate::keys::selection::codec::FieldPredicateCodec>::try_prepare_value($predicate, $literals)
-    };
-    (@prepare [non_null] [$codec:ty] $predicate:ident, $literals:ident) => {
-        crate::keys::selection::codec::prepare_non_null::<$codec>($predicate, $literals)
     };
     (@prepare [present] [$codec:ty] $predicate:ident, $literals:ident) => {
         crate::keys::selection::codec::prepare_present::<

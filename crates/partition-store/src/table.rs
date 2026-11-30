@@ -61,31 +61,20 @@ use crate::keys::selection::{KeyMatch, KeySelection, KeySelectionCursor};
 use crate::keys::{EncodeTableKey, KeyDecoder, KeyKind};
 use crate::partition_db::PhysicalPartition;
 use crate::query_read::SnapshotCursor;
-use crate::registry::{IndexKind, IndexNotComplete, PublishedRegistry};
+use crate::registry::IndexKind;
 use crate::{ReadSnapshot, Result};
 
 #[cfg(test)]
 mod tests;
 
-/// What a read may touch: the partition, the storage features in force and where
-/// the IDs of registered indexes are resolved. A snapshot read uses the features
-/// and the registry captured when the snapshot was admitted; a store read uses
-/// the features in force and the store's installed index set.
+/// What a read may touch: the partition, and the storage features and the
+/// registry captured when the read's snapshot was admitted.
 pub struct ReadMetadata<'a> {
     pub(crate) partition: &'a Partition,
     pub(crate) features: StorageFeatures,
-    pub(crate) indexes: IndexSource<'a>,
-}
-
-/// Where a read resolves the index IDs of registered indexes.
-#[derive(Clone, Copy)]
-pub(crate) enum IndexSource<'a> {
-    /// The registry as of the read's snapshot, so the index's ID and status
-    /// match the data it reads.
-    Snapshot(&'a ReadSnapshot),
-    /// The store's installed indexes, for reads that are not snapshot-bound.
-    #[allow(dead_code)] // Used by reads that are not snapshot-bound.
-    Store(&'a PublishedRegistry),
+    /// Resolves the IDs of registered indexes as of the read's snapshot, so the
+    /// index's ID and status match the data it reads.
+    pub(crate) snapshot: &'a ReadSnapshot,
 }
 
 impl ReadMetadata<'_> {
@@ -93,21 +82,7 @@ impl ReadMetadata<'_> {
     /// Anything else fails with [`crate::registry::IndexNotComplete`]: an incomplete index is never
     /// read as complete.
     pub(crate) fn complete_index(&self, definition: &str, kind: IndexKind) -> Result<u32> {
-        match self.indexes {
-            IndexSource::Snapshot(snapshot) => snapshot.complete_index(definition, kind),
-            IndexSource::Store(active) => {
-                active.complete_index(definition, kind).map_err(|reason| {
-                    StorageError::Generic(
-                        IndexNotComplete {
-                            definition: definition.into(),
-                            partition: self.partition.partition_id,
-                            reason,
-                        }
-                        .into(),
-                    )
-                })
-            }
-        }
+        self.snapshot.complete_index(definition, kind)
     }
 }
 

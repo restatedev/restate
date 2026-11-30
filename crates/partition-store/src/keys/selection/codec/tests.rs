@@ -14,50 +14,6 @@ use std::ops::Bound::{Excluded, Included, Unbounded};
 use super::*;
 
 #[test]
-fn non_null_fields_preserve_nullable_column_truth_and_codec_translation() {
-    let values = [0u64, 1, 9, u64::MAX];
-    let bounds = [
-        Unbounded,
-        Included(None),
-        Excluded(None),
-        Included(Some(1)),
-        Excluded(Some(1)),
-        Included(Some(9)),
-        Excluded(Some(9)),
-    ];
-    let mut predicates = vec![
-        ValuePredicate::Equal(None),
-        ValuePredicate::Equal(Some(1)),
-        ValuePredicate::In(vec![None, Some(1), Some(9), Some(1)]),
-    ];
-    for lower in &bounds {
-        for upper in &bounds {
-            predicates.push(ValuePredicate::Range {
-                lower: *lower,
-                upper: *upper,
-            });
-        }
-    }
-    for (case, predicate) in predicates.into_iter().enumerate() {
-        let mut literals = vec![123];
-        // Descending translation must remain owned by the selected codec.
-        let prepared = prepare_non_null::<ReverseU64Codec>(&predicate, &mut literals)
-            .unwrap()
-            .unwrap();
-        for value in values {
-            let mut encoded = Vec::new();
-            ReverseU64Codec::encode_field(&Reverse(value), &mut encoded);
-            assert_eq!(
-                prepared.matches(&literals, &encoded).unwrap(),
-                predicate.matches(&Some(value)),
-                "nullable_predicate_keeps_non_null_truth: case {case}, value {value}"
-            );
-        }
-        assert_eq!(literals[0], 123, "existing_literals_survive_translation");
-    }
-}
-
-#[test]
 fn nullable_custom_translations_reject_non_null_literal_encoding() {
     use restate_clock::RoughTimestamp;
 

@@ -98,15 +98,9 @@ use crate::selection::{Selection, ValuePredicate, static_conjuncts};
 
 pub mod lane;
 
-/// A logical schema with a complete key for looking up its current record.
-pub trait PrimarySchema: LogicalSchema {
-    /// Native lookup identity. An index reference may carry additional identity,
-    /// such as the incarnation sequence absent from an entry-status lookup key.
-    type PrimaryKey;
-
-    /// The lookup-key column may be absent from the primary SQL view.
-    const PRIMARY_KEY_COLUMN: Self::Column;
-}
+/// A logical schema with a complete key for looking up its current record,
+/// declared with `primary_key: column` in [`define_schema!`](crate::define_schema).
+pub trait PrimarySchema: LogicalSchema {}
 
 /// A virtual logical schema related to one primary schema.
 ///

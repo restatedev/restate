@@ -21,7 +21,7 @@
 //! [`PreparedFieldPredicate`] over encoded bytes.
 
 use std::cmp::Reverse;
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeBounds;
 
 use strum::VariantArray;
 
@@ -199,43 +199,6 @@ pub(crate) trait FieldPredicateCodec: OrderedFieldCodec + Sized {
     }
 }
 
-/// Prepares a predicate on a nullable column for a field that never stores NULL:
-/// `IS NULL` becomes an empty IN list, NULL drops out of IN lists, and a range
-/// that ends at NULL is empty. Everything else goes to `C` unchanged, so `C`'s own
-/// translation applies.
-#[allow(dead_code)] // Used by index definitions that bind a nullable column to a non-NULL field.
-pub(crate) fn prepare_non_null<C: FieldPredicateCodec>(
-    predicate: &ValuePredicate<Option<C::Literal>>,
-    literals: &mut Vec<u8>,
-) -> crate::Result<Option<PreparedFieldPredicate>>
-where
-    C::Literal: Clone,
-{
-    let predicate = match predicate {
-        ValuePredicate::Equal(Some(value)) => ValuePredicate::Equal(value.clone()),
-        ValuePredicate::Equal(None) => ValuePredicate::In(Vec::new()),
-        ValuePredicate::In(values) => {
-            ValuePredicate::In(values.iter().flatten().cloned().collect())
-        }
-        ValuePredicate::Range {
-            upper: Bound::Included(None) | Bound::Excluded(None),
-            ..
-        } => ValuePredicate::In(Vec::new()),
-        ValuePredicate::Range { lower, upper } => {
-            let non_null_bound = |bound: &Bound<Option<C::Literal>>| match bound {
-                Bound::Included(Some(value)) => Bound::Included(value.clone()),
-                Bound::Excluded(Some(value)) => Bound::Excluded(value.clone()),
-                _ => Bound::Unbounded,
-            };
-            ValuePredicate::Range {
-                lower: non_null_bound(lower),
-                upper: non_null_bound(upper),
-            }
-        }
-    };
-    C::try_prepare_value(&predicate, literals)
-}
-
 /// Prepares a predicate on a column that is never NULL for a field that may
 /// store NULL, such as an index field that only some of its records fill: the
 /// predicate matches the field's present values only. Everything else goes to
@@ -249,6 +212,8 @@ pub(crate) fn prepare_present<C: FieldPredicateCodec>(
 where
     C::Literal: Clone,
 {
+    use std::ops::Bound;
+
     let some = |bound: &Bound<C::Literal>| match bound {
         Bound::Included(value) => Bound::Included(Some(value.clone())),
         Bound::Excluded(value) => Bound::Excluded(Some(value.clone())),

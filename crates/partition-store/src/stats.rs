@@ -42,8 +42,8 @@ mod macros;
 
 // Re-exports
 pub use codec::{
-    AggregateKeyHeader, AggregateKeyPrefix, DecodeStatKey, EncodeStatKey, HEADER_LENGTH,
-    StatMergeValueCodec, StatValueCodec,
+    AggregateKeyHeader, AggregateKeyPrefix, EncodeStatKey, HEADER_LENGTH, StatMergeValueCodec,
+    StatValueCodec,
 };
 
 use bytes::BufMut;
@@ -71,7 +71,7 @@ pub trait Stat {
     const INTRODUCED: restate_types::SemanticRestateVersion;
     const STAT_KIND: StatKind;
 
-    type OwnedKey: DecodeStatKey<Self>;
+    type OwnedKey;
     type Value: StatValueCodec;
 
     /// Appends a complete key of index `scope`, including its header, without
