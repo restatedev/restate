@@ -194,6 +194,9 @@ where
             if let Some(leader) = ctx.leader.as_deref_mut() {
                 leader.record_journal_entry_usage(
                     self.invocation_id.partition_key(),
+                    self.invocation_status
+                        .invocation_target()
+                        .expect("An invocation with a journal must have a target"),
                     entry.ty().prometheus_label(),
                     entry.serialized_length(),
                 );
