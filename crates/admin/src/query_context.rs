@@ -10,7 +10,7 @@
 
 use http::{HeaderMap, HeaderValue};
 
-use restate_storage_query_api::QueryEngineVersion;
+use restate_storage_query_api::{QUERY_CLIENT_HEADER, QUERY_ORIGIN_HEADER, QueryEngineVersion};
 
 /// Selects the query engine for one request: `v1` or `v2`. Responses name the
 /// engine that served the request in the same header. HTTP and gRPC requests
@@ -36,8 +36,8 @@ pub(crate) fn engine_version_from_headers(
 
 /// Diagnostic request context collected by both HTTP and cluster query gRPC.
 const QUERY_CONTEXT_HEADERS: &[&str] = &[
-    "x-restate-query-client",
-    "x-restate-query-origin",
+    QUERY_CLIENT_HEADER,
+    QUERY_ORIGIN_HEADER,
     "x-restatecloud-user-id",
     "x-restatecloud-environment-id",
     "x-restatecloud-caller-principal",

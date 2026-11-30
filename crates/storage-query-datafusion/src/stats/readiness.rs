@@ -68,7 +68,7 @@ pub async fn stats_tables_ready(
     let session = engine.create_session(SessionOptions {
         apply_rate_limit: false,
         schemas: vec!["cluster".into()],
-        ..Default::default()
+        ..SessionOptions::built_in("index-catalog")
     })?;
     let gauges = GAUGES.map(|gauge| format!("'{gauge}'")).join(", ");
     let result = session

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::common::TableReference;
 use datafusion::execution::SendableRecordBatchStream;
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 
 use restate_platform::sync::Mutex;
 use restate_util_string::ReString;
@@ -49,6 +49,27 @@ pub struct SessionOptions {
     /// Inventory identities to omit from SQL exposure, including explicitly aliased tables.
     /// This does not remove dependencies retained by prebound views.
     pub excluded_tables: Vec<ReString>,
+}
+
+/// Names the application that sent a query, such as `ui`. Diagnostic context,
+/// logged with the query.
+pub const QUERY_CLIENT_HEADER: &str = "x-restate-query-client";
+/// Says whether a person wrote the query (`user`) or the client did (`built-in`).
+/// Diagnostic context, logged with the query.
+pub const QUERY_ORIGIN_HEADER: &str = "x-restate-query-origin";
+
+impl SessionOptions {
+    /// Options for the queries a node runs on its own, such as the index catalog
+    /// check: `client` names the task in the query log, with origin `built-in`.
+    pub fn built_in(client: &'static str) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(QUERY_CLIENT_HEADER, HeaderValue::from_static(client));
+        headers.insert(QUERY_ORIGIN_HEADER, HeaderValue::from_static("built-in"));
+        Self {
+            headers,
+            ..Default::default()
+        }
+    }
 }
 
 impl Default for SessionOptions {
