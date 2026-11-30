@@ -69,8 +69,8 @@ pub use partition_store::*;
 pub use partition_store_manager::*;
 pub use partition_store_snapshot::PartitionStoreSnapshot;
 pub use query_read::{
-    IndexSizes, MigrationReport, QueryIoExecutor, ReadSnapshot, ReplicaMigrations,
-    UnreadableReplica,
+    FeatureReport, IndexSizes, MigrationReport, QueryIoExecutor, ReadSnapshot, ReplicaFeatures,
+    ReplicaMigrations, StorageFeatureEntry, UnreadableReplica,
 };
 pub use read_snapshot::{PartitionReadSnapshot, PartitionSnapshotReader, PartitionSnapshotScan};
 // re-export

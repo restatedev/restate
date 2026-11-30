@@ -13,6 +13,7 @@ mod diagnostics;
 mod environment;
 pub mod local_scanners;
 pub mod migration_records;
+pub mod partition_features;
 pub use catalog::{
     ClusterTables, MetadataTables, RegisterTable, TableInventoryBuilder, UserTables,
 };

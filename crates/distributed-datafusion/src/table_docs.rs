@@ -17,7 +17,8 @@ use restate_storage_query_api::tables::{
     bifrost_read_streams::BifrostReadStreams, config::Config, deployment::Deployment,
     invocation_state::InvocationState, journal::Journal, journal_events::JournalEvents,
     locks::Locks, loglet_workers::LogletWorkers, logs::Logs, migration_jobs::MigrationJobs,
-    nodes::Nodes, partition_replica_set::PartitionReplicaSet, partition_state::PartitionState,
+    nodes::Nodes, partition_features::PartitionFeatures,
+    partition_replica_set::PartitionReplicaSet, partition_state::PartitionState,
     partitions::Partitions, promise::Promise, registry::Registry, rules::Rules,
     scheduler::Scheduler, service::Service, state::State, vqueue_entry_status::VqueueEntryStatus,
 };
@@ -59,6 +60,7 @@ pub const ALL_TABLE_DOCS: &[StaticTableDocs] = &[
     table_docs!(restate_storage_query_api::tables::vqueue_meta::VqueueMeta),
     table_docs!(Nodes),
     table_docs!(Partitions),
+    table_docs!(PartitionFeatures),
     table_docs!(PartitionReplicaSet),
     table_docs!(PartitionState),
     table_docs!(Registry),

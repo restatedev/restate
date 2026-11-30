@@ -42,6 +42,7 @@ pub(crate) mod migration_records;
 #[cfg(test)]
 mod native_order_tests;
 pub(crate) mod nodes;
+pub mod partition_features;
 pub(crate) mod partition_replica_set;
 pub(crate) mod partition_state;
 pub(crate) mod partitions;

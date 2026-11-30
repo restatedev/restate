@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use restate_core::ShutdownError;
 use restate_limiter::rule_book::RuleBookObserver;
 use restate_partition_store::ReadSnapshot;
+use restate_partition_store::snapshots::PartitionSnapshotStatus;
 use restate_storage_query_api::QueryMetadata;
 use restate_types::sharding::KeyRange;
 use restate_types::{cluster::cluster_state::PartitionProcessorStatus, identifiers::PartitionId};
@@ -31,6 +32,9 @@ use crate::{
 #[derive(Debug)]
 pub enum ProcessorsManagerCommand {
     GetState(oneshot::Sender<BTreeMap<PartitionId, PartitionProcessorStatus>>),
+    /// The latest snapshot status of each partition whose processor runs on this
+    /// node, as far as known; `None` if the node has no snapshot repository.
+    GetLatestSnapshots(oneshot::Sender<Option<BTreeMap<PartitionId, PartitionSnapshotStatus>>>),
     ReadPartition(PartitionReadRequest),
 }
 
@@ -165,6 +169,18 @@ impl ProcessorsManagerHandle {
         let (tx, rx) = oneshot::channel();
         self.sender
             .send(ProcessorsManagerCommand::GetState(tx))
+            .await
+            .map_err(|_| ShutdownError)?;
+        rx.await.map_err(|_| ShutdownError)
+    }
+
+    /// See [`ProcessorsManagerCommand::GetLatestSnapshots`].
+    pub async fn get_latest_snapshots(
+        &self,
+    ) -> Result<Option<BTreeMap<PartitionId, PartitionSnapshotStatus>>, ShutdownError> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(ProcessorsManagerCommand::GetLatestSnapshots(tx))
             .await
             .map_err(|_| ShutdownError)?;
         rx.await.map_err(|_| ShutdownError)

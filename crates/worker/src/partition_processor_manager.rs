@@ -1017,6 +1017,14 @@ where
             ProcessorsManagerCommand::GetState(sender) => {
                 let _ = sender.send(self.get_state());
             }
+            ProcessorsManagerCommand::GetLatestSnapshots(sender) => {
+                let _ = sender.send(self.snapshot_repository.as_ref().map(|_| {
+                    self.processor_states
+                        .keys()
+                        .filter_map(|id| Some((*id, self.latest_snapshots.get(id)?.clone())))
+                        .collect()
+                }));
+            }
             ProcessorsManagerCommand::ReadPartition(request) => {
                 match self.processor_states.get(&request.partition) {
                     Some(processor) => processor.read_partition(request),
