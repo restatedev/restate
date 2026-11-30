@@ -29,13 +29,14 @@ use restate_cli_util::ui::watcher::Watch;
 use crate::cli_env::CliEnv;
 use crate::clients::datafusion_helpers::{
     InvocationState, find_and_count_active_invocations, invocation_status_filter,
+    reads_invocation_pages_by_index,
 };
 use crate::ui::fmt::{Formatter, IfEmpty, IncludeFormatting, OutputFormatter};
 
 /// Timestamp to order `invocations list` by.
 #[derive(ValueEnum, Clone, Copy, Debug)]
 pub enum OrderBy {
-    /// Last status change
+    /// Last status change: since Restate v1.8.2, when the invocation entered its current stage
     Modified,
     /// Creation time
     Created,
@@ -200,15 +201,28 @@ async fn list(env: &CliEnv, opts: &List) -> Result<()> {
         active_filters.push(super::create_prefixed_query_filter(query, "inv.")?);
     }
 
-    let column = match opts.order_by {
-        OrderBy::Modified => "inv.modified_at",
-        OrderBy::Created => "inv.created_at",
+    // Since v1.8.2, the server shows when each invocation entered its current stage
+    // (`transitioned_at`) and whether it `completed`, and can read a page in either
+    // order, or by creation time, from an index instead of scanning every invocation.
+    // It can do that only for an order of that one column, without a tie-breaker
+    // (the page's invocations are loaded in a stable order afterwards), and for a
+    // filter on `completed`: hiding completed invocations through the view's
+    // `status` scans.
+    let transitions = reads_invocation_pages_by_index(&sql_client).await?;
+    let column = match (opts.order_by, transitions) {
+        (OrderBy::Modified, true) => "inv.transitioned_at",
+        (OrderBy::Modified, false) => "inv.modified_at",
+        (OrderBy::Created, _) => "inv.created_at",
     };
     let direction = match (opts.order, opts.oldest_first) {
         (SortOrder::Asc, _) | (_, true) => "ASC",
         (SortOrder::Desc, false) => "DESC",
     };
-    let order_by = &format!("ORDER BY {column} {direction}, inv.id");
+    let order_by = &if transitions {
+        format!("ORDER BY {column} {direction}")
+    } else {
+        format!("ORDER BY {column} {direction}, inv.id")
+    };
 
     if !opts.service.is_empty() {
         active_filters.push(format!(
@@ -260,7 +274,11 @@ async fn list(env: &CliEnv, opts: &List) -> Result<()> {
         // No filter
     } else if statuses.is_empty() {
         // Default hide completed invocations
-        active_filters.push("status != 'completed'".to_owned());
+        active_filters.push(if transitions {
+            "NOT inv.completed".to_owned()
+        } else {
+            "status != 'completed'".to_owned()
+        });
     } else {
         // Apply status filters
         let statuses: Vec<InvocationState> = statuses.into_iter().collect();
