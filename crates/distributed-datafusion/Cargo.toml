@@ -52,6 +52,7 @@ derive_more = { workspace = true, features = ["debug"] }
 futures = { workspace = true }
 gardal = { workspace = true }
 http = { workspace = true }
+metrics = { workspace = true }
 prost = { workspace = true }
 schemars = { workspace = true, optional = true }
 serde_json = { workspace = true }
