@@ -8770,6 +8770,7 @@ dependencies = [
 name = "restate-serde-util"
 version = "1.8.2-rc.2"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "http",
  "http-serde",

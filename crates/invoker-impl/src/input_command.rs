@@ -15,14 +15,15 @@ use tokio::sync::mpsc;
 use restate_errors::NotRunningError;
 use restate_types::LimitKey;
 use restate_types::identifiers::{EntryIndex, InvocationId};
-use restate_types::invocation::{FencingToken, InvocationTarget};
-use restate_types::journal_v2::{CommandIndex, NotificationId};
+use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
+use restate_types::journal_v2::{BuiltInSignal, CommandIndex, NotificationId, SignalId};
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
-use restate_worker_api::invoker::explicit_recovery::ErToInvoker;
 use restate_worker_api::invoker::{InvocationStatusReport, SuspensionResource};
 use restate_worker_api::resources::ReservedResources;
+
+use crate::explicit_recovery::ErNotification;
 
 // -- Input messages
 
@@ -68,10 +69,10 @@ pub(crate) enum InputCommand {
 
     /// A vqueue got blocked on the given resource: suspend waiting invocations that hold it.
     CheckSuspensionDemand(SuspensionResource),
-    /// Forward to a running explicit recovery attempt.
-    ExplicitRecovery {
+    /// Forward to the running explicit recovery attempt of the invocation.
+    ErNotification {
         invocation_id: InvocationId,
-        message: ErToInvoker,
+        notification: ErNotification,
     },
 }
 
@@ -80,6 +81,21 @@ pub(crate) enum InputCommand {
 #[derive(Debug, Clone)]
 pub struct InvokerHandle {
     pub(super) input: mpsc::UnboundedSender<InputCommand>,
+}
+
+impl InvokerHandle {
+    fn er_notify(
+        &self,
+        invocation_id: InvocationId,
+        notification: ErNotification,
+    ) -> Result<(), NotRunningError> {
+        self.input
+            .send(InputCommand::ErNotification {
+                invocation_id,
+                notification,
+            })
+            .map_err(|_| NotRunningError)
+    }
 }
 
 impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
@@ -108,17 +124,32 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
             .map_err(|_| NotRunningError)
     }
 
-    fn notify_explicit_recovery(
+    fn notify_er_applied(&mut self, invocation_id: InvocationId) -> Result<(), NotRunningError> {
+        self.er_notify(invocation_id, ErNotification::Applied)
+    }
+
+    fn notify_er_result(
         &mut self,
         invocation_id: InvocationId,
-        message: ErToInvoker,
+        result_id: u32,
+        result: ResponseResult,
     ) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::ExplicitRecovery {
-                invocation_id,
-                message,
-            })
-            .map_err(|_| NotRunningError)
+        self.er_notify(invocation_id, ErNotification::Result { result_id, result })
+    }
+
+    fn notify_er_signal(
+        &mut self,
+        invocation_id: InvocationId,
+        signal_id: SignalId,
+        index: u32,
+    ) -> Result<(), NotRunningError> {
+        let notification = match signal_id {
+            SignalId::Name(name) => ErNotification::Signal { name, index },
+            SignalId::Index(idx) if idx == BuiltInSignal::Cancel as u32 => ErNotification::Cancel,
+            // The family knows no other signal by index (D61).
+            SignalId::Index(_) => return Ok(()),
+        };
+        self.er_notify(invocation_id, notification)
     }
 
     fn notify_notification(

@@ -102,7 +102,7 @@ const X_RESTATE_SERVER: HeaderName = HeaderName::from_static("x-restate-server")
 /// Returns `(is_partial, entries, memory_lease)`. `is_partial` is true if the source was already
 /// partial or the size limit truncated collection. If the first entry alone exceeds the limit,
 /// `entries` is empty.
-async fn collect_eager_state<S, E, T>(
+pub(crate) async fn collect_eager_state<S, E, T>(
     state: Option<EagerState<S>>,
     size_limit: usize,
     mut mapper: impl FnMut((Bytes, Bytes)) -> T,
@@ -290,7 +290,7 @@ impl AsRef<[u8]> for LeasedBytes {
 /// When a lease is provided, it is attached to the bytes via [`Bytes::from_owner`]
 /// so the budget is held exactly as long as hyper holds the data — no circular
 /// dependency between frame N's lease and frame N+1's send.
-fn leased_frame(data: Bytes, lease: Option<LocalMemoryLease>) -> Frame<Bytes> {
+pub(crate) fn leased_frame(data: Bytes, lease: Option<LocalMemoryLease>) -> Frame<Bytes> {
     match lease {
         Some(lease) => Frame::data(Bytes::from_owner(LeasedBytes {
             data,

@@ -15,18 +15,17 @@ use restate_storage_api::outbox_table::OutboxMessage;
 use restate_storage_api::timer_table::TimerKey;
 use restate_storage_api::vqueue_table::EntryKey;
 use restate_types::identifiers::{EntryIndex, InvocationId, PartitionProcessorRpcRequestId};
-use restate_types::invocation::InvocationTarget;
 use restate_types::invocation::client::{
     CancelInvocationResponse, InvocationOutput, KillInvocationResponse, PauseInvocationResponse,
     PurgeInvocationResponse, RestartAsNewInvocationResponse, ResumeInvocationResponse,
     SubmittedInvocationNotification,
 };
-use restate_types::journal_v2::{CommandIndex, NotificationId};
+use restate_types::invocation::{InvocationTarget, ResponseResult};
+use restate_types::journal_v2::{CommandIndex, NotificationId, SignalId};
 use restate_types::message::MessageIndex;
 use restate_util_string::ReString;
 use restate_vqueues::{VQueueEvent, VQueueHandle};
 use restate_wal_protocol::timer::TimerKeyValue;
-use restate_worker_api::invoker::explicit_recovery::ErToInvoker;
 
 pub type ActionCollector = Vec<Action>;
 
@@ -56,10 +55,24 @@ pub enum Action {
         /// `Some` for an invocation on the explicit recovery family: the number of the attempt.
         explicit_recovery_attempt: Option<NonZeroU32>,
     },
-    /// Forward a message to the running attempt of an explicit recovery invocation.
-    ForwardExplicitRecovery {
+    /// Ack to the running attempt of an explicit recovery invocation: one more of its actions is
+    /// applied.
+    ErAckApplied {
         invocation_id: InvocationId,
-        message: ErToInvoker,
+    },
+    /// Forward the result of a call or of an attach to the running attempt of an explicit
+    /// recovery invocation.
+    ErForwardResult {
+        invocation_id: InvocationId,
+        result_id: u32,
+        result: ResponseResult,
+    },
+    /// Tell the running attempt of an explicit recovery invocation that a signal arrived: the
+    /// cancel signal, or the `index`-th signal with a name.
+    ErForwardSignal {
+        invocation_id: InvocationId,
+        signal_id: SignalId,
+        index: u32,
     },
     NewOutboxMessage {
         seq_number: MessageIndex,

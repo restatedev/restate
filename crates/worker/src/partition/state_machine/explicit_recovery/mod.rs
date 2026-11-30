@@ -10,10 +10,15 @@
 
 //! The partition processor side of the explicit recovery protocol family.
 //!
-//! Kept apart from the durable execution code on purpose: an invocation of this family has no
-//! journal beyond its input, a status with an [`ExplicitRecoveryStatus`], and state and signals
-//! in the explicit recovery table. Shared with the durable family: the outbox enqueue, and the
-//! vqueue plumbing (yield, suspend, pause, wake).
+//! An invocation of this family has no journal beyond its input, a status with an
+//! [`ExplicitRecoveryStatus`], and state and signals in the explicit recovery table. Shared with
+//! the durable family: the invoker effects that say the same thing (journal events, yield,
+//! pause, failure), the outbox enqueue, and the vqueue plumbing (yield, suspend, pause, wake).
+//!
+//! The end of an attempt is recorded in two places only: [`on_attempt_end_effect`], for an
+//! attempt that reported its own end with a terminal invoker effect, and [`close_attempt`],
+//! which it uses too, for where the partition processor itself takes a running attempt away
+//! (kill, manual pause, a lost attempt found at the next run).
 
 mod actions;
 mod attempt;
@@ -24,13 +29,13 @@ mod on_kill;
 mod on_manual;
 mod run;
 
+pub(super) use actions::on_action;
+pub(super) use attempt::{on_attempt_end_effect, on_attempt_started};
 pub(super) use on_arrival::{OnResponse, OnSignal};
 pub(super) use on_cancel::OnCancel;
 pub(super) use on_kill::OnKill;
 pub(super) use on_manual::{OnManualPause, OnManualResume};
 pub(super) use run::OnRun;
-
-use tracing::debug;
 
 use restate_storage_api::blob_table::WriteBlobTable;
 use restate_storage_api::explicit_recovery_table::{
@@ -39,7 +44,7 @@ use restate_storage_api::explicit_recovery_table::{
 use restate_storage_api::fsm_table::WriteFsmTable;
 use restate_storage_api::inbox_table::{ReadInboxTable, WriteInboxTable};
 use restate_storage_api::invocation_status_table::{
-    InFlightInvocationMetadata, InvocationStatus, ReadInvocationStatusTable,
+    ExplicitRecoveryStatus, InFlightInvocationMetadata, ReadInvocationStatusTable,
     WriteInvocationStatusTable,
 };
 use restate_storage_api::journal_events::{EventView, WriteJournalEventsTable};
@@ -54,26 +59,13 @@ use restate_storage_api::service_status_table::{
 use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
 use restate_storage_api::timer_table::WriteTimerTable;
 use restate_storage_api::vqueue_table::{ReadVQueueTable, WriteVQueueTable};
-use restate_types::errors::InvocationError;
 use restate_types::identifiers::InvocationId;
-use restate_types::invocation::ResponseResult;
-use restate_types::journal_events::{
-    AttemptCause, AttemptEndedEvent, AttemptOutcome, Event, EventFailure, OutstandingResult,
-    WokenBy,
-};
-use restate_types::time::MillisSinceEpoch;
-use restate_worker_api::invoker::explicit_recovery::{
-    ErEffect, ErEffectKind, ErFailureOutcome, ErToInvoker,
-};
+use restate_types::journal_events::{AttemptCause, AttemptEndedEvent, AttemptOutcome, Event};
 
-use crate::partition::processor::ProcessorContext;
-use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
+use crate::partition::state_machine::{Error, StateMachineApplyContext};
 
 /// `next_result_id` moves in blocks, so that most actions don't rewrite the status.
 pub(super) const RESULT_ID_BLOCK: u32 = 256;
-
-/// Idle restarts in a row after which the next one counts as a failure (D63).
-pub(super) const MAX_IDLE_RESTARTS: u32 = 3;
 
 /// What ending an invocation of this family touches.
 pub(crate) trait ErEndStorage:
@@ -143,22 +135,8 @@ impl<T> ErStorage for T where
 {
 }
 
-/// Sends a message to the running attempt, through the leader's invoker.
-pub(super) fn forward<S, P>(
-    ctx: &mut StateMachineApplyContext<'_, S, P>,
-    invocation_id: InvocationId,
-    message: ErToInvoker,
-) {
-    if ctx.is_leader() {
-        ctx.action_collector.push(Action::ForwardExplicitRecovery {
-            invocation_id,
-            message,
-        });
-    }
-}
-
-/// Writes an event of the attempt record (docs/14). One per type per log record: the journal
-/// events table keys them by type, time and log position.
+/// Writes an event of the journal of an attempt (docs/14). One per type per log record: the
+/// journal events table keys them by type, time and log position.
 pub(super) fn put_event<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: &InvocationId,
@@ -180,259 +158,34 @@ where
     Ok(())
 }
 
-/// How an attempt ended, for its [`AttemptEndedEvent`].
-pub(super) struct AttemptEnd {
-    pub reason: String,
-    pub outcome: AttemptOutcome,
-    pub rule: Option<u32>,
-    pub failure: Option<EventFailure>,
-    pub outstanding: Vec<OutstandingResult>,
-    pub retry_at: Option<u64>,
-}
-
-impl AttemptEnd {
-    pub(super) fn new(reason: impl Into<String>, outcome: AttemptOutcome) -> Self {
-        Self {
-            reason: reason.into(),
-            outcome,
-            rule: None,
-            failure: None,
-            outstanding: vec![],
-            retry_at: None,
-        }
-    }
-
-    pub(super) fn rule(mut self, rule: u32) -> Self {
-        self.rule = Some(rule);
-        self
-    }
-
-    pub(super) fn failure(mut self, failure: Option<EventFailure>) -> Self {
-        self.failure = failure;
-        self
-    }
-
-    /// The end of an attempt that failed: the invocation retries, pauses or fails.
-    pub(super) fn failed(
-        reason: impl Into<String>,
-        failure: Option<EventFailure>,
-        outcome: &ErFailureOutcome,
-    ) -> (Self, Option<AttemptCause>) {
-        let (attempt_outcome, next) = match outcome {
-            ErFailureOutcome::Retry { .. } => (AttemptOutcome::Failed, Some(AttemptCause::Retry)),
-            ErFailureOutcome::Pause => (AttemptOutcome::Paused, None),
-            ErFailureOutcome::Fail(_) => (AttemptOutcome::Failed, None),
-        };
-        let failure = failure.or_else(|| match outcome {
-            ErFailureOutcome::Fail(error) => Some(event_failure(error)),
-            _ => None,
-        });
-        let mut end = Self::new(reason, attempt_outcome).failure(failure);
-        if let ErFailureOutcome::Retry {
-            resume_at: Some(resume_at),
-            ..
-        } = outcome
-        {
-            end.retry_at = Some(MillisSinceEpoch::from(*resume_at).as_u64());
-        }
-        (end, next)
-    }
-}
-
-pub(super) fn event_failure(error: &InvocationError) -> EventFailure {
-    EventFailure {
-        code: u32::from(u16::from(error.code())),
-        message: error.message().to_owned(),
-    }
-}
-
-/// Records that the current attempt ended, and why the next one will start (`next`, or set
-/// when the invocation wakes up). Persists the status: callers that write it again pass the same
-/// metadata on.
-pub(super) fn record_attempt_ended<S, P>(
+/// Closes the current attempt: writes its [`AttemptEndedEvent`], and notes in the status that
+/// its end is recorded and why the next attempt will start (`next`; `None` when that is known
+/// only later, at the wake-up or the resume, or when no attempt follows).
+///
+/// The status is changed in `metadata` only: every caller stores it, as the status it moves
+/// the invocation to.
+pub(super) fn close_attempt<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: &InvocationId,
     metadata: &mut InFlightInvocationMetadata,
-    end: AttemptEnd,
+    outcome: AttemptOutcome,
     next: Option<AttemptCause>,
 ) -> Result<(), Error>
 where
-    S: WriteJournalEventsTable + WriteInvocationStatusTable,
+    S: WriteJournalEventsTable,
 {
     let er = er_of(metadata);
     er.attempt_ended = true;
-    er.cause = next.map(|cause| (cause, None));
+    er.cause = next;
     let event = Event::AttemptEnded(AttemptEndedEvent {
         attempt: er.attempt,
-        reason: end.reason,
-        outcome: Some(end.outcome),
-        rule: end.rule,
-        failure: end.failure,
-        outstanding: end.outstanding,
-        retry_at: end.retry_at,
+        outcome,
     });
-    put_event(ctx, invocation_id, metadata, event)?;
-    ctx.storage
-        .put_invocation_status(invocation_id, &InvocationStatus::Invoked(metadata.clone()))?;
-    Ok(())
-}
-
-/// A suspended or paused invocation is about to get a new attempt: why.
-pub(super) fn set_wake_up(
-    metadata: &mut InFlightInvocationMetadata,
-    cause: AttemptCause,
-    woken_by: Option<WokenBy>,
-) {
-    er_of(metadata).cause = Some((cause, woken_by));
-}
-
-/// An effect of an attempt, proposed by the invoker.
-pub(super) struct OnExplicitRecoveryEffect {
-    pub effect: ErEffect,
-}
-
-impl<'ctx, 's: 'ctx, S, P> CommandHandler<&'ctx mut StateMachineApplyContext<'s, S, P>>
-    for OnExplicitRecoveryEffect
-where
-    S: ErStorage,
-    P: ProcessorContext,
-{
-    async fn apply(self, ctx: &'ctx mut StateMachineApplyContext<'s, S, P>) -> Result<(), Error> {
-        let ErEffect {
-            invocation_id,
-            attempt,
-            seq,
-            kind,
-        } = self.effect;
-        let status = ctx.get_invocation_status(&invocation_id).await?;
-
-        // Only the current attempt of an invoked invocation is applied (G4). The leader fences
-        // stale attempts already; the attempt number fences what crossed a leader change.
-        let metadata = match status {
-            InvocationStatus::Invoked(metadata)
-                if metadata
-                    .explicit_recovery
-                    .as_ref()
-                    .is_some_and(|er| er.attempt == attempt) =>
-            {
-                metadata
-            }
-            InvocationStatus::Invoked(_) => {
-                debug!(
-                    restate.invocation.id = %invocation_id,
-                    "Dropping explicit recovery effect of attempt {attempt}: not the current attempt"
-                );
-                return Ok(());
-            }
-            _ => {
-                debug!(
-                    restate.invocation.id = %invocation_id,
-                    "Dropping explicit recovery effect of attempt {attempt}: the invocation is not invoked"
-                );
-                ctx.send_abort_invocation_to_invoker(invocation_id);
-                return Ok(());
-            }
-        };
-
-        match kind {
-            ErEffectKind::AttemptStarted {
-                deployment_id,
-                protocol_version,
-            } => {
-                attempt::on_attempt_started(
-                    ctx,
-                    invocation_id,
-                    metadata,
-                    deployment_id,
-                    protocol_version,
-                )
-                .await?;
-                forward(ctx, invocation_id, ErToInvoker::Applied { attempt, seq });
-            }
-            ErEffectKind::Action {
-                action,
-                highest_result_id,
-                record,
-            } => {
-                actions::on_action(
-                    ctx,
-                    invocation_id,
-                    metadata,
-                    action,
-                    highest_result_id,
-                    record,
-                )
-                .await?;
-                forward(ctx, invocation_id, ErToInvoker::Applied { attempt, seq });
-            }
-            ErEffectKind::Record(record) => {
-                actions::on_record_effect(ctx, &invocation_id, metadata, record)?;
-                forward(ctx, invocation_id, ErToInvoker::Applied { attempt, seq });
-            }
-            ErEffectKind::End(output) => {
-                let mut metadata = metadata;
-                let failure = match &output {
-                    ResponseResult::Success(_) => None,
-                    ResponseResult::Failure(error) => Some(event_failure(error)),
-                };
-                record_attempt_ended(
-                    ctx,
-                    &invocation_id,
-                    &mut metadata,
-                    AttemptEnd::new("end", AttemptOutcome::Returned).failure(failure),
-                    None,
-                )?;
-                end_invocation::end_invocation(ctx, invocation_id, metadata, None, output).await?;
-            }
-            ErEffectKind::Failed {
-                error_event,
-                outcome,
-            } => {
-                let mut metadata = metadata;
-                let failure =
-                    error_event
-                        .clone()
-                        .and_then(|event| match event.into_event_or_unknown() {
-                            Event::TransientError(e) => Some(EventFailure {
-                                code: u32::from(u16::from(e.error_code)),
-                                message: e.error_message,
-                            }),
-                            _ => None,
-                        });
-                let (end, next) = AttemptEnd::failed("failed", failure, &outcome);
-                record_attempt_ended(ctx, &invocation_id, &mut metadata, end, next)?;
-                attempt::on_failed(ctx, invocation_id, metadata, error_event, outcome).await?;
-            }
-            ErEffectKind::Restart {
-                rule,
-                idle_fallback,
-            } => {
-                attempt::on_restart(ctx, invocation_id, metadata, rule, idle_fallback).await?;
-            }
-            ErEffectKind::Suspend {
-                received_notifications,
-                idle_fallback,
-                outstanding,
-            } => {
-                attempt::on_suspend(
-                    ctx,
-                    invocation_id,
-                    metadata,
-                    received_notifications,
-                    idle_fallback,
-                    outstanding,
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
+    put_event(ctx, invocation_id, metadata, event)
 }
 
 /// The explicit recovery part of an in-flight status. Panics if the status is not on the family.
-pub(super) fn er_of(
-    metadata: &mut InFlightInvocationMetadata,
-) -> &mut restate_storage_api::invocation_status_table::ExplicitRecoveryStatus {
+pub(super) fn er_of(metadata: &mut InFlightInvocationMetadata) -> &mut ExplicitRecoveryStatus {
     metadata
         .explicit_recovery
         .as_mut()

@@ -294,34 +294,57 @@ message InvocationStatusV2 {
   // the invocation id, it forms the canonical id of this invocation.
   optional uint64 creation_seq = 36;
 
-  // Present iff the invocation is on the explicit recovery protocol family.
-  message ExplicitRecoveryStatus {
-    // Pinned at the first attempt. No protocol version: it is negotiated per attempt.
-    optional string pinned_deployment_id = 1;
-    // Number of the current (or last) attempt. 0 before the first Run.
-    uint32 attempt = 2;
-    // No result id at or above it was ever applied. At least 1.
-    uint32 next_result_id = 3;
-    bool cancelled = 4;
-    // Notifications forwarded to the invoker in the current attempt (D34).
-    uint32 forwarded_notifications = 5;
-    // Idle restarts in a row (D63).
-    uint32 idle_restart_streak = 6;
-    // An action of the current attempt was applied (D63).
-    bool action_applied = 7;
-    // Why the current attempt started; once it ended, why the next one will. Absent: the
-    // first attempt. A snake_case name of the journal event's attempt cause.
-    optional string cause = 8;
-    // What woke the invocation, when the cause is "wake_up": "result", "signal", "cancel".
-    optional string woken_by_kind = 9;
-    optional uint32 woken_by_result_id = 10;
-    optional string woken_by_signal_name = 11;
-    // The end of the current attempt was recorded.
-    bool attempt_ended = 12;
-    // When the scheduler ran the current attempt, in milliseconds since the UNIX epoch.
-    optional uint64 run_at = 13;
+  // Explicit recovery only. Set iff the invocation is on the explicit recovery protocol family.
+  // On that family, deployment_id (15) is the deployment pinned at the first attempt, and
+  // service_protocol_version (16) is unset: the protocol version is negotiated per attempt.
+  bool explicit_recovery = 40;
+  // Explicit recovery only. Number of the current (or last) attempt. 0 before the first Run.
+  uint32 er_attempt = 41;
+  // Explicit recovery only. No result id at or above it was ever applied. At least 1.
+  uint32 er_next_result_id = 42;
+  // Explicit recovery only. The invocation received the cancel signal.
+  bool er_cancelled = 43;
+  // Explicit recovery only. Notifications forwarded to the invoker in the current attempt (D34).
+  uint32 er_forwarded_notifications = 44;
+  // Explicit recovery only. Idle restarts in a row (D63).
+  uint32 er_idle_restart_streak = 45;
+  // Explicit recovery only. An action of the current attempt was applied (D63).
+  bool er_action_applied = 46;
+  // Explicit recovery only. Why an attempt starts.
+  message ErAttemptCause {
+    message Empty {}
+
+    oneof cause {
+      Empty first = 1;
+      Empty retry = 2;
+      Empty restart = 3;
+      Empty resume = 4;
+      // Woken up by the result with this id.
+      uint32 woken_by_result_id = 5;
+      // Woken up by a signal with this name.
+      string woken_by_signal_name = 6;
+      // Woken up by the cancel signal.
+      Empty woken_by_cancel = 7;
+    }
   }
-  ExplicitRecoveryStatus explicit_recovery = 37;
+  // Explicit recovery only. Why the current attempt started; once it ended, why the next one
+  // will. Absent: not known yet.
+  ErAttemptCause er_attempt_cause = 47;
+  // Explicit recovery only. The end of the current attempt was recorded.
+  bool er_attempt_ended = 48;
+  // Explicit recovery only. When the scheduler ran the current attempt, in milliseconds since
+  // the UNIX epoch. Unlike running_transition_time (21), set again at every attempt.
+  optional uint64 er_run_at = 49;
+
+  // Explicit recovery only. How much of an action the journal of the attempt keeps.
+  enum ErRecordLevel {
+    ER_RECORD_LEVEL_UNSPECIFIED = 0;
+    ER_RECORD_LEVEL_SUMMARY = 1;
+    ER_RECORD_LEVEL_FULL = 2;
+  }
+  // Explicit recovery only. The record level of the recorded calls and attaches of the current
+  // attempt whose result did not arrive yet, by result id.
+  map<uint32, ErRecordLevel> er_awaited_recorded_results = 50;
 }
 
 

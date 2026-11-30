@@ -10,7 +10,27 @@
 
 //! Restart or suspend, after a shutdown: the six rules of 10 §10.5, in order.
 
-use restate_worker_api::invoker::explicit_recovery::RestartRule;
+/// The rule of the restart-or-suspend decision that asked for a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartRule {
+    /// 1: not closed for inactivity: an unasked `ShutdownMessage`, for instance.
+    OwnReason = 1,
+    /// 2: no last message after the shutdown.
+    NoAnswer = 2,
+    /// 3: fewer notifications processed than the attempt had.
+    Unprocessed = 3,
+    /// 4: a message crossed the shutdown.
+    Crossed = 4,
+    /// 5: no external result outstanding.
+    NothingOutstanding = 5,
+}
+
+impl RestartRule {
+    /// A restart under rules 2 to 5 of an attempt that proposed no action is idle (D63).
+    pub(crate) fn may_be_idle(self) -> bool {
+        self != RestartRule::OwnReason
+    }
+}
 
 /// What the runner knew when the attempt ended with a shutdown.
 #[derive(Debug, Clone, Copy, Default)]

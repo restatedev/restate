@@ -11,18 +11,20 @@
 //! What arrives for an invocation of the family: a result, a signal. While an attempt runs it is
 //! counted and forwarded to it (D34); a suspended invocation wakes on anything (D29).
 
+use std::num::NonZeroU32;
+
 use tracing::debug;
 
 use restate_storage_api::invocation_status_table::InvocationStatus;
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::ResponseResult;
-use restate_types::journal_events::{AttemptCause, WakeUpKind, WokenBy};
+use restate_types::journal_events::{AttemptCause, Event, ResultReceivedEvent, WokenBy};
 use restate_types::journal_v2::{Signal, SignalId};
-use restate_worker_api::invoker::explicit_recovery::ErToInvoker;
 
-use super::{ErStorage, er_of, forward, set_wake_up};
+use super::actions::recorded_result;
+use super::{ErStorage, er_of, put_event};
 use crate::partition::processor::ProcessorContext;
-use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
+use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
 
 /// The result of an action of some attempt: what a callee or an attached invocation returned.
 pub struct OnResponse {
@@ -49,30 +51,34 @@ where
             InvocationStatus::Invoked(mut metadata) => {
                 let er = er_of(&mut metadata);
                 er.forwarded_notifications += 1;
-                let attempt = er.attempt;
+                // The result of a recorded call or attach of the running attempt is recorded
+                // as it arrives, at the level of its action.
+                let level = NonZeroU32::new(result_id)
+                    .and_then(|id| er.awaited_recorded_results.remove(&id))
+                    .filter(|_| !er.attempt_ended);
+                if let Some(level) = level {
+                    let event = Event::ResultReceived(ResultReceivedEvent {
+                        attempt: er.attempt,
+                        result_id,
+                        result: recorded_result(level, &result),
+                    });
+                    put_event(ctx, &invocation_id, &metadata, event)?;
+                }
                 ctx.storage
                     .put_invocation_status(&invocation_id, &InvocationStatus::Invoked(metadata))?;
-                forward(
-                    ctx,
-                    invocation_id,
-                    ErToInvoker::Result {
-                        attempt,
+                if ctx.is_leader() {
+                    ctx.action_collector.push(Action::ErForwardResult {
+                        invocation_id,
                         result_id,
                         result,
-                    },
-                );
+                    });
+                }
             }
             InvocationStatus::Suspended { mut metadata, .. } => {
                 // What woke the invocation is not delivered: the new attempt asks again.
-                set_wake_up(
-                    &mut metadata,
-                    AttemptCause::WakeUp,
-                    Some(WokenBy {
-                        kind: WakeUpKind::Result,
-                        result_id: Some(result_id),
-                        signal_name: None,
-                    }),
-                );
+                er_of(&mut metadata).cause = Some(AttemptCause::WakeUp {
+                    woken_by: WokenBy::Result { result_id },
+                });
                 ctx.do_resume_service(invocation_id, metadata).await?;
             }
             _ => {
@@ -129,32 +135,25 @@ where
 
         match status {
             InvocationStatus::Invoked(mut metadata) => {
-                let er = er_of(&mut metadata);
-                er.forwarded_notifications += 1;
-                let attempt = er.attempt;
+                // Counted, and announced to the running attempt (D34), which reads the value
+                // if it waits for it.
+                er_of(&mut metadata).forwarded_notifications += 1;
                 ctx.storage
                     .put_invocation_status(&invocation_id, &InvocationStatus::Invoked(metadata))?;
-                forward(
-                    ctx,
-                    invocation_id,
-                    ErToInvoker::Signal {
-                        attempt,
-                        name,
+                if ctx.is_leader() {
+                    ctx.action_collector.push(Action::ErForwardSignal {
+                        invocation_id,
+                        signal_id: SignalId::for_name(name),
                         index,
-                        result: signal.result,
-                    },
-                );
+                    });
+                }
             }
             InvocationStatus::Suspended { mut metadata, .. } => {
-                set_wake_up(
-                    &mut metadata,
-                    AttemptCause::WakeUp,
-                    Some(WokenBy {
-                        kind: WakeUpKind::Signal,
-                        result_id: None,
-                        signal_name: Some(name.to_string()),
-                    }),
-                );
+                er_of(&mut metadata).cause = Some(AttemptCause::WakeUp {
+                    woken_by: WokenBy::Signal {
+                        signal_name: name.to_string(),
+                    },
+                });
                 ctx.do_resume_service(invocation_id, metadata).await?;
             }
             // Kept for the first attempt, or for the attempt after a resume.
