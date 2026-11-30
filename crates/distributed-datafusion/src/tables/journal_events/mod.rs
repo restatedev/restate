@@ -101,6 +101,7 @@ fn write(row: &mut JournalEventsRowWriter<'_>, id: InvocationId, event: &EventVi
     }
     row.appended_at(event.append_time.as_u64() as i64);
     row.after_journal_entry_index(event.after_journal_entry_index);
+    row.lsn(event.lsn);
     row.fmt_event_type(event.event.ty());
     if row.is_event_json_defined()
         && let Ok(json) = serde_json::to_string(&event.event.clone().into_event_or_unknown())

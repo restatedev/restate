@@ -44,13 +44,11 @@ async fn journal_events_match_v1_and_id_lookups_skip_other_invocations() {
         related_command_index: Some(2),
         related_command_name: Some("call".to_owned()),
         related_command_type: None,
-        lsn: None,
     };
     let events = [
         Event::TransientError(error.clone()),
         Event::Paused(PausedEvent {
             last_failure: Some(error),
-            lsn: None,
         }),
     ];
     let mut tx = store.transaction();
@@ -59,10 +57,10 @@ async fn journal_events_match_v1_and_id_lookups_skip_other_invocations() {
             let view = EventView::new(
                 MillisSinceEpoch::new(1_700_000_000_000 + index as u64),
                 index as u32 + 1,
+                (lsn * 10 + index) as u64,
                 RawEvent::from(event.clone()),
             );
-            tx.put_journal_event(&id, view, (lsn * 10 + index) as u64)
-                .unwrap();
+            tx.put_journal_event(&id, view).unwrap();
         }
     }
     tx.commit().await.unwrap();
@@ -71,6 +69,7 @@ async fn journal_events_match_v1_and_id_lookups_skip_other_invocations() {
     let [old, new] = differential_sessions(&manager).await;
     for sql in [
         "SELECT * FROM sys_journal_events ORDER BY id, appended_at".to_owned(),
+        "SELECT id, lsn, event_type FROM sys_journal_events ORDER BY id, lsn".to_owned(),
         format!(
             "SELECT event_type, event_json FROM sys_journal_events WHERE id = '{first}' \
              ORDER BY appended_at"

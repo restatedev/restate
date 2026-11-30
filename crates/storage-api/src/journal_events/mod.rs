@@ -23,12 +23,7 @@ pub trait ReadJournalEventsTable {
 }
 
 pub trait WriteJournalEventsTable {
-    fn put_journal_event(
-        &mut self,
-        invocation_id: &InvocationId,
-        event: EventView,
-        lsn: u64,
-    ) -> Result<()>;
+    fn put_journal_event(&mut self, invocation_id: &InvocationId, event: EventView) -> Result<()>;
 
     fn delete_journal_events(&mut self, invocation_id: &InvocationId) -> Result<()>;
 }
@@ -40,17 +35,22 @@ pub struct EventView {
     /// to establish the total order between journal entries and events.
     pub after_journal_entry_index: EntryIndex,
     pub append_time: MillisSinceEpoch,
+    /// The log position of the record that wrote the event. It orders the events of one
+    /// invocation, also those appended in the same millisecond.
+    pub lsn: u64,
 }
 
 impl EventView {
     pub fn new(
         append_time: MillisSinceEpoch,
         after_journal_entry_index: EntryIndex,
+        lsn: u64,
         event: impl Into<RawEvent>,
     ) -> Self {
         Self {
             append_time,
             after_journal_entry_index,
+            lsn,
             event: event.into(),
         }
     }

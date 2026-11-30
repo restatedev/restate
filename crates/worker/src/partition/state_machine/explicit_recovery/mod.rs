@@ -57,7 +57,6 @@ use restate_storage_api::vqueue_table::{ReadVQueueTable, WriteVQueueTable};
 use restate_types::errors::InvocationError;
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::ResponseResult;
-use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_events::{
     AttemptCause, AttemptEndedEvent, AttemptOutcome, Event, EventFailure, OutstandingResult,
     WokenBy,
@@ -174,36 +173,11 @@ where
         EventView::new(
             ctx.record_created_at,
             metadata.journal_metadata.length.saturating_sub(1),
+            ctx.record_lsn.as_u64(),
             event,
         ),
-        ctx.record_lsn.as_u64(),
     )?;
     Ok(())
-}
-
-/// The log position of the record being applied, for the events of the attempt record.
-pub(super) fn lsn<S, P>(ctx: &StateMachineApplyContext<'_, S, P>) -> Option<u64> {
-    Some(ctx.record_lsn.as_u64())
-}
-
-/// An event of durable execution written for an invocation of this family, with the log
-/// position of its record, so that it can be ordered among the attempt record (docs/14).
-pub(super) fn with_lsn<S, P>(
-    ctx: &StateMachineApplyContext<'_, S, P>,
-    event: RawEvent,
-) -> RawEvent {
-    let lsn = lsn(ctx);
-    match Event::try_from(event.clone()) {
-        Ok(Event::TransientError(mut e)) => {
-            e.lsn = lsn;
-            Event::TransientError(e).into()
-        }
-        Ok(Event::Paused(mut e)) => {
-            e.lsn = lsn;
-            Event::Paused(e).into()
-        }
-        _ => event,
-    }
 }
 
 /// How an attempt ended, for its [`AttemptEndedEvent`].
@@ -295,7 +269,6 @@ where
         rule: end.rule,
         failure: end.failure,
         outstanding: end.outstanding,
-        lsn: lsn(ctx),
         retry_at: end.retry_at,
     });
     put_event(ctx, invocation_id, metadata, event)?;

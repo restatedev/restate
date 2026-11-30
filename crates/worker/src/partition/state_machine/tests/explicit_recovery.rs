@@ -624,93 +624,103 @@ async fn attempt_record() {
     let end = ErEffectKind::End(ResponseResult::Success(Bytes::new()));
     apply_next(&mut test_env, &mut log, at(2, end)).await;
 
-    let mut events = test_env.read_journal_events(&inv.id).await;
-    events.sort_by_key(|event| match event {
-        Event::AttemptStarted(e) => e.lsn,
-        Event::AttemptEnded(e) => e.lsn,
-        Event::ActionRecorded(e) => e.lsn,
-        Event::SpanStarted(e) => e.lsn,
-        Event::SpanEnded(e) => e.lsn,
-        Event::ResultDelivered(e) => e.lsn,
-        _ => None,
-    });
+    let mut events = test_env.read_journal_events_with_lsn(&inv.id).await;
+    events.sort_by_key(|(lsn, _)| *lsn);
     assert_eq!(
         events,
         vec![
-            Event::AttemptStarted(AttemptStartedEvent {
-                attempt: 1,
-                deployment_id: deployment_id.to_string(),
-                protocol_version: 1,
-                cause: Some(AttemptCause::First),
-                woken_by: None,
-                lsn: Some(3),
-                // The run, not the attempt's start.
-                scheduled_at: Some(log.created_at(2)),
-            }),
-            Event::ActionRecorded(ActionRecordedEvent {
-                attempt: 1,
-                action: Box::new(call_record),
-                lsn: Some(4),
-            }),
-            Event::ActionRecorded(ActionRecordedEvent {
-                attempt: 1,
-                action: Box::new(group_record),
-                lsn: Some(6),
-            }),
-            Event::SpanStarted(SpanStartedEvent {
-                attempt: 1,
-                span_id: 1,
-                parent_span_id: None,
-                name: "thinking".to_owned(),
-                lsn: Some(7),
-            }),
-            Event::SpanEnded(SpanEndedEvent {
-                attempt: 1,
-                span_id: 1,
-                outcome: SpanOutcome::Value,
-                value: Some("done".to_owned()),
-                failure: None,
-                lsn: Some(8),
-            }),
-            Event::ResultDelivered(ResultDeliveredEvent {
-                attempt: 1,
-                result_id: 9,
-                variant: ResultVariant::Value,
-                lsn: Some(9),
-            }),
-            Event::AttemptEnded(AttemptEndedEvent {
-                attempt: 1,
-                reason: "suspend".to_owned(),
-                outcome: Some(AttemptOutcome::Suspended),
-                rule: Some(6),
-                failure: None,
-                outstanding: vec![waiting],
-                lsn: Some(10),
-                retry_at: None,
-            }),
-            Event::AttemptStarted(AttemptStartedEvent {
-                attempt: 2,
-                deployment_id: deployment_id.to_string(),
-                protocol_version: 1,
-                cause: Some(AttemptCause::WakeUp),
-                woken_by: Some(WokenBy {
-                    kind: WakeUpKind::Signal,
-                    result_id: None,
-                    signal_name: Some("approval".to_owned()),
-                }),
-                lsn: Some(13),
-                scheduled_at: Some(log.created_at(12)),
-            }),
-            Event::AttemptEnded(AttemptEndedEvent {
-                attempt: 2,
-                reason: "end".to_owned(),
-                outcome: Some(AttemptOutcome::Returned),
-                rule: None,
-                failure: None,
-                outstanding: vec![],
-                lsn: Some(14),
-                retry_at: None,
-            }),
+            (
+                3,
+                Event::AttemptStarted(AttemptStartedEvent {
+                    attempt: 1,
+                    deployment_id: deployment_id.to_string(),
+                    protocol_version: 1,
+                    cause: Some(AttemptCause::First),
+                    woken_by: None,
+                    // The run, not the attempt's start.
+                    scheduled_at: Some(log.created_at(2)),
+                })
+            ),
+            (
+                4,
+                Event::ActionRecorded(ActionRecordedEvent {
+                    attempt: 1,
+                    action: Box::new(call_record),
+                })
+            ),
+            (
+                6,
+                Event::ActionRecorded(ActionRecordedEvent {
+                    attempt: 1,
+                    action: Box::new(group_record),
+                })
+            ),
+            (
+                7,
+                Event::SpanStarted(SpanStartedEvent {
+                    attempt: 1,
+                    span_id: 1,
+                    parent_span_id: None,
+                    name: "thinking".to_owned(),
+                })
+            ),
+            (
+                8,
+                Event::SpanEnded(SpanEndedEvent {
+                    attempt: 1,
+                    span_id: 1,
+                    outcome: SpanOutcome::Value,
+                    value: Some("done".to_owned()),
+                    failure: None,
+                })
+            ),
+            (
+                9,
+                Event::ResultDelivered(ResultDeliveredEvent {
+                    attempt: 1,
+                    result_id: 9,
+                    variant: ResultVariant::Value,
+                })
+            ),
+            (
+                10,
+                Event::AttemptEnded(AttemptEndedEvent {
+                    attempt: 1,
+                    reason: "suspend".to_owned(),
+                    outcome: Some(AttemptOutcome::Suspended),
+                    rule: Some(6),
+                    failure: None,
+                    outstanding: vec![waiting],
+                    retry_at: None,
+                })
+            ),
+            (
+                13,
+                Event::AttemptStarted(AttemptStartedEvent {
+                    attempt: 2,
+                    deployment_id: deployment_id.to_string(),
+                    protocol_version: 1,
+                    cause: Some(AttemptCause::WakeUp),
+                    woken_by: Some(WokenBy {
+                        kind: WakeUpKind::Signal,
+                        result_id: None,
+                        signal_name: Some("approval".to_owned()),
+                    }),
+                    scheduled_at: Some(log.created_at(12)),
+                })
+            ),
+            (
+                14,
+                Event::AttemptEnded(AttemptEndedEvent {
+                    attempt: 2,
+                    reason: "end".to_owned(),
+                    outcome: Some(AttemptOutcome::Returned),
+                    rule: None,
+                    failure: None,
+                    outstanding: vec![],
+                    retry_at: None,
+                })
+            ),
         ]
     );
     test_env.shutdown().await;
@@ -1011,10 +1021,8 @@ async fn idle_restarts_are_bounded() {
         4
     );
     assert_that!(
-        test_env.read_journal_events(&inv.id).await,
-        contains(pat!(Event::TransientError(pat!(
-            restate_types::journal_events::TransientErrorEvent { lsn: eq(Some(42)) }
-        ))))
+        test_env.read_journal_events_with_lsn(&inv.id).await,
+        contains((eq(42), pat!(Event::TransientError(_))))
     );
 
     // A restart for a reason of the runtime's own never counts, and resets the retry counters.
@@ -1118,13 +1126,11 @@ async fn kill_pause_resume_and_purge() {
         status(&mut test_env, inv.id).await,
         pat!(InvocationStatus::Paused(_))
     );
-    // The pause's event carries the log position, as the attempt record does (`apply` applies
-    // at position 1).
+    // The pause's event is stored at the log position of its record, as the attempt record is
+    // (`apply` applies at position 1).
     assert_that!(
-        test_env.read_journal_events(&inv.id).await,
-        contains(pat!(Event::Paused(pat!(
-            restate_types::journal_events::PausedEvent { lsn: eq(Some(1)) }
-        ))))
+        test_env.read_journal_events_with_lsn(&inv.id).await,
+        contains((eq(1), pat!(Event::Paused(_))))
     );
     test_env
         .apply(commands::ResumeInvocationCommand::test_envelope(

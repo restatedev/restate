@@ -130,12 +130,9 @@ async fn key_ordered_reads_come_out_in_their_declared_orders() {
             WriteJournalTable::put_journal_entry(&mut tx, id, index, &entry, &[], None).unwrap();
         }
         for lsn in 0..2 {
-            let event = Event::Paused(PausedEvent {
-                last_failure: None,
-                lsn: None,
-            });
-            let view = EventView::new(now, lsn as u32, RawEvent::from(event));
-            tx.put_journal_event(id, view, lsn).unwrap();
+            let event = Event::Paused(PausedEvent { last_failure: None });
+            let view = EventView::new(now, lsn as u32, lsn, RawEvent::from(event));
+            tx.put_journal_event(id, view).unwrap();
         }
     }
     // Unscoped records only, which all live in one of the two layouts.

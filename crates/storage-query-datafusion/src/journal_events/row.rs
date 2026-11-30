@@ -27,6 +27,7 @@ pub(crate) fn append_journal_event_row(
 
     row.appended_at(journal_event.append_time.as_u64() as i64);
     row.after_journal_entry_index(journal_event.after_journal_entry_index);
+    row.lsn(journal_event.lsn);
     row.fmt_event_type(journal_event.event.ty());
 
     if row.is_event_json_defined()

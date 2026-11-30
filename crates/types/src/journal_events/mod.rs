@@ -83,10 +83,6 @@ pub struct TransientErrorEvent {
     pub related_command_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related_command_type: Option<CommandType>,
-    /// Set only for an invocation on the explicit recovery protocol family, as in its attempt
-    /// record: the log position of the record that wrote the event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,9 +90,6 @@ pub struct PausedEvent {
     /// This is potentially empty if the service was manually paused
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<TransientErrorEvent>,
-    /// As in [`TransientErrorEvent`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,82 +99,95 @@ pub struct SuspendedEvent {
 
 // --- The record of the attempts of an explicit recovery invocation (docs/14).
 //
-// Every event carries `lsn`, the log position of the record that wrote it: events of one
-// millisecond are ordered by it. Absent in events written before it existed.
+// Events are ordered by the log position of the record that wrote them, kept in the storage
+// key and exposed as the `lsn` column of `sys_journal_events`.
 
-/// Enumerations of the attempt record: serialized, in JSON and in storage, as snake_case names.
-macro_rules! record_enum {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString,
-        )]
-        #[serde(rename_all = "snake_case")]
-        #[strum(serialize_all = "snake_case")]
-        pub enum $name {
-            $($variant),+
-        }
-    };
+// The enumerations of the attempt record are serialized, in JSON and in storage, as snake_case
+// names.
+
+/// Why an attempt started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum AttemptCause {
+    First,
+    Retry,
+    Restart,
+    WakeUp,
+    Resume,
 }
 
-record_enum!(
-    /// Why an attempt started.
-    AttemptCause {
-        First,
-        Retry,
-        Restart,
-        WakeUp,
-        Resume
-    }
-);
-record_enum!(
-    /// What woke a suspended (or paused) invocation.
-    WakeUpKind {
-        Result,
-        Signal,
-        Cancel
-    }
-);
-record_enum!(
-    /// How an attempt ended.
-    AttemptOutcome {
-        Returned,
-        Failed,
-        Restarted,
-        Suspended,
-        Paused,
-        Killed,
-        Lost
-    }
-);
-record_enum!(
-    /// What a suspended attempt was waiting for.
-    OutstandingKind {
-        Call,
-        Attach,
-        SignalRead
-    }
-);
-record_enum!(
-    /// How much of an action is recorded.
-    RecordLevel { Summary, Full }
-);
-record_enum!(
-    /// The state scope of a recorded action.
-    RecordedScope { Object, Invocation }
-);
-record_enum!(
-    /// How a span ended.
-    SpanOutcome { Ok, Value, Failure }
-);
-record_enum!(
-    /// What a delivered result carries.
-    ResultVariant {
-        Value,
-        Failure,
-        Void
-    }
-);
+/// What woke a suspended (or paused) invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum WakeUpKind {
+    Result,
+    Signal,
+    Cancel,
+}
+
+/// How an attempt ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum AttemptOutcome {
+    Returned,
+    Failed,
+    Restarted,
+    Suspended,
+    Paused,
+    Killed,
+    Lost,
+}
+
+/// What a suspended attempt was waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum OutstandingKind {
+    Call,
+    Attach,
+    SignalRead,
+}
+
+/// How much of an action is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RecordLevel {
+    Summary,
+    Full,
+}
+
+/// The state scope of a recorded action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RecordedScope {
+    Object,
+    Invocation,
+}
+
+/// How a span ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum SpanOutcome {
+    Ok,
+    Value,
+    Failure,
+}
+
+/// What a delivered result carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ResultVariant {
+    Value,
+    Failure,
+    Void,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptStartedEvent {
@@ -193,8 +199,6 @@ pub struct AttemptStartedEvent {
     /// Only when `cause` is `wake_up`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub woken_by: Option<WokenBy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
     /// When the scheduler ran the attempt (gave it a slot), in milliseconds since the UNIX epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_at: Option<u64>,
@@ -223,8 +227,6 @@ pub struct AttemptEndedEvent {
     /// What a suspended attempt was waiting on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outstanding: Vec<OutstandingResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
     /// A failed attempt whose retry is delayed: the next one runs not before then, in
     /// milliseconds since the UNIX epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,8 +251,6 @@ pub struct ActionRecordedEvent {
     pub attempt: u32,
     #[serde(flatten)]
     pub action: Box<RecordedAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
 }
 
 /// An action as the record keeps it. A member of an atomic group is one of these too.
@@ -332,8 +332,6 @@ pub struct SpanStartedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_span_id: Option<u32>,
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,8 +344,6 @@ pub struct SpanEndedEvent {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<EventFailure>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +351,4 @@ pub struct ResultDeliveredEvent {
     pub attempt: u32,
     pub result_id: u32,
     pub variant: ResultVariant,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lsn: Option<u64>,
 }
