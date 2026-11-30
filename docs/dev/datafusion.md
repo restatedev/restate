@@ -152,8 +152,10 @@ copied values; detailed DataFusion metric sets retain live counters.
 HTTP `/query` and cluster query gRPC use the same internal diagnostic-context allow-list in
 `admin/src/query_context.rs`. These request headers are not part of the public OpenAPI contract:
 
-- `x-restate-query-client` (for example, `ui`)
-- `x-restate-query-origin` (for example, `built-in`)
+- `x-restate-query-client`: `ui` (the web UI), `restate-cli` or `restatectl`, and for the node's
+  own queries `index-catalog` or `storage-accounting`
+- `x-restate-query-origin`: `user` for SQL a person wrote (the UI's SQL page, `restate sql`,
+  `restatectl sql`), `built-in` for the queries a client or the node generates itself
 - `x-restatecloud-user-id`
 - `x-restatecloud-environment-id`
 - `x-restatecloud-caller-principal`
