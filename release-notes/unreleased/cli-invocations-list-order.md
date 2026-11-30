@@ -15,8 +15,9 @@ When several invocations changed, or were created, at the same millisecond, whic
 last places of a list can differ between runs. The list itself is still shown in a fixed order.
 
 ### Why This Matters
-With indexes enabled (`experimental-enable-indexes`) and query engine V2, the server reads the page
-the CLI asks for from an index instead of reading every invocation of every partition: the default
+With indexes enabled (`experimental-enable-indexes`) and query engine V2 as the default
+(`experimental-enable-query-engine-v2-default`), the server reads the page the CLI asks for from an
+index instead of reading every invocation of every partition: the default
 list, `--order-by created`, `--completion-result`, and the recent invocations of `restate services
 status`. `--all` ordered by the default still reads every invocation.
 

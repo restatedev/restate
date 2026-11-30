@@ -170,14 +170,9 @@ where
     Invocations: InvocationClient + Send + Sync + Clone + 'static,
     Transport: TransportConnect,
 {
-    let default = if state.query_engine_v2_default {
-        QueryEngineVersion::V2
-    } else {
-        QueryEngineVersion::V1
-    };
     query_with_engine(
         state.query_engine.as_ref(),
-        default,
+        state.query_engine.default_version(),
         state.query_operator_tables,
         &headers,
         payload,
@@ -656,7 +651,8 @@ mod tests {
                 tonic::metadata::MetadataValue::from_static(version.as_str()),
             );
             let (_, options) = crate::cluster_controller::grpc_svc_handler::cluster_query_options(
-                &metadata, false,
+                &metadata,
+                QueryEngineVersion::V1,
             )
             .unwrap();
             let session = engine.create_session(options).unwrap();

@@ -8,8 +8,8 @@ default one, V1. V2 plans a query on the node that receives it and runs the
 parts that read partition data on the nodes that own those partitions,
 instead of pulling every row to the receiving node first.
 
-V2 is off by default. When it's enabled, admin `/query` requests choose the
-engine with a header:
+Every node runs both engines, and V1 stays the default. Admin `/query`
+requests choose the engine with a header:
 
 - `X-Restate-Query-Engine: v1` or `v2` selects the engine for one request;
 - the response carries the same header with the engine that served the query,
@@ -21,10 +21,8 @@ engine with a header:
 
 New options, all off by default:
 
-- `experimental-enable-query-engine-v2` starts V2's query task service and
-  allows selecting it;
 - `experimental-enable-query-engine-v2-default` makes V2 the engine for
-  queries that don't select one, and enables V2 on the node too. That covers
+  queries that don't select one. That covers
   the admin API, `restate sql` and `restatectl sql` without `--engine`, the
   other `restate` commands, and the `restatectl` commands that read the
   cluster's tables, such as `status`, `partitions list` and `logs list` with
@@ -43,9 +41,9 @@ V2 is for comparing the two engines on staging clusters: the same query, sent
 once with `v1` and once with `v2`, should return the same rows.
 
 ### Impact on Users
-- Queries keep running on V1 unless you enable
-  `experimental-enable-query-engine-v2` (or its `-default` variant). The
-  operator-level cluster tables
+- Queries keep running on V1 unless they select V2 with the header or
+  `--engine v2`, or you enable `experimental-enable-query-engine-v2-default`.
+  The operator-level cluster tables
   have their own option, `experimental-enable-query-operator-tables`, which
   also works with V1 alone.
 - V2 uses the scheduler's queue stages on its own, with no option to set: for
@@ -110,19 +108,19 @@ once with `v1` and once with `v2`, should return the same rows.
   than v1.8.2, which ignores the selection.
 - V2 needs every participating node on v1.8.2 or newer. A node that runs an
   older version rejects V2's query tasks: the query fails, and the nodes'
-  connection stays up.
+  connection stays up. Queries on V1, the default, are unaffected.
 
 ### Migration Guidance
 To try V2 on a cluster:
 
-1. Upgrade every node to v1.8.2 with V2 disabled.
-2. Set `experimental-enable-query-engine-v2 = true` on every node and restart
-   the nodes.
-3. Send queries with `X-Restate-Query-Engine: v2`, or run
+1. Upgrade every node to v1.8.2.
+2. Send queries with `X-Restate-Query-Engine: v2`, or run
    `restate sql --engine v2 "..."`.
+3. To make V2 the default, set `experimental-enable-query-engine-v2-default =
+   true` on the nodes that serve the admin API and restart them.
 
-When upgrading later, disable V2 first, upgrade every node, then enable it
-again.
+When upgrading later, unset `experimental-enable-query-engine-v2-default`
+first, upgrade every node, then set it again.
 
 ### Examples
 

@@ -151,10 +151,6 @@ where
             self.rule_book_observer,
         );
         rest_state.index_catalog = catalog;
-        rest_state.query_engine_v2_default = Configuration::pinned()
-            .common
-            .experimental
-            .is_query_engine_v2_default_enabled();
         rest_state.query_operator_tables = Configuration::pinned()
             .common
             .experimental
