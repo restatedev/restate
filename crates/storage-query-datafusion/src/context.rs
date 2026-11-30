@@ -14,18 +14,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use codederror::CodedError;
 use datafusion::error::DataFusionError;
+use datafusion::execution::SessionState;
 use datafusion::execution::context::SQLOptions;
 use datafusion::logical_expr::{LogicalPlan, Statement};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use datafusion::prelude::SessionContext;
 use tokio::time::Instant;
-use tracing::{info, instrument};
+use tracing::instrument;
 
+use restate_clock::UniqueTimestamp;
 use restate_core::Metadata;
 use restate_storage_query_api::errors::{QueryExecutionError, SessionError};
 use restate_storage_query_api::{
-    NodeWarnings, QueryEngine, QueryEngineTable, QueryEngineVersion, QueryMetadata, QueryOptions,
-    QueryResult, QuerySession, SessionOptions,
+    NodeWarnings, PendingQueryEnd, QueryEngine, QueryEngineTable, QueryEngineVersion,
+    QueryMetadata, QueryOptions, QueryResult, QuerySession, SessionOptions,
 };
 use restate_types::config::{Configuration, ThrottlingOptions};
 use restate_types::errors::GenericError;
@@ -132,8 +134,50 @@ impl QuerySession for RestateQuerySession {
         // session untouched. Planning and task contexts inherit the typed extension.
         let mut state = self.ctx.state();
         state.config_mut().set_extension(Arc::new(query_ts));
-        let statement = state.sql_to_statement(sql, &datafusion::config::Dialect::PostgreSQL)?;
+        let statement = match state.sql_to_statement(sql, &datafusion::config::Dialect::PostgreSQL)
+        {
+            Ok(statement) => statement,
+            Err(error) => {
+                PendingQueryEnd::unparsed(
+                    QueryEngineVersion::V1,
+                    &self.session_id,
+                    query_ts,
+                    planning_started.into_std(),
+                    &error,
+                );
+                return Err(error.into());
+            }
+        };
         let redacted_sql = redact_statement(&statement);
+        // Logs "Executing query" now, before planning, and the query's end if it fails
+        // or is dropped before it has an output stream, which logs its end otherwise.
+        let end = PendingQueryEnd::start(
+            QueryEngineVersion::V1,
+            &self.session_id,
+            query_ts,
+            planning_started.into_std(),
+            &self.opts.headers,
+            &redacted_sql,
+        );
+        let result = self
+            .plan_and_execute(state, statement, redacted_sql, query_ts, planning_started)
+            .await;
+        end.settle(&result);
+        result
+    }
+}
+
+impl RestateQuerySession {
+    /// Plans the parsed `statement` and starts executing it. `execute` logs the
+    /// query's end when this fails.
+    async fn plan_and_execute(
+        &self,
+        state: SessionState,
+        statement: datafusion::sql::parser::Statement,
+        redacted_sql: ReString,
+        query_ts: UniqueTimestamp,
+        planning_started: Instant,
+    ) -> Result<QueryResult, QueryExecutionError> {
         let plan = state.statement_to_plan(statement).await?;
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -161,7 +205,6 @@ impl QuerySession for RestateQuerySession {
             redacted_sql,
             planning_duration: planning_started.elapsed(),
         };
-        info!(target: "query_engine", session = %metadata.session_id, query_ts = metadata.query_ts.as_u64(), headers = ?metadata.headers, query = %metadata.redacted_sql, "Executing query");
         let node_warnings = collect_node_warnings(&physical_plan);
         let execution_started = Instant::now();
         let stream = execute_stream(Arc::clone(&physical_plan), task_ctx)?;
@@ -169,6 +212,8 @@ impl QuerySession for RestateQuerySession {
             stream,
             physical_plan,
             node_warnings,
+            &metadata,
+            QueryEngineVersion::V1,
             planning_started,
             execution_started,
         );
@@ -253,6 +298,7 @@ mod tests {
     use restate_core::MetadataKind;
     use restate_core::test_env::TestCoreEnv;
     use restate_storage_query_api::errors::SessionError;
+    use restate_storage_query_api::test_util::QueryLog;
     use restate_storage_query_api::{
         QueryEngine, QueryEngineVersion, QueryOperatorStats, QueryOptions, QuerySession,
         QueryStatus, SessionOptions, SessionTable,
@@ -479,6 +525,70 @@ mod tests {
         assert_eq!(dropped.status, QueryStatus::Completed);
         assert_eq!(dropped.execution_duration, after.execution_duration);
         assert_eq!(dropped.total_duration, after.total_duration);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_query_that_starts_logs_one_end() {
+        let log = QueryLog::capture();
+        let env = DataFusionEnv::new(10 * 1024 * 1024, None, None, &HashMap::new())
+            .unwrap()
+            .with_mock_clock(MockClock::new())
+            .unwrap();
+        let engine = Arc::new(DataFusionQueryEngine::from_env(env, None));
+        let session = engine.create_session(SessionOptions::default()).unwrap();
+        let result = session
+            .execute(
+                "SELECT SUM(n) FROM (VALUES (1), (2), (3)) AS t(n)",
+                QueryOptions {},
+            )
+            .await
+            .unwrap();
+        let completed_ts = result.metadata.query_ts.as_u64().to_string();
+        let batches: Vec<_> = result.stream.try_collect().await.unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert!(
+            session
+                .execute("SELECT * FROM no_such_table", QueryOptions {})
+                .await
+                .is_err()
+        );
+        assert!(session.execute("SELEC 1", QueryOptions {}).await.is_err());
+
+        // Each start line has one end line with its `query_ts`. SQL that doesn't
+        // parse has only an end line.
+        let lines = log.lines();
+        let query_ts = |line: &String| {
+            let rest = line.split(" query_ts=").nth(1).expect("query_ts");
+            rest.split(' ').next().unwrap().to_owned()
+        };
+        let starts: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("message=Executing query"))
+            .map(query_ts)
+            .collect();
+        let ends: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("message=Query finished"))
+            .collect();
+        assert_eq!((starts.len(), ends.len()), (2, 3), "{lines:#?}");
+        let [completed, failed, unparsed] = ends[..] else {
+            unreachable!()
+        };
+        assert_eq!(starts, [query_ts(completed), query_ts(failed)]);
+        assert_eq!(query_ts(completed), completed_ts);
+        assert!(
+            completed.contains(r#"status="completed""#) && completed.contains(" rows=1 "),
+            "{completed}"
+        );
+        assert!(
+            failed.contains(r#"status="failed" error_kind="plan""#),
+            "{failed}"
+        );
+        assert!(
+            unparsed.contains(r#"status="failed" error_kind="sql""#),
+            "{unparsed}"
+        );
+        assert!(!starts.contains(&query_ts(unparsed)));
     }
 
     #[restate_core::test]

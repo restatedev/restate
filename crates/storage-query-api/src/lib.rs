@@ -34,7 +34,7 @@ pub mod table_docs;
 pub mod tables;
 mod writer;
 
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
 pub use scan::{RecordsOf, Table};
@@ -53,7 +53,8 @@ pub use datafusion::physical_plan::metrics;
 use restate_util_string::ReString;
 
 pub use diagnostics::{
-    QueryDiagnostics, QueryMetadata, QueryOperatorStats, QueryStats, QueryStatus,
+    OperatorMetrics, PendingQueryEnd, QueryDiagnostics, QueryEnd, QueryMetadata,
+    QueryOperatorStats, QueryStats, QueryStatus,
 };
 pub use engine::{
     NodeWarning, NodeWarnings, QUERY_CLIENT_HEADER, QUERY_ORIGIN_HEADER, QueryEngine,

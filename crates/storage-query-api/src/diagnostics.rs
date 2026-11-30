@@ -8,15 +8,20 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::time::Duration;
+use std::fmt;
+use std::time::{Duration, Instant};
 
+use datafusion::common::{DataFusionError, human_readable_duration};
+use datafusion::physical_plan::ExecutionPlan;
 use http::HeaderMap;
+use tracing::info;
 
 use restate_clock::UniqueTimestamp;
 use restate_util_string::ReString;
 
-use crate::NodeWarning;
-use crate::metrics::MetricsSet;
+use crate::errors::QueryExecutionError;
+use crate::metrics::{Metric, MetricType, MetricValue, MetricsSet};
+use crate::{NodeWarning, QueryEngineVersion};
 
 /// Information known before result streaming starts.
 #[derive(Debug, Clone)]
@@ -51,17 +56,31 @@ pub trait QueryDiagnostics: Send + Sync {
     fn warnings(&self) -> Vec<NodeWarning>;
 }
 
-/// State of the output stream, not an acknowledgement of remote-task cleanup.
+/// State of the output stream, or how a query ended before it had one. Not an
+/// acknowledgement of remote-task cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryStatus {
     /// The stream has not yet ended or been dropped.
     Running,
     /// Normal end of stream. Warnings can still indicate partial node results.
     Completed,
-    /// The output stream yielded an execution error.
+    /// The output stream yielded an execution error; or the query failed before it
+    /// had one, while it was parsed, planned or started; or its thread panicked.
     Failed,
-    /// The consumer dropped the stream before observing its end or an error.
+    /// The consumer dropped the stream before observing its end or an error, or the
+    /// caller dropped the query before it had a stream.
     Cancelled,
+}
+
+impl QueryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueryStatus::Running => "running",
+            QueryStatus::Completed => "completed",
+            QueryStatus::Failed => "failed",
+            QueryStatus::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Lightweight summary, independent of detailed operator metrics and warnings.
@@ -78,6 +97,13 @@ pub struct QueryStats {
     /// Rows and batches yielded by the output stream, not sums over operators.
     pub output_rows: u64,
     pub output_batches: u64,
+    /// Wall time since the stream last yielded a batch, or since execution started
+    /// if it hasn't yet. Stops when the stream ends or is dropped.
+    pub since_last_batch: Duration,
+    /// Whether the consumer's last poll found no batch ready, so it was waiting for
+    /// the engine rather than the engine for it. For a cancelled query, whether the
+    /// consumer gave up waiting, for example on a timeout, or stopped reading.
+    pub awaiting_engine: bool,
 }
 
 /// Preserves the operator tree, partition identities, and labels without aggregation.
@@ -86,4 +112,345 @@ pub struct QueryOperatorStats {
     pub name: ReString,
     pub metrics: Option<MetricsSet>,
     pub children: Vec<QueryOperatorStats>,
+}
+
+/// How a query ended. [`Self::log`] writes it as "Query finished" under the
+/// `query_engine` target. A query that logs "Executing query"
+/// ([`PendingQueryEnd::start`]) logs exactly one "Query finished" with the same
+/// `session` and `query_ts`. SQL that doesn't parse into a statement has no
+/// redacted text to show, so it logs only "Query finished"
+/// ([`PendingQueryEnd::unparsed`]).
+pub struct QueryEnd<'a> {
+    pub engine: QueryEngineVersion,
+    pub session_id: &'a str,
+    pub query_ts: UniqueTimestamp,
+    pub stats: QueryStats,
+    /// The kind of the error a failed query yielded, see [`crate::errors::error_kind`].
+    pub error_kind: Option<&'static str>,
+    /// Warnings of nodes whose results are missing or partial.
+    pub warnings: usize,
+    /// The executed plan, whose operators' metrics are logged. `None` for a query
+    /// that ended before it had one.
+    pub plan: Option<&'a dyn ExecutionPlan>,
+}
+
+impl QueryEnd<'_> {
+    pub fn log(&self) {
+        let stats = &self.stats;
+        // Who was waiting for whom when the consumer dropped the stream.
+        let waiting_for =
+            (stats.status == QueryStatus::Cancelled).then_some(if stats.awaiting_engine {
+                "engine"
+            } else {
+                "consumer"
+            });
+        info!(
+            target: "query_engine",
+            session = %self.session_id,
+            query_ts = self.query_ts.as_u64(),
+            engine = self.engine.as_str(),
+            status = stats.status.as_str(),
+            error_kind = self.error_kind,
+            waiting_for,
+            rows = stats.output_rows,
+            batches = stats.output_batches,
+            elapsed = %readable(stats.total_duration),
+            planning = %readable(stats.total_duration.saturating_sub(stats.execution_duration)),
+            since_last_batch = %readable(stats.since_last_batch),
+            warnings = self.warnings,
+            operators = self.plan.map(|plan| tracing::field::display(OperatorMetrics(plan))),
+            "Query finished"
+        );
+    }
+}
+
+/// A query from its "Executing query" line until it has an output stream, which
+/// then logs its end. [`Self::start`] logs the start line; [settle](Self::settle)
+/// it with the result of planning and starting the query:
+///
+/// - An error ends the query: "Query finished" with `status="failed"`.
+/// - Dropped unsettled, because the caller dropped the query meanwhile, for
+///   example on a disconnect, it logs `status="cancelled"` with
+///   `waiting_for="engine"`, or `status="failed"` with `error_kind="panic"` if its
+///   thread is panicking.
+///
+/// Either way, all of the query's time counts as planning.
+#[must_use = "dropping it logs the query as cancelled"]
+pub struct PendingQueryEnd<'a> {
+    engine: QueryEngineVersion,
+    session_id: &'a str,
+    query_ts: UniqueTimestamp,
+    started: Instant,
+    settled: bool,
+}
+
+impl<'a> PendingQueryEnd<'a> {
+    /// Logs "Executing query" for a query whose SQL parsed, as `redacted_sql`.
+    /// `started` is when the query arrived, from which planning is timed.
+    pub fn start(
+        engine: QueryEngineVersion,
+        session_id: &'a str,
+        query_ts: UniqueTimestamp,
+        started: Instant,
+        headers: &HeaderMap,
+        redacted_sql: &str,
+    ) -> Self {
+        info!(
+            target: "query_engine",
+            session = %session_id,
+            query_ts = query_ts.as_u64(),
+            engine = engine.as_str(),
+            headers = ?headers,
+            query = %redacted_sql,
+            "Executing query"
+        );
+        Self {
+            engine,
+            session_id,
+            query_ts,
+            started,
+            settled: false,
+        }
+    }
+
+    /// Logs the end of a query whose SQL didn't parse into a statement, which
+    /// logged no "Executing query".
+    pub fn unparsed(
+        engine: QueryEngineVersion,
+        session_id: &str,
+        query_ts: UniqueTimestamp,
+        started: Instant,
+        error: &DataFusionError,
+    ) {
+        log_end_before_output(
+            engine,
+            session_id,
+            query_ts,
+            started,
+            Some(crate::errors::error_kind(error)),
+        );
+    }
+
+    /// Logs the query's end if planning or starting it failed. Otherwise its
+    /// output stream logs it.
+    pub fn settle<T>(mut self, result: &Result<T, QueryExecutionError>) {
+        self.settled = true;
+        if let Err(error) = result {
+            // Irrefutable, so that a new kind of error has to say how it ends the query.
+            let QueryExecutionError::DataFusion(error) = error;
+            self.log(Some(crate::errors::error_kind(error)));
+        }
+    }
+
+    fn log(&self, error_kind: Option<&'static str>) {
+        log_end_before_output(
+            self.engine,
+            self.session_id,
+            self.query_ts,
+            self.started,
+            error_kind,
+        );
+    }
+}
+
+impl Drop for PendingQueryEnd<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.log(std::thread::panicking().then_some(crate::errors::PANIC_ERROR_KIND));
+        }
+    }
+}
+
+/// Logs the end of a query that never had an output stream: failed, with
+/// `error_kind`, or else cancelled. All of its time counts as planning.
+fn log_end_before_output(
+    engine: QueryEngineVersion,
+    session_id: &str,
+    query_ts: UniqueTimestamp,
+    started: Instant,
+    error_kind: Option<&'static str>,
+) {
+    let elapsed = started.elapsed();
+    QueryEnd {
+        engine,
+        session_id,
+        query_ts,
+        stats: QueryStats {
+            status: if error_kind.is_some() {
+                QueryStatus::Failed
+            } else {
+                QueryStatus::Cancelled
+            },
+            total_duration: elapsed,
+            execution_duration: Duration::ZERO,
+            output_rows: 0,
+            output_batches: 0,
+            since_last_batch: elapsed,
+            // Cancelled, its caller was still waiting for the engine.
+            awaiting_engine: error_kind.is_none(),
+        },
+        error_kind,
+        warnings: 0,
+        plan: None,
+    }
+    .log();
+}
+
+/// `duration` as DataFusion shows its metrics' times, such as `elapsed_compute`:
+/// `5.93ms`, `1.23s`.
+fn readable(duration: Duration) -> String {
+    human_readable_duration(u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The metrics that the operators of an executed plan recorded on this node, for a
+/// log line: `Name(metric=value, ...)` for each operator, in plan order. Only
+/// DataFusion's summary metrics (rows, bytes and compute time an operator output)
+/// and counters are shown, summed over partitions and labels, and only those that
+/// aren't zero: per-expression timings, batch counts and timestamps are left out,
+/// and so are ratios and pruning metrics, which have no single value.
+/// Operators' expressions aren't shown, so neither is any literal from the query.
+///
+/// A distributed plan's own operators show only what they recorded on this node,
+/// and a plan that executes a copy of its children, as datafusion-distributed's
+/// `DistributedExec` does, shows nothing below itself.
+pub struct OperatorMetrics<'a>(pub &'a dyn ExecutionPlan);
+
+impl OperatorMetrics<'_> {
+    /// Operators shown before the rest are elided.
+    const MAX_OPERATORS: usize = 32;
+
+    fn is_shown(metric: &Metric) -> bool {
+        let value = metric.value();
+        let kind_shown = match value {
+            MetricValue::Ratio { .. } | MetricValue::PruningMetrics { .. } => false,
+            MetricValue::OutputRows(_)
+            | MetricValue::OutputBytes(_)
+            | MetricValue::SpillCount(_)
+            | MetricValue::SpilledBytes(_)
+            | MetricValue::SpilledRows(_)
+            | MetricValue::Count { .. } => true,
+            _ => metric.metric_type() == MetricType::Summary,
+        };
+        kind_shown && value.as_usize() != 0
+    }
+}
+
+impl fmt::Display for OperatorMetrics<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = 0;
+        let mut stack = vec![self.0];
+        while let Some(plan) = stack.pop() {
+            stack.extend(
+                plan.children()
+                    .into_iter()
+                    .rev()
+                    .map(|child| child.as_ref()),
+            );
+            let Some(metrics) = plan.metrics() else {
+                continue;
+            };
+            let metrics = metrics
+                .aggregate_by_name()
+                .sorted_for_display()
+                .timestamps_removed();
+            let mut values = metrics.iter().filter(|metric| Self::is_shown(metric));
+            let Some(first) = values.next() else {
+                continue;
+            };
+            if shown == Self::MAX_OPERATORS {
+                return f.write_str(" ...");
+            }
+            if shown > 0 {
+                f.write_str(" ")?;
+            }
+            shown += 1;
+            write!(f, "{}({first}", plan.name())?;
+            for metric in values {
+                write!(f, ", {metric}")?;
+            }
+            f.write_str(")")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::sql::parser::DFParser;
+
+    use super::*;
+    use crate::test_util::QueryLog;
+
+    #[test]
+    fn a_query_that_ends_before_its_output_logs_one_end() {
+        let log = QueryLog::capture();
+        let start = || {
+            PendingQueryEnd::start(
+                QueryEngineVersion::V2,
+                "session",
+                UniqueTimestamp::MIN,
+                Instant::now(),
+                &HeaderMap::new(),
+                "SELECT ?",
+            )
+        };
+        // Planned and started: the output stream logs the end.
+        start().settle(&Ok::<(), QueryExecutionError>(()));
+        start().settle(&Err::<(), _>(QueryExecutionError::DataFusion(
+            DataFusionError::Plan("no table named 'secret'".into()),
+        )));
+        // The caller dropped the query while it was planned; a panic dropped it.
+        drop(start());
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _end = start();
+                panic!("while planning");
+            })
+            .is_err()
+        );
+        let unparsed = DFParser::parse_sql("SELEC 1").unwrap_err();
+        PendingQueryEnd::unparsed(
+            QueryEngineVersion::V2,
+            "session",
+            UniqueTimestamp::MIN,
+            Instant::now(),
+            &unparsed,
+        );
+
+        let lines = log.lines();
+        let starts = lines
+            .iter()
+            .filter(|line| line.contains("message=Executing query"))
+            .count();
+        let ends: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("message=Query finished"))
+            .collect();
+        assert_eq!((starts, ends.len()), (4, 4), "{lines:#?}");
+        let [failed, cancelled, panicked, unparsed] = ends[..] else {
+            unreachable!()
+        };
+        assert!(
+            failed.contains(r#"status="failed" error_kind="plan""#),
+            "{failed}"
+        );
+        assert!(
+            !failed.contains("secret"),
+            "messages are never logged: {failed}"
+        );
+        assert!(
+            cancelled.contains(r#"status="cancelled" waiting_for="engine""#),
+            "{cancelled}"
+        );
+        assert!(
+            panicked.contains(r#"status="failed" error_kind="panic""#),
+            "{panicked}"
+        );
+        assert!(
+            unparsed.contains(r#"status="failed" error_kind="sql""#),
+            "{unparsed}"
+        );
+        // None of them had a plan to show.
+        assert!(ends.iter().all(|line| !line.contains("operators")));
+    }
 }
