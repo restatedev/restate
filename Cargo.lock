@@ -7956,7 +7956,6 @@ dependencies = [
  "ahash",
  "anyhow",
  "arc-swap",
- "assert2",
  "async-trait",
  "axum",
  "bytes",
@@ -9479,8 +9478,8 @@ dependencies = [
 
 [[package]]
 name = "restate-web-ui"
-version = "1.1.9"
-source = "git+https://github.com/restatedev/restate-web-ui-crate?tag=v1.1.9#bc109ac99b7906168173ced877648b3b66f6b96b"
+version = "1.1.10"
+source = "git+https://github.com/restatedev/restate-web-ui-crate?tag=v1.1.10#aa9712c91ecfd8a3e0b294ba346f9a33776fdcca"
 
 [[package]]
 name = "restate-worker"
@@ -9501,6 +9500,7 @@ dependencies = [
  "metrics",
  "opentelemetry",
  "parking_lot 0.12.5",
+ "priority-queue",
  "prost",
  "rand 0.10.2",
  "restate-bifrost",

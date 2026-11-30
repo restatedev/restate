@@ -20,11 +20,12 @@ use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::cast::as_boolean_array;
-use datafusion::common::config::ConfigOptions;
+use datafusion::common::config::{ConfigEntry, ConfigExtension, ConfigOptions, ExtensionOptions};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics, exec_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::col;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col};
+use datafusion::physical_expr::utils::reassign_expr_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
 };
@@ -32,6 +33,9 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, SchedulingType};
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
+};
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
@@ -52,8 +56,10 @@ use prost::Message;
 
 use restate_storage_query_api::ordering::OrderFunction;
 use restate_types::GenerationalNodeId;
+use restate_types::config::Configuration;
 use restate_types::identifiers::PartitionId;
 use restate_types::partition_table::Partition;
+use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
 
 use crate::access::{
@@ -269,6 +275,13 @@ struct SourcePlan {
     descriptor: SourceDescriptor,
     schema: SchemaRef,
     predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// Dynamic filters a hash join or a Top-K above pushed into this source
+    /// ([`DynamicFilterPhysicalExpr`]): conditions found while the query runs,
+    /// such as the keys a join's build side holds. Kept apart from the
+    /// planning-time `predicate`, which prepares the read; each only ever drops
+    /// rows the operator that published it discards, so the source checks them
+    /// on every row it emits, after its fetch.
+    dynamic: Vec<Arc<dyn PhysicalExpr>>,
     properties: Arc<PlanProperties>,
     binding: Option<LocalBinding>,
     metrics: ExecutionPlanMetricsSet,
@@ -664,6 +677,7 @@ impl SourcePlan {
             descriptor,
             schema,
             predicate,
+            dynamic: Vec::new(),
             properties,
             binding,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -717,14 +731,19 @@ impl SourcePlan {
         if matches!(work, SourceWork::MultiGet(_)) && !reader.supports_primary_lookup() {
             return exec_err!("local query source has incompatible primary lookup capability");
         }
+        // A read takes the source's limit only if it always keeps the order the
+        // limit is for. An index read can scan instead, out of order, where the
+        // index isn't usable on the partition, such as while it is built: its
+        // first rows are then any rows, and only the sort that follows, under
+        // the fallback's bound, keeps the right ones. The source's own fetch
+        // still ends an index read in order.
+        let limit = match work {
+            SourceWork::IndexScan(_) => None,
+            _ => limit.map(|limit| limit as usize),
+        };
         let prepare = |access| {
             Arc::clone(&reader)
-                .prepare_read(
-                    access,
-                    Arc::clone(schema),
-                    predicate.clone(),
-                    limit.map(|l| l as usize),
-                )
+                .prepare_read(access, Arc::clone(schema), predicate.clone(), limit)
                 .map_err(external)
         };
         // Scans prepare once from the predicate and share it across partitions;
@@ -816,11 +835,74 @@ impl SourcePlan {
         Some(source)
     }
 
+    /// How this source reads the rows a complete dynamic filter admits, if it
+    /// can: a scan of a whole partition, without conditions of its own, reads the
+    /// keys the filter names by key, if its source reads by primary key, or
+    /// narrows its scan to the filter's conditions otherwise ([`Keyed`]). A scan
+    /// with conditions may already read only a few of the partition's rows, such
+    /// as one virtual object's, fewer than the join's keys: it keeps its read,
+    /// and checks the filter on every row. So does a scan with a limit: the limit
+    /// takes the first rows of the scan, where a read by key would take the first
+    /// of the rows that match.
+    fn dynamic_lookup(&self, manager: &SourceRegistry) -> Option<DynamicLookup> {
+        if self.dynamic.is_empty()
+            || self.predicate.is_some()
+            || self.descriptor.limit.is_some()
+            || !matches!(self.descriptor.work, SourceWork::TableScan(_))
+        {
+            return None;
+        }
+        Some(DynamicLookup {
+            filters: self.dynamic.clone(),
+            select: manager.primary_access(&self.descriptor.table),
+            reader: manager.local_partition_scanner(&self.descriptor.table)?,
+            schema: Arc::clone(&self.schema),
+        })
+    }
+
+    /// Takes the dynamic filters among the `filters` the last filter pushdown
+    /// offers: a hash join's keys, a Top-K's threshold. Each is rebound to the
+    /// source's columns by name, as V1's sources do. `None` if it took none.
+    ///
+    /// Every filter is reported as not pushed down, so that the operators above
+    /// keep checking them: a source sees a dynamic filter's updates only from
+    /// its next batch on, and drops nothing until it is published.
+    ///
+    /// Takes none with `admin.query-engine.disable-dynamic-filters`: joins then
+    /// attach none either, as before.
+    fn accept_dynamic_filters(
+        &self,
+        phase: FilterPushdownPhase,
+        filters: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>,
+        options: &ConfigOptions,
+    ) -> Result<(Vec<PushedDown>, Option<Self>)> {
+        let enabled = dynamic_filters_enabled(options);
+        let mut accepted = Vec::new();
+        let mut pushed = Vec::new();
+        for filter in filters {
+            if enabled
+                && phase == FilterPushdownPhase::Post
+                && filter.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
+            {
+                accepted.push(reassign_expr_columns(filter, &self.schema)?);
+            }
+            pushed.push(PushedDown::No);
+        }
+        if accepted.is_empty() {
+            return Ok((pushed, None));
+        }
+        let mut source = self.clone();
+        source.dynamic.extend(accepted);
+        Ok((pushed, Some(source)))
+    }
+
     /// What a partition read checks before it emits a row: the scan's whole
     /// planning-time predicate, if all of it is in the safe subset
     /// ([`emission`]), else nothing. Only for table and index scans without a
-    /// source fetch: the reader stops after that many raw rows, which a later
-    /// filter couldn't make up for.
+    /// source fetch. A fetch reaches a source only where no condition above it
+    /// remains to check, so its rows need no filter; a table scan's reader also
+    /// stops after that many raw rows, which a later filter couldn't make up
+    /// for.
     pub(super) fn emission_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         if self.descriptor.limit.is_some()
             || !matches!(
@@ -834,6 +916,17 @@ impl SourcePlan {
     }
 
     fn execute(&self, lane: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let rows = self.read(lane, context)?;
+        // After the fetch: a dynamic filter drops only rows its publisher would
+        // discard, so it can't change which rows the fetch should have kept.
+        Ok(self
+            .dynamic
+            .iter()
+            .fold(rows, |rows, filter| filtered(rows, Arc::clone(filter))))
+    }
+
+    /// The rows the source reads, before its dynamic filters.
+    fn read(&self, lane: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let Some(binding) = &self.binding else {
             return exec_err!("unbound owner-only storage scan reached the coordinator");
         };
@@ -906,6 +999,9 @@ impl SourcePlan {
             SourceWork::IndexScan(IndexWork { bound, .. }) => bound.map(|bound| bound as usize),
             _ => None,
         };
+        let lookup = self.dynamic_lookup(&manager);
+        let dynamic_lookups = MetricBuilder::new(&self.metrics).counter("dynamic_lookups", lane);
+        let schema = Arc::clone(&self.schema);
         let stream = stream::once(async move {
             if !matches!(
                 manager
@@ -915,6 +1011,31 @@ impl SourcePlan {
             ) {
                 return exec_err!("storage ownership changed for partition {partition}");
             }
+            // A hash join above has read its build side before it reads this one:
+            // if it published the keys that can match, read those, by key or by a
+            // scan narrowed to them.
+            let (prepared, num_keys) = match (&lookup, &scope.snapshot) {
+                (Some(lookup), Some(snapshot)) => {
+                    match lookup.keyed(snapshot.partition_key_range())? {
+                        Keyed::Scan => (prepared, num_keys),
+                        Keyed::Nothing => {
+                            dynamic_lookups.add(1);
+                            let rows: SendableRecordBatchStream =
+                                Box::pin(RecordBatchStreamAdapter::new(schema, stream::empty()));
+                            return Ok(rows);
+                        }
+                        Keyed::Keys(read, keys) => {
+                            dynamic_lookups.add(1);
+                            (read, keys)
+                        }
+                        Keyed::Narrowed(read) => {
+                            dynamic_lookups.add(1);
+                            (read, num_keys)
+                        }
+                    }
+                }
+                _ => (prepared, num_keys),
+            };
             requests.add(1);
             requested_keys.add(num_keys);
             let scope = scope
@@ -950,8 +1071,10 @@ impl SourcePlan {
             stream,
         ));
         // Enforce the physical fetch contract even for registered readers that
-        // treat their limit as a hint. Production readers also stop materializing
-        // at the bound, rather than relying on cancellation after a full batch.
+        // treat their limit as a hint. Readers of table scans and lookups also
+        // stop materializing at the bound, rather than relying on cancellation
+        // after a full batch. An index read takes no bound (`bind_partition`):
+        // it ends here, a batch or so past it, its batches capped at the fetch.
         // The fetch counts emitted rows, so it follows the emission filter.
         Ok(Box::pin(LimitStream::new(
             match emission {
@@ -962,6 +1085,92 @@ impl SourcePlan {
             self.descriptor.limit.map(|l| l as usize),
             metrics,
         )))
+    }
+}
+
+/// A table scan's alternative read, of the rows a complete dynamic filter
+/// admits: by primary key, of the keys the filter names, or a scan narrowed to
+/// the filter's conditions where they name no complete keys. A hash join
+/// publishes its build side's keys as such a filter, an `IN` list when they are
+/// few (DataFusion's `hash_join_inlist_pushdown_max_distinct_values`), before
+/// it reads its probe side; every probe row with another key would be dropped
+/// by the join.
+struct DynamicLookup {
+    filters: Vec<Arc<dyn PhysicalExpr>>,
+    select: Option<crate::access::SelectPrimary>,
+    reader: Arc<dyn ScanPartition>,
+    schema: SchemaRef,
+}
+
+/// How a table scan with dynamic filters reads a partition.
+enum Keyed {
+    /// As planned: no filter is complete yet.
+    Scan,
+    /// Nothing: a filter names keys, none of them in the partition.
+    Nothing,
+    /// The keys a filter names in the partition, by primary key, and how many.
+    Keys(Arc<dyn PreparedPartitionRead>, usize),
+    /// The scan, narrowed to the complete filters' conditions, which name no
+    /// complete keys: journal entries by the invocations a join's build side
+    /// holds, say, which the journal reads by invocation, as it would for the
+    /// same condition in the query.
+    Narrowed(Arc<dyn PreparedPartitionRead>),
+}
+
+impl DynamicLookup {
+    /// The read of the partition of `range`. Only a complete filter counts: an
+    /// incomplete one may still admit more keys. A filter the source's primary
+    /// access can't read complete keys from narrows the scan to its conditions,
+    /// as far as the table can read by them: a hash table lookup for a large
+    /// build side, for one, only by its bounds. Every row is still checked
+    /// against the filters.
+    fn keyed(&self, range: KeyRange) -> Result<Keyed> {
+        let mut conditions = Vec::new();
+        for filter in &self.filters {
+            let Some(dynamic) = filter.downcast_ref::<DynamicFilterPhysicalExpr>() else {
+                continue;
+            };
+            if !dynamic.is_complete() {
+                continue;
+            }
+            let current = dynamic.current()?;
+            let selection = match self.select {
+                Some(select) => select(std::slice::from_ref(&current)).map_err(external)?,
+                None => None,
+            };
+            let Some(selection) = selection else {
+                conditions.push(current);
+                continue;
+            };
+            let Some(keys) = selection.within(range) else {
+                return Ok(Keyed::Nothing);
+            };
+            let count = keys.len();
+            let read = Arc::clone(&self.reader)
+                .prepare_read(
+                    PrimaryRead::MultiGet(Arc::new(keys)),
+                    Arc::clone(&self.schema),
+                    None,
+                    None,
+                )
+                .map_err(external)?;
+            return Ok(Keyed::Keys(read, count));
+        }
+        if conditions.is_empty() {
+            return Ok(Keyed::Scan);
+        }
+        // The table prepares the conditions as it would a query's: those it
+        // can't read by, such as a large build side's hash table lookup, leave
+        // it reading more. Every row is still checked against the filters.
+        let read = Arc::clone(&self.reader)
+            .prepare_read(
+                PrimaryRead::Scan,
+                Arc::clone(&self.schema),
+                Some(datafusion::physical_expr::conjunction(conditions)),
+                None,
+            )
+            .map_err(external)?;
+        Ok(Keyed::Narrowed(read))
     }
 }
 
@@ -1088,12 +1297,283 @@ fn sorted(
         .execute(0, context)
 }
 
+/// Whether a query runs dynamic filters through V2's sources
+/// (`admin.query-engine.disable-dynamic-filters`). Only the node that plans a
+/// query reads the switch, once, when the query starts
+/// ([`DynamicFilterDecision`]), and every planning step reads that decision:
+/// with the switch on, the plan's sources hold no filters, and no relay is
+/// planned, so the nodes that run the query's tasks get none, whatever their
+/// own setting. A plan made outside a query's execution reads the switch as
+/// it is.
+pub(crate) fn dynamic_filters_enabled(options: &ConfigOptions) -> bool {
+    options
+        .extensions
+        .get::<DynamicFilterDecision>()
+        .map_or_else(DynamicFilterDecision::node_setting, |decision| {
+            decision.enabled
+        })
+}
+
+/// A query's decision whether to run dynamic filters, taken once when it
+/// starts, from this node's `disable-dynamic-filters`: a configuration change
+/// during planning can't split one query between the two. Lives in the query's
+/// options, which every planning step sees; SQL can't set it, and tasks don't
+/// carry it, as their plans carry its effect.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DynamicFilterDecision {
+    enabled: bool,
+}
+
+impl DynamicFilterDecision {
+    /// Takes the decision for the query planned with `options`.
+    pub(crate) fn take(options: &mut ConfigOptions) {
+        options.extensions.insert(Self {
+            enabled: Self::node_setting(),
+        });
+    }
+
+    fn node_setting() -> bool {
+        !Configuration::pinned()
+            .admin
+            .query_engine
+            .disable_dynamic_filters
+    }
+}
+
+impl ExtensionOptions for DynamicFilterDecision {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn cloned(&self) -> Box<dyn ExtensionOptions> {
+        Box::new(*self)
+    }
+
+    fn set(&mut self, key: &str, _: &str) -> Result<()> {
+        datafusion::common::config_err!(
+            "{}.{key} follows admin.query-engine.disable-dynamic-filters and can't be set",
+            Self::PREFIX
+        )
+    }
+
+    fn entries(&self) -> Vec<ConfigEntry> {
+        Vec::new()
+    }
+}
+
+impl ConfigExtension for DynamicFilterDecision {
+    const PREFIX: &'static str = "restate_dynamic_filters";
+}
+
 fn source_plan(plan: &dyn ExecutionPlan) -> Option<&SourcePlan> {
     plan.downcast_ref::<TableScanExec>()
         .map(|plan| &plan.0)
         .or_else(|| plan.downcast_ref::<MultiGetExec>().map(|plan| &plan.0))
         .or_else(|| plan.downcast_ref::<IndexScanExec>().map(|plan| &plan.0))
         .or_else(|| plan.downcast_ref::<NodeScanExec>().map(|plan| &plan.0))
+}
+
+/// Gives `copy`, one partition's copy of a partition read's `template` (its
+/// `reset_plan_states`), dynamic filters of its own.
+///
+/// A partition read runs a copy of its template for each partition, several at
+/// a time, and DataFusion's operators share their dynamic filters with every copy
+/// of a plan: one partition's hash join would publish its build keys into the
+/// filter another partition's probe side reads, and drop rows that partition
+/// needs. So each filter an operator of the template publishes, a hash join's, a
+/// Top-K's or an aggregate's, has a counterpart of the copy's own, which the
+/// copy's sources that read it then read. A filter published outside the copy,
+/// such as by a Top-K above the partition read, stays shared: it holds for
+/// every partition.
+///
+/// DataFusion documents running reset copies of a plan at the same time as
+/// unsupported (`reset_plan_states`). How copies should get their own dynamic
+/// filters is open upstream, for DataFusion 57:
+/// <https://github.com/apache/datafusion/issues/19905>. Once DataFusion offers
+/// a way, this function and the deprecated setters it uses can go.
+///
+/// Resetting a Top-K already gives the copy's Top-K a new filter, which its
+/// sources are pointed at. A hash join or an aggregate resets the filter it
+/// shares with the template in place, so the copy's gets a new one. The
+/// copy's operators are paired with the template's by position, not by the ids
+/// of their filters, which differ for a Top-K.
+///
+/// A copy in which nothing reads its operators' filters is returned as it is,
+/// as with dynamic filters off: a filter that is only written can be shared.
+///
+/// Fails if anything but a source of the copy reads a replaced filter: that
+/// reader would keep reading the shared one.
+pub(super) fn own_dynamic_filters(
+    template: &Arc<dyn ExecutionPlan>,
+    copy: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::physical_plan::aggregates::AggregateExec;
+    use datafusion::physical_plan::joins::HashJoinExec;
+
+    // The template's filters, which the copy's sources read, in the order the
+    // copy's operators are visited below (children first): the copy has the
+    // template's shape.
+    fn produced(
+        plan: &Arc<dyn ExecutionPlan>,
+        filters: &mut Vec<Arc<DynamicFilterPhysicalExpr>>,
+    ) -> Result<()> {
+        for child in plan.children() {
+            produced(child, filters)?;
+        }
+        for expr in plan.dynamic_expressions_produced() {
+            let Ok(filter) = Arc::downcast::<DynamicFilterPhysicalExpr>(expr) else {
+                return plan_err!("{} publishes an unknown dynamic expression", plan.name());
+            };
+            filters.push(filter);
+        }
+        Ok(())
+    }
+    let mut template_filters = Vec::new();
+    produced(template, &mut template_filters)?;
+    let produced_ids: BTreeSet<u64> = template_filters
+        .iter()
+        .filter_map(|filter| filter.expression_id())
+        .collect();
+    if !reads_any(template, &produced_ids)? {
+        return Ok(copy);
+    }
+    let mut copy_filters = Vec::new();
+    produced(&copy, &mut copy_filters)?;
+    if copy_filters.len() != template_filters.len() {
+        return plan_err!("a partition copy differs from its template");
+    }
+    // For each of the copy's operators, in order: the filter that the copy's
+    // readers of the template's filter read instead, and whether the operator
+    // still shares the template's, and so needs it installed.
+    let mut renewed: BTreeMap<u64, Arc<DynamicFilterPhysicalExpr>> = BTreeMap::new();
+    let mut in_order = Vec::with_capacity(template_filters.len());
+    for (filter, copy_filter) in template_filters.iter().zip(copy_filters) {
+        let Some(id) = filter.expression_id() else {
+            return plan_err!("a dynamic filter without an id");
+        };
+        let (own, shared) = if Arc::ptr_eq(filter, &copy_filter) {
+            let fresh = Arc::new(DynamicFilterPhysicalExpr::new(
+                filter.children().into_iter().cloned().collect(),
+                datafusion::physical_expr::expressions::lit(true),
+            ));
+            (fresh, true)
+        } else {
+            (copy_filter, false)
+        };
+        renewed.insert(id, Arc::clone(&own));
+        in_order.push((own, shared));
+    }
+    let renew = |expr: &Arc<dyn PhysicalExpr>| -> Result<Arc<dyn PhysicalExpr>> {
+        match expr.expression_id().and_then(|id| renewed.get(&id)) {
+            Some(fresh) if expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some() => {
+                Arc::clone(fresh).with_new_children(expr.children().into_iter().cloned().collect())
+            }
+            _ => Ok(Arc::clone(expr)),
+        }
+    };
+    let mut next = in_order.iter();
+    // The setters are deprecated in DataFusion 56 as unused by DataFusion
+    // itself, without a replacement: per-copy filters are the use case,
+    // discussed upstream in https://github.com/apache/datafusion/issues/19905.
+    #[expect(
+        deprecated,
+        reason = "the only way to give an operator a new dynamic filter"
+    )]
+    let owned = copy
+        .transform_up(|node| {
+            if let Some(source) = source_plan(node.as_ref()) {
+                if source.dynamic.is_empty() {
+                    return Ok(Transformed::no(node));
+                }
+                let mut source = source.clone();
+                source.dynamic = source.dynamic.iter().map(renew).collect::<Result<_>>()?;
+                return Ok(Transformed::yes(source.into_plan()));
+            }
+            let fresh = match node.dynamic_expressions_produced().len() {
+                0 => return Ok(Transformed::no(node)),
+                1 => match next.next() {
+                    Some((fresh, true)) => Arc::clone(fresh),
+                    // The copy's operator has a filter of its own already.
+                    Some((_, false)) => return Ok(Transformed::no(node)),
+                    None => return plan_err!("a partition copy differs from its template"),
+                },
+                _ => return plan_err!("{} publishes several dynamic filters", node.name()),
+            };
+            let replaced: Arc<dyn ExecutionPlan> =
+                if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                    Arc::new(join.builder().build()?.with_dynamic_filter_expr(fresh)?)
+                } else if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+                    Arc::new(aggregate.clone().with_dynamic_filter_expr(fresh)?)
+                } else {
+                    return plan_err!(
+                        "{} shares its dynamic filter with every copy and can't get its own",
+                        node.name()
+                    );
+                };
+            Ok(Transformed::yes(replaced))
+        })?
+        .data;
+    if next.next().is_some() {
+        return plan_err!("a partition copy differs from its template");
+    }
+    // No reader left on a replaced filter but the copy's sources. A filter's id
+    // comes from a counter of the process that created it: a new filter's can
+    // repeat the id of a filter decoded from the coordinator, and then names the
+    // new filter.
+    let fresh: BTreeSet<u64> = renewed
+        .values()
+        .filter_map(|filter| filter.expression_id())
+        .collect();
+    owned.apply(|node| {
+        node.apply_expressions(&mut |expr| {
+            expr.apply(|expr| {
+                if expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
+                    && expr
+                        .expression_id()
+                        .is_some_and(|id| renewed.contains_key(&id) && !fresh.contains(&id))
+                {
+                    return plan_err!("{} reads a dynamic filter of another copy", node.name());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    Ok(owned)
+}
+
+/// Whether a node of `plan` reads one of the dynamic filters `ids`, other than
+/// the operator that publishes it.
+fn reads_any(plan: &Arc<dyn ExecutionPlan>, ids: &BTreeSet<u64>) -> Result<bool> {
+    let mut read = false;
+    if ids.is_empty() {
+        return Ok(read);
+    }
+    plan.apply(|node| {
+        let own: BTreeSet<u64> = node
+            .dynamic_expressions_produced()
+            .iter()
+            .filter_map(|expr| expr.expression_id())
+            .collect();
+        node.apply_expressions(&mut |expr| {
+            expr.apply(|expr| {
+                read |= expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
+                    && expr
+                        .expression_id()
+                        .is_some_and(|id| ids.contains(&id) && !own.contains(&id));
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        Ok(if read {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(read)
 }
 
 /// Shared source discovery for placement, stage construction and transport.
@@ -1168,6 +1648,17 @@ macro_rules! impl_access_exec {
                 if let Some(predicate) = &source.predicate {
                     write!(f, ", predicate={predicate}")?;
                 }
+                // Their number, not their state: it changes while the query runs,
+                // and a task's report must describe the plan the coordinator
+                // sent (`analyze::identity`, which hashes this line).
+                if !source.dynamic.is_empty() {
+                    write!(f, ", dynamic_filters={}", source.dynamic.len())?;
+                }
+                if matches!(format, DisplayFormatType::Verbose) {
+                    for filter in &source.dynamic {
+                        write!(f, ", dynamic_filter={filter}")?;
+                    }
+                }
                 Ok(())
             }
         }
@@ -1194,7 +1685,32 @@ macro_rules! impl_access_exec {
                 &self,
                 f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
             ) -> Result<TreeNodeRecursion> {
-                datafusion::physical_plan::apply_expression_roots(self.0.predicate.iter(), f)
+                // The dynamic filters too: a hash join keeps its filter only if a
+                // node below it holds it.
+                datafusion::physical_plan::apply_expression_roots(
+                    self.0.predicate.iter().chain(&self.0.dynamic),
+                    f,
+                )
+            }
+            fn handle_child_pushdown_result(
+                &self,
+                phase: FilterPushdownPhase,
+                child_pushdown_result: ChildPushdownResult,
+                options: &ConfigOptions,
+            ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+                let (filters, source) = self.0.accept_dynamic_filters(
+                    phase,
+                    child_pushdown_result
+                        .parent_filters
+                        .into_iter()
+                        .map(|filter| filter.filter),
+                    options,
+                )?;
+                let propagation = FilterPushdownPropagation::with_parent_pushdown_result(filters);
+                Ok(match source {
+                    Some(source) => propagation.with_updated_node(Arc::new(Self(source))),
+                    None => propagation,
+                })
             }
             fn execute(
                 &self,
@@ -1249,6 +1765,11 @@ struct SourceProto {
     schema: Vec<u8>,
     #[prost(message, optional, tag = "103")]
     predicate: Option<PhysicalExprNode>,
+    /// The source's dynamic filters, through the plan's converter, which keeps
+    /// each one's identity, so that it stays linked to the operator that
+    /// publishes it.
+    #[prost(message, repeated, tag = "104")]
+    dynamic: Vec<PhysicalExprNode>,
 }
 
 impl PhysicalExtensionCodec for SourceCodec {
@@ -1277,21 +1798,31 @@ impl PhysicalExtensionCodec for SourceCodec {
             return plan_err!("distributed source is missing its owner");
         }
         let schema = Arc::new(decode_schema(&proto.schema).map_err(external)?);
-        let predicate = proto
-            .predicate
-            .as_ref()
-            .map(|predicate| {
-                converter.proto_to_physical_expr(
-                    predicate,
-                    &schema,
-                    &PhysicalPlanDecodeContext::new(ctx, self),
-                )
+        let decode = |expr| {
+            converter.proto_to_physical_expr(
+                expr,
+                &schema,
+                &PhysicalPlanDecodeContext::new(ctx, self),
+            )
+        };
+        let predicate = proto.predicate.as_ref().map(decode).transpose()?;
+        // A dynamic filter only drops rows its operator would drop: one this
+        // node can't decode, from a coordinator of a later release, is left out.
+        let dynamic = proto
+            .dynamic
+            .iter()
+            .filter_map(|expr| {
+                decode(expr)
+                    .inspect_err(|error| {
+                        tracing::debug!(%error, "Skipping a dynamic filter this node can't read")
+                    })
+                    .ok()
             })
-            .transpose()?;
-        Ok(
-            SourcePlan::new(descriptor, schema, predicate, self.manager.as_ref(), None)?
-                .into_plan(),
-        )
+            .collect();
+        let mut source =
+            SourcePlan::new(descriptor, schema, predicate, self.manager.as_ref(), None)?;
+        source.dynamic = dynamic;
+        Ok(source.into_plan())
     }
 
     fn try_encode(
@@ -1320,6 +1851,11 @@ impl PhysicalExtensionCodec for SourceCodec {
                 .as_ref()
                 .map(|expr| converter.physical_expr_to_proto(expr, self))
                 .transpose()?,
+            dynamic: source
+                .dynamic
+                .iter()
+                .map(|expr| converter.physical_expr_to_proto(expr, self))
+                .collect::<Result<_>>()?,
         }
         .encode(buf)
         .map_err(|err| external(err.into()))

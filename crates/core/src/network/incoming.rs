@@ -858,8 +858,6 @@ impl<O: WatchResponse + WireEncode> Reciprocal<Updates<O>> {
 
 #[cfg(feature = "test-util")]
 pub mod test_util {
-    use assert2::assert;
-
     use super::*;
 
     pub struct OneshotRxMock<O>(
@@ -870,18 +868,15 @@ pub mod test_util {
 
     impl<O: WireDecode> OneshotRxMock<O> {
         pub async fn recv(self) -> O {
-            assert!(let
-                Ok(ReplyEnvelope {
-                    body: rpc_reply::Body::Payload(buf),
-                    ..
-                }) = self.0.await
-            );
+            let reply = self.0.await.expect("RPC reply channel closed");
+            let rpc_reply::Body::Payload(buf) = reply.body else {
+                panic!("expected an RPC reply payload");
+            };
             O::decode(buf, self.2)
         }
 
         pub fn assert_not_received(mut self) {
-            let value = self.0.try_recv();
-            assert!(value.err().is_some(), "Nothing received");
+            assert!(self.0.try_recv().is_err(), "expected no RPC reply");
         }
     }
 

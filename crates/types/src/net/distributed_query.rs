@@ -26,6 +26,14 @@
 //!    stream's schema; a later one carries only the dictionaries that changed.
 //! 4. **Close** releases the task. Answer: `Closed`.
 //!
+//! **Filters** updates, at any time, dynamic filters the coordinator publishes
+//! that the task's sources read, such as a Top-K's threshold as it tightens.
+//! Answer: `FiltersApplied`, also for a task the worker no longer has. Execute
+//! can carry such filters too. A filter only drops rows the operator that
+//! published it would drop, so each version of it holds on its own: a worker
+//! skips a filter it can't decode, and a filter that is complete no longer
+//! changes.
+//!
 //! For `EXPLAIN ANALYZE`, Install can ask for a report of what the task did,
 //! which `Closed` then carries ([`report`]).
 //!
@@ -132,6 +140,36 @@ pub struct QueryTaskExecute {
     pub partition_start: u64,
     #[bilrost(3)]
     pub partition_end: u64,
+    /// Dynamic filters published on the coordinator that the task's sources
+    /// read, such as the keys a join's build side holds: the task applies them
+    /// before it starts.
+    #[bilrost(4)]
+    pub filters: Vec<QueryTaskFilter>,
+}
+
+/// A version of a dynamic filter, complete or not, for the sources that read
+/// the filter of the same id.
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct QueryTaskFilter {
+    #[bilrost(1)]
+    pub expression_id: u64,
+    /// The publishing operator's dynamic filter, a `datafusion-proto` physical
+    /// expression, with its expression in the operator's columns and whether
+    /// it is complete.
+    #[bilrost(2)]
+    pub expression: Bytes,
+    /// The encoded Arrow schema the filter's columns refer to.
+    #[bilrost(3)]
+    pub schema: Bytes,
+}
+
+/// Updates an installed task's dynamic filters while it runs.
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct QueryTaskFilters {
+    #[bilrost(1)]
+    pub id: QueryTaskId,
+    #[bilrost(2)]
+    pub filters: Vec<QueryTaskFilter>,
 }
 
 /// Asks for the next batch of output partition `partition`.
@@ -163,7 +201,7 @@ pub struct QueryTaskInstalled {
 /// The answer to any task request.
 #[derive(Debug, Clone, bilrost::Message)]
 pub struct QueryTaskReply {
-    #[bilrost(oneof(1, 2, 3, 4, 5, 6))]
+    #[bilrost(oneof(1, 2, 3, 4, 5, 6, 7))]
     pub body: QueryTaskReplyBody,
 }
 
@@ -185,6 +223,8 @@ pub enum QueryTaskReplyBody {
     Closed(QueryTaskClosed),
     #[bilrost(6)]
     Failure(QueryTaskError),
+    #[bilrost(7)]
+    FiltersApplied(()),
 }
 
 impl From<QueryTaskReplyBody> for QueryTaskReply {
@@ -220,6 +260,8 @@ pub enum QueryTaskRequest {
     Next(QueryTaskNext),
     #[bilrost(4)]
     Close(QueryTaskClose),
+    #[bilrost(5)]
+    Filters(QueryTaskFilters),
 }
 
 define_rpc! { @request = QueryTaskRequest, @response = QueryTaskReply, @service = DistributedQueryService, }

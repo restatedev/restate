@@ -20,10 +20,14 @@ use datafusion::physical_plan::{ExecutionPlan, RecordBatchStream};
 use futures::{Stream, StreamExt};
 use tokio::time::Instant;
 
+use restate_clock::UniqueTimestamp;
 use restate_platform::sync::Mutex;
+use restate_storage_query_api::errors::{PANIC_ERROR_KIND, error_kind};
 use restate_storage_query_api::{
-    NodeWarning, NodeWarnings, QueryDiagnostics, QueryOperatorStats, QueryStats, QueryStatus,
+    NodeWarning, NodeWarnings, QueryDiagnostics, QueryEnd, QueryEngineVersion, QueryMetadata,
+    QueryOperatorStats, QueryStats, QueryStatus,
 };
+use restate_util_string::ReString;
 
 struct DataFusionQueryDiagnostics {
     // Read metrics afresh: operators may register metrics lazily during execution.
@@ -40,6 +44,8 @@ struct QueryProgress {
     finished: Option<Instant>,
     output_rows: u64,
     output_batches: u64,
+    last_batch: Instant,
+    awaiting_engine: bool,
 }
 
 impl QueryDiagnostics for DataFusionQueryDiagnostics {
@@ -52,6 +58,8 @@ impl QueryDiagnostics for DataFusionQueryDiagnostics {
             execution_duration: at.duration_since(self.execution_started),
             output_rows: progress.output_rows,
             output_batches: progress.output_batches,
+            since_last_batch: at.duration_since(progress.last_batch),
+            awaiting_engine: progress.awaiting_engine,
         }
     }
 
@@ -73,6 +81,9 @@ pub(crate) struct QueryDiagnosticStream {
     inner: Option<SendableRecordBatchStream>,
     schema: SchemaRef,
     diagnostics: Arc<DataFusionQueryDiagnostics>,
+    engine: QueryEngineVersion,
+    session_id: ReString,
+    query_ts: UniqueTimestamp,
 }
 
 impl QueryDiagnosticStream {
@@ -80,6 +91,8 @@ impl QueryDiagnosticStream {
         inner: SendableRecordBatchStream,
         plan: Arc<dyn ExecutionPlan>,
         warnings: Vec<NodeWarnings>,
+        metadata: &QueryMetadata,
+        engine: QueryEngineVersion,
         query_started: Instant,
         execution_started: Instant,
     ) -> (SendableRecordBatchStream, Arc<dyn QueryDiagnostics>) {
@@ -93,24 +106,46 @@ impl QueryDiagnosticStream {
                 finished: None,
                 output_rows: 0,
                 output_batches: 0,
+                last_batch: execution_started,
+                awaiting_engine: false,
             }),
         });
         let stream = Self {
             schema: inner.schema(),
             inner: Some(inner),
             diagnostics: Arc::clone(&diagnostics),
+            engine,
+            session_id: metadata.session_id.clone(),
+            query_ts: metadata.query_ts,
         };
         (Box::pin(stream), diagnostics)
     }
 
-    fn finish(&mut self, status: QueryStatus) {
+    fn finish(&mut self, status: QueryStatus, error_kind: Option<&'static str>) {
         if let Some(inner) = self.inner.take() {
             // Some operators update metrics on Drop. Release execution before
             // publishing its terminal status. Remote cleanup can still be asynchronous.
             drop(inner);
-            let mut progress = self.diagnostics.progress.lock();
-            progress.status = status;
-            progress.finished = Some(Instant::now());
+            {
+                let mut progress = self.diagnostics.progress.lock();
+                progress.status = status;
+                progress.finished = Some(Instant::now());
+            }
+            QueryEnd {
+                engine: self.engine,
+                session_id: &self.session_id,
+                query_ts: self.query_ts,
+                stats: self.diagnostics.snapshot(),
+                error_kind,
+                warnings: self
+                    .diagnostics
+                    .warnings
+                    .iter()
+                    .map(|w| w.lock().len())
+                    .sum(),
+                plan: Some(self.diagnostics.plan.as_ref()),
+            }
+            .log();
         }
     }
 }
@@ -128,10 +163,14 @@ impl Stream for QueryDiagnosticStream {
                 let mut progress = self.diagnostics.progress.lock();
                 progress.output_rows += batch.num_rows() as u64;
                 progress.output_batches += 1;
+                progress.last_batch = Instant::now();
+                progress.awaiting_engine = false;
             }
-            Poll::Ready(Some(Err(_))) => self.finish(QueryStatus::Failed),
-            Poll::Ready(None) => self.finish(QueryStatus::Completed),
-            Poll::Pending => {}
+            Poll::Ready(Some(Err(error))) => {
+                self.finish(QueryStatus::Failed, Some(error_kind(error)))
+            }
+            Poll::Ready(None) => self.finish(QueryStatus::Completed, None),
+            Poll::Pending => self.diagnostics.progress.lock().awaiting_engine = true,
         }
         poll
     }
@@ -145,7 +184,12 @@ impl RecordBatchStream for QueryDiagnosticStream {
 
 impl Drop for QueryDiagnosticStream {
     fn drop(&mut self) {
-        self.finish(QueryStatus::Cancelled);
+        // A panic, in the engine or in the consumer, ends the query as failed.
+        if std::thread::panicking() {
+            self.finish(QueryStatus::Failed, Some(PANIC_ERROR_KIND));
+        } else {
+            self.finish(QueryStatus::Cancelled, None);
+        }
     }
 }
 
@@ -165,6 +209,7 @@ fn snapshot_plan(plan: &dyn ExecutionPlan) -> QueryOperatorStats {
 mod tests {
     use std::fmt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use datafusion::arrow::datatypes::Schema;
     use datafusion::common::DataFusionError;
@@ -172,7 +217,9 @@ mod tests {
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PhysicalExpr, PlanProperties};
+    use futures::FutureExt;
 
+    use restate_storage_query_api::OperatorMetrics;
     use restate_storage_query_api::metrics::{
         ExecutionPlanMetricsSet, Label, MetricBuilder, MetricsSet,
     };
@@ -237,12 +284,17 @@ mod tests {
         schema: SchemaRef,
         dropped: Arc<AtomicBool>,
         warnings: NodeWarnings,
+        // Never ready instead of failing.
+        pending: bool,
     }
 
     impl Stream for FailingStream {
         type Item = Result<RecordBatch>;
 
         fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.pending {
+                return Poll::Pending;
+            }
             Poll::Ready(Some(Err(DataFusionError::Execution("test failure".into()))))
         }
     }
@@ -265,7 +317,15 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_states_release_execution_before_observation() {
-        for fail in [true, false] {
+        let metadata = QueryMetadata {
+            session_id: "session".into(),
+            query_ts: UniqueTimestamp::MIN,
+            headers: Default::default(),
+            redacted_sql: "SELECT ?".into(),
+            planning_duration: Duration::ZERO,
+        };
+        // Fails; dropped before its first poll; dropped while waiting for a batch.
+        for (fail, pending) in [(true, false), (false, false), (false, true)] {
             let schema = Arc::new(Schema::empty());
             let dropped = Arc::new(AtomicBool::new(false));
             let warnings = Arc::new(Mutex::new(Vec::new()));
@@ -280,9 +340,12 @@ mod tests {
                     schema: Arc::clone(&schema),
                     dropped: Arc::clone(&dropped),
                     warnings: Arc::clone(&warnings),
+                    pending,
                 }),
                 plan.clone(),
                 vec![warnings],
+                &metadata,
+                QueryEngineVersion::default(),
                 query_started,
                 Instant::now(),
             );
@@ -291,6 +354,10 @@ mod tests {
                 assert!(stream.next().await.unwrap().is_err());
                 assert!(dropped.load(Ordering::Relaxed));
                 assert!(stream.next().await.is_none());
+            }
+            if pending {
+                assert!(stream.next().now_or_never().is_none());
+                assert!(diagnostics.snapshot().awaiting_engine);
             }
             drop(stream);
             assert!(dropped.load(Ordering::Relaxed));
@@ -303,12 +370,17 @@ mod tests {
                     QueryStatus::Cancelled
                 }
             );
+            // A consumer that gave up waiting for a batch, not one that stopped reading.
+            assert_eq!(stats.awaiting_engine, pending);
+            assert!(stats.since_last_batch <= stats.execution_duration);
             assert_eq!(stats.output_rows, 0);
             let warnings = diagnostics.warnings();
             assert_eq!(warnings.len(), 1);
             // Observers do not consume each other's warnings.
             assert_eq!(diagnostics.warnings().len(), 1);
             assert_eq!(warnings[0].message.as_str(), "recorded on drop");
+            // Nothing listens to `query_engine` here, so the end of the query didn't
+            // read the plan's metrics for its log line either.
             assert_eq!(plan.reads.load(Ordering::Relaxed), 0);
             assert!(stats.total_duration >= stats.execution_duration);
 
@@ -336,6 +408,17 @@ mod tests {
                 2
             );
             assert_eq!(plan.reads.load(Ordering::Relaxed), 2);
+
+            // The log line sums each counter over partitions and labels, and leaves out
+            // zeros and per-expression timings.
+            MetricBuilder::new(&plan.metrics).counter("never_counted", 0);
+            MetricBuilder::new(&plan.metrics)
+                .subset_time("expr_0_eval_time", 0)
+                .add_duration(Duration::from_millis(1));
+            assert_eq!(
+                OperatorMetrics(plan.as_ref()).to_string(),
+                "ObservedPlan(late_metric=1, records_scanned=8)"
+            );
         }
     }
 }

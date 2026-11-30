@@ -20,6 +20,7 @@ mod pushdown;
 pub(crate) mod report;
 mod requirements;
 pub(crate) use requirements::TemplateRequirements;
+mod relay;
 pub(crate) mod source;
 mod transport;
 mod worker;
@@ -171,6 +172,13 @@ fn coordinate(
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = requirements::finalize(plan, config)?;
+    // After the stages are final: the coordinator's joins send their filters to
+    // the stages that read them.
+    let plan = if source::dynamic_filters_enabled(config) {
+        relay::relay_join_filters(plan)?
+    } else {
+        plan
+    };
     let plan = if plan.output_partitioning().partition_count() == 1 {
         plan
     } else {

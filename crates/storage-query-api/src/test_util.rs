@@ -202,3 +202,51 @@ impl<S: LogicalSchema> RowSink<S> for BatchCollector<S> {
         }
     }
 }
+
+/// Captures the events of the `query_engine` log target that the current thread
+/// logs until it's dropped, each as its fields' ` name=value` pairs, the message
+/// among them (`message=Query finished`).
+pub struct QueryLog {
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
+    _default: tracing::subscriber::DefaultGuard,
+}
+
+impl QueryLog {
+    pub fn capture() -> Self {
+        let lines = Arc::default();
+        let _default = tracing::subscriber::set_default(QueryLogSubscriber(Arc::clone(&lines)));
+        Self { lines, _default }
+    }
+
+    /// The events captured so far, in order.
+    pub fn lines(&self) -> Vec<String> {
+        self.lines.lock().unwrap().clone()
+    }
+}
+
+struct QueryLogSubscriber(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for QueryLogSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "query_engine"
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        self.0.lock().unwrap().push(line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}

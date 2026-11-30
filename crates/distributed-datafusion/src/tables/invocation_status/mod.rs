@@ -30,7 +30,9 @@ use restate_storage_query_api::ordering::NativeOrder;
 use restate_storage_query_api::schema::index::index_restriction;
 use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::selection::domain::Domain;
-use restate_storage_query_api::tables::index::{EntryByCreated, EntryByStatusCreated};
+use restate_storage_query_api::tables::index::{
+    EntryByCreated, EntryByStatusCreated, EntryByStatusTransitioned,
+};
 use restate_storage_query_api::tables::invocation_status::{
     InvocationStatus, InvocationStatusColumn,
 };
@@ -68,10 +70,12 @@ impl PartitionSource for SysInvocationStatusTable {
     const ID_COLUMN: Option<InvocationStatusColumn> = Some(InvocationStatusColumn::Id);
     const PRIMARY_ACCESS: Option<crate::access::SelectPrimary> = Some(select_primary);
     // In this order (see `crate::access`): a query whose stages or statuses
-    // narrow the status index's lanes reads it; any other, the creation index,
-    // which checks them on each entry it reads. Neither states a preference.
+    // narrow the status indexes' lanes reads one of them, the one whose order
+    // it asks for, creation or transition time; any other, the creation index,
+    // which checks them on each entry it reads. None states a preference.
     const INDEXES: &'static [IndexAccess<InvocationStatus>] = &[
         IndexAccess::of::<StatusIndex>(),
+        IndexAccess::of::<TransitionIndex>(),
         IndexAccess::of::<EntryIndex>(),
     ];
 }
@@ -121,6 +125,25 @@ impl CompleteIndex for StatusIndex {
     type Reader = EntryIndexRead;
 }
 
+/// The invocations of some stages, statuses or outcomes through
+/// `entry_by_status_transitioned/1`, in the order they entered their stage,
+/// such as the newest finished ones:
+///
+/// ```sql
+/// SELECT id FROM sys_invocation_status
+/// WHERE completed [AND target_service_name IN ('Counter')]
+/// ORDER BY transitioned_at DESC NULLS LAST
+/// LIMIT 50
+/// ```
+///
+/// Its lanes are [`StatusIndex`]'s.
+pub(crate) struct TransitionIndex;
+
+impl CompleteIndex for TransitionIndex {
+    type Index = EntryByStatusTransitioned;
+    type Reader = EntryIndexRead;
+}
+
 /// The invocations' reader of `entry_by_created/1` merges each creation hour's
 /// runs into creation order, and writes a covered query's rows from the keys
 /// alone (`StatusAccess::EntryIndex` with `keys_only`): the invocation's ID and
@@ -154,6 +177,19 @@ impl ViewReader<EntryByStatusCreated> for EntryIndexRead {
     const SENTINEL_AS_NULL: bool = true;
 }
 const _: () = check_reader::<EntryByStatusCreated, EntryIndexRead>();
+
+/// The same reader of `entry_by_status_transitioned/1`, as of
+/// `entry_by_status_created/1`. Each key holds when its entry entered its stage
+/// rather than when it was created: a covered query's rows show the entry's
+/// `transitioned_at`, and a fetching read checks each entry against its
+/// invocation's status by its creation record alone.
+impl ViewReader<EntryByStatusTransitioned> for EntryIndexRead {
+    const MERGES: bool = true;
+    const KEYS_ONLY: bool = true;
+    const DROPS_ROWS: bool = true;
+    const SENTINEL_AS_NULL: bool = true;
+}
+const _: () = check_reader::<EntryByStatusTransitioned, EntryIndexRead>();
 
 impl SysInvocationStatusTable {
     pub(crate) fn create_provider(
@@ -287,6 +323,17 @@ impl ScanPartition for StatusScanner {
                             read.direction::<StatusIndex>()?,
                         )?,
                         covers::<StatusIndex>(&projection),
+                    )
+                } else if read.name() == EntryByStatusTransitioned::NAME {
+                    let restriction =
+                        index_restriction::<EntryByStatusTransitioned>(predicate.as_slice())?
+                            .unwrap_or_else(|| Selection::Empty.into());
+                    (
+                        EntryIndexRead::prepare_by_status_transitioned(
+                            &restriction,
+                            read.direction::<TransitionIndex>()?,
+                        )?,
+                        covers::<TransitionIndex>(&projection),
                     )
                 } else {
                     let restriction = index_restriction::<EntryByCreated>(predicate.as_slice())?
@@ -534,6 +581,7 @@ impl StatusRead {
                         index,
                         fallback,
                         execution,
+                        transitions: row::reads_transitions(&projection),
                     }
                 }
             };

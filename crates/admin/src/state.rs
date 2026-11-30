@@ -34,8 +34,6 @@ pub struct AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transp
     pub metadata_store_client: MetadataStoreClient,
     pub query_engine: Arc<QueryEngine>,
     #[builder(default)]
-    pub query_engine_v2_default: bool,
-    #[builder(default)]
     pub query_operator_tables: bool,
     /// The latest catalog the admin node's refresh task confirmed.
     pub index_catalog: watch::Receiver<IndexCatalog>,
@@ -63,7 +61,6 @@ where
             ingestion_client,
             metadata_store_client,
             query_engine,
-            query_engine_v2_default: false,
             query_operator_tables: false,
             // The admin service replaces it with its refresh task's catalog.
             index_catalog: watch::channel(IndexCatalog::initial()).1,

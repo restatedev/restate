@@ -23,7 +23,7 @@ use restate_limiter::rule_book::RuleBookObserver;
 use restate_log_server::LogServerService;
 use restate_metadata_store::MetadataStoreClient;
 use restate_partition_store::PartitionStoreManager;
-use restate_storage_query_api::QueryEngine;
+use restate_storage_query_api::{QueryEngine, QueryEngineVersion};
 use restate_storage_query_datafusion as v1;
 use restate_types::cluster::cluster_state::LegacyClusterState;
 use restate_types::config::{Configuration, QueryEngineOptions};
@@ -36,7 +36,8 @@ use crate::{BuildError, introspection};
 pub(crate) struct QueryEngineBuilder {
     env: v1::DataFusionEnv,
     scanners: v1::remote_query_scanner_manager::RemoteScannerManager,
-    distributed: Option<(v2::DataFusionEnv, v2::source_registry::SourceRegistry)>,
+    distributed_env: v2::DataFusionEnv,
+    distributed_scanners: v2::source_registry::SourceRegistry,
     metadata: Metadata,
     replica_set_states: PartitionReplicaSetStates,
 }
@@ -59,25 +60,21 @@ impl QueryEngineBuilder {
             ),
             metadata.clone(),
         );
-        let distributed = if config.common.experimental.is_query_engine_v2_running() {
-            // V2 runs on V1's DataFusion runtime: both engines draw on one memory pool.
-            let distributed_env = v2::DataFusionEnv::from_options(&config.admin.query_engine)
-                .map_err(v2::BuildError::from)?
-                .with_runtime(Arc::clone(env.runtime()))
-                .with_distributed_execution(networking);
-            let scanners = v2::source_registry::SourceRegistry::new(
-                v2::source_registry::create_partition_locator(routing, metadata.clone()),
-                metadata.clone(),
-                TaskCenter::current().cluster_state().clone(),
-            );
-            Some((distributed_env, scanners))
-        } else {
-            None
-        };
+        // V2 runs on V1's DataFusion runtime: both engines draw on one memory pool.
+        let distributed_env = v2::DataFusionEnv::from_options(&config.admin.query_engine)
+            .map_err(v2::BuildError::from)?
+            .with_runtime(Arc::clone(env.runtime()))
+            .with_distributed_execution(networking);
+        let distributed_scanners = v2::source_registry::SourceRegistry::new(
+            v2::source_registry::create_partition_locator(routing, metadata.clone()),
+            metadata.clone(),
+            TaskCenter::current().cluster_state().clone(),
+        );
         Ok(Self {
             env,
             scanners,
-            distributed,
+            distributed_env,
+            distributed_scanners,
             metadata,
             replica_set_states,
         })
@@ -91,14 +88,12 @@ impl QueryEngineBuilder {
         bifrost: &Bifrost,
         metadata_store_client: &MetadataStoreClient,
     ) {
-        if let Some((_, scanners)) = &self.distributed {
-            v2::local_scanners::register_metadata_scanners(
-                self.metadata.updateable_schema(),
-                metadata_store_client.clone(),
-                processor_manager.map(ProcessorsManagerHandle::rule_book_observer),
-                scanners,
-            );
-        }
+        v2::local_scanners::register_metadata_scanners(
+            self.metadata.updateable_schema(),
+            metadata_store_client.clone(),
+            processor_manager.map(ProcessorsManagerHandle::rule_book_observer),
+            &self.distributed_scanners,
+        );
         if let Some(processor_manager) = processor_manager {
             // Both engines read storage on V1's query IO pool, one pool per node.
             let io = self.env.io_executor();
@@ -117,25 +112,23 @@ impl QueryEngineBuilder {
                 processor_manager.query_access(),
                 &self.scanners,
             );
-            if let Some((_, scanners)) = &self.distributed {
-                v2::local_scanners::register_worker_partition_scanners(
-                    processor_manager.clone(),
-                    io.clone(),
-                    scanners,
-                );
-                v2::local_scanners::register_partition_state_reports(
-                    processor_manager.clone(),
-                    self.metadata.clone(),
-                    scanners,
-                );
-                v2::local_scanners::register_cluster_scanners(
-                    Arc::clone(partition_store_manager),
-                    self.metadata.clone(),
-                    io.clone(),
-                    scanners,
-                );
-                v2::local_scanners::register_live_scanners(scanners);
-            }
+            v2::local_scanners::register_worker_partition_scanners(
+                processor_manager.clone(),
+                io.clone(),
+                &self.distributed_scanners,
+            );
+            v2::local_scanners::register_partition_state_reports(
+                processor_manager.clone(),
+                self.metadata.clone(),
+                &self.distributed_scanners,
+            );
+            v2::local_scanners::register_cluster_scanners(
+                Arc::clone(partition_store_manager),
+                self.metadata.clone(),
+                io.clone(),
+                &self.distributed_scanners,
+            );
+            v2::local_scanners::register_live_scanners(&self.distributed_scanners);
         }
         if let Some(log_server) = log_server {
             let scanner = introspection::loglet_workers::create_local_scanner(
@@ -147,11 +140,8 @@ impl QueryEngineBuilder {
                 .register_node_scanner::<v1::loglet_worker::LogletWorkersTable>(Arc::clone(
                     &scanner,
                 ));
-            if let Some((_, scanners)) = &self.distributed {
-                scanners.register_node_scanner::<v2::tables::loglet_workers::LogletWorkersTable>(
-                    scanner,
-                );
-            }
+            self.distributed_scanners
+                .register_node_scanner::<v2::tables::loglet_workers::LogletWorkersTable>(scanner);
         }
         let scanner = introspection::bifrost_read_streams::create_local_scanner(
             bifrost.read_stream_registry().clone(),
@@ -161,19 +151,16 @@ impl QueryEngineBuilder {
             .register_node_scanner::<v1::bifrost_read_stream::BifrostReadStreamsTable>(Arc::clone(
                 &scanner,
             ));
-        if let Some((_, scanners)) = &self.distributed {
-            scanners
-                .register_node_scanner::<v2::tables::bifrost_read_stream::BifrostReadStreamsTable>(
-                    scanner,
-                );
-        }
+        self.distributed_scanners
+            .register_node_scanner::<v2::tables::bifrost_read_stream::BifrostReadStreamsTable>(
+                scanner,
+            );
         // One scanner for both engines; it redacts values that may be secret.
         let scanner = v1::config::create_scanner(self.metadata.clone(), Configuration::live());
         self.scanners
             .register_node_scanner::<v1::config::ConfigTable>(Arc::clone(&scanner));
-        if let Some((_, scanners)) = &self.distributed {
-            scanners.register_node_scanner::<v2::tables::config::ConfigTable>(scanner);
-        }
+        self.distributed_scanners
+            .register_node_scanner::<v2::tables::config::ConfigTable>(scanner);
     }
 
     pub(crate) fn create_services(&self, router: &mut MessageRouterBuilder) -> QueryServices {
@@ -183,9 +170,11 @@ impl QueryEngineBuilder {
                 self.scanners.clone(),
                 router,
             ),
-            distributed: self.distributed.as_ref().map(|(env, scanners)| {
-                v2::distributed::DistributedQueryServer::new(env.clone(), scanners.clone(), router)
-            }),
+            distributed: v2::distributed::DistributedQueryServer::new(
+                self.distributed_env.clone(),
+                self.distributed_scanners.clone(),
+                router,
+            ),
         }
     }
 
@@ -215,31 +204,42 @@ impl QueryEngineBuilder {
             .await?;
         // One `/query` rate limit per node, shared by both engines.
         let rate_limiter = v1::context::query_rate_limiter(options.rate_limiting.as_ref());
-        let mut engine =
-            v1::context::DataFusionQueryEngine::with_rate_limiter(self.env, rate_limiter.clone());
-        if let Some((env, scanners)) = self.distributed {
-            env.register_tables(v2::ClusterTables::new(
-                scanners.clone(),
-                self.replica_set_states,
-            ))
-            .await?;
-            env.register_tables(
-                v2::UserTables::new(v2::context::SelectPartitionsFromMetadata, scanners)
-                    .with_metadata(),
-            )
-            .await?;
-            engine = engine.with_engine(v2::context::DataFusionQueryEngine::with_rate_limiter(
-                env,
-                rate_limiter,
-            ));
-        }
+        let (env, scanners) = (self.distributed_env, self.distributed_scanners);
+        env.register_tables(v2::ClusterTables::new(
+            scanners.clone(),
+            self.replica_set_states,
+        ))
+        .await?;
+        env.register_tables(
+            v2::UserTables::new(v2::context::SelectPartitionsFromMetadata, scanners)
+                .with_metadata(),
+        )
+        .await?;
+        // The engine for every query that doesn't select one: admin `/query`
+        // requests, cluster queries and the node's own.
+        let default = if Configuration::pinned()
+            .common
+            .experimental
+            .is_query_engine_v2_default_enabled()
+        {
+            QueryEngineVersion::V2
+        } else {
+            QueryEngineVersion::V1
+        };
+        let engine =
+            v1::context::DataFusionQueryEngine::with_rate_limiter(self.env, rate_limiter.clone())
+                .with_engine(v2::context::DataFusionQueryEngine::with_rate_limiter(
+                    env,
+                    rate_limiter,
+                ))
+                .with_default_version(default);
         Ok(Arc::new(engine))
     }
 }
 
 pub(crate) struct QueryServices {
     scanner: v1::remote_query_scanner_server::RemoteQueryScannerServer,
-    distributed: Option<v2::distributed::DistributedQueryServer>,
+    distributed: v2::distributed::DistributedQueryServer,
 }
 
 impl QueryServices {
@@ -249,13 +249,11 @@ impl QueryServices {
             "datafusion-scan-server",
             self.scanner.run(),
         )?;
-        if let Some(server) = self.distributed {
-            TaskCenter::spawn(
-                TaskKind::SystemService,
-                "distributed-query-server",
-                server.run(),
-            )?;
-        }
+        TaskCenter::spawn(
+            TaskKind::SystemService,
+            "distributed-query-server",
+            self.distributed.run(),
+        )?;
         Ok(())
     }
 }

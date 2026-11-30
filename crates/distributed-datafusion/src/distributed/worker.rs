@@ -354,6 +354,13 @@ impl DistributedQueryServer {
                             // and the request's first poll. It stays marked until the
                             // reply is sent.
                             let in_flight = task.as_ref().map(|task| task.activity.begin());
+                            // Its filters too are applied here, in the order requests
+                            // arrive, as Filters requests' are: a later version of a
+                            // filter is never replaced by this one.
+                            let applied = match &task {
+                                Some(task) => super::relay::apply_filters(&task.plan, &request.filters, &task.context),
+                                None => Ok(()),
+                            };
                             #[cfg(test)]
                             let (tamper, hold, failure) = {
                                 let tampered = self.tamper.lock();
@@ -370,7 +377,10 @@ impl DistributedQueryServer {
                                 let result = match task {
                                     #[cfg(test)]
                                     Some(_) if failure.is_some() => Err(protocol_error(failure.unwrap_or_default())),
-                                    Some(task) => task.execute(request).await,
+                                    Some(task) => match applied {
+                                        Ok(()) => task.execute(request).await,
+                                        Err(error) => Err(error),
+                                    },
                                     None => Err(protocol_error("query task is not installed")),
                                 };
                                 #[cfg(test)]
@@ -398,6 +408,20 @@ impl DistributedQueryServer {
                                 drop(in_flight);
                                 None
                             });
+                        }
+                        QueryTaskRequest::Filters(request) => {
+                            // Applied here, in arrival order, so that an earlier
+                            // version of a filter never replaces a later one. An update
+                            // is activity: it keeps the task from being reaped as idle.
+                            // A task that is gone reads no filters.
+                            let result = match tasks.get(&(peer, request.id)) {
+                                Some(task) => {
+                                    let _in_flight = task.activity.begin();
+                                    super::relay::apply_filters(&task.plan, &request.filters, &task.context)
+                                }
+                                None => Ok(()),
+                            };
+                            reply.send(task_reply(result.map(|()| QueryTaskReplyBody::FiltersApplied(())), origin));
                         }
                         QueryTaskRequest::Unknown => reply.send(task_reply(Err(protocol_error("unknown query task request")), origin)),
                     }

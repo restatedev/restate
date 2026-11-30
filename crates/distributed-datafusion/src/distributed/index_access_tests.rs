@@ -600,6 +600,33 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
                 "parallelism {parallelism}: {sql}"
             );
         }
+        // The plainest page, the only one whose LIMIT reaches the index read
+        // itself, with a lane per partition: a condition of its own keeps the
+        // LIMIT above the read, as fewer lanes than partitions do, with a sort
+        // above them. The partitions that scan hold more of their rows than the
+        // page, in another order than their creation, and keep the right ones
+        // only once sorted. Newest first, past the probes, which only the
+        // partitions that scan can find.
+        let plain = "SELECT id, created_at FROM sys_invocation_status \
+                     ORDER BY created_at DESC LIMIT 50";
+        let (rows, accesses) = run(plain).await;
+        through_index(&accesses, plain);
+        let plan = crate::mocks::rows(session.as_ref(), &format!("EXPLAIN {plain}"))
+            .await
+            .concat()
+            .join("\n");
+        assert_eq!(
+            plan.lines().any(|line| line.contains("IndexScanExec")
+                && line.contains("fallback_fetch=50")
+                && line.ends_with("fetch=50")),
+            parallelism == 4,
+            "{plan}"
+        );
+        assert_eq!(
+            rows,
+            scanned(plain).await,
+            "parallelism {parallelism}: {plain}"
+        );
         assert_eq!(run(exact).await.0.len(), 51);
         // A condition on the status reads the status index on every owner,
         // with the scan's rows.
@@ -786,9 +813,14 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
             .collect::<Vec<_>>()
     };
     let unspelled = |plan: String| plan.replace(" NULLS FIRST", "").replace(" NULLS LAST", "");
+    // And the plainest page, whose LIMIT reaches the read: the partition that
+    // scans keeps its newest entries only once sorted.
+    let newest = "SELECT entry_id, created_at FROM sys_vqueue_entry_status \
+        ORDER BY created_at DESC NULLS LAST LIMIT 20";
     for (sql, index) in [
         (finished, "entry_by_status_transitioned/1"),
         (active, "entry_by_status_created/1"),
+        (newest, "entry_by_created/1"),
     ] {
         let explained = async |sql: &str| {
             let plan = crate::mocks::rows(session.as_ref(), &format!("EXPLAIN {sql}"))

@@ -19,7 +19,7 @@ use restate_partition_store::stats::Stat;
 use restate_partition_store::stats::aggregated::{
     DeploymentStats, ServiceStats, VirtualObjectStats,
 };
-use restate_storage_query_api::{QueryEngine, QueryEngineVersion, QueryOptions, SessionOptions};
+use restate_storage_query_api::{QueryEngine, QueryOptions, SessionOptions};
 use restate_types::cluster_state::ClusterState;
 use restate_types::identifiers::PartitionId;
 use restate_types::nodes_config::Role;
@@ -58,17 +58,17 @@ const GAUGES: [&str; 3] = [
 ///
 /// Missing information is no evidence: a partition without a known leader, a
 /// leader this node doesn't see alive, and a node whose registry scan failed
-/// (its warning names it). Runs one query on `engine`'s V1 implementation, which
-/// every admin node has; fails only if that query fails as a whole.
+/// (its warning names it). Runs one query on the node's default engine, the one
+/// that serves the statistics tables to queries that don't select one; fails
+/// only if that query fails as a whole.
 pub async fn stats_tables_ready(
     engine: &QueryEngine,
     replica_sets: &PartitionReplicaSetStates,
 ) -> anyhow::Result<bool> {
     let session = engine.create_session(SessionOptions {
-        engine_version: Some(QueryEngineVersion::V1),
         apply_rate_limit: false,
         schemas: vec!["cluster".into()],
-        ..Default::default()
+        ..SessionOptions::built_in("index-catalog")
     })?;
     let gauges = GAUGES.map(|gauge| format!("'{gauge}'")).join(", ");
     let result = session

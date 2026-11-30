@@ -44,8 +44,9 @@ use restate_types::GenerationalNodeId;
 use restate_types::identifiers::{PartitionId, ServiceId};
 use restate_types::net::distributed_query::{
     MetricLevel, MetricRecord, MetricRecordValue, NamedValue, PartitionReadError, QueryErrorCode,
-    QueryFailureKind, QueryTaskClose, QueryTaskError, QueryTaskId, QueryTaskInstall,
-    QueryTaskReply, QueryTaskReplyBody, QueryTaskReport, QueryTaskRequest, TaskOutcome,
+    QueryFailureKind, QueryTaskClose, QueryTaskError, QueryTaskFilters, QueryTaskId,
+    QueryTaskInstall, QueryTaskReply, QueryTaskReplyBody, QueryTaskReport, QueryTaskRequest,
+    TaskOutcome,
 };
 use restate_types::net::node::{GetNodeState, GossipService, NodeStateResponse};
 use restate_types::net::{CURRENT_PROTOCOL_VERSION, ProtocolVersion};
@@ -1197,6 +1198,19 @@ async fn invalid_task_and_required_storage_fail_closed() {
     // An invalid task fails only that query request. The connection
     // stays open and keeps serving both query and ordinary RPCs.
     assert!(!connection.is_closed());
+    // Filters for a task the worker doesn't have are acknowledged: the task
+    // may have closed, and nothing reads them.
+    assert!(matches!(
+        rpc(
+            &connection,
+            QueryTaskRequest::Filters(QueryTaskFilters {
+                id: id.clone(),
+                filters: vec![],
+            })
+        )
+        .await,
+        Ok(QueryTaskReplyBody::FiltersApplied(()))
+    ));
     assert!(matches!(
         rpc(&connection, QueryTaskRequest::Close(QueryTaskClose { id })).await,
         Ok(QueryTaskReplyBody::Closed(_))

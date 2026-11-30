@@ -294,6 +294,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: old.encode_to_vec(),
         schema: encode_schema(&schema),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     assert!(
@@ -318,6 +319,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: descriptor(keys).encode_to_vec(),
             schema: encode_schema(&schema),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec();
         assert!(
@@ -337,6 +339,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: duplicate.encode_to_vec(),
         schema: encode_schema(&schema),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     assert!(
@@ -376,6 +379,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: malformed.encode_to_vec(),
             schema: encode_schema(&SysVqueueEntryStatusBuilder::schema()),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec();
         assert!(
@@ -408,6 +412,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             descriptor: read.encode_to_vec(),
             schema: encode_schema(&VqueueMeta::arrow_schema()),
             predicate: None,
+            dynamic: Vec::new(),
         }
         .encode_to_vec()
     };
@@ -452,6 +457,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         descriptor: outside.encode_to_vec(),
         schema: encode_schema(&SysVqueueEntryStatusBuilder::schema()),
         predicate: None,
+        dynamic: Vec::new(),
     }
     .encode_to_vec();
     let decoded = SourceCodec {
@@ -1166,4 +1172,326 @@ fn key_ordered_reads_declare_their_orders() {
         assert_eq!(orderings, declared, "{columns:?}");
     }
     assert_eq!(orders.columns(), ["partition_key"]);
+}
+
+/// Each copy of a template gets filters of its own, linked between the operator
+/// that publishes them and the copy's sources that read them, unless nothing
+/// reads them:
+/// - A join's: a filter's id comes from a counter of the process that created
+///   it, and a copy's new filter can get the id of a filter decoded from the
+///   coordinator, as here, where the join's filter carries the id this process
+///   gives its next filter. The copy still gets its own filter, holding that id.
+/// - A Top-K's: resetting a sort already gives it a new filter, which the
+///   copy's source must read instead of the template's.
+#[test]
+fn copies_get_their_own_filters() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::NullEquality;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::execution_plan::reset_plan_states;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+    use datafusion_proto::physical_plan::{
+        DefaultPhysicalExtensionCodec, PhysicalPlanDecodeContext, PhysicalProtoConverterExtension,
+    };
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let key = col("k", &schema).unwrap();
+    let filter_on_key = || {
+        Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&key)],
+            lit(true),
+        ))
+    };
+    let holds = |filter: &Arc<dyn PhysicalExpr>, expected: bool| {
+        let filter = filter.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        assert_eq!(
+            filter.current().unwrap().to_string(),
+            lit(expected).to_string()
+        );
+    };
+
+    let created: Arc<dyn PhysicalExpr> = filter_on_key();
+    let next = created.expression_id().unwrap() + 1;
+    let (converter, codec) = (
+        DefaultPhysicalProtoConverter {},
+        DefaultPhysicalExtensionCodec {},
+    );
+    let mut encoded = converter.physical_expr_to_proto(&created, &codec).unwrap();
+    encoded.expr_id = Some(next);
+    let context = TaskContext::default();
+    let decoded = converter
+        .proto_to_physical_expr(
+            &encoded,
+            &schema,
+            &PhysicalPlanDecodeContext::new(&context, &codec),
+        )
+        .unwrap();
+    let decoded = Arc::downcast::<DynamicFilterPhysicalExpr>(decoded).unwrap();
+    let side = || Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
+    // A source that reads `filter`.
+    let reading = |filter: Arc<dyn PhysicalExpr>| {
+        let mut source = SourcePlan::new(
+            SourceDescriptor {
+                table: StateTable::identity(),
+                owner: None,
+                ordering: Vec::new(),
+                limit: None,
+                orders: Vec::new(),
+                work: SourceWork::TableScan(PartitionWork::from_reads(
+                    Default::default(),
+                    vec![PartitionScan {
+                        partition: PartitionId::MIN,
+                    }],
+                )),
+            },
+            Arc::clone(&schema),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        source.dynamic = vec![filter];
+        source.into_plan()
+    };
+    let join = HashJoinExec::try_new(
+        side(),
+        reading(Arc::clone(&decoded) as _),
+        vec![(Arc::clone(&key), Arc::clone(&key))],
+        None,
+        &datafusion::common::JoinType::Inner,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )
+    .unwrap();
+    #[expect(deprecated, reason = "a join holding a decoded filter")]
+    let join: Arc<dyn ExecutionPlan> =
+        Arc::new(join.with_dynamic_filter_expr(Arc::clone(&decoded)).unwrap());
+    let owned = own_dynamic_filters(&join, reset_plan_states(Arc::clone(&join)).unwrap()).unwrap();
+    let [produced] = &owned.dynamic_expressions_produced()[..] else {
+        panic!("one filter");
+    };
+    let [read] = &source_plan(owned.children()[1].as_ref()).unwrap().dynamic[..] else {
+        panic!("one filter read");
+    };
+    assert_eq!(produced.expression_id(), Some(next));
+    assert_eq!(read.expression_id(), Some(next));
+    decoded.update(lit(false)).unwrap();
+    holds(produced, true);
+    holds(read, true);
+
+    let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap();
+    // A Top-K whose filter nothing reads: its copy is returned as it is.
+    let unread: Arc<dyn ExecutionPlan> =
+        Arc::new(SortExec::new(ordering.clone(), side()).with_fetch(Some(2)));
+    assert_eq!(unread.dynamic_expressions_produced().len(), 1);
+    let copy = reset_plan_states(Arc::clone(&unread)).unwrap();
+    assert!(Arc::ptr_eq(
+        &own_dynamic_filters(&unread, Arc::clone(&copy)).unwrap(),
+        &copy
+    ));
+
+    // A Top-K over a source that reads its filter.
+    let sort = SortExec::new(ordering, side()).with_fetch(Some(2));
+    let [topk] = &sort.dynamic_expressions_produced()[..] else {
+        panic!("one filter");
+    };
+    let topk = Arc::clone(topk);
+    let sort = Arc::new(sort)
+        .replace_children(
+            vec![reading(Arc::clone(&topk))],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .unwrap();
+    assert_eq!(
+        sort.dynamic_expressions_produced()[0].expression_id(),
+        topk.expression_id()
+    );
+    let owned = own_dynamic_filters(&sort, reset_plan_states(Arc::clone(&sort)).unwrap()).unwrap();
+    let [produced] = &owned.dynamic_expressions_produced()[..] else {
+        panic!("one filter");
+    };
+    let [read] = &source_plan(owned.children()[0].as_ref()).unwrap().dynamic[..] else {
+        panic!("one filter read");
+    };
+    assert_ne!(produced.expression_id(), topk.expression_id());
+    assert_eq!(read.expression_id(), produced.expression_id());
+    produced
+        .downcast_ref::<DynamicFilterPhysicalExpr>()
+        .unwrap()
+        .update(lit(false))
+        .unwrap();
+    holds(read, false);
+    holds(&topk, true);
+}
+
+/// A table scan reads the keys of a complete join filter by key only without a
+/// limit: its limit takes the first rows of the scan, where a read by key would
+/// take the first of the rows that match.
+#[restate_core::test]
+async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
+    use datafusion::physical_expr::expressions::lit;
+
+    let core = TestCoreEnv::create_with_single_node(1, 1).await;
+    let manager = SourceRegistry::local_only(core.metadata.clone());
+    manager.register_declared_scanner::<SysVqueueMetaTable>(Arc::new(
+        SysVqueueMetaTable::create_local_scanner(),
+    ));
+    let scan = |limit| {
+        let mut source = SourcePlan::new(
+            SourceDescriptor {
+                table: SysVqueueMetaTable::identity(),
+                owner: Some(core.metadata.my_node_id()),
+                ordering: vec![],
+                limit,
+                orders: Vec::new(),
+                work: SourceWork::TableScan(PartitionWork::from_reads(
+                    Default::default(),
+                    vec![PartitionScan {
+                        partition: PartitionId::MIN,
+                    }],
+                )),
+            },
+            VqueueMeta::arrow_schema(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        source.dynamic = vec![Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)))];
+        source
+    };
+    assert!(scan(None).dynamic_lookup(&manager).is_some());
+    assert!(scan(Some(3)).dynamic_lookup(&manager).is_none());
+}
+
+/// A partition read passes the filters above it, a join's or a Top-K's, into
+/// its template only without a fetch: the fetch takes the first rows its copies
+/// return, and a filter below it would change which.
+#[test]
+fn partition_reads_pass_filters_down_only_without_a_fetch() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_plan::filter_pushdown::{FilterPushdownPhase, PushedDown};
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let template = SourcePlan::new(
+        SourceDescriptor {
+            table: StateTable::identity(),
+            owner: None,
+            ordering: Vec::new(),
+            limit: None,
+            orders: Vec::new(),
+            work: SourceWork::TableScan(PartitionWork::from_reads(
+                Default::default(),
+                vec![PartitionScan {
+                    partition: PartitionId::MIN,
+                }],
+            )),
+        },
+        Arc::clone(&schema),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .into_plan();
+    let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![col("k", &schema).unwrap()],
+        lit(true),
+    ));
+    let passed = |fetch| -> Vec<bool> {
+        PartitionReadExec::new(vec![Arc::clone(&template)], 1, fetch)
+            .unwrap()
+            .gather_filters_for_pushdown(
+                FilterPushdownPhase::Post,
+                vec![Arc::clone(&filter)],
+                &ConfigOptions::default(),
+            )
+            .unwrap()
+            .parent_filters()[0]
+            .iter()
+            .map(|filter| matches!(filter.discriminant, PushedDown::Yes))
+            .collect()
+    };
+    assert_eq!(passed(None), [true]);
+    assert_eq!(passed(Some(5)), [false]);
+}
+
+/// A source's dynamic filters travel with its plan. A node leaves out one it
+/// can't decode, such as one of a later release, and keeps the others.
+#[restate_core::test]
+async fn sources_skip_dynamic_filters_they_cannot_decode() {
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::physical_expr::expressions::lit;
+
+    let core = TestCoreEnv::create_with_single_node(1, 1).await;
+    let context = super::super::tests::environment(1, 2)
+        .build_session_state()
+        .unwrap()
+        .task_ctx();
+    let converter = DefaultPhysicalProtoConverter {};
+    let codec = SourceCodec::default();
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let descriptor = SourceDescriptor {
+        table: StateTable::identity(),
+        owner: Some(core.metadata.my_node_id()),
+        ordering: vec![],
+        limit: None,
+        orders: Vec::new(),
+        work: SourceWork::TableScan(PartitionWork::from_reads(
+            Default::default(),
+            vec![PartitionScan {
+                partition: PartitionId::MIN,
+            }],
+        )),
+    };
+    let mut source = SourcePlan::new(descriptor, Arc::clone(&schema), None, None, None).unwrap();
+    let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![col("k", &schema).unwrap()],
+        lit(true),
+    ));
+    source.dynamic = vec![Arc::clone(&filter)];
+    let mut encoded = Vec::new();
+    codec
+        .try_encode(source.into_plan(), &mut encoded, &converter)
+        .unwrap();
+    let mut proto = SourceProto::decode(encoded.as_slice()).unwrap();
+    proto.dynamic.insert(0, PhysicalExprNode::default());
+    let decoded = codec
+        .try_decode(&proto.encode_to_vec(), &[], &context, &converter)
+        .unwrap();
+    let [kept] = &source_plan(decoded.as_ref()).unwrap().dynamic[..] else {
+        panic!("one filter kept");
+    };
+    assert_eq!(kept.expression_id(), filter.expression_id());
+}
+
+/// A query takes its decision on dynamic filters once, when it starts: a
+/// change of `disable-dynamic-filters` while it is planned doesn't change it.
+/// Outside a query, the switch is read as it is, and SQL can't set the
+/// decision.
+#[restate_core::test]
+async fn a_query_takes_its_dynamic_filter_decision_once() {
+    let mut options = ConfigOptions::default();
+    DynamicFilterDecision::take(&mut options);
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    assert!(dynamic_filters_enabled(&options));
+    assert!(!dynamic_filters_enabled(&ConfigOptions::default()));
+    let mut disabled = ConfigOptions::default();
+    DynamicFilterDecision::take(&mut disabled);
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+    assert!(!dynamic_filters_enabled(&disabled));
+    assert!(
+        options
+            .set("restate_dynamic_filters.enabled", "false")
+            .is_err()
+    );
+    assert!(dynamic_filters_enabled(&options));
 }

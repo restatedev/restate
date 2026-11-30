@@ -297,6 +297,61 @@ crate::define_schema! {
 }
 
 crate::define_schema! {
+    /// Vqueue entries by stored stage and status, transition hour and service,
+    /// newest transitioned first: the entry index
+    /// `entry_by_status_transitioned/1`, read instead of scanning
+    /// `sys_invocation_status` for the invocations of some stages, statuses or
+    /// outcomes in the order they entered their stage, such as the newest
+    /// finished ones. Its columns are the invocation columns that restrict it,
+    /// with the lanes of `entry_by_status_created/1`. Each stage and status is
+    /// newest transitioned first; no column orders the index as a whole. The
+    /// index also holds state mutations, which name no invocation; reads skip
+    /// them. Not shown as a table.
+    entry_by_status_transitioned {
+        name: "entry_by_status_transitioned/1",
+        primary: invocation_status::InvocationStatus,
+        columns {
+            /// The stage of the invocation's entry.
+            stage => DataType::LargeUtf8,
+            /// What the invocation is doing now, its entry's effective status.
+            effective_status => DataType::LargeUtf8,
+            /// Whether the invocation has finished.
+            completed => DataType::Boolean,
+            /// The invocation's status.
+            status => DataType::LargeUtf8,
+            /// Whether a completed invocation succeeded or failed.
+            completion_result => DataType::LargeUtf8,
+            /// The invoked service.
+            target_service_name => DataType::LargeUtf8,
+            /// The invoked handler, held in each key's value.
+            target_handler_name => DataType::LargeUtf8,
+            /// When the invocation's entry entered its stage. The index keeps
+            /// its full timestamp; this column compares at millisecond
+            /// precision.
+            transitioned_at => TimestampMillisecond,
+            /// The complete indexed entry incarnation.
+            canonical_id: CanonicalEntryId => DataType::LargeUtf8,
+        }
+        key {
+            stage, status => lanes {
+                stage             => lane::stage,
+                effective_status  => lane::effective_status,
+                completed         => lane::completed,
+                status            => lane::invocation_status, // deprecated since v1.8.2
+                completion_result => lane::completion_result, // deprecated since v1.8.2
+            },
+            transitioned_hour   => bucket(transitioned_at),
+            target_service_name => asc,
+            transitioned_at     => desc,
+            // A state mutation names no invocation. Not `canonical_id`: see
+            // TODO(canonical_id) at `entry_by_created`'s reference.
+            canonical_id        => ref gives { id, partition_key },
+        }
+        stored { handler => target_handler_name, scope => scope }
+    }
+}
+
+crate::define_schema! {
     /// Every vqueue entry by creation hour and service, newest created first:
     /// the entry index `entry_by_created/1`, read instead of scanning
     /// `sys_vqueue_entry_status` for the newest or oldest entries. The services
@@ -435,7 +490,15 @@ mod tests {
         let failed = ValuePredicate::Equal("failed".parse().unwrap());
         let failed_invocations = invocations(Invocations::EffectiveStatus(failed.clone()));
         assert_eq!(failed_invocations, [(Stage::Finished, Status::Failed)]);
-        assert_eq!(entries(Entries::Status(failed)), failed_invocations);
+        assert_eq!(entries(Entries::Status(failed.clone())), failed_invocations);
+        // The transition index's invocations read the same lanes.
+        assert_eq!(
+            read(
+                Selection::<EntryByStatusTransitioned>::All
+                    .and(EntryByStatusTransitionedClause::EffectiveStatus(failed))
+            ),
+            failed_invocations
+        );
 
         let running = ValuePredicate::Equal(Stage::Running);
         let in_running = invocations(Invocations::Stage(running.clone()));

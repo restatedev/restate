@@ -28,11 +28,15 @@ pub enum QueryExecutionError {
     DataFusion(#[from] DataFusionError),
 }
 
+/// The error kind of a query that ended because its thread panicked.
+pub const PANIC_ERROR_KIND: &str = "panic";
+
 /// The kind of `error`, named without its message, which can contain literal values from the
 /// query. Logs that must not include query data report this instead of the error.
 pub fn error_kind(error: &DataFusionError) -> &'static str {
     match error.find_root() {
         DataFusionError::ArrowError(..) => "arrow",
+        DataFusionError::SQL(..) => "sql",
         DataFusionError::IoError(_) => "io",
         DataFusionError::NotImplemented(_) => "not-implemented",
         DataFusionError::Internal(_) => "internal",

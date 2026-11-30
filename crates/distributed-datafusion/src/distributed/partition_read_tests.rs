@@ -51,23 +51,55 @@ struct CaptureSource {
     gate: Option<Arc<Gate>>,
 }
 
-/// Parks the `park_at`-th admission's requirements call, which a lane makes
-/// after checking that its consumer is still there and before it asks for a
-/// snapshot, until the test releases it, drops the release's sender, or 10 s
-/// pass. It traces which.
+/// Parks the `park_at`-th requirements call, which a lane makes after checking
+/// that its consumer is still there and before it asks for a snapshot, until
+/// the test releases it, drops the release's sender, or 10 s pass. It traces
+/// which.
+///
+/// The first call waits until the `park_at`-th arrives (or 10 s pass): the
+/// first lane's query can't end before another lane has passed its check, however
+/// the lanes are scheduled.
 #[derive(Debug)]
 struct Gate {
     calls: AtomicUsize,
     park_at: usize,
     parked: mpsc::UnboundedSender<()>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    reached: std::sync::mpsc::Sender<()>,
+    first: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     trace: Arc<Trace>,
 }
 
 impl Gate {
+    fn new(
+        park_at: usize,
+        parked: mpsc::UnboundedSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        trace: Arc<Trace>,
+    ) -> Self {
+        let (reached, first) = std::sync::mpsc::channel();
+        Self {
+            calls: Default::default(),
+            park_at,
+            parked,
+            release: std::sync::Mutex::new(release),
+            reached,
+            first: std::sync::Mutex::new(first),
+            trace,
+        }
+    }
+
     fn pass(&self) {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call == 1 {
+            let _ = self
+                .first
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
         if call == self.park_at {
+            let _ = self.reached.send(());
             self.trace.push(Event::Parked);
             let _ = self.parked.send(());
             let unparked = match self
@@ -707,15 +739,10 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
     let (parked, mut parked_rx) = mpsc::unbounded_channel();
     // Dropped on any failure, the sender unblocks a parked gate at once.
     let (release, released) = std::sync::mpsc::channel();
-    // Each admission asks both layouts for their requirements: the third call
-    // is the second admission's.
-    let gate = Arc::new(Gate {
-        calls: Default::default(),
-        park_at: 3,
-        parked,
-        release: std::sync::Mutex::new(released),
-        trace: Arc::clone(&trace),
-    });
+    // Each admission asks both layouts for their requirements. The first lane
+    // waits at its first call, so the other lane makes the second and third,
+    // and is parked at the third, within its admission.
+    let gate = Arc::new(Gate::new(3, parked, released, Arc::clone(&trace)));
     let sources = SourceRegistry::local_only(core.metadata);
     sources.register_processor_reads(processors.clone(), crate::mocks::query_io());
     let requirements = |invoker, scheduler| restate_worker_api::PartitionCaptureRequirements {

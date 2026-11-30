@@ -111,6 +111,26 @@ pub struct QueryEngineOptions {
     /// Since v1.8.2
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disable_index_reads: bool,
+
+    /// # Disable dynamic filters
+    ///
+    /// Turns off the dynamic filters of query engine V2's partition reads on this
+    /// node: conditions a query finds while it runs, such as the keys a join's
+    /// build side holds, which the reads below the join use to drop rows early, or
+    /// to read those keys alone. Joins then read their other side as before. Meant
+    /// as an emergency switch, for example for a bug in a filtered read. V1 and
+    /// DataFusion's own use of dynamic filters inside its operators are not
+    /// affected; `datafusion.optimizer.enable_dynamic_filter_pushdown` in
+    /// `datafusion-options` turns those off, at the node's next start.
+    ///
+    /// Takes effect for the next query planned on this node, also in existing
+    /// sessions. A query follows the setting of the node that planned it, as
+    /// it was when the query started, including its reads on other nodes.
+    ///
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub disable_dynamic_filters: bool,
 }
 
 fn is_default_batch_compression(compression: &QueryBatchCompression) -> bool {
@@ -149,6 +169,7 @@ impl Default for QueryEngineOptions {
             batch_compression: QueryBatchCompression::default(),
             index_catalog_refresh_interval: NonZeroFriendlyDuration::from_secs_unchecked(60),
             disable_index_reads: false,
+            disable_dynamic_filters: false,
         }
     }
 }

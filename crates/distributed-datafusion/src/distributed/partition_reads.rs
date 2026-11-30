@@ -23,6 +23,9 @@ use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, SchedulingType, reset_plan_states,
 };
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, FilterDescription, FilterPushdownPhase,
+};
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
@@ -325,6 +328,32 @@ impl ExecutionPlan for PartitionReadExec {
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
     }
+    /// Passes the filters operators above publish while the query runs, a
+    /// join's build keys or a Top-K's threshold, to the template's sources:
+    /// they hold for every partition, so every copy reads the same one. The last
+    /// filter pushdown offers only those; the earlier one's static filters stay
+    /// above, where access selection planned them.
+    fn gather_filters_for_pushdown(
+        &self,
+        phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        options: &datafusion::common::config::ConfigOptions,
+    ) -> Result<FilterDescription> {
+        // Only the last pushdown's, dynamic, filters, and none below a fetch: the
+        // fetch takes the first rows its copies return, and a filter below it
+        // would change which. DataFusion's `SortExec` refuses them for the same
+        // reason.
+        Ok(FilterDescription::new().with_child(
+            if phase == FilterPushdownPhase::Post
+                && self.fetch.is_none()
+                && crate::distributed::source::dynamic_filters_enabled(options)
+            {
+                ChildFilterDescription::from_child(&parent_filters, &self.input)?
+            } else {
+                ChildFilterDescription::all_unsupported(&parent_filters)
+            },
+        ))
+    }
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let fetch = self.fetch.into_iter().chain(fetch).min();
         // Source bounds are safe through concatenation, but not through residuals
@@ -430,7 +459,10 @@ impl ExecutionPlan for PartitionReadExec {
                         context.window_functions().clone(),
                         context.runtime_env(),
                     ));
-                    let executed = reset_plan_states(Arc::clone(&input))?;
+                    let executed = crate::distributed::source::own_dynamic_filters(
+                        &input,
+                        reset_plan_states(Arc::clone(&input))?,
+                    )?;
                     let template = Arc::clone(&input);
                     let tx = tx.clone();
                     let run = async move {

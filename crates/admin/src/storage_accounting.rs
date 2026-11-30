@@ -65,7 +65,7 @@ impl StorageAccountingTask {
             tokio::select! {
                 _ = update_interval.tick() => {
                     let start = Instant::now();
-                    let session = match self.query_engine.create_session(SessionOptions::default()) {
+                    let session = match self.query_engine.create_session(SessionOptions::built_in("storage-accounting")) {
                         Ok(session) => session,
                         Err(SessionError::EngineDisabled) => {
                             info!("Storage accounting collection stopped. Query engine is disabled!");
