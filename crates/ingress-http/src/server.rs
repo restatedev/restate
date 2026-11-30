@@ -684,6 +684,7 @@ mod tests {
         let replica_set_states = PartitionReplicaSetStates::default();
 
         let ingestion_client = IngestionClient::new(
+            "testing",
             env.networking.clone(),
             env.metadata.updateable_partition_table(),
             PartitionRouting::new(replica_set_states, TaskCenter::current()),

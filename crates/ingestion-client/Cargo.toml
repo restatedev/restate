@@ -20,6 +20,7 @@ bytes = { workspace = true }
 dashmap = { workspace = true }
 derive_builder = { workspace = true }
 futures = { workspace = true }
+metrics = { workspace = true }
 pin-project = { workspace = true }
 thiserror = { workspace = true }
 tokio-stream = { workspace = true }

@@ -343,6 +343,7 @@ impl Node {
 
         // initialize the ingestion client.
         let ingestion_client = IngestionClient::new(
+            "ingress",
             networking.clone(),
             Metadata::with_current(|m| m.updateable_partition_table()),
             PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
