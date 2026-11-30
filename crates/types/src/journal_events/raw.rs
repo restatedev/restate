@@ -163,7 +163,6 @@ mod pb {
                 related_command_index,
                 related_command_name,
                 related_command_type,
-                lsn,
             }: event::TransientErrorEvent,
         ) -> Self {
             TransientErrorEvent {
@@ -175,7 +174,6 @@ mod pb {
                 related_command_name,
                 related_command_type: related_command_type
                     .map(|ct| transient_error_event::CommandType::from(ct).into()),
-                lsn,
             }
         }
     }
@@ -192,7 +190,6 @@ mod pb {
                 related_command_index,
                 related_command_name,
                 related_command_type,
-                lsn,
             }: TransientErrorEvent,
         ) -> Result<Self, Self::Error> {
             Ok(event::TransientErrorEvent {
@@ -209,7 +206,6 @@ mod pb {
                             .map(Into::into)
                     })
                     .transpose()?,
-                lsn,
             })
         }
     }
@@ -271,10 +267,9 @@ mod pb {
     }
 
     impl From<event::PausedEvent> for PausedEvent {
-        fn from(event::PausedEvent { last_failure, lsn }: event::PausedEvent) -> Self {
+        fn from(event::PausedEvent { last_failure }: event::PausedEvent) -> Self {
             PausedEvent {
                 last_failure: last_failure.map(Into::into),
-                lsn,
             }
         }
     }
@@ -282,10 +277,9 @@ mod pb {
     impl TryFrom<PausedEvent> for event::PausedEvent {
         type Error = anyhow::Error;
 
-        fn try_from(PausedEvent { last_failure, lsn }: PausedEvent) -> Result<Self, Self::Error> {
+        fn try_from(PausedEvent { last_failure }: PausedEvent) -> Result<Self, Self::Error> {
             Ok(event::PausedEvent {
                 last_failure: last_failure.map(|f| f.try_into()).transpose()?,
-                lsn,
             })
         }
     }
@@ -433,7 +427,6 @@ mod pb {
                     result_id: w.result_id,
                     signal_name: w.signal_name,
                 }),
-                lsn: e.lsn,
                 scheduled_at: e.scheduled_at,
             }
         }
@@ -458,7 +451,6 @@ mod pb {
                         })
                     })
                     .transpose()?,
-                lsn: e.lsn,
                 scheduled_at: e.scheduled_at,
             })
         }
@@ -499,7 +491,6 @@ mod pb {
                         label: o.label,
                     })
                     .collect(),
-                lsn: e.lsn,
                 retry_at: e.retry_at,
             }
         }
@@ -526,7 +517,6 @@ mod pb {
                         })
                     })
                     .collect::<anyhow::Result<_>>()?,
-                lsn: e.lsn,
                 retry_at: e.retry_at,
             })
         }
@@ -607,7 +597,6 @@ mod pb {
             ActionRecordedEvent {
                 attempt: e.attempt,
                 action: Some((*e.action).into()),
-                lsn: e.lsn,
             }
         }
     }
@@ -619,7 +608,6 @@ mod pb {
             Ok(event::ActionRecordedEvent {
                 attempt: e.attempt,
                 action: Box::new(e.action.context("missing action")?.try_into()?),
-                lsn: e.lsn,
             })
         }
     }
@@ -631,7 +619,6 @@ mod pb {
                 span_id: e.span_id,
                 parent_span_id: e.parent_span_id,
                 name: e.name,
-                lsn: e.lsn,
             }
         }
     }
@@ -643,7 +630,6 @@ mod pb {
                 span_id: e.span_id,
                 parent_span_id: e.parent_span_id,
                 name: e.name,
-                lsn: e.lsn,
             }
         }
     }
@@ -656,7 +642,6 @@ mod pb {
                 outcome: e.outcome.to_string(),
                 value: e.value,
                 failure: e.failure.map(Into::into),
-                lsn: e.lsn,
             }
         }
     }
@@ -671,7 +656,6 @@ mod pb {
                 outcome: parse(&e.outcome, "span outcome")?,
                 value: e.value,
                 failure: e.failure.map(Into::into),
-                lsn: e.lsn,
             })
         }
     }
@@ -682,7 +666,6 @@ mod pb {
                 attempt: e.attempt,
                 result_id: e.result_id,
                 variant: e.variant.to_string(),
-                lsn: e.lsn,
             }
         }
     }
@@ -695,7 +678,6 @@ mod pb {
                 attempt: e.attempt,
                 result_id: e.result_id,
                 variant: parse(&e.variant, "result variant")?,
-                lsn: e.lsn,
             })
         }
     }
@@ -737,7 +719,6 @@ mod tests {
                 payload: Some("hi".to_owned()),
                 members: vec![],
             }),
-            lsn: Some(4),
         });
         let value = serde_json::to_value(&event).unwrap();
         assert_eq!(
@@ -746,7 +727,7 @@ mod tests {
                 "ty": "ActionRecorded", "attempt": 1, "kind": "Call", "name": "ask",
                 "result_id": 9, "invocation_id_result_id": 8, "level": "full",
                 "summary": {"target": {"service": "S", "handler": "h"}, "bytes": 2},
-                "payload": "hi", "lsn": 4
+                "payload": "hi"
             })
         );
         assert_eq!(serde_json::from_value::<Event>(value).unwrap(), event);
@@ -767,7 +748,6 @@ mod tests {
                 protocol_version: 1,
                 cause: None,
                 woken_by: None,
-                lsn: None,
                 scheduled_at: None,
             })
         );

@@ -31,6 +31,9 @@ define_table!(
     /// When the entry was appended to the journal.
     appended_at: TimestampMillisecond,
 
+    /// The log position of the record that wrote the event. Order the events of an invocation by it: `appended_at` has millisecond precision, so events often share it.
+    lsn: DataType::UInt64,
+
     /// The event type.
     event_type: DataType::LargeUtf8,
 

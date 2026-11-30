@@ -78,7 +78,6 @@ fn put_journal_event<S: StorageAccess>(
     storage: &mut S,
     invocation_id: &InvocationId,
     event: EventView,
-    lsn: u64,
 ) -> Result<()> {
     let (event_ty, event_value) = event.event.into_inner();
     storage.put_kv_proto(
@@ -86,7 +85,7 @@ fn put_journal_event<S: StorageAccess>(
             invocation_id,
             event_ty as u8,
             event.append_time.as_u64(),
-            lsn,
+            event.lsn,
         ),
         &EventWrapper(PbEvent {
             content: event_value,
@@ -113,7 +112,7 @@ fn get_journal_events<S: StorageAccess>(
                 })
                 .map(
                     |(
-                        (_, _, event_type, timestamp, _),
+                        (_, _, event_type, timestamp, lsn),
                         PbEvent {
                             content,
                             after_journal_entry_index,
@@ -125,6 +124,7 @@ fn get_journal_events<S: StorageAccess>(
                         ),
                         after_journal_entry_index,
                         append_time: MillisSinceEpoch::new(timestamp),
+                        lsn,
                     },
                 ),
         )
@@ -164,7 +164,7 @@ impl ReadJournalEventsTable for PartitionStore {
 
 /// Decodes one stored event. Unknown event types decode as [`EventType::Unknown`].
 pub fn decode_event(key: JournalEventKey, value: &mut &[u8]) -> Result<(InvocationId, EventView)> {
-    let (pk, inv_uuid, event_type, timestamp, _) = key.split();
+    let (pk, inv_uuid, event_type, timestamp, lsn) = key.split();
     let stored_event = EventWrapper::decode(value)?.0;
     Ok((
         InvocationId::from_parts(pk, inv_uuid),
@@ -175,6 +175,7 @@ pub fn decode_event(key: JournalEventKey, value: &mut &[u8]) -> Result<(Invocati
             ),
             after_journal_entry_index: stored_event.after_journal_entry_index,
             append_time: MillisSinceEpoch::new(timestamp),
+            lsn,
         },
     ))
 }
@@ -189,14 +190,9 @@ impl ReadJournalEventsTable for PartitionStoreTransaction<'_> {
 }
 
 impl WriteJournalEventsTable for PartitionStoreTransaction<'_> {
-    fn put_journal_event(
-        &mut self,
-        invocation_id: &InvocationId,
-        event: EventView,
-        lsn: u64,
-    ) -> Result<()> {
+    fn put_journal_event(&mut self, invocation_id: &InvocationId, event: EventView) -> Result<()> {
         self.assert_partition_key(invocation_id)?;
-        put_journal_event(self, invocation_id, event, lsn)
+        put_journal_event(self, invocation_id, event)
     }
 
     fn delete_journal_events(&mut self, invocation_id: &InvocationId) -> Result<()> {
