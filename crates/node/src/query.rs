@@ -49,6 +49,7 @@ impl QueryEngineBuilder {
         metadata: Metadata,
         replica_set_states: PartitionReplicaSetStates,
     ) -> Result<Self, BuildError> {
+        restate_storage_query_api::describe_metrics();
         let routing = PartitionRouting::new(replica_set_states.clone(), TaskCenter::current());
         let env = v1::DataFusionEnv::from_options(&config.admin.query_engine)
             .map_err(v1::BuildError::from)?;

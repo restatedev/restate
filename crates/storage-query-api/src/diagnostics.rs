@@ -8,18 +8,25 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use datafusion::common::{DataFusionError, human_readable_duration};
 use datafusion::physical_plan::ExecutionPlan;
 use http::HeaderMap;
+use metrics::{gauge, histogram};
 use tracing::info;
 
 use restate_clock::UniqueTimestamp;
+use restate_platform::sync::Mutex;
 use restate_util_string::ReString;
 
 use crate::errors::QueryExecutionError;
+use crate::metric_definitions::{
+    QUERY_DURATION, RUNNING_QUERIES, RUNNING_QUERIES_MAX_AGE, STATUS_LABEL,
+};
 use crate::metrics::{Metric, MetricType, MetricValue, MetricsSet};
 use crate::{NodeWarning, QueryEngineVersion};
 
@@ -114,11 +121,11 @@ pub struct QueryOperatorStats {
     pub children: Vec<QueryOperatorStats>,
 }
 
-/// How a query ended. [`Self::log`] writes it as "Query finished" under the
-/// `query_engine` target. A query that logs "Executing query"
-/// ([`PendingQueryEnd::start`]) logs exactly one "Query finished" with the same
-/// `session` and `query_ts`. SQL that doesn't parse into a statement has no
-/// redacted text to show, so it logs only "Query finished"
+/// How a query ended. [`Self::report`] writes it as "Query finished" under the
+/// `query_engine` target, and ends it in the query metrics. A query that logs
+/// "Executing query" ([`PendingQueryEnd::start`]) logs exactly one "Query
+/// finished" with the same `session` and `query_ts`. SQL that doesn't parse into
+/// a statement has no redacted text to show, so it logs only "Query finished"
 /// ([`PendingQueryEnd::unparsed`]).
 pub struct QueryEnd<'a> {
     pub engine: QueryEngineVersion,
@@ -135,8 +142,15 @@ pub struct QueryEnd<'a> {
 }
 
 impl QueryEnd<'_> {
-    pub fn log(&self) {
+    /// Logs the query's end, records its duration, and stops counting it as running.
+    pub fn report(&self) {
         let stats = &self.stats;
+        RUNNING.lock().finish(self.session_id, self.query_ts);
+        histogram!(
+            QUERY_DURATION,
+            STATUS_LABEL => stats.status.as_str(),
+        )
+        .record(stats.total_duration);
         // Who was waiting for whom when the consumer dropped the stream.
         let waiting_for =
             (stats.status == QueryStatus::Cancelled).then_some(if stats.awaiting_engine {
@@ -195,6 +209,7 @@ impl<'a> PendingQueryEnd<'a> {
         headers: &HeaderMap,
         redacted_sql: &str,
     ) -> Self {
+        RUNNING.lock().start(session_id, query_ts, started);
         info!(
             target: "query_engine",
             session = %session_id,
@@ -293,7 +308,55 @@ fn log_end_before_output(
         warnings: 0,
         plan: None,
     }
-    .log();
+    .report();
+}
+
+/// The queries this node coordinates that logged "Executing query" and not yet
+/// "Query finished", by identity, with when they arrived.
+static RUNNING: LazyLock<Mutex<RunningQueries>> = LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct RunningQueries(HashMap<(UniqueTimestamp, ReString), Instant>);
+
+impl RunningQueries {
+    fn start(&mut self, session_id: &str, query_ts: UniqueTimestamp, started: Instant) {
+        self.0.insert((query_ts, session_id.into()), started);
+    }
+
+    /// A query whose SQL didn't parse never started, and isn't here.
+    fn finish(&mut self, session_id: &str, query_ts: UniqueTimestamp) {
+        self.0.remove(&(query_ts, session_id.into()));
+    }
+
+    /// How many queries run at `now`, and for how long the oldest of them has.
+    fn at(&self, now: Instant) -> (usize, Duration) {
+        let oldest = self
+            .0
+            .values()
+            .map(|started| now.saturating_duration_since(*started))
+            .max()
+            .unwrap_or_default();
+        (self.0.len(), oldest)
+    }
+}
+
+/// Sets the gauges of the queries this node coordinates, as they are now. The
+/// node calls it for each metrics scrape.
+pub fn submit_metrics() {
+    let (running, max_age) = RUNNING.lock().at(Instant::now());
+    gauge!(RUNNING_QUERIES).set(running as f64);
+    gauge!(RUNNING_QUERIES_MAX_AGE).set(max_age.as_secs_f64());
+}
+
+/// How many queries of `session_id` run, as the query metrics count them.
+#[cfg(any(test, feature = "test-util"))]
+pub fn running_queries_of(session_id: &str) -> usize {
+    RUNNING
+        .lock()
+        .0
+        .keys()
+        .filter(|(_, session)| session.as_str() == session_id)
+        .count()
 }
 
 /// `duration` as DataFusion shows its metrics' times, such as `elapsed_compute`:
@@ -452,5 +515,29 @@ mod tests {
         );
         // None of them had a plan to show.
         assert!(ends.iter().all(|line| !line.contains("operators")));
+    }
+
+    /// A query runs from its start until its end, and the oldest query is the one
+    /// that arrived first.
+    #[test]
+    fn running_queries_count_from_start_to_end() {
+        let ts = |n: u64| UniqueTimestamp::try_from(n).unwrap();
+        let secs = Duration::from_secs;
+        let arrived = Instant::now();
+        let now = arrived + secs(10);
+        let mut running = RunningQueries::default();
+        running.start("a", ts(1), arrived);
+        running.start("b", ts(1), arrived + secs(4));
+        running.start("a", ts(2), arrived + secs(1));
+        assert_eq!(running.at(now), (3, secs(10)));
+
+        running.finish("a", ts(1));
+        // A query whose SQL didn't parse ends without having started.
+        running.finish("c", ts(3));
+        assert_eq!(running.at(now), (2, secs(9)));
+        running.finish("a", ts(2));
+        assert_eq!(running.at(now), (1, secs(6)));
+        running.finish("b", ts(1));
+        assert_eq!(running.at(now), (0, Duration::ZERO));
     }
 }

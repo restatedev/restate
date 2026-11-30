@@ -16,6 +16,7 @@ mod environment;
 mod explain;
 mod live_scanners;
 pub mod local_scanners;
+mod metric_definitions;
 pub use catalog::{
     ClusterTables, MetadataTables, RegisterTable, TableInventoryBuilder, UserTables,
 };
