@@ -246,6 +246,16 @@ impl Lanes {
     pub fn opens(&self, stage: Stage) -> bool {
         self.stages[stage]
     }
+
+    /// Whether the read opens lanes in `stage` and in no other stage, such as
+    /// `completed` in the finished stage.
+    pub fn only(&self, stage: Stage) -> bool {
+        self.kept > 0
+            && self
+                .stages
+                .iter()
+                .all(|(opened, open)| !open || opened == stage)
+    }
 }
 
 /// What a key field does for a read, with the direction its codec sorts it in

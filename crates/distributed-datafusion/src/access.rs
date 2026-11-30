@@ -176,6 +176,11 @@ pub trait CompleteIndex: 'static {
     /// row's record avoids (rule G4). None, unless the entry says otherwise.
     const BULK_LANES: &'static [Stage] = &[];
 
+    /// Another column, by its SQL name, that the index's order also sorts in the
+    /// lanes of one stage: a query whose lanes are all in that stage reads the
+    /// index for that column's order too. None, unless the entry says otherwise.
+    const ORDER_ALIAS: Option<(&'static str, Stage)> = None;
+
     /// Whether the index holds every row the query can return. An index of
     /// every row of its primary does. A partial index, which holds only some,
     /// admits a query only if each of its Boolean alternatives, analyzed on the
@@ -316,6 +321,10 @@ pub struct Delivered<C> {
     /// where a query puts NULLs changes nothing. `created_at DESC`, which is
     /// `NULLS FIRST`, and `created_at DESC NULLS LAST` read the index alike.
     pub never_null: bool,
+    /// Another column, by its SQL name, that sorts like `column` in the lanes
+    /// the read opens ([`CompleteIndex::ORDER_ALIAS`]), and that a demand may
+    /// name instead. It goes where `column` goes, NULLs included.
+    pub alias: Option<&'static str>,
 }
 
 /// Describes reading view `V` with reader `R` for a query whose restriction on
@@ -404,6 +413,7 @@ fn delivered<V: ViewBinding, R: ViewReader<V>>() -> Option<Delivered<PrimaryColu
         column,
         descending: direction.is_descending(),
         never_null: !takes_null::<V::Primary>(column),
+        alias: None,
     })
 }
 
@@ -462,9 +472,15 @@ fn sql_name<B: CompleteIndex>(column: PrimaryColumnOf<B::Index>) -> Option<&'sta
     <PrimaryOf<B> as SelectionSchema>::sql_name(column)
 }
 
-/// The order a read of `B` delivers, by its column's SQL name.
+/// The order a read of `B` delivers, by its column's SQL name, with its alias:
+/// a worker reads the order the coordinator shipped, which names the alias only
+/// for a query whose lanes it holds for ([`Candidate::of`]).
 fn order<B: CompleteIndex>() -> Option<Delivered<&'static str>> {
-    delivered::<B::Index, B::Reader>().and_then(named::<B>)
+    let order = delivered::<B::Index, B::Reader>().and_then(named::<B>)?;
+    Some(Delivered {
+        alias: B::ORDER_ALIAS.map(|(alias, _)| alias),
+        ..order
+    })
 }
 
 /// `order`, by its column's SQL name: none if SQL can't name it.
@@ -475,6 +491,7 @@ fn named<B: CompleteIndex>(
         column: sql_name::<B>(order.column)?,
         descending: order.descending,
         never_null: order.never_null,
+        alias: order.alias,
     })
 }
 
@@ -528,7 +545,7 @@ impl Delivered<&'static str> {
         let [(name, options)] = columns else {
             return None;
         };
-        if *name != self.column {
+        if *name != self.column && Some(*name) != self.alias {
             return None;
         }
         let runs = |backward: bool| {
@@ -551,8 +568,15 @@ impl Delivered<&'static str> {
     fn ordering(&self, demand: Option<&Demand>) -> Vec<SortedColumn> {
         let asked = demand.and_then(|demand| Some((&demand.ordering, self.direction_for(demand)?)));
         let backward = matches!(asked, Some((_, ReadDirection::Backward)));
+        // The column the demand names: the alias, if it asks for that.
+        let named = asked
+            .and_then(|(asked, _)| asked.first())
+            .and_then(|sort| sort.expr.downcast_ref::<Column>())
+            .map(Column::name)
+            .filter(|name| Some(*name) == self.alias)
+            .unwrap_or(self.column);
         vec![SortedColumn {
-            name: self.column.to_owned(),
+            name: named.to_owned(),
             descending: self.descending != backward,
             nulls_first: match asked.and_then(|(asked, _)| asked.first()) {
                 Some(asked) if self.never_null => asked.options.nulls_first,
@@ -674,7 +698,17 @@ impl Candidate {
                     restriction: field.restriction,
                 })
                 .collect(),
-            order: description.order.and_then(named::<B>),
+            order: description
+                .order
+                .and_then(named::<B>)
+                .map(|order| Delivered {
+                    alias: B::ORDER_ALIAS
+                        .filter(|(_, stage)| {
+                            description.lanes.is_some_and(|lanes| lanes.only(*stage))
+                        })
+                        .map(|(alias, _)| alias),
+                    ..order
+                }),
             covered: covered::<B>(&description.covers, projection),
             drops_rows: description.drops_rows,
             prefer: Preferences {
@@ -1543,6 +1577,7 @@ mod tests {
             column: "created_at",
             descending: true,
             never_null: false,
+            alias: None,
         };
         let spelled = |descending, nulls_first| Demand {
             ordering: vec![PhysicalSortExpr {

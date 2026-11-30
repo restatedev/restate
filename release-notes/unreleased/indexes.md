@@ -35,7 +35,10 @@ On the nodes that run queries, the same option makes queries use them:
   newest or oldest invocations under a `LIMIT`, of every service or of the ones it names, like the
   UI's invocation list, reads only those invocations through an entry index instead of every
   invocation of every partition. So does one for the invocations of some stages or outcomes in the
-  order they entered their stage (`transitioned_at`), such as the newest finished ones. On
+  order they entered their stage (`transitioned_at`), such as the newest finished ones, and one for
+  finished invocations only in the order they completed (`completed_at`). An invocation that
+  finished before its partition ran v1.8.2 may be placed off in that order by as much as the clock
+  difference between your nodes. On
   `sys_vqueue_entry_status` and `sys_vqueues`, a query for the newest or oldest entries under a
   `LIMIT`, of every stage or of some, reads an entry index too. Other queries read as before.
 - Both query engines show the statistics tables `sys_service_stats`, `sys_deployment_stats` and

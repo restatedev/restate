@@ -324,6 +324,25 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_status_transitioned/1 (transitioned_at ASC NULLS FIRST); bound 5"),
         ("SELECT id WHERE effective_status = 'failed' ORDER BY transitioned_at ASC NULLS LAST LIMIT 5",
             "entry_by_status_transitioned/1 (transitioned_at ASC NULLS LAST); bound 5"),
+        // Finished invocations by when they completed: a finished entry's
+        // transition is its completion, so the transition index serves
+        // `completed_at` for finished lanes only, shipped under that name.
+        ("SELECT id WHERE completed ORDER BY completed_at DESC NULLS LAST LIMIT 5",
+            "entry_by_status_transitioned/1 (completed_at DESC NULLS LAST); bound 5"),
+        ("SELECT id WHERE stage = 'finished' ORDER BY completed_at DESC NULLS FIRST LIMIT 5",
+            "entry_by_status_transitioned/1 (completed_at DESC NULLS FIRST); bound 5"),
+        ("SELECT id WHERE effective_status IN ('succeeded', 'failed') ORDER BY completed_at ASC NULLS LAST LIMIT 5",
+            "entry_by_status_transitioned/1 (completed_at ASC NULLS LAST); bound 5"),
+        ("SELECT id WHERE effective_status = 'killed' ORDER BY completed_at DESC NULLS LAST LIMIT 5",
+            "entry_by_status_transitioned/1 (completed_at DESC NULLS LAST); bound 5"),
+        ("SELECT id WHERE effective_status IN ('cancelled', 'killed') ORDER BY completed_at DESC NULLS LAST LIMIT 5",
+            "entry_by_status_transitioned/1 (completed_at DESC NULLS LAST); bound 5"),
+        // A lane outside Finished, whose invocations have no `completed_at`, or
+        // every lane: the transition index doesn't serve it.
+        ("SELECT id WHERE effective_status IN ('failed', 'running') ORDER BY completed_at DESC NULLS LAST LIMIT 5",
+            "scan"),
+        ("SELECT id ORDER BY completed_at DESC NULLS LAST LIMIT 5",
+            "scan"),
         // Every invocation by transition time keeps all of its lanes: scan.
         ("SELECT id ORDER BY transitioned_at DESC NULLS LAST LIMIT 5",
             "scan"),
