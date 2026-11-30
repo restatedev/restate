@@ -830,14 +830,15 @@ impl SourcePlan {
         Some(source)
     }
 
-    /// How this source reads by primary key the keys a complete dynamic filter
-    /// names, if it can: a scan of a whole partition, without conditions of its
-    /// own, of a source that reads by primary key. A scan with conditions may
-    /// already read only a few of the partition's rows, such as one virtual
-    /// object's, fewer than the join's keys: it keeps its read, and checks the
-    /// filter on every row. So does a scan with a limit: the limit takes the
-    /// first rows of the scan, where a read by key would take the first of the
-    /// rows that match.
+    /// How this source reads the rows a complete dynamic filter admits, if it
+    /// can: a scan of a whole partition, without conditions of its own, reads the
+    /// keys the filter names by key, if its source reads by primary key, or
+    /// narrows its scan to the filter's conditions otherwise ([`Keyed`]). A scan
+    /// with conditions may already read only a few of the partition's rows, such
+    /// as one virtual object's, fewer than the join's keys: it keeps its read,
+    /// and checks the filter on every row. So does a scan with a limit: the limit
+    /// takes the first rows of the scan, where a read by key would take the first
+    /// of the rows that match.
     fn dynamic_lookup(&self, manager: &SourceRegistry) -> Option<DynamicLookup> {
         if self.dynamic.is_empty()
             || self.predicate.is_some()
@@ -848,7 +849,7 @@ impl SourcePlan {
         }
         Some(DynamicLookup {
             filters: self.dynamic.clone(),
-            select: manager.primary_access(&self.descriptor.table)?,
+            select: manager.primary_access(&self.descriptor.table),
             reader: manager.local_partition_scanner(&self.descriptor.table)?,
             schema: Arc::clone(&self.schema),
         })
@@ -1019,6 +1020,10 @@ impl SourcePlan {
                             dynamic_lookups.add(1);
                             (read, keys)
                         }
+                        Keyed::Narrowed(read) => {
+                            dynamic_lookups.add(1);
+                            (read, num_keys)
+                        }
                     }
                 }
                 _ => (prepared, num_keys),
@@ -1080,27 +1085,35 @@ impl SourcePlan {
 /// side; every probe row with another key would be dropped by the join.
 struct DynamicLookup {
     filters: Vec<Arc<dyn PhysicalExpr>>,
-    select: crate::access::SelectPrimary,
+    select: Option<crate::access::SelectPrimary>,
     reader: Arc<dyn ScanPartition>,
     schema: SchemaRef,
 }
 
 /// How a table scan with dynamic filters reads a partition.
 enum Keyed {
-    /// As planned: no filter names a finite set of its keys yet.
+    /// As planned: no filter is complete yet.
     Scan,
     /// Nothing: a filter names keys, none of them in the partition.
     Nothing,
     /// The keys a filter names in the partition, by primary key, and how many.
     Keys(Arc<dyn PreparedPartitionRead>, usize),
+    /// The scan, narrowed to the complete filters' conditions, which name no
+    /// complete keys: journal entries by the invocations a join's build side
+    /// holds, say, which the journal reads by invocation, as it would for the
+    /// same condition in the query.
+    Narrowed(Arc<dyn PreparedPartitionRead>),
 }
 
 impl DynamicLookup {
     /// The read of the partition of `range`. Only a complete filter counts: an
     /// incomplete one may still admit more keys. A filter the source's primary
-    /// access can't read keys from, such as a hash table lookup for a large
-    /// build side, leaves the scan, with the filter checked on every row.
+    /// access can't read complete keys from narrows the scan to its conditions,
+    /// as far as the table can read by them: a hash table lookup for a large
+    /// build side, for one, only by its bounds. Every row is still checked
+    /// against the filters.
     fn keyed(&self, range: KeyRange) -> Result<Keyed> {
+        let mut conditions = Vec::new();
         for filter in &self.filters {
             let Some(dynamic) = filter.downcast_ref::<DynamicFilterPhysicalExpr>() else {
                 continue;
@@ -1108,7 +1121,13 @@ impl DynamicLookup {
             if !dynamic.is_complete() {
                 continue;
             }
-            let Some(selection) = (self.select)(&[dynamic.current()?]).map_err(external)? else {
+            let current = dynamic.current()?;
+            let selection = match self.select {
+                Some(select) => select(std::slice::from_ref(&current)).map_err(external)?,
+                None => None,
+            };
+            let Some(selection) = selection else {
+                conditions.push(current);
                 continue;
             };
             let Some(keys) = selection.within(range) else {
@@ -1125,7 +1144,21 @@ impl DynamicLookup {
                 .map_err(external)?;
             return Ok(Keyed::Keys(read, count));
         }
-        Ok(Keyed::Scan)
+        if conditions.is_empty() {
+            return Ok(Keyed::Scan);
+        }
+        // The table prepares the conditions as it would a query's: those it
+        // can't read by, such as a large build side's hash table lookup, leave
+        // it reading more. Every row is still checked against the filters.
+        let read = Arc::clone(&self.reader)
+            .prepare_read(
+                PrimaryRead::Scan,
+                Arc::clone(&self.schema),
+                Some(datafusion::physical_expr::conjunction(conditions)),
+                None,
+            )
+            .map_err(external)?;
+        Ok(Keyed::Narrowed(read))
     }
 }
 
