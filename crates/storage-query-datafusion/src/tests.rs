@@ -8,6 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::num::NonZeroU64;
 use std::ops::RangeBounds;
 use std::time::{Duration, SystemTime};
 
@@ -39,12 +40,13 @@ use restate_storage_query_api::errors::QueryExecutionError;
 use restate_types::Scope;
 use restate_types::blob::BlobId;
 use restate_types::clock::UniqueTimestamp;
+use restate_types::config::Configuration;
 use restate_types::errors::{InvocationError, KILLED_INVOCATION_ERROR, codes};
 use restate_types::identifiers::InvocationUuid;
 use restate_types::identifiers::{
     BaseEntryId, DeploymentId, InvocationId, PartitionId, PartitionKey, ServiceId,
 };
-use restate_types::invocation::InvocationTarget;
+use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType};
 use restate_types::journal::EntryType;
 use restate_types::journal_v2::NotificationId;
 use restate_types::journal_v2::UnresolvedFuture;
@@ -56,7 +58,7 @@ use restate_util_string::{ReString, RestateString, RestrictedValue};
 use restate_worker_api::invoker::status_handle::InvocationStatusReportInner;
 use restate_worker_api::invoker::{InvocationErrorReport, InvocationStatusReport};
 use restate_worker_api::{
-    BlockedResource, SchedulerStatusEntry, SchedulingStatus, UserLimitCounterEntry,
+    BlockedResource, HotKeyEntry, SchedulerStatusEntry, SchedulingStatus, UserLimitCounterEntry,
     VQueueSchedulerStatus,
 };
 use restate_worker_api::{PartitionQueryAccess, PartitionQueryError, PartitionQueryStream};
@@ -217,6 +219,13 @@ impl PartitionQueryAccess for FailingQueryAccess {
     ) -> PartitionQueryStream<UserLimitCounterEntry> {
         stream::once(async move { Err(PartitionQueryError::UnexpectedResponse(partition)) }).boxed()
     }
+    fn scan_hot_keys(
+        &self,
+        partition: PartitionId,
+        _keys: KeyRange,
+    ) -> PartitionQueryStream<HotKeyEntry> {
+        stream::once(async move { Err(PartitionQueryError::LeaderUnavailable(partition)) }).boxed()
+    }
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
@@ -298,6 +307,124 @@ impl PartitionQueryAccess for MockSchedulerQueryAccess {
     ) -> PartitionQueryStream<UserLimitCounterEntry> {
         stream::empty().boxed()
     }
+
+    fn scan_hot_keys(
+        &self,
+        _partition_id: PartitionId,
+        _keys: KeyRange,
+    ) -> PartitionQueryStream<HotKeyEntry> {
+        stream::empty().boxed()
+    }
+}
+
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_sys_hot_keys() {
+    let hot_key =
+        |partition_key, partition_key_actions, target: InvocationTarget, actions| HotKeyEntry {
+            partition_key,
+            partition_key_actions,
+            scope: target.scope().map(|scope| ReString::new(scope.as_str())),
+            service_name: ReString::new(target.service_name()),
+            service_key: target.key().map(ReString::new),
+            actions,
+            window_start: MillisSinceEpoch::new(1_000),
+            window_end: MillisSinceEpoch::new(61_000),
+        };
+    // Objects with the same key share a partition key.
+    let object = |service_name: &'static str| {
+        InvocationTarget::virtual_object(
+            service_name,
+            "user-42",
+            "add",
+            VirtualObjectHandlerType::Exclusive,
+        )
+    };
+    let greeter = InvocationTarget::scoped_service(
+        "Greeter",
+        "greet",
+        Scope::try_from_static("tenant").unwrap(),
+    );
+    let engine = MockQueryEngine::create_with(
+        MockStatusHandle::default()
+            .with_hot_key(hot_key(7, 600, greeter, 600))
+            .with_hot_key(hot_key(42, 900, object("Cart"), 700))
+            .with_hot_key(hot_key(42, 900, object("Profile"), 200)),
+        MockSchemas::default(),
+    )
+    .await;
+
+    // The table only exists where hot keys are tracked.
+    assert!(engine.execute("SELECT * FROM sys_hot_keys").await.is_err());
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.worker.set_hot_key_threshold(NonZeroU64::new(500));
+    Configuration::set(config);
+
+    let query = |sql: &'static str| {
+        let engine = &engine;
+        async move {
+            engine
+                .execute(sql)
+                .await
+                .unwrap()
+                .stream
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .remove(0)
+        }
+    };
+
+    // Filtering on the partition key reads only that partition key's rows.
+    let records = query(
+        "SELECT partition_key, service_name, service_key, actions, partition_key_actions, \
+         window_start, window_end FROM sys_hot_keys WHERE partition_key = 42",
+    )
+    .await;
+    assert_eq!(records.num_rows(), 2);
+    assert_that!(
+        records,
+        row!(
+            0,
+            {
+                "partition_key" => UInt64Array: eq(42),
+                "service_name" => LargeStringArray: eq("Cart"),
+                "service_key" => LargeStringArray: eq("user-42"),
+                "actions" => UInt64Array: eq(700),
+                "partition_key_actions" => UInt64Array: eq(900),
+                "window_start" => TimestampMillisecondArray: eq(1_000),
+                "window_end" => TimestampMillisecondArray: eq(61_000),
+            }
+        )
+    );
+    assert_that!(
+        records,
+        row!(
+            1,
+            {
+                "service_name" => LargeStringArray: eq("Profile"),
+                "service_key" => LargeStringArray: eq("user-42"),
+                "actions" => UInt64Array: eq(200),
+                "partition_key_actions" => UInt64Array: eq(900),
+            }
+        )
+    );
+
+    // Scoped services have a scope, and regular services no key.
+    let records =
+        query("SELECT scope, service_name, service_key FROM sys_hot_keys WHERE partition_key = 7")
+            .await;
+    assert_eq!(records.num_rows(), 1);
+    assert_that!(
+        records,
+        row!(
+            0,
+            {
+                "scope" => LargeStringArray: eq("tenant"),
+                "service_name" => LargeStringArray: eq("Greeter"),
+            }
+        )
+    );
+    assert!(records.column(2).is_null(0));
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
