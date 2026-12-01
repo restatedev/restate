@@ -721,7 +721,7 @@ async fn migration_tables_serve_the_default_engine_rows() {
 #[restate_core::test]
 async fn shared_tables_preserve_v1_column_contracts() {
     let core = TestCoreEnv::create_with_single_node(1, 1).await;
-    let schemas = Live::from_value(Schema::default());
+    let schemas = Live::from_value(Schema::initial());
     let legacy = v1::DataFusionEnv::new(10 * 1024 * 1024, None, Some(1), &HashMap::new())
         .unwrap()
         .with_mock_clock(MockClock::new())

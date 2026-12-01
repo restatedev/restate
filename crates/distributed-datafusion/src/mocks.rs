@@ -121,6 +121,12 @@ pub(crate) struct MockSchemas {
     pub(crate) deployments: Vec<(Deployment, Vec<(String, ServiceRevision)>)>,
 }
 
+impl restate_types::Versioned for MockSchemas {
+    fn version(&self) -> restate_types::Version {
+        restate_types::Version::MIN
+    }
+}
+
 impl ServiceMetadataResolver for MockSchemas {
     fn resolve_latest_service(&self, service_name: impl AsRef<str>) -> Option<ServiceMetadata> {
         self.services.resolve_latest_service(service_name)

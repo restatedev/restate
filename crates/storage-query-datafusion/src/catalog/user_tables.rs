@@ -14,6 +14,7 @@ use std::sync::Arc;
 use restate_limiter::rule_book::RuleBookObserver;
 use restate_metadata_store::MetadataStoreClient;
 use restate_storage_query_api::QueryEngineTable;
+use restate_types::Versioned;
 use restate_types::live::Live;
 use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::service::ServiceMetadataResolver;
@@ -167,7 +168,14 @@ impl<S> MetadataTables<S> {
 
 impl<S> RegisterTable for MetadataTables<S>
 where
-    S: DeploymentResolver + ServiceMetadataResolver + Send + Sync + Debug + Clone + 'static,
+    S: DeploymentResolver
+        + ServiceMetadataResolver
+        + Versioned
+        + Send
+        + Sync
+        + Debug
+        + Clone
+        + 'static,
 {
     async fn register(&self, inventory: &mut TableInventoryBuilder<'_>) -> Result<(), BuildError> {
         inventory.add::<SysDeploymentTable>(
