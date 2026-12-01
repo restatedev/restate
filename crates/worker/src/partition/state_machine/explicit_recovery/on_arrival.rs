@@ -15,14 +15,29 @@ use std::num::NonZeroU32;
 
 use tracing::debug;
 
-use restate_storage_api::invocation_status_table::InvocationStatus;
+use restate_storage_api::blob_table::WriteBlobTable;
+use restate_storage_api::explicit_recovery_table::{
+    ReadExplicitRecoveryTable, WriteExplicitRecoveryTable,
+};
+use restate_storage_api::fsm_table::WriteFsmTable;
+use restate_storage_api::inbox_table::WriteInboxTable;
+use restate_storage_api::invocation_status_table::{
+    ExplicitRecoveryAttemptStatus, InvocationStatus, WriteInvocationStatusTable,
+};
+use restate_storage_api::journal_events::{EventView, WriteJournalEventsTable};
+use restate_storage_api::journal_table;
+use restate_storage_api::journal_table_v2;
+use restate_storage_api::lock_table::WriteLockTable;
+use restate_storage_api::outbox_table::WriteOutboxTable;
+use restate_storage_api::timer_table::WriteTimerTable;
+use restate_storage_api::vqueue_table::{ReadVQueueTable, WriteVQueueTable};
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::ResponseResult;
 use restate_types::journal_events::{AttemptCause, Event, ResultReceivedEvent, WokenBy};
-use restate_types::journal_v2::{Signal, SignalId};
+use restate_types::journal_v2::{BuiltInSignal, Signal, SignalId};
 
 use super::actions::recorded_result;
-use super::{ErStorage, er_of, put_event};
+use super::on_cancel::OnCancel;
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
 
@@ -37,7 +52,11 @@ pub struct OnResponse {
 impl<'ctx, 's: 'ctx, S, P> CommandHandler<&'ctx mut StateMachineApplyContext<'s, S, P>>
     for OnResponse
 where
-    S: ErStorage,
+    S: WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + WriteLockTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
     async fn apply(self, ctx: &'ctx mut StateMachineApplyContext<'s, S, P>) -> Result<(), Error> {
@@ -49,20 +68,32 @@ where
         } = self;
         match status {
             InvocationStatus::Invoked(mut metadata) => {
-                let er = er_of(&mut metadata);
-                er.forwarded_notifications += 1;
+                let explicit_recovery_status = metadata.explicit_recovery_mut()?;
+                explicit_recovery_status.forwarded_notifications += 1;
                 // The result of a recorded call or attach of the running attempt is recorded
                 // as it arrives, at the level of its action.
                 let level = NonZeroU32::new(result_id)
-                    .and_then(|id| er.awaited_recorded_results.remove(&id))
-                    .filter(|_| !er.attempt_ended);
+                    .and_then(|id| {
+                        explicit_recovery_status
+                            .awaited_recorded_results
+                            .remove(&id)
+                    })
+                    .filter(|_| explicit_recovery_status.attempt_status.is_running());
                 if let Some(level) = level {
                     let event = Event::ResultReceived(ResultReceivedEvent {
-                        attempt: er.attempt,
+                        attempt: explicit_recovery_status.attempt,
                         result_id,
                         result: recorded_result(level, &result),
                     });
-                    put_event(ctx, &invocation_id, &metadata, event)?;
+                    ctx.storage.put_journal_event(
+                        &invocation_id,
+                        EventView::new(
+                            ctx.record_created_at,
+                            metadata.journal_metadata.length.saturating_sub(1),
+                            ctx.record_lsn.as_u64(),
+                            event,
+                        ),
+                    )?;
                 }
                 ctx.storage
                     .put_invocation_status(&invocation_id, &InvocationStatus::Invoked(metadata))?;
@@ -76,9 +107,12 @@ where
             }
             InvocationStatus::Suspended { mut metadata, .. } => {
                 // What woke the invocation is not delivered: the new attempt asks again.
-                er_of(&mut metadata).cause = Some(AttemptCause::WakeUp {
-                    woken_by: WokenBy::Result { result_id },
-                });
+                metadata.explicit_recovery_mut()?.attempt_status =
+                    ExplicitRecoveryAttemptStatus::NotRunning {
+                        next_cause: Some(AttemptCause::WakeUp {
+                            woken_by: WokenBy::Result { result_id },
+                        }),
+                    };
                 ctx.do_resume_service(invocation_id, metadata).await?;
             }
             _ => {
@@ -102,7 +136,22 @@ pub struct OnSignal {
 
 impl<'ctx, 's: 'ctx, S, P> CommandHandler<&'ctx mut StateMachineApplyContext<'s, S, P>> for OnSignal
 where
-    S: ErStorage,
+    S: WriteBlobTable
+        + ReadExplicitRecoveryTable
+        + WriteExplicitRecoveryTable
+        + WriteFsmTable
+        + WriteInboxTable
+        + WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + journal_table::ReadJournalTable
+        + journal_table::WriteJournalTable
+        + journal_table_v2::ReadJournalTable
+        + journal_table_v2::WriteJournalTable
+        + WriteLockTable
+        + WriteOutboxTable
+        + WriteTimerTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
     async fn apply(self, ctx: &'ctx mut StateMachineApplyContext<'s, S, P>) -> Result<(), Error> {
@@ -111,6 +160,16 @@ where
             status,
             signal,
         } = self;
+        // The cancel signal is not stored like the others: it is delivered once.
+        if signal.id == SignalId::for_builtin_signal(BuiltInSignal::Cancel) {
+            return OnCancel {
+                invocation_id,
+                status,
+                response_sink: None,
+            }
+            .apply(ctx)
+            .await;
+        }
         let SignalId::Name(name) = signal.id else {
             debug!(
                 restate.invocation.id = %invocation_id,
@@ -137,7 +196,7 @@ where
             InvocationStatus::Invoked(mut metadata) => {
                 // Counted, and announced to the running attempt (D34), which reads the value
                 // if it waits for it.
-                er_of(&mut metadata).forwarded_notifications += 1;
+                metadata.explicit_recovery_mut()?.forwarded_notifications += 1;
                 ctx.storage
                     .put_invocation_status(&invocation_id, &InvocationStatus::Invoked(metadata))?;
                 if ctx.is_leader() {
@@ -149,11 +208,14 @@ where
                 }
             }
             InvocationStatus::Suspended { mut metadata, .. } => {
-                er_of(&mut metadata).cause = Some(AttemptCause::WakeUp {
-                    woken_by: WokenBy::Signal {
-                        signal_name: name.to_string(),
-                    },
-                });
+                metadata.explicit_recovery_mut()?.attempt_status =
+                    ExplicitRecoveryAttemptStatus::NotRunning {
+                        next_cause: Some(AttemptCause::WakeUp {
+                            woken_by: WokenBy::Signal {
+                                signal_name: name.to_string(),
+                            },
+                        }),
+                    };
                 ctx.do_resume_service(invocation_id, metadata).await?;
             }
             // Kept for the first attempt, or for the attempt after a resume.

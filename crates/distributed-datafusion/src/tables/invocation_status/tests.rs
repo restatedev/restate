@@ -136,13 +136,17 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
         };
         // The explicit recovery family keeps its pin in its own part of the status.
         if index < 2 {
-            let er = Some(ExplicitRecoveryStatus {
+            let explicit_recovery_status = Some(ExplicitRecoveryStatus {
                 pinned_deployment_id: Some(er_deployment),
                 ..Default::default()
             });
             match &mut status {
-                InvocationStatus::Invoked(metadata) => metadata.explicit_recovery = er,
-                InvocationStatus::Completed(completed) => completed.explicit_recovery = er,
+                InvocationStatus::Invoked(metadata) => {
+                    metadata.explicit_recovery = explicit_recovery_status
+                }
+                InvocationStatus::Completed(completed) => {
+                    completed.explicit_recovery = explicit_recovery_status
+                }
                 _ => unreachable!(),
             }
         }

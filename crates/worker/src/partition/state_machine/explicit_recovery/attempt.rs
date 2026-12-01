@@ -15,9 +15,24 @@
 use tracing::{debug, warn};
 
 use restate_clock::{RoughTimestamp, UniqueTimestamp};
-use restate_storage_api::invocation_status_table::{InFlightInvocationMetadata, InvocationStatus};
-use restate_storage_api::vqueue_table::EntryStatusHeader;
+use restate_storage_api::blob_table::WriteBlobTable;
+use restate_storage_api::explicit_recovery_table::WriteExplicitRecoveryTable;
+use restate_storage_api::fsm_table::WriteFsmTable;
+use restate_storage_api::inbox_table::WriteInboxTable;
+use restate_storage_api::invocation_status_table::{
+    ExplicitRecoveryAttemptStatus, InFlightInvocationMetadata, InvocationStatus,
+    ReadInvocationStatusTable, WriteInvocationStatusTable,
+};
+use restate_storage_api::journal_events::{EventView, WriteJournalEventsTable};
+use restate_storage_api::journal_table;
+use restate_storage_api::journal_table_v2;
+use restate_storage_api::lock_table::WriteLockTable;
+use restate_storage_api::outbox_table::WriteOutboxTable;
+use restate_storage_api::service_status_table::WriteVirtualObjectStatusTable;
+use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
+use restate_storage_api::timer_table::WriteTimerTable;
 use restate_storage_api::vqueue_table::scheduler::YieldReason;
+use restate_storage_api::vqueue_table::{EntryStatusHeader, ReadVQueueTable, WriteVQueueTable};
 use restate_types::errors::InvocationError;
 use restate_types::identifiers::{BaseEntryId, DeploymentId, InvocationId};
 use restate_types::invocation::ResponseResult;
@@ -30,8 +45,8 @@ use restate_types::vqueues::EntryTargetExt;
 use restate_util_string::ToReString;
 use restate_vqueues::VQueue;
 
+use super::close_attempt;
 use super::end_invocation::end_invocation;
-use super::{ErStorage, close_attempt, er_of, put_event};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::lifecycle::{
     ApplyEventCommand, YieldInvocationCommand, pause_invocation,
@@ -44,39 +59,54 @@ use crate::partition::types::InvokerEffectKind;
 pub(in crate::partition::state_machine) async fn on_attempt_started<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: InvocationId,
-    status: InvocationStatus,
+    mut metadata: InFlightInvocationMetadata,
     deployment_id: DeploymentId,
     protocol_version: u16,
 ) -> Result<(), Error>
 where
-    S: ErStorage,
+    S: WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + WriteLockTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
-    let InvocationStatus::Invoked(mut metadata) = status else {
-        return Ok(());
-    };
-    let Some(er) = metadata.explicit_recovery.as_mut() else {
-        not_on_the_family(&invocation_id);
+    let scheduled_at = metadata.timestamps.modification_time();
+    let explicit_recovery_status = metadata.explicit_recovery_mut()?;
+    let ExplicitRecoveryAttemptStatus::Running { cause } = &explicit_recovery_status.attempt_status
+    else {
+        warn!(
+            restate.invocation.id = %invocation_id,
+            "Dropping the start of an explicit recovery attempt: no attempt runs"
+        );
         return Ok(());
     };
     let event = Event::AttemptStarted(AttemptStartedEvent {
-        attempt: er.attempt,
+        attempt: explicit_recovery_status.attempt,
         deployment_id: deployment_id.to_string(),
         protocol_version: u32::from(protocol_version),
-        // No cause noted: the first attempt, or a wake-up from outside this module.
-        cause: er.cause.clone().unwrap_or(if er.attempt == 1 {
-            AttemptCause::First
-        } else {
-            AttemptCause::Resume
-        }),
-        scheduled_at: er.run_at.unwrap_or(ctx.record_created_at),
+        cause: cause.clone(),
+        // `Run` is the last to touch the status before the start of its attempt.
+        scheduled_at,
     });
-    put_event(ctx, &invocation_id, &metadata, event)?;
+    ctx.storage.put_journal_event(
+        &invocation_id,
+        EventView::new(
+            ctx.record_created_at,
+            metadata.journal_metadata.length.saturating_sub(1),
+            ctx.record_lsn.as_u64(),
+            event,
+        ),
+    )?;
 
-    if er_of(&mut metadata).pinned_deployment_id.is_some() {
+    if metadata
+        .explicit_recovery_mut()?
+        .pinned_deployment_id
+        .is_some()
+    {
         return Ok(());
     }
-    er_of(&mut metadata).pinned_deployment_id = Some(deployment_id);
+    metadata.explicit_recovery_mut()?.pinned_deployment_id = Some(deployment_id);
     if let Some(header) = ctx
         .storage
         .get_vqueue_entry_status(&BaseEntryId::from(invocation_id))
@@ -116,7 +146,25 @@ pub(in crate::partition::state_machine) async fn on_attempt_end_effect<S, P>(
     effect: InvokerEffectKind,
 ) -> Result<(), Error>
 where
-    S: ErStorage,
+    S: WriteBlobTable
+        + WriteExplicitRecoveryTable
+        + WriteFsmTable
+        + WriteInboxTable
+        + ReadInvocationStatusTable
+        + WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + journal_table::ReadJournalTable
+        + journal_table::WriteJournalTable
+        + journal_table_v2::ReadJournalTable
+        + journal_table_v2::WriteJournalTable
+        + WriteLockTable
+        + WriteOutboxTable
+        + WriteVirtualObjectStatusTable
+        + ReadStateTable
+        + WriteStateTable
+        + WriteTimerTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
     match effect {
@@ -219,7 +267,12 @@ async fn yield_attempt<S, P>(
     resume_at: Option<RoughTimestamp>,
 ) -> Result<(), Error>
 where
-    S: ErStorage,
+    S: ReadInvocationStatusTable
+        + WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + WriteLockTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
     close_attempt(ctx, &invocation_id, &mut metadata, outcome, Some(next))?;
@@ -253,11 +306,16 @@ async fn on_suspend<S, P>(
     received_notifications: u32,
 ) -> Result<(), Error>
 where
-    S: ErStorage,
+    S: ReadInvocationStatusTable
+        + WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + WriteLockTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
-    let er = er_of(&mut metadata);
-    let forwarded = er.forwarded_notifications;
+    let explicit_recovery_status = metadata.explicit_recovery_mut()?;
+    let forwarded = explicit_recovery_status.forwarded_notifications;
     if received_notifications != forwarded {
         debug!(
             restate.invocation.id = %invocation_id,
@@ -330,11 +388,4 @@ fn invocation_error(event: TransientErrorEvent) -> InvocationError {
         Some(stacktrace) => error.with_stacktrace(stacktrace),
         None => error,
     }
-}
-
-pub(super) fn not_on_the_family(invocation_id: &InvocationId) {
-    warn!(
-        restate.invocation.id = %invocation_id,
-        "Dropping an effect of the explicit recovery protocol: the invocation is not on that protocol"
-    );
 }
