@@ -125,7 +125,7 @@ fn safe(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<DataType> {
 
 /// The scalar types a read's checks may compare: Boolean, integers, strings
 /// and timestamps. Comparing two values of one of these can't fail.
-fn scalar(data_type: &DataType) -> bool {
+pub(crate) fn scalar(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Boolean

@@ -21,6 +21,7 @@ use datafusion::execution::config::SessionConfig;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::{SessionState, SessionStateBuilder, SessionStateDefaults};
 use datafusion::logical_expr::registry::{ExtensionTypeRegistry, MemoryExtensionTypeRegistry};
+use datafusion::optimizer::Optimizer;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::ExecutionPlan;
@@ -32,6 +33,7 @@ use restate_storage_query_api::SessionOptions;
 use restate_types::config::QueryEngineOptions;
 use restate_util_string::ReString;
 
+use crate::case_conditions::UnfoldCaseConditions;
 use crate::{BuildError, QuerySource, RegisterTable, TableInventoryBuilder};
 
 pub(crate) enum QueryClock {
@@ -375,8 +377,17 @@ impl DataFusionEnv {
         }
         // After the rules that create filters, before distribution ships them.
         physical_rules.push(Arc::new(FilterBatchSize));
+        // Conditions on a one-branch CASE, unfolded right after DataFusion
+        // pushes filters down, so its next pass pushes them to the reads.
+        let mut logical_rules = Optimizer::new().rules;
+        let after = logical_rules
+            .iter()
+            .position(|rule| rule.name() == UnfoldCaseConditions::AFTER)
+            .map_or(logical_rules.len(), |index| index + 1);
+        logical_rules.insert(after, Arc::new(UnfoldCaseConditions));
         let builder = SessionStateBuilder::new()
             .with_config(self.config.clone())
+            .with_optimizer_rules(logical_rules)
             .with_query_planner(Arc::new(crate::explain::ExplainPlanner))
             .with_physical_optimizer_rules(physical_rules)
             .with_runtime_env(Arc::clone(&self.runtime));
