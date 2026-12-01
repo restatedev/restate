@@ -28,7 +28,7 @@ use restate_types::identifiers::{PartitionId, PartitionKey};
 use restate_types::partition_table::Partition;
 use restate_util_string::ReString;
 
-use crate::access::{IndexAccess, SelectPrimary};
+use crate::access::{IndexAccess, PinnedKeys, SelectPrimary};
 
 /// A V2 source's logical schema and stable identity, independent of SQL aliases.
 /// Multiple physical sources may expose the same logical schema.
@@ -45,6 +45,10 @@ pub trait QuerySource: Send + Sync + Clone + Debug + 'static {
 /// Physical access capabilities supplied by the V2 binding.
 pub(crate) trait PartitionSource: QuerySource {
     const PRIMARY_ACCESS: Option<SelectPrimary> = None;
+    /// Whether conditions pin a few partition keys whose rows the source's scan
+    /// reads alone (rule G0 in [`crate::access`]): only a source whose primary
+    /// key starts with the partition key. None, unless the source says so.
+    const PINNED_KEYS: Option<PinnedKeys> = None;
     /// Complete indexes that can replace a scan of this source.
     const INDEXES: &'static [IndexAccess<Self::Schema>] = &[];
     /// The orders the source's key-ordered reads deliver within a partition: its

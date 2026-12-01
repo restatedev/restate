@@ -131,6 +131,25 @@ pub struct QueryEngineOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub disable_dynamic_filters: bool,
+
+    /// # Disable key-pinned scans
+    ///
+    /// By default, query engine V2 reads a table's rows of a few exact partition
+    /// keys directly when a query's conditions pin them, instead of an index:
+    /// one scope's rows (`scope = 'tenant-1'`), or one unscoped virtual object's
+    /// (`scope IS NULL AND target_service_key = 'alice'`). Those rows are stored
+    /// together, so reading them is usually faster than walking an index over
+    /// the whole partition, even for a page of the newest rows. Turn this off
+    /// where one scope or object holds so many rows that reading them all costs
+    /// more than the index's page.
+    ///
+    /// Takes effect for the next query planned on this node, also in existing
+    /// sessions. A query follows the setting of the node that planned it.
+    ///
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub disable_key_pinned_scans: bool,
 }
 
 fn is_default_batch_compression(compression: &QueryBatchCompression) -> bool {
@@ -170,6 +189,7 @@ impl Default for QueryEngineOptions {
             index_catalog_refresh_interval: NonZeroFriendlyDuration::from_secs_unchecked(60),
             disable_index_reads: false,
             disable_dynamic_filters: false,
+            disable_key_pinned_scans: false,
         }
     }
 }

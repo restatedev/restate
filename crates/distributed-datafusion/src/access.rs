@@ -72,6 +72,7 @@
 //!
 //! | Rule | Reads the candidate … |
 //! |---|---|
+//! | **G0** pinned keys | … never, unless the query restricts its first key field to a list of points (as G4), when the conditions pin a finite set of exact partition keys and the source's primary key starts with the partition key (its `PINNED_KEYS`): the scan then reads only those keys' rows, such as one scope's or one unscoped object's, which are usually fewer than an index walks. `admin.query-engine.disable-key-pinned-scans` turns this off |
 //! | **G1** order wanted | … in its order, forward or backward, when that is the demand's order, if it narrows the lanes (keeps fewer than all) or has none |
 //! | **G2** LIMIT without ORDER BY | … in no order, if it narrows the lanes; without lanes, if the query restricts a column of its key (the hour through the column it buckets) |
 //! | **G3** keys alone | … an index with an order, in no order, when it covers the query, the query restricts its order column to points or from below ("since T"), and it doesn't ask for its first rows in this index's order (an ORDER BY of its order column with a LIMIT, which only G1 serves) |
@@ -134,6 +135,7 @@ use restate_storage_query_api::schema::index::{
     IndexRestriction, IndexSchema, IndexView, PrimaryColumnOf, PrimarySchema, Shown,
     index_restriction,
 };
+use restate_storage_query_api::schema::sharding::PartitionKeySharding;
 use restate_storage_query_api::selection::domain::Domain;
 use restate_storage_query_api::selection::{
     Restriction, Selection, SelectionLiteral, SelectionValue, ValuePredicate,
@@ -148,6 +150,20 @@ use restate_util_string::ReString;
 
 use crate::distributed::demand::Demand;
 use crate::source_registry::PartitionSourceDescriptor;
+
+/// Whether a source's conditions pin a finite set of exact partition keys,
+/// whose rows its scan reads alone (rule G0).
+pub(crate) type PinnedKeys = fn(&[Arc<dyn PhysicalExpr>]) -> anyhow::Result<bool>;
+
+/// [`PinnedKeys`] of a source sharded by partition key whose primary key starts
+/// with it, so a scan of a few partition keys reads their rows alone: whether
+/// the conditions allow a finite set of partition keys, such as one scope's or
+/// one unscoped object's.
+pub(crate) fn pins_partition_keys<S: LogicalSchema<Sharding = PartitionKeySharding>>(
+    filters: &[Arc<dyn PhysicalExpr>],
+) -> anyhow::Result<bool> {
+    Ok(S::candidate_shard_keys(filters)?.into_values().is_some())
+}
 
 pub(crate) type SelectPrimary =
     fn(&[Arc<dyn PhysicalExpr>]) -> anyhow::Result<Option<Box<dyn PrimarySelection>>>;
@@ -683,6 +699,9 @@ pub(crate) struct Candidate {
     pub(crate) covered: bool,
     /// Whether the reader skips rows of its own besides the query's conditions.
     pub(crate) drops_rows: bool,
+    /// Whether the query pins a few partition keys whose rows the source's
+    /// scan reads alone, with key-pinned scans switched on (rule G0).
+    pub(crate) pinned: bool,
     /// The table's preferences for this entry.
     pub(crate) prefer: Preferences,
 }
@@ -745,6 +764,7 @@ impl Candidate {
                 }),
             covered: covered::<B>(&description.covers, projection),
             drops_rows: description.drops_rows,
+            pinned: false,
             prefer: Preferences {
                 covered_without_demand: B::COVERED_WITHOUT_DEMAND,
                 narrowed_by: B::NARROWED_BY,
@@ -795,7 +815,7 @@ pub(crate) trait AccessPolicy {
     }
 }
 
-/// Today's rules, generic over the candidates (rules G1–G6, module docs). Like
+/// Today's rules, generic over the candidates (rules G0–G6, module docs). Like
 /// the rule-based optimizer of Oracle, it judges by fixed rules on the shape of
 /// a read, such as how many lanes it keeps or whether a time is bounded from
 /// below, not by statistics; their size guesses, such as "fewer lanes than all"
@@ -805,6 +825,11 @@ pub(crate) struct RuleBased;
 
 impl AccessPolicy for RuleBased {
     fn choose(&self, candidate: &Candidate, demand: Option<&Demand>) -> Option<IndexUse> {
+        // G0: the rows of a few pinned partition keys, read alone, rather than
+        // any index but one read at a few points.
+        if candidate.pinned && !Self::points(candidate) {
+            return None;
+        }
         let Some(order) = candidate.order else {
             return Self::unordered(candidate);
         };
@@ -853,19 +878,26 @@ impl AccessPolicy for RuleBased {
     /// Only without a demand: a LIMIT, or an order the source keeps, can stop
     /// a scan early.
     fn instead_of_scan(&self, candidate: &Candidate, demand: Option<&Demand>) -> bool {
-        demand.is_none() && candidate.covered && candidate.prefer.walks_instead_of_scan
+        demand.is_none()
+            && !candidate.pinned
+            && candidate.covered
+            && candidate.prefer.walks_instead_of_scan
     }
 }
 
 impl RuleBased {
+    /// Whether the query restricts the candidate's first key field after the
+    /// lanes to a list of points.
+    fn points(candidate: &Candidate) -> bool {
+        candidate
+            .fields
+            .first()
+            .is_some_and(|field| matches!(field.restriction, Some(Restriction::Points(_))))
+    }
+
     /// G4: an index without an order, by what narrows it.
     fn unordered(candidate: &Candidate) -> Option<IndexUse> {
-        let points = || {
-            candidate
-                .fields
-                .first()
-                .is_some_and(|field| matches!(field.restriction, Some(Restriction::Points(_))))
-        };
+        let points = || Self::points(candidate);
         let lanes = || {
             candidate
                 .lanes
@@ -1125,12 +1157,24 @@ pub(crate) fn select_access_with(
     // The operator's switch, before any policy: a view that waits for index
     // reads is never read where this coordinator doesn't read indexes.
     let index_reads = Configuration::pinned().index_reads_enabled();
+    // G0's fact, behind its switch: whether the conditions pin a few partition
+    // keys, whose rows the source's scan reads alone.
+    let pinned = !Configuration::pinned()
+        .admin
+        .query_engine
+        .disable_key_pinned_scans
+        && source
+            .pinned_keys
+            .map(|pins| pins(filters))
+            .transpose()?
+            .unwrap_or(false);
     let mut candidates: Vec<IndexCandidate> = Vec::new();
     let mut bound = None;
     for index in &source.indexes {
-        let Some(candidate) = index.candidate(filters, projection)? else {
+        let Some(mut candidate) = index.candidate(filters, projection)? else {
             continue;
         };
+        candidate.pinned = pinned;
         if candidate.gated && !index_reads {
             continue;
         }
@@ -1187,9 +1231,10 @@ pub(crate) fn select_access_with(
     // no order, instead of scanning every row, if the policy says so.
     if candidates.is_empty() && !join_input {
         for index in &source.indexes {
-            let Some(candidate) = index.candidate(filters, projection)? else {
+            let Some(mut candidate) = index.candidate(filters, projection)? else {
                 continue;
             };
+            candidate.pinned = pinned;
             if !candidate.covered
                 || (candidate.gated && !index_reads)
                 || !policy.instead_of_scan(&candidate, demand)
