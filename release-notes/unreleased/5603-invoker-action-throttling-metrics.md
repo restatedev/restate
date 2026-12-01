@@ -1,4 +1,4 @@
-# Release Notes: Metrics for invoker action throttling
+# Release Notes for Issue #5603: Metrics for invoker action throttling
 
 ## New Feature
 
