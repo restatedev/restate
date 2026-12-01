@@ -14,12 +14,14 @@ use restate_types::net::partition_processor::{
     AppendInvocationResponseRpcResponse, AppendInvocationRpcResponse, AppendSignalRpcResponse,
     CancelInvocationRpcResponse, GetInvocationOutputRpcResponse, GetInvocationStatusRpcResponse,
     KillInvocationRpcResponse, PartitionProcessorRpcError, PartitionProcessorRpcResponse,
-    PartitionProcessorWireRpc, PauseInvocationRpcResponse, PurgeInvocationRpcResponse,
-    RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
+    PartitionProcessorWireRpc, PauseInvocationRpcResponse, ProbeRpcResponse,
+    PurgeInvocationRpcResponse, RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
 };
+use restate_types::time::NanosSinceEpoch;
 
+use crate::partition::processor::commands::micros;
 use crate::partition::rpc as partition_rpc;
-use crate::partition::state_machine::RpcReply;
+use crate::partition::state_machine::{ProbeReply, RpcReply};
 
 /// Builds an rpc's successful response from a state machine reply.
 ///
@@ -45,6 +47,7 @@ impl FromRpcReply for PartitionProcessorRpcResponse {
             RpcReply::RestartAsNewInvocation(response) => {
                 Self::RestartAsNewInvocation(response.into())
             }
+            RpcReply::Probe(_) => return None,
         })
     }
 }
@@ -121,6 +124,25 @@ impl FromRpcReply for PauseInvocationRpcResponse {
             RpcReply::PauseInvocation(response) => Some(response.into()),
             _ => None,
         }
+    }
+}
+
+/// The leader replies once the transaction that applied the probe committed, so the reply
+/// completes the latencies up to now.
+impl FromRpcReply for ProbeRpcResponse {
+    fn from_rpc_reply(reply: RpcReply) -> Option<Self> {
+        let RpcReply::Probe(ProbeReply {
+            mut result,
+            rpc_received_at,
+            applied_at,
+        }) = reply
+        else {
+            return None;
+        };
+        let replied_at = NanosSinceEpoch::from_system_now();
+        result.commit_us = micros(replied_at.duration_since(applied_at));
+        result.total_us = micros(replied_at.duration_since(rpc_received_at));
+        Some(Self::Applied(result))
     }
 }
 

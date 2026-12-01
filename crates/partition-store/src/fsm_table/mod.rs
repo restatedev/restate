@@ -143,6 +143,11 @@ pub(crate) mod fsm_variable {
     ///
     /// *Since v1.8.2*
     pub(crate) const FSM_POSITION: u64 = 13;
+
+    /// The raw payload of the latest synthetic probe. Each probe overwrites it; nothing reads it.
+    ///
+    /// *Since v1.8.2*
+    pub(crate) const PROBE_PAYLOAD: u64 = 14;
 }
 
 fn get<T: PartitionStoreProtobufValue, S: StorageAccess>(
@@ -706,6 +711,11 @@ impl WriteFsmTable for PartitionStoreTransaction<'_> {
     fn put_state_machine_features(&mut self, features: &PersistedFeatures) -> Result<()> {
         let key = create_key(self.partition_id(), fsm_variable::STATE_MACHINE_FEATURES);
         self.put_kv_storage_codec(key, features)
+    }
+
+    fn put_probe_payload(&mut self, payload: &[u8]) -> Result<()> {
+        let key = create_key(self.partition_id(), fsm_variable::PROBE_PAYLOAD);
+        self.put_kv_raw(key, payload)
     }
 }
 

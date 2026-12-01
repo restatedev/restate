@@ -29,14 +29,18 @@ use super::Handler;
 use super::health::HealthResponse;
 use super::lookup::LookupResponse;
 use super::mocks::*;
+use super::probe::ProbeResponse;
 use super::service_handler::*;
-use crate::MockRequestDispatcher;
 use crate::handler::error::X_RESTATE_ERROR_SOURCE;
 use crate::handler::responses::X_RESTATE_ID;
+use crate::{MockRequestDispatcher, ProbeOutcome};
 use restate_core::TestCoreEnv;
 use restate_test_util::{assert, assert_eq};
+use restate_types::GenerationalNodeId;
 use restate_types::errors::InvocationError;
-use restate_types::identifiers::{IdempotencyId, InvocationId, ServiceId, WithInvocationId};
+use restate_types::identifiers::{
+    IdempotencyId, InvocationId, LeaderEpoch, PartitionId, ServiceId, WithInvocationId,
+};
 use restate_types::invocation::client::{
     AttachInvocationResponse, GetInvocationOutputResponse, InvocationOutput,
     InvocationOutputResponse, SubmittedInvocationNotification,
@@ -46,7 +50,11 @@ use restate_types::invocation::{
     WorkflowHandlerType,
 };
 use restate_types::live::Live;
+use restate_types::logs::Lsn;
 use restate_types::net::address::SocketAddress;
+use restate_types::net::partition_processor::{
+    MAX_PROBE_PAYLOAD_SIZE, ProbeResult, ProbeRpcResponse,
+};
 use restate_types::schema::invocation_target::{
     InputContentType, InputRules, InputValidationRule, InvocationTargetMetadata,
     OutputContentTypeRule, OutputRules,
@@ -1662,4 +1670,106 @@ async fn scoped_virtual_object_allowed() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+// -- /restate/probe ----------------------------------------------------------
+
+fn probe_request(body: serde_json::Value) -> Request<Full<Bytes>> {
+    hyper::Request::builder()
+        .uri("http://localhost/restate/probe")
+        .method(Method::POST)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+        .unwrap()
+}
+
+/// A probe is routed to its partition and answered with the leader's latencies; invalid probes
+/// are rejected before reaching a partition, and failures report the attempts.
+#[restate_core::test]
+#[traced_test]
+async fn probe() {
+    let mut dispatcher = MockRequestDispatcher::new();
+    dispatcher.expect_probe().return_once(|probe, max_retries| {
+        assert_eq!(probe.partition_id, PartitionId::from(2));
+        assert_eq!(probe.payload_size, 128);
+        assert_eq!(max_retries, 3);
+        ready(ProbeOutcome {
+            attempts: 2,
+            result: Ok(ProbeRpcResponse::Applied(ProbeResult {
+                leader: Some(GenerationalNodeId::new(1, 1)),
+                leader_epoch: LeaderEpoch::from(4),
+                lsn: Lsn::from(10),
+                rpc_transit_us: Some(1),
+                rpc_dequeue_us: 2,
+                propose_us: 3,
+                write_to_read_us: 4,
+                commit_us: 6,
+                total_us: 21,
+            })),
+        })
+        .boxed()
+    });
+    let response = handle(
+        probe_request(serde_json::json!({"partition": 2, "payloadSize": 128})),
+        dispatcher,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let probe: ProbeResponse = serde_json::from_slice(&response_bytes).unwrap();
+    assert_eq!(probe.partition, PartitionId::from(2));
+    assert_eq!(probe.leader.as_deref(), Some("N1:1"));
+    assert_eq!(probe.leader_epoch, LeaderEpoch::from(4));
+    assert_eq!(probe.lsn, 10);
+    assert_eq!(probe.attempts, 2);
+    assert_eq!(probe.processor.commit_us, 6);
+    assert_eq!(probe.processor.total_us, 21);
+
+    for (body, status) in [
+        (
+            serde_json::json!({"partition": 2, "payloadSize": MAX_PROBE_PAYLOAD_SIZE + 1}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (serde_json::json!({"partition": 999}), StatusCode::NOT_FOUND),
+    ] {
+        let response = handle(probe_request(body), MockRequestDispatcher::new()).await;
+        assert_eq!(response.status(), status);
+    }
+
+    let mut dispatcher = MockRequestDispatcher::new();
+    dispatcher.expect_probe().return_once(|_, max_retries| {
+        assert_eq!(max_retries, 0);
+        ready(ProbeOutcome {
+            attempts: 1,
+            result: Err(anyhow::anyhow!("not leader").into()),
+        })
+        .boxed()
+    });
+    let response = handle(
+        probe_request(serde_json::json!({"partition": 2, "maxRetries": 0})),
+        dispatcher,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let response_bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let message = String::from_utf8(response_bytes.to_vec()).unwrap();
+    assert!(
+        message.contains("after 1 attempt(s): not leader"),
+        "{message}"
+    );
+
+    let mut dispatcher = MockRequestDispatcher::new();
+    dispatcher.expect_probe().return_once(|_, _| {
+        ready(ProbeOutcome {
+            attempts: 1,
+            result: Ok(ProbeRpcResponse::Disabled),
+        })
+        .boxed()
+    });
+    let response = handle(
+        probe_request(serde_json::json!({"partition": 2})),
+        dispatcher,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

@@ -1263,6 +1263,21 @@ experimental! {
     /// Since v1.8.2
     retire_journal_v1,
 
+    /// # Accept synthetic probes
+    ///
+    /// When enabled, partitions accept the probes sent through the ingress `/restate/probe`
+    /// endpoint. A partition turns this on when it next elects a leader with this option enabled.
+    /// Any leader turns it on regardless of this option once the partition requires v1.8.2
+    /// anyway, for example for byte offsets.
+    ///
+    /// Only enable once all nodes run v1.8.2 or newer. Once a partition has enabled it, it stays
+    /// enabled even if this option is removed.
+    ///
+    /// Once enabled, you **cannot** roll back to a Restate-server version older than v1.8.2.
+    ///
+    /// Since v1.8.2
+    probe,
+
     /// # Evenly spaced partition-key buckets for unscoped services
     ///
     /// When enabled while the cluster is provisioned, idempotent invocations of unscoped

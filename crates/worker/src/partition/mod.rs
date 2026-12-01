@@ -80,8 +80,8 @@ use restate_types::net::partition_processor::{
     CancelInvocationRpcRequest, GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest,
     KillInvocationRpcRequest, PartitionLeaderService, PartitionProcessorRpcError,
     PartitionProcessorRpcRequest, PartitionProcessorWireRpc, PauseInvocationRpcRequest,
-    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, RestartAsNewInvocationRpcRequest,
-    ResumeInvocationRpcRequest,
+    ProbeRpcRequest, PurgeInvocationRpcRequest, PurgeJournalRpcRequest,
+    RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
 };
 use restate_types::partitions::{PartitionFeatureChange, REQUIRED_PARTITION_FEATURES};
 use restate_types::protobuf::cluster::DetailedRunMode;
@@ -104,7 +104,7 @@ use restate_worker_api::{
 
 use self::leadership::{CommitCallback, FromRpcReply, RpcProposalSender};
 use self::processor::commands::{
-    AnnounceLeaderContext, ApplyPartitionCommand, NextStep, TruncateOutboxContext,
+    AnnounceLeaderContext, ApplyPartitionCommand, NextStep, ProbeContext, TruncateOutboxContext,
     UpdateDurabilityContext, UpsertRuleBookContext, UpsertSchemaContext, VersionBarrierContext,
 };
 use self::processor::required_features::CommandCheck;
@@ -954,6 +954,27 @@ where
         }
     }
 
+    fn on_probe_request(
+        &mut self,
+        msg: Incoming<RawSvcRpc<PartitionLeaderService>>,
+        rpc_proposal_sender: RpcProposalSender,
+    ) {
+        let msg = msg.into_typed::<ProbeRpcRequest>();
+        let received_at = msg.received_at();
+        let (response_tx, body, lease) = msg.split_with_reservation();
+        match rpc::probe::decide(
+            body,
+            self.leadership_state.is_leader(),
+            self.leadership_state.partition_id(),
+            self.ctx.fsm().features().is_probe_enabled(),
+            received_at,
+        ) {
+            rpc::Decision::Propose(proposal) => rpc_proposal_sender
+                .send_rpc_proposal::<ProbeRpcRequest>(proposal, response_tx, lease, received_at),
+            rpc::Decision::Reply(reply) => response_tx.send(ProbeRpcRequest::wrap_response(reply)),
+        }
+    }
+
     fn refresh_status(
         &mut self,
         durable_lsn_watch: &mut watch::Receiver<Lsn>,
@@ -1095,6 +1116,9 @@ where
                     rpc_proposal_sender,
                 )
                 .await;
+            }
+            ServiceMessage::Rpc(msg) if msg.msg_type() == ProbeRpcRequest::TYPE => {
+                self.on_probe_request(msg, rpc_proposal_sender);
             }
             ServiceMessage::Rpc(msg) if msg.msg_type() == ReceivedIngestRequest::TYPE => {
                 self.on_pp_ingest_request(msg.into_typed(), rpc_proposal_sender);
@@ -1383,6 +1407,15 @@ where
                 TruncateOutboxContext {
                     txn,
                     processor: &mut self.ctx,
+                }
+                .apply(record.map(v2::Envelope::into_typed))
+                .await
+            }
+            v2::CommandKind::Probe => {
+                ProbeContext {
+                    txn,
+                    my_node_id: self.node_ctx.my_node_id(),
+                    action_collector,
                 }
                 .apply(record.map(v2::Envelope::into_typed))
                 .await

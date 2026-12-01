@@ -100,6 +100,10 @@ pub trait WriteFsmTable {
     /// Persist the set of state-machine features enabled for this partition.
     /// *Since v1.7.0*
     fn put_state_machine_features(&mut self, features: &PersistedFeatures) -> Result<()>;
+
+    /// Persist the payload of the latest synthetic probe, replacing the previous one.
+    /// *Since v1.8.2*
+    fn put_probe_payload(&mut self, payload: &[u8]) -> Result<()>;
 }
 
 /// Where a partition stands in its log and partition store: its applied LSN, and how far it has
