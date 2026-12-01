@@ -27,8 +27,8 @@ use restate_types::sharding::KeyRange;
 use restate_worker_api::invoker::InvocationStatusReport;
 use restate_worker_api::{
     LeaderQueryKind, LeaderQueryRequest, LeaderQueryResponse, LeaderQuerySender,
-    PartitionQueryAccess, PartitionQueryError, PartitionQueryStream, SchedulerStatusEntry,
-    UserLimitCounterEntry,
+    MostActiveTargetEntry, PartitionQueryAccess, PartitionQueryError, PartitionQueryStream,
+    SchedulerStatusEntry, UserLimitCounterEntry,
 };
 
 type Epoch = u64;
@@ -128,6 +128,7 @@ impl PartitionLeaderHandlesRegistry {
         let request = match kind {
             LeaderQueryKind::SchedulerStatus => LeaderQueryRequest::SchedulerStatus { keys },
             LeaderQueryKind::UserLimitCounters => LeaderQueryRequest::UserLimitCounters { keys },
+            LeaderQueryKind::MostActiveTargets => LeaderQueryRequest::MostActiveTargets,
         };
         let (command, response) = restate_futures_util::command::Command::prepare(request);
         entry
@@ -240,6 +241,30 @@ impl PartitionQueryAccess for PartitionLeaderHandlesRegistry {
                     rows.retain(|row| keys.contains(&row.partition_key));
                     rows.sort_by_key(|row| row.partition_key);
                     Ok(rows)
+                }
+                Some(_) => Err(PartitionQueryError::UnexpectedResponse(partition_id)),
+            }
+        })
+    }
+
+    fn scan_most_active_targets(
+        &self,
+        partition_id: PartitionId,
+        keys: KeyRange,
+    ) -> PartitionQueryStream<MostActiveTargetEntry> {
+        let registry = self.clone();
+        rows_stream(async move {
+            match registry
+                .query_leader(partition_id, keys, LeaderQueryKind::MostActiveTargets)
+                .await?
+            {
+                None => Ok(Vec::new()),
+                // The leader answers with all of them, sorted by partition key, so the rows
+                // within `keys` are a contiguous range of them.
+                Some((_, LeaderQueryResponse::MostActiveTargets(rows))) => {
+                    let start = rows.partition_point(|row| row.partition_key < keys.start());
+                    let end = rows.partition_point(|row| row.partition_key <= keys.end());
+                    Ok(rows[start..end].to_vec())
                 }
                 Some(_) => Err(PartitionQueryError::UnexpectedResponse(partition_id)),
             }

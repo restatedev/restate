@@ -27,6 +27,7 @@ use crate::tables::journal::SysJournalTable;
 use crate::tables::journal_events::SysJournalEventsTable;
 use crate::tables::locks::SysLocksTable;
 use crate::tables::migration_records::{MigrationJobsTable, RegistryTable};
+use crate::tables::most_active_targets::SysMostActiveTargetsTable;
 use crate::tables::partition_state::{PartitionStateReports, PartitionStateTable};
 use crate::tables::promise::SysPromiseTable;
 use crate::tables::rules::schema::SysRulesTable;
@@ -48,6 +49,9 @@ use crate::tables::vqueue_meta::SysVqueueMetaTable;
 pub fn register_live_scanners(sources: &SourceRegistry) {
     sources.register_declared_scanner::<SysUserLimitsTable>(Arc::new(
         SysUserLimitsTable::create_local_scanner(),
+    ));
+    sources.register_declared_scanner::<SysMostActiveTargetsTable>(Arc::new(
+        SysMostActiveTargetsTable::create_local_scanner(),
     ));
     sources.register_declared_scanner::<SysInvocationStateTable>(Arc::new(
         SysInvocationStateTable::create_local_scanner(),

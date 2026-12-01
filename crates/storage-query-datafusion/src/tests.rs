@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    ArrayRef, DurationMillisecondArray, LargeStringArray, ListArray, TimestampMillisecondArray,
-    UInt32Array, UInt64Array,
+    ArrayRef, DurationMillisecondArray, Float64Array, LargeStringArray, ListArray,
+    TimestampMillisecondArray, UInt32Array, UInt64Array,
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DataFusionError;
@@ -39,12 +39,13 @@ use restate_storage_query_api::errors::QueryExecutionError;
 use restate_types::Scope;
 use restate_types::blob::BlobId;
 use restate_types::clock::UniqueTimestamp;
+use restate_types::config::Configuration;
 use restate_types::errors::{InvocationError, KILLED_INVOCATION_ERROR, codes};
 use restate_types::identifiers::InvocationUuid;
 use restate_types::identifiers::{
     BaseEntryId, DeploymentId, InvocationId, PartitionId, PartitionKey, ServiceId,
 };
-use restate_types::invocation::InvocationTarget;
+use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType};
 use restate_types::journal::EntryType;
 use restate_types::journal_v2::NotificationId;
 use restate_types::journal_v2::UnresolvedFuture;
@@ -56,8 +57,8 @@ use restate_util_string::{ReString, RestateString, RestrictedValue};
 use restate_worker_api::invoker::status_handle::InvocationStatusReportInner;
 use restate_worker_api::invoker::{InvocationErrorReport, InvocationStatusReport};
 use restate_worker_api::{
-    BlockedResource, SchedulerStatusEntry, SchedulingStatus, UserLimitCounterEntry,
-    VQueueSchedulerStatus,
+    BlockedResource, MostActiveTargetEntry, SchedulerStatusEntry, SchedulingStatus,
+    UserLimitCounterEntry, VQueueSchedulerStatus,
 };
 use restate_worker_api::{PartitionQueryAccess, PartitionQueryError, PartitionQueryStream};
 
@@ -218,6 +219,13 @@ impl PartitionQueryAccess for FailingQueryAccess {
     ) -> PartitionQueryStream<UserLimitCounterEntry> {
         stream::once(async move { Err(PartitionQueryError::UnexpectedResponse(partition)) }).boxed()
     }
+    fn scan_most_active_targets(
+        &self,
+        partition: PartitionId,
+        _keys: KeyRange,
+    ) -> PartitionQueryStream<MostActiveTargetEntry> {
+        stream::once(async move { Err(PartitionQueryError::LeaderUnavailable(partition)) }).boxed()
+    }
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
@@ -299,6 +307,136 @@ impl PartitionQueryAccess for MockSchedulerQueryAccess {
     ) -> PartitionQueryStream<UserLimitCounterEntry> {
         stream::empty().boxed()
     }
+
+    fn scan_most_active_targets(
+        &self,
+        _partition_id: PartitionId,
+        _keys: KeyRange,
+    ) -> PartitionQueryStream<MostActiveTargetEntry> {
+        stream::empty().boxed()
+    }
+}
+
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_sys_most_active_targets() {
+    let entry = |partition_key, partition_key_actions, target: InvocationTarget, num_actions| {
+        MostActiveTargetEntry {
+            partition_key,
+            partition_key_actions,
+            partition_actions: 2_000,
+            scope: target.scope().map(|scope| ReString::new(scope.as_str())),
+            service_name: ReString::new(target.service_name()),
+            service_key: target.key().map(ReString::new),
+            num_actions,
+            window_start: MillisSinceEpoch::new(1_000),
+            window_end: MillisSinceEpoch::new(61_000),
+        }
+    };
+    // Objects with the same key share a partition key.
+    let object = |service_name: &'static str| {
+        InvocationTarget::virtual_object(
+            service_name,
+            "user-42",
+            "add",
+            VirtualObjectHandlerType::Exclusive,
+        )
+    };
+    let greeter = InvocationTarget::scoped_service(
+        "Greeter",
+        "greet",
+        Scope::try_from_static("tenant").unwrap(),
+    );
+    let engine = MockQueryEngine::create_with(
+        MockStatusHandle::default()
+            .with_most_active_target(entry(7, 600, greeter, 600))
+            .with_most_active_target(entry(42, 900, object("Cart"), 700))
+            .with_most_active_target(entry(42, 900, object("Profile"), 200)),
+        MockSchemas::default(),
+    )
+    .await;
+    // The table is only shown where enabled.
+    assert!(
+        engine
+            .execute("SELECT * FROM sys_most_active_targets")
+            .await
+            .is_err()
+    );
+    let mut config = Configuration::pinned().as_ref().clone();
+    config
+        .common
+        .experimental
+        .set_most_active_targets_table(true);
+    Configuration::set(config);
+
+    let query = |sql: &'static str| {
+        let engine = &engine;
+        async move {
+            engine
+                .execute(sql)
+                .await
+                .unwrap()
+                .stream
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .remove(0)
+        }
+    };
+
+    // Filtering on the partition key reads only that partition key's rows.
+    let records = query(
+        "SELECT partition_key, service_name, service_key, num_actions, partition_action_share, \
+         partition_key_action_share, window_start, window_end FROM sys_most_active_targets \
+         WHERE partition_key = 42",
+    )
+    .await;
+    assert_eq!(records.num_rows(), 2);
+    assert_that!(
+        records,
+        row!(
+            0,
+            {
+                "partition_key" => UInt64Array: eq(42),
+                "service_name" => LargeStringArray: eq("Cart"),
+                "service_key" => LargeStringArray: eq("user-42"),
+                "num_actions" => UInt64Array: eq(700),
+                "partition_action_share" => Float64Array: eq(0.35),
+                "partition_key_action_share" => Float64Array: eq(0.45),
+                "window_start" => TimestampMillisecondArray: eq(1_000),
+                "window_end" => TimestampMillisecondArray: eq(61_000),
+            }
+        )
+    );
+    assert_that!(
+        records,
+        row!(
+            1,
+            {
+                "service_name" => LargeStringArray: eq("Profile"),
+                "service_key" => LargeStringArray: eq("user-42"),
+                "num_actions" => UInt64Array: eq(200),
+                "partition_action_share" => Float64Array: eq(0.1),
+                "partition_key_action_share" => Float64Array: eq(0.45),
+            }
+        )
+    );
+
+    // Scoped services have a scope, and regular services no key.
+    let records =
+        query("SELECT scope, service_name, service_key FROM sys_most_active_targets WHERE partition_key = 7")
+            .await;
+    assert_eq!(records.num_rows(), 1);
+    assert_that!(
+        records,
+        row!(
+            0,
+            {
+                "scope" => LargeStringArray: eq("tenant"),
+                "service_name" => LargeStringArray: eq("Greeter"),
+            }
+        )
+    );
+    assert!(records.column(2).is_null(0));
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
