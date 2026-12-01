@@ -369,7 +369,7 @@ pub fn print_invocation_changes(
     action: &str,
     limit: usize,
 ) -> Result<()> {
-    let json = CliContext::get().json_output();
+    let json = crate::ui::fmt::is_json_output();
     let shown = if json { invocations.len() } else { limit };
     let changes: Vec<InvocationChange> = invocations
         .iter()
@@ -406,7 +406,7 @@ pub fn print_invocation_results<T>(
     succeeded: &[(SimpleInvocation, T)],
     failed: &[(SimpleInvocation, anyhow::Error)],
 ) {
-    if !CliContext::get().json_output() {
+    if !crate::ui::fmt::is_json_output() {
         c_println!();
         c_success!("{past} {} invocations", succeeded.len());
         return;
@@ -460,7 +460,7 @@ pub fn finish_invocation_results(
         failed.len(),
         failed.len() + succeeded_count
     );
-    if CliContext::get().json_output() {
+    if crate::ui::fmt::is_json_output() {
         // The `results` section already carries each failure; keep stdout a single
         // document and signal the partial failure through the exit code only.
         f.finish()?;

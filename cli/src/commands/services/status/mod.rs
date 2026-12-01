@@ -189,7 +189,7 @@ fn table_section(
     json: impl FnOnce() -> Value,
     table: impl FnOnce() -> Table,
 ) {
-    if CliContext::get().json_output() {
+    if crate::ui::fmt::is_json_output() {
         f.value(section, Field::new(json()));
     } else {
         c_println!("{}", table());

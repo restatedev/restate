@@ -58,10 +58,20 @@ use crate::error::{ErrorKind, RestateCliError};
 /// Output format requested with `--output`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputFormat {
+    /// Plain table: columns without borders or detail lines. The default.
+    #[value(name = "plaintable")]
     PlainTable,
+    /// Bordered table.
+    #[value(name = "bordertable")]
     BorderTable,
+    /// Human list: one item per line with details.
+    #[value(name = "humanlist")]
     HumanList,
+    /// Single JSON document.
+    #[value(name = "json")]
     Json,
+    /// JSON lines: one JSON object per line for list items.
+    #[value(name = "jsonl")]
     Jsonl,
 }
 
@@ -74,6 +84,15 @@ pub fn set_output_format(format: OutputFormat) {
 
 fn selected_output_format() -> Option<OutputFormat> {
     SELECTED_OUTPUT.get().copied()
+}
+
+/// Whether the output is JSON (either `--output json/jsonl` or `--json`).
+pub(crate) fn is_json_output() -> bool {
+    match selected_output_format() {
+        Some(OutputFormat::Json | OutputFormat::Jsonl) => true,
+        Some(_) => false,
+        None => CliContext::get().json_output(),
+    }
 }
 
 /// A single output value: a JSON-native value, an optional human-display override,
@@ -767,9 +786,15 @@ impl Formatter {
                     plain: true,
                     ..Default::default()
                 }),
-                OutputFormat::BorderTable | OutputFormat::HumanList => {
-                    Formatter::Human(HumanFormatter::default())
-                }
+                OutputFormat::BorderTable => Formatter::Human(HumanFormatter {
+                    plain: true,
+                    borders: true,
+                    ..Default::default()
+                }),
+                OutputFormat::HumanList => Formatter::Human(HumanFormatter {
+                    plain: false,
+                    ..Default::default()
+                }),
             };
         }
         if ctx.json_output() {
@@ -778,7 +803,10 @@ impl Formatter {
                 ..Default::default()
             })
         } else {
-            Formatter::Human(HumanFormatter::default())
+            Formatter::Human(HumanFormatter {
+                plain: true,
+                ..Default::default()
+            })
         }
     }
 }
@@ -867,6 +895,8 @@ pub struct HumanFormatter {
     printed: bool,
     /// Plain-table mode: skip item detail lines and styling.
     plain: bool,
+    /// Bordertable mode: render lists as a bordered table instead of columns.
+    borders: bool,
 }
 
 impl HumanFormatter {
@@ -1141,6 +1171,20 @@ impl OutputFormatter for HumanFormatter {
         self.flush_fields();
         if items.is_empty() {
             self.empty(if_empty);
+            return Ok(());
+        }
+        if self.borders {
+            let mut table = Table::new();
+            table.set_header(
+                T::HEADERS
+                    .iter()
+                    .map(|h| Cell::new(header_label(h)))
+                    .collect::<Vec<_>>(),
+            );
+            for item in items {
+                table.add_row(item.columns().iter().map(Field::to_cell).collect::<Vec<_>>());
+            }
+            self.println(&table.to_string());
             return Ok(());
         }
         let headers: Vec<String> = T::HEADERS.iter().map(|h| header_label(h)).collect();
@@ -1594,6 +1638,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn output_format_values_are_the_ones_we_document() {
+        use clap::ValueEnum;
+        let values: Vec<&str> = OutputFormat::value_variants()
+            .iter()
+            .filter_map(ValueEnum::to_possible_value)
+            .map(|pv| pv.get_name())
+            .collect();
+        assert_eq!(
+            values,
+            ["plaintable", "bordertable", "humanlist", "json", "jsonl"]
+        );
+    }
 
     #[test]
     fn columns_pad_to_widest_cell_except_last() {
