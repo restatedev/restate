@@ -185,7 +185,7 @@ use restate_types::identifiers::PartitionId;
 use restate_types::partition_table::Partition;
 use restate_types::{GenerationalNodeId, PlainNodeId};
 
-use crate::access::{Access, select_access};
+use crate::access::{Access, RuleBased, select_access_with};
 use crate::distributed::demand::Demands;
 use crate::node_fan_out::{NodeFanOutExecutionPlan, TargetNode};
 use crate::order_key::order_key;
@@ -761,11 +761,14 @@ fn group_partitions(
                 .on(scan)
                 .filter(|demand| !demand.ordering.is_empty());
             for (owner, partitions) in groups {
-                let access = select_access(
+                // A JOIN's input: never a walk instead of its scan (G6).
+                let access = select_access_with(
+                    &RuleBased,
                     &planning.source,
                     scan.0.predicate.as_ref(),
                     demand,
                     &scan.0.schema,
+                    true,
                 )
                 .map_err(external)?;
                 accesses

@@ -77,6 +77,7 @@
 //! | **G3** keys alone | … an index with an order, in no order, when it covers the query, the query restricts its order column to points or from below ("since T"), and it doesn't ask for its first rows in this index's order (an ORDER BY of its order column with a LIMIT, which only G1 serves) |
 //! | **G4** index without an order | … in no order when the first key field after the lanes is a list of points, or it narrows the lanes and avoids the bulk lanes; when it covers the query, any narrower lanes |
 //! | **G5** preference | … in list order: the first rule that fits, for each entry in turn, and the order contract above |
+//! | **G6** instead of a scan | … in no order, the first entry that covers the query, when no rule chose any, nothing above the source asks for rows (no ORDER BY or LIMIT the source could serve), the source isn't a JOIN's input, and the entry walks for what the query reads ([`CompleteIndex::WALKS_INSTEAD_OF_SCAN`]): the source would otherwise scan every row |
 //!
 //! A table's preferences, each next to its list with its reason, adjust these
 //! rules for one entry ([`CompleteIndex`]): no keys-only read without an
@@ -171,6 +172,11 @@ pub trait CompleteIndex: 'static {
     /// What narrows a read of an index without an order (rule G4). Either,
     /// unless the entry says otherwise, as where a table lists an index twice.
     const NARROWED_BY: Narrowing = Narrowing::Either;
+
+    /// When to walk the index, when it holds every column a query reads,
+    /// instead of scanning the source (rule G6). Always, unless the entry says
+    /// otherwise.
+    const WALKS_INSTEAD_OF_SCAN: Walk = Walk::Always;
 
     /// The stages whose lanes hold most rows, which a read that fetches each
     /// row's record avoids (rule G4). None, unless the entry says otherwise.
@@ -496,6 +502,32 @@ fn named<B: CompleteIndex>(
     })
 }
 
+/// When a table walks an index that holds every column a query reads instead
+/// of scanning its source (rule G6): where the walk reads less than the scan.
+#[derive(Debug, Clone, Copy)]
+pub enum Walk {
+    /// For any query: the source's rows cost more to read than the index's
+    /// keys and values, as an invocation's status does.
+    Always,
+    /// Only for a query that reads a column the source resolves with a lookup
+    /// per row, such as an entry's service: the source's own columns it scans
+    /// faster than the index is walked.
+    Resolving(fn(&Schema) -> bool),
+    /// Never: the walk would save nothing.
+    Never,
+}
+
+impl Walk {
+    /// Whether to walk the index for a query reading `projection`.
+    fn pays_for(self, projection: &Schema) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Resolving(resolves) => resolves(projection),
+            Self::Never => false,
+        }
+    }
+}
+
 /// Whether `projection`, a scan's columns, its conditions' included, lies in
 /// the columns a read of `B` writes from the index alone ([`describe`]): the
 /// coordinator and the worker read the same projection, so they agree on a
@@ -676,6 +708,7 @@ impl LaneChoice {
 pub(crate) struct Preferences {
     pub(crate) covered_without_demand: bool,
     pub(crate) narrowed_by: Narrowing,
+    pub(crate) walks_instead_of_scan: bool,
 }
 
 impl Candidate {
@@ -715,6 +748,7 @@ impl Candidate {
             prefer: Preferences {
                 covered_without_demand: B::COVERED_WITHOUT_DEMAND,
                 narrowed_by: B::NARROWED_BY,
+                walks_instead_of_scan: B::WALKS_INSTEAD_OF_SCAN.pays_for(projection),
             },
         }
     }
@@ -751,9 +785,17 @@ pub(crate) trait AccessPolicy {
     /// of its rows, if anything: for the demand, in its order, or in no order.
     /// `None`: not this one.
     fn choose(&self, candidate: &Candidate, demand: Option<&Demand>) -> Option<IndexUse>;
+
+    /// Whether to read `candidate` in no order instead of scanning the source,
+    /// when no candidate was chosen for a query whose source is asked `demand`.
+    /// Only asked of candidates that cover the query. No, unless the policy
+    /// says otherwise.
+    fn instead_of_scan(&self, _candidate: &Candidate, _demand: Option<&Demand>) -> bool {
+        false
+    }
 }
 
-/// Today's rules, generic over the candidates (rules G1–G5, module docs). Like
+/// Today's rules, generic over the candidates (rules G1–G6, module docs). Like
 /// the rule-based optimizer of Oracle, it judges by fixed rules on the shape of
 /// a read, such as how many lanes it keeps or whether a time is bounded from
 /// below, not by statistics; their size guesses, such as "fewer lanes than all"
@@ -802,6 +844,16 @@ impl AccessPolicy for RuleBased {
                     .is_some_and(Restriction::bounded_below))
             .then_some(IndexUse::Unordered)
         })
+    }
+
+    /// G6: a covering index instead of scanning every row. Both visit every
+    /// row, but an index's keys and values are smaller than the source's rows,
+    /// and they hold every column the query reads, which the source may only
+    /// resolve with a lookup per row, such as an entry's service and handler.
+    /// Only without a demand: a LIMIT, or an order the source keeps, can stop
+    /// a scan early.
+    fn instead_of_scan(&self, candidate: &Candidate, demand: Option<&Demand>) -> bool {
+        demand.is_none() && candidate.covered && candidate.prefer.walks_instead_of_scan
     }
 }
 
@@ -1015,15 +1067,16 @@ pub(crate) enum Access {
     },
 }
 
-/// One selector for ordinary and shard-JOIN inputs, by today's rules
-/// ([`RuleBased`]): see [`select_access_with`].
+/// Today's rules ([`RuleBased`]) for a source that isn't a JOIN's input: see
+/// [`select_access_with`]. Planning passes whether each source is one.
+#[cfg(test)]
 pub(crate) fn select_access(
     source: &PartitionSourceDescriptor,
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     demand: Option<&Demand>,
     projection: &Schema,
 ) -> anyhow::Result<Access> {
-    select_access_with(&RuleBased, source, predicate, demand, projection)
+    select_access_with(&RuleBased, source, predicate, demand, projection, false)
 }
 
 /// Complete primary keys first, then the declared indexes `policy` chooses,
@@ -1050,12 +1103,17 @@ pub(crate) fn select_access(
 /// exactly every condition between the sort and the source: a partition that
 /// scans instead applies that predicate before keeping its first rows, so none
 /// of the rows the sort needs is lost.
+///
+/// `join_input` says the source is a JOIN's input: a JOIN may merge on the
+/// scan's key order, or turn the other side's keys into lookups, which a walk
+/// of an index can do neither of, so it never replaces such a scan (G6).
 pub(crate) fn select_access_with(
     policy: &(impl AccessPolicy + ?Sized),
     source: &PartitionSourceDescriptor,
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     demand: Option<&Demand>,
     projection: &Schema,
+    join_input: bool,
 ) -> anyhow::Result<Access> {
     let filters = predicate.map(std::slice::from_ref).unwrap_or_default();
     if let Some(select) = source.primary_access
@@ -1124,6 +1182,28 @@ pub(crate) fn select_access_with(
             index: ReString::from_static(index.identity()),
             ordering,
         });
+    }
+    // G6: where nothing was chosen, the first index that covers the query, in
+    // no order, instead of scanning every row, if the policy says so.
+    if candidates.is_empty() && !join_input {
+        for index in &source.indexes {
+            let Some(candidate) = index.candidate(filters, projection)? else {
+                continue;
+            };
+            if !candidate.covered
+                || (candidate.gated && !index_reads)
+                || !policy.instead_of_scan(&candidate, demand)
+                || !workers_know(&nodes, &index.introduced())
+                || !index.admits(filters)?
+            {
+                continue;
+            }
+            candidates.push(IndexCandidate {
+                index: ReString::from_static(index.identity()),
+                ordering: Vec::new(),
+            });
+            break;
+        }
     }
     Ok(if candidates.is_empty() {
         Access::Scan
@@ -1522,7 +1602,9 @@ mod tests {
             Access::Index { bound, .. } => format!("index {bound:?}"),
             _ => "scan".to_owned(),
         };
-        assert_eq!(chosen(None), "scan");
+        // Without a demand, its keys alone, as they hold every column read,
+        // instead of a scan (G6).
+        assert_eq!(chosen(None), "index None");
         assert_eq!(chosen(Some(&oldest)), "index Some(51)");
         assert_eq!(chosen(Some(&scheduled)), "index None");
         assert_eq!(chosen(Some(&typed)), "index None");

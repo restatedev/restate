@@ -388,13 +388,14 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_status_created/1, entry_by_status_transitioned/1"),
         ("SELECT id WHERE stage = 'inbox' AND target_service_name = 'Utils' LIMIT 5",
             "entry_by_status_created/1, entry_by_status_transitioned/1, entry_by_created/1"),
-        // No rows asked for, an ORDER BY without a LIMIT included: scan, but
-        // the status index's keys alone where they hold every column read and
-        // the time is bounded from below ("since T"). Not for `canonical_id`.
+        // No rows asked for, an ORDER BY without a LIMIT included: the status
+        // index's keys alone where they hold every column read, since a time
+        // (G3) or instead of a scan (G6), here only the failed lane. Not for
+        // `canonical_id`.
         ("SELECT id WHERE effective_status = 'failed'",
-            "scan"),
+            "entry_by_status_created/1"),
         ("SELECT id WHERE effective_status = 'failed' ORDER BY created_at DESC NULLS LAST",
-            "scan"),
+            "entry_by_status_created/1"),
         ("SELECT count(*) WHERE stage = 'finished' AND created_at >= T1",
             "entry_by_status_created/1"),
         ("SELECT count(*) WHERE effective_status = 'failed' AND created_at >= T1",
@@ -470,18 +471,24 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "scan"),
         ("SELECT count(*) WHERE stage = 'finished'",
             "vqueue_stages"),
-        // A status index's keys alone where they hold every column read and
-        // the time is bounded from below ("since T"), never the creation
-        // index's; not up to a time.
+        // An index's keys alone where they hold every column read and the time
+        // is bounded from below ("since T"), the creation index's included
+        // (G3). Up to a time, the first index whose keys hold every column
+        // read, instead of a scan (G6), only for a query that reads a target:
+        // the transition index, not the stage tables, whose records are as
+        // large as the entries'. The scan reads the entries' own columns
+        // faster than the walk.
         ("SELECT count(*) WHERE stage = 'finished' AND transitioned_at >= T1",
             "entry_by_status_transitioned/1, vqueue_stages"),
         ("SELECT count(*) WHERE created_at >= T1",
-            "entry_by_status_created/1"),
+            "entry_by_status_created/1, entry_by_created/1"),
+        ("SELECT count(*) WHERE transitioned_at <= T1 AND target_handler_name = 'h'",
+            "entry_by_status_transitioned/1"),
         ("SELECT count(*) WHERE transitioned_at <= T1",
             "scan"),
         // So for a page in an order no index delivers, for the plan to sort.
         ("SELECT entry_id WHERE created_at >= T1 ORDER BY entry_id ASC NULLS LAST LIMIT 5",
-            "entry_by_status_created/1"),
+            "entry_by_status_created/1, entry_by_created/1"),
     ];
     let mut mismatches = invocations.mismatches(&invocation_rows);
     mismatches.extend(entries.mismatches(&entry_rows));
@@ -567,10 +574,9 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
         (ids, "completed", "stage = 'finished'", page,
             "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 5", Alike),
         // Both count since a time through the status index's keys alone, all
-        // of its lanes; invocations through the creation index's after it,
-        // entries never.
+        // of its lanes, and the creation index's after it.
         (count, "created_at >= T1", "created_at >= T1", "",
-            "entry_by_status_created/1, entry_by_created/1", Differ("entry_by_status_created/1")),
+            "entry_by_status_created/1, entry_by_created/1", Alike),
         // The transition index is read for any rows too, after its creation
         // sibling.
         (ids, "stage = 'finished'", "stage = 'finished'", "LIMIT 5",
@@ -745,4 +751,57 @@ async fn a_service_narrows_the_entry_indexes() {
             );
         }
     }
+}
+
+/// A query that reads only what an index's keys hold, and asks nothing of the
+/// source's rows, walks the first such index instead of scanning every row
+/// (G6), as the counts by an entry's target or an invocation's caller do. A
+/// key lookup still wins, and a LIMIT, the stage tables, an index that doesn't
+/// hold every column read, or a query of the entries that reads nothing the
+/// scan looks up per entry (no handler or origin) keep the scan.
+#[restate_core::test]
+async fn covered_reads_walk_an_index_instead_of_a_scan() {
+    let (invocations, entries) = planners().await;
+    #[rustfmt::skip]
+    let invocation_rows = [
+        // Counts by service, or of a caller's invocations.
+        ("SELECT target_service_name",
+            "entry_by_status_created/1"),
+        ("SELECT id WHERE invoked_by_service_name = 'Edge'",
+            "entry_by_created/1"),
+        // A LIMIT can stop a scan early.
+        ("SELECT id WHERE invoked_by_service_name = 'Edge' LIMIT 5",
+            "scan"),
+        // No index holds the deployment.
+        ("SELECT id, pinned_deployment_id",
+            "scan"),
+    ];
+    #[rustfmt::skip]
+    let entry_rows = [
+        // Counts by target.
+        ("SELECT target_service_name, target_handler_name, scope",
+            "entry_by_status_created/1"),
+        // The scan takes the service and the scope from each queue, once.
+        ("SELECT target_service_name, scope",
+            "scan"),
+        // A queue is read by its keys, before any index.
+        ("SELECT entry_id, target_service_name WHERE vqueue_id = 'q'",
+            "primary"),
+        ("SELECT target_service_name LIMIT 5",
+            "scan"),
+        // The transition index's keys hold the time; the stage tables, whose
+        // records hold it too, aren't walked.
+        ("SELECT entry_id, transitioned_at, target_handler_name",
+            "entry_by_status_transitioned/1"),
+        // The scan reads the entries' own columns faster than the walk.
+        ("SELECT entry_id, transitioned_at",
+            "scan"),
+        ("SELECT stage, status",
+            "scan"),
+        ("SELECT entry_id, deployment",
+            "scan"),
+    ];
+    let mut mismatches = invocations.mismatches(&invocation_rows);
+    mismatches.extend(entries.mismatches(&entry_rows));
+    assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
 }

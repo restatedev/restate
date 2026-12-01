@@ -9,7 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use restate_partition_store::vqueue_table::{
-    CreatedRead, StageReads, StatusCreatedRead, StatusTransitionedRead,
+    CreatedRead, StageReads, StatusCreatedRead, StatusTransitionedRead, TargetFields,
 };
 use restate_storage_api::vqueue_table::Stage;
 use restate_storage_query_api::tables::index::{
@@ -17,7 +17,9 @@ use restate_storage_query_api::tables::index::{
 };
 use restate_storage_query_api::tables::vqueue_entry_status::VqueueEntryStatus;
 
-use crate::access::{CompleteIndex, IndexAccess, Narrowing};
+use crate::access::{CompleteIndex, IndexAccess, Narrowing, Walk};
+
+use super::row::target_fields;
 
 crate::tables::table_adapter!(pub(crate) SysVqueueEntryStatusTable, SysVqueueEntryStatusBuilder, VqueueEntryStatus);
 
@@ -47,6 +49,16 @@ impl crate::sharding::PartitionSource for SysVqueueEntryStatusTable {
     );
 }
 
+/// The entry indexes are walked whole instead of a scan only for a query that
+/// reads what the scan looks up per entry: an invocation's handler, or an
+/// entry's origin. On mk02 (110M entries in 19M queues), the scan reads an
+/// entry's own columns, such as its stage and status, about twice as fast as a
+/// walk of a status index (4.5-7.8 s against 12.6 s), and its service and scope,
+/// from its queue's metadata, about as fast (10-14 s against 13-14 s); what it
+/// looks up per entry, about three times as slow (37 s against 13 s).
+const WALKS_FOR_LOOKUPS: Walk =
+    Walk::Resolving(|projection| target_fields(projection) >= TargetFields::Handler);
+
 /// The scheduler's stage tables, `vqueue_stages`, for a few queues, before any
 /// other index.
 pub(crate) struct QueueIndex;
@@ -54,6 +66,9 @@ pub(crate) struct QueueIndex;
 impl CompleteIndex for QueueIndex {
     type Index = EntryByQueue;
     type Reader = StageReads;
+    /// Never walked whole instead of a scan: its records are as large as the
+    /// entries' own, so the walk would save nothing.
+    const WALKS_INSTEAD_OF_SCAN: Walk = Walk::Never;
     /// Only for a list of queues, whose entries are taken to be few, which is
     /// not a measurement; a list of stages is the next entry's.
     const NARROWED_BY: Narrowing = Narrowing::Points;
@@ -66,6 +81,9 @@ pub(crate) struct StageIndex;
 impl CompleteIndex for StageIndex {
     type Index = EntryByQueue;
     type Reader = StageReads;
+    /// Never walked whole instead of a scan: its records are as large as the
+    /// entries' own, so the walk would save nothing.
+    const WALKS_INSTEAD_OF_SCAN: Walk = Walk::Never;
     /// Only for a list of stages; a list of queues is the first entry's.
     const NARROWED_BY: Narrowing = Narrowing::Lanes;
     /// `finished` retains most entries, which a read that fetches statuses
@@ -86,6 +104,7 @@ pub(crate) struct StatusCreatedIndex;
 impl CompleteIndex for StatusCreatedIndex {
     type Index = EntryStatusByStatusCreated;
     type Reader = StatusCreatedRead;
+    const WALKS_INSTEAD_OF_SCAN: Walk = WALKS_FOR_LOOKUPS;
 }
 
 /// Entries of some stages and statuses, newest transitioned first, through
@@ -103,6 +122,7 @@ pub(crate) struct StatusTransitionedIndex;
 impl CompleteIndex for StatusTransitionedIndex {
     type Index = EntryStatusByStatusTransitioned;
     type Reader = StatusTransitionedRead;
+    const WALKS_INSTEAD_OF_SCAN: Walk = WALKS_FOR_LOOKUPS;
 }
 
 /// Entries of every stage, newest created first, through `entry_by_created/1`,
@@ -117,8 +137,5 @@ pub(crate) struct CreatedIndex;
 impl CompleteIndex for CreatedIndex {
     type Index = EntryStatusByCreated;
     type Reader = CreatedRead;
-    /// Not for its keys alone without an ordered demand, as before the policy
-    /// was generic; no reason was recorded, so it is kept until judged on its
-    /// own.
-    const COVERED_WITHOUT_DEMAND: bool = false;
+    const WALKS_INSTEAD_OF_SCAN: Walk = WALKS_FOR_LOOKUPS;
 }
