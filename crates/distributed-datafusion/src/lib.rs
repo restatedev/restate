@@ -10,6 +10,7 @@
 
 pub mod access;
 mod batches;
+mod case_conditions;
 pub mod context;
 mod diagnostics;
 mod environment;
