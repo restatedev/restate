@@ -63,6 +63,14 @@ once with `v1` and once with `v2`, should return the same rows.
   `WHERE effective_status = 'failed' ORDER BY created_at DESC LIMIT 50`, reads
   only the invocations of those stages and statuses, as it does for `status`,
   instead of checking invocations of every status until the page is full.
+- A query on `sys_invocation_status`, `sys_vqueue_entry_status` or `sys_vqueues` whose
+  conditions name one scope (`scope = 'tenant-1'`), or one virtual object without a scope
+  (`scope IS NULL AND target_service_key = 'alice'`), reads that scope's or object's rows
+  directly, with or without `experimental-enable-indexes`, instead of an index or the queue
+  stages: they are stored together, so this is usually much faster, even for a page of the
+  newest rows. If one scope or object holds so many rows that reading all of them is slower,
+  set `disable-key-pinned-scans = true` under `[admin.query-engine]` on the nodes that run
+  queries; the next query planned there reads as before.
 - A query that names specific queues, such as
   `SELECT * FROM sys_vqueue_meta WHERE id IN (…)`, makes V2 read those queues'
   metadata directly instead of scanning the metadata stored between them.

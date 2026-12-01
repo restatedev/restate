@@ -30,7 +30,7 @@ use restate_util_string::ReString;
 use restate_worker_api::ProcessorsManagerHandle;
 
 use crate::QuerySource;
-use crate::access::{DeclaredIndex, SelectPrimary};
+use crate::access::{DeclaredIndex, PinnedKeys, SelectPrimary};
 use crate::placement::PartitionPlacement;
 use crate::sharding::PartitionSource;
 use crate::table_providers::{Scan, ScanPartition};
@@ -287,6 +287,7 @@ impl SourceRegistry {
             require_leader: T::requires_leader(),
             sharding_columns: crate::sharding::exposed_sharding_columns::<T::Schema>(),
             primary_access: T::PRIMARY_ACCESS,
+            pinned_keys: T::PINNED_KEYS,
             indexes: T::INDEXES
                 .iter()
                 .map(crate::access::IndexAccess::declared)
@@ -475,6 +476,8 @@ pub(crate) struct PartitionSourceDescriptor {
     pub orders: SourceOrders,
     #[debug(skip)]
     pub primary_access: Option<SelectPrimary>,
+    #[debug(skip)]
+    pub pinned_keys: Option<PinnedKeys>,
     #[debug(skip)]
     pub indexes: Vec<DeclaredIndex>,
     #[debug(skip)]
