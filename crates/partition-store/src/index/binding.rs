@@ -563,7 +563,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 ///         primary: vqueue_entry_status::VqueueEntryStatus,
 ///         columns {
 ///             created_at => TimestampMillisecond,
-///             canonical_id => DataType::LargeUtf8,
+///             canonical_id => DataType::Utf8,
 ///         }
 ///         key {
 ///             created_hour        => bucket(created_at),
@@ -621,7 +621,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 ///     by_created {
 /// #       name: "entry_by_created/1",
 /// #       primary: vqueue_entry_status::VqueueEntryStatus,
-/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 ///         key {
 ///             created_hour        => bucket(created_at),
 ///             created_at          => desc,
@@ -661,7 +661,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 ///     by_created {
 /// #       name: "entry_by_created/1",
 /// #       primary: vqueue_entry_status::VqueueEntryStatus,
-/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 ///         key {
 ///             created_hour        => bucket(created_at),
 ///             target_service_name => hidden,
@@ -703,7 +703,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 ///     by_created {
 /// #       name: "entry_by_created/1",
 /// #       primary: vqueue_entry_status::VqueueEntryStatus,
-/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 ///         key {
 ///             created_hour        => bucket(created_at),
 ///             created_at          => desc,
@@ -744,7 +744,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 ///     by_created {
 ///         name: "entry_by_created/2",
 /// #       primary: vqueue_entry_status::VqueueEntryStatus,
-/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 /// #       key {
 /// #           created_hour        => bucket(created_at),
 /// #           target_service_name => hidden,
@@ -771,7 +771,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 /// #     by_created {
 /// #         name: "entry_by_created/1",
 /// #         primary: vqueue_entry_status::VqueueEntryStatus,
-/// #         columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #         columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 /// #         key {
 /// #             created_hour        => bucket(created_at),
 /// #             target_service_name => hidden,
@@ -813,7 +813,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 /// #     by_created {
 /// #         name: "entry_by_created/1",
 /// #         primary: vqueue_entry_status::VqueueEntryStatus,
-/// #         columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #         columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 /// #         key {
 /// #             created_hour        => bucket(created_at),
 /// #             target_service_name => hidden,
@@ -854,7 +854,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 /// #     by_created {
 /// #         name: "entry_by_created/1",
 /// #         primary: vqueue_entry_status::VqueueEntryStatus,
-/// #         columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #         columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 /// #         key {
 /// #             created_hour        => bucket(created_at),
 /// #             target_service_name => hidden,
@@ -898,12 +898,12 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 /// #       name: "vqueue_stages",
 /// #       primary: vqueue_entry_status::VqueueEntryStatus,
 /// #       columns {
-/// #           vqueue_id => DataType::LargeUtf8,
+/// #           vqueue_id => DataType::Utf8,
 /// #           has_lock => DataType::Boolean,
 /// #           next_at => TimestampMillisecond,
 /// #           sequence_number => DataType::UInt64,
-/// #           entry_id => DataType::LargeUtf8,
-/// #           canonical_id => DataType::LargeUtf8,
+/// #           entry_id => DataType::Utf8,
+/// #           canonical_id => DataType::Utf8,
 /// #       }
 /// #       key {
 /// #           vqueue_id => asc,
@@ -965,7 +965,7 @@ pub const fn bucket_source<C: FieldCodec<Value: BucketTime>>() {}
 ///     by_created {
 /// #       name: "entry_by_created/1",
 /// #       primary: vqueue_entry_status::VqueueEntryStatus,
-/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::LargeUtf8 }
+/// #       columns { created_at => TimestampMillisecond, canonical_id => DataType::Utf8 }
 ///         key {
 ///             created_hour               => bucket(created_at),
 ///             target_service_name        => hidden,

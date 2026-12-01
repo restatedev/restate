@@ -31,9 +31,9 @@ define_schema! {
             public: bool => DataType::Boolean,
             /// The service type. Either `service` or `virtual_object` or `workflow`.
             #[values(["service", "virtual_object", "workflow"].map(ReString::from_static))]
-            ty: ReString => DataType::LargeUtf8,
+            ty: ReString => DataType::Utf8,
             /// The ID of the latest deployment
-            deployment_id: ReString => DataType::LargeUtf8,
+            deployment_id: ReString => DataType::Utf8,
         }
     }
 }

@@ -29,13 +29,13 @@ define_schema! {
             /// Internal column that is used for partitioning the services invocations. Can be ignored.
             partition_key: PartitionKey => DataType::UInt64,
             /// [Invocation ID](/services/invocation/managing-invocations#invocation-id).
-            id: InvocationId => DataType::LargeUtf8,
+            id: InvocationId => DataType::Utf8,
             /// The journal index after which this event happened. This can be used to establish a total order between events and journal entries.
             after_journal_entry_index: u32 => DataType::UInt32,
             /// When the entry was appended to the journal.
             appended_at: MillisSinceEpoch => TimestampMillisecond,
             /// The event type.
-            event_type: ReString => DataType::LargeUtf8,
+            event_type: ReString => DataType::Utf8,
             /// The event serialized as a JSON string.
             event_json: Option<ReString> => DataType::LargeUtf8,
         }

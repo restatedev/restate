@@ -37,6 +37,7 @@ use std::marker::PhantomData;
 use std::ops::Bound::Included;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::TableProvider;
 use datafusion::datasource::{ViewTable, provider_as_source};
 use datafusion::functions_aggregate::expr_fn::sum;
@@ -96,6 +97,29 @@ table_identity!(SysScopeStatsTable, ScopeStats);
 type StatSchema<T> = <<T as StatTable>::Binding as SchemaBinding>::Schema;
 type StatStorage<T> = <<T as StatTable>::Binding as SchemaBinding>::Table;
 
+/// The schema V1 shows for statistics table `S`: its declaration with every
+/// `Utf8` column as `LargeUtf8`, the type V1 has always returned. For example,
+/// `sys_service_stats.stage` is `Utf8` in V2 and `LargeUtf8` here. Scans
+/// pass this schema to the shared row builders, which write `LargeUtf8`
+/// directly, also on remote partitions.
+fn legacy_schema<S: LogicalSchema>() -> SchemaRef {
+    let schema = S::arrow_schema();
+    Arc::new(Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.data_type() == &DataType::Utf8 {
+                    Arc::new(field.as_ref().clone().with_data_type(DataType::LargeUtf8))
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    ))
+}
+
 /// A statistics table: how to read it from storage, and the table queries see.
 pub(crate) trait StatTable: QueryEngineTable {
     /// Reads the stored statistic and builds the table's rows from it.
@@ -121,7 +145,7 @@ pub(crate) trait StatTable: QueryEngineTable {
     ) -> datafusion::common::Result<Arc<dyn TableProvider>> {
         let raw = Arc::new(PartitionedTableProvider::new(
             partition_selector,
-            StatSchema::<Self>::arrow_schema(),
+            legacy_schema::<StatSchema<Self>>(),
             Vec::new(),
             manager.create_distributed_scanner::<Self>(),
             FirstMatchingPartitionKeyExtractor::default(),

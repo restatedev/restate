@@ -99,6 +99,15 @@ impl DataFusionQueryEngine {
                 SysScopeStatsTable::identity(),
             ]);
         }
+        if !config
+            .common
+            .experimental
+            .is_most_active_targets_table_enabled()
+        {
+            use crate::tables::most_active_targets::SysMostActiveTargetsTable;
+            opts.excluded_tables
+                .push(SysMostActiveTargetsTable::identity());
+        }
         let ctx = self.env.create_session(&opts)?;
         Ok(Arc::new(RestateQuerySession {
             session_id: ctx.session_id().into(),

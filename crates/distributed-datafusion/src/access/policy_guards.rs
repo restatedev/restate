@@ -103,7 +103,7 @@ async fn any_policy_ships_only_correct_reads() {
     // reading the entry IDs and deployments, which no index holds.
     let running = SessionContext::new()
         .create_physical_expr(
-            col("stage").eq(lit(ScalarValue::LargeUtf8(Some("running".into())))),
+            col("stage").eq(lit(ScalarValue::Utf8(Some("running".into())))),
             &schema,
         )
         .unwrap();

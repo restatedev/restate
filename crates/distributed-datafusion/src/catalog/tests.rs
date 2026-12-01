@@ -11,6 +11,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::display::array_value_to_string;
 use futures::TryStreamExt;
 
@@ -720,7 +721,7 @@ async fn migration_tables_serve_the_default_engine_rows() {
 }
 
 #[restate_core::test]
-async fn shared_tables_preserve_v1_column_contracts() {
+async fn shared_tables_preserve_v1_contracts_with_v2_metadata_strings() {
     let core = TestCoreEnv::create_with_single_node(1, 1).await;
     let schemas = Live::from_value(Schema::default());
     let legacy = v1::DataFusionEnv::new(10 * 1024 * 1024, None, Some(1), &HashMap::new())
@@ -768,13 +769,48 @@ async fn shared_tables_preserve_v1_column_contracts() {
         .await
         .unwrap();
 
-    // Every current V2 table with a production V1 counterpart. V2's three
-    // statistics tables and its inspection-only index have no production V1 table.
+    // V1 and V2 show the same schemas, except that V2's generated IDs and
+    // bounded metadata are `Utf8` where V1's are `LargeUtf8`. These columns,
+    // unbounded user strings and large text, are `LargeUtf8` in both. List
+    // elements keep their V1 type.
+    const LARGE_TEXT: &[&str] = &[
+        "name",
+        "service_name",
+        "service_key",
+        "key",
+        "handler",
+        "target",
+        "target_service_name",
+        "target_service_key",
+        "target_handler_name",
+        "idempotency_key",
+        "invoked_by_service_name",
+        "invoked_by_target",
+        "invoked_target",
+        "promise_name",
+        "lock_name",
+        "last_attempt_server",
+        "last_failure_related_command_name",
+        "last_failure_related_entry_name",
+        "endpoint",
+        "description",
+        "value_utf8",
+        "completion_success_value_utf8",
+        "completion_failure",
+        "last_failure",
+        "suspended_waiting_future_json",
+        "last_awaiting_on_future_json",
+        "entry_json",
+        "entry_lite_json",
+        "event_json",
+        "blocked_on_json",
+    ];
     for name in [
         "state",
         "sys_scheduler",
         "sys_invocation_state",
         "sys_user_limits",
+        "sys_most_active_targets",
         "sys_invocation_status",
         "sys_invocation",
         "sys_journal",
@@ -796,7 +832,10 @@ async fn shared_tables_preserve_v1_column_contracts() {
         "logs",
         "logs_tail_segments",
         "loglet_workers",
-    ] {
+    ]
+    .into_iter()
+    .chain(STATS)
+    {
         // V1 identifies some tables by their declaration name.
         let legacy_name = match name {
             "nodes" => "node",
@@ -804,12 +843,22 @@ async fn shared_tables_preserve_v1_column_contracts() {
             "logs" => "log",
             name => name,
         };
-        let expected = legacy
+        let expected: Vec<_> = legacy
             .table_provider(legacy_name)
             .unwrap()
             .schema()
             .fields()
-            .to_vec();
+            .iter()
+            .map(|field| {
+                let data_type = match field.data_type() {
+                    DataType::LargeUtf8 if !LARGE_TEXT.contains(&field.name().as_str()) => {
+                        DataType::Utf8
+                    }
+                    other => other.clone(),
+                };
+                Arc::new(field.as_ref().clone().with_data_type(data_type))
+            })
+            .collect();
         let mut actual = current
             .table_provider(name)
             .unwrap()
@@ -822,8 +871,50 @@ async fn shared_tables_preserve_v1_column_contracts() {
         }
         assert_eq!(
             actual, expected,
-            "shared_columns_preserve_names_types_nullability_and_order: {name}"
+            "shared_columns_preserve_names_nullability_order_and_expected_types: {name}"
         );
+    }
+
+    // Function result types follow the column's type: `character_length` of a
+    // `Utf8` column is `Int32`, of a `LargeUtf8` column `Int64`.
+    for (session, metadata_length) in [
+        (
+            v1::context::DataFusionQueryEngine::from_env(legacy, None)
+                .create_session(SessionOptions::default())
+                .unwrap(),
+            DataType::Int64,
+        ),
+        (
+            DataFusionQueryEngine::from_env(current, None)
+                .create_session(SessionOptions::default())
+                .unwrap(),
+            DataType::Int32,
+        ),
+    ] {
+        let result = session
+            .execute(
+                "SELECT character_length(id), character_length(scope), \
+                        character_length(target_service_name), character_length(target_service_key), \
+                        character_length(completion_failure) \
+              FROM sys_invocation_status LIMIT 0",
+                QueryOptions {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.stream.schema().field(0).data_type(),
+            &metadata_length
+        );
+        assert_eq!(
+            result.stream.schema().field(1).data_type(),
+            &metadata_length
+        );
+        for index in 2..5 {
+            assert_eq!(
+                result.stream.schema().field(index).data_type(),
+                &DataType::Int64
+            );
+        }
     }
 }
 
@@ -1157,6 +1248,10 @@ async fn stats_tables_follow_indexing_and_index_tables_never_show() {
     // linked as a normal library with its original catalog.
     let engines = [("v1", v1, false), ("v2", v2, true)];
     let mut enabled_sessions = Vec::new();
+    config
+        .common
+        .experimental
+        .set_most_active_targets_table(true);
     for (indexes, disable_index_reads) in
         [(false, false), (true, false), (true, true), (false, false)]
     {
@@ -1172,6 +1267,7 @@ async fn stats_tables_follow_indexing_and_index_tables_never_show() {
                     "sys_scheduler",
                     "sys_invocation_state",
                     "sys_user_limits",
+                    "sys_most_active_targets",
                     "sys_invocation_status",
                     "sys_invocation",
                     "sys_journal",

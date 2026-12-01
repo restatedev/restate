@@ -12,7 +12,7 @@
 
 use std::ops::ControlFlow;
 
-use datafusion::arrow::array::LargeStringArray;
+use datafusion::arrow::array::StringArray;
 use tokio_util::sync::CancellationToken;
 
 use restate_storage_api::vqueue_table::{
@@ -550,7 +550,7 @@ async fn primary_access_rewrite_preserves_keys_residuals_and_owner_coverage() {
                         batch
                             .column(0)
                             .as_any()
-                            .downcast_ref::<LargeStringArray>()
+                            .downcast_ref::<StringArray>()
                             .unwrap()
                             .iter()
                             .map(|id| id.unwrap().to_owned())

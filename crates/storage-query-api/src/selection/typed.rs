@@ -895,7 +895,13 @@ mod tests {
     ) {
         let batch = RecordBatch::try_new(
             Arc::new(schema.project(&[schema.index_of(column).unwrap()]).unwrap()),
-            vec![Arc::new(LargeStringArray::from_iter(names))],
+            vec![
+                datafusion::arrow::compute::cast(
+                    &LargeStringArray::from_iter(names),
+                    schema.field_with_name(column).unwrap().data_type(),
+                )
+                .unwrap(),
+            ],
         )
         .unwrap();
         let schema = DFSchema::try_from(batch.schema().as_ref().clone()).unwrap();

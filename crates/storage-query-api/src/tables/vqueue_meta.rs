@@ -39,7 +39,7 @@ define_schema! {
             /// Internal column that is used for partitioning. Can be ignored.
             partition_key: PartitionKey => DataType::UInt64,
             /// The VQueue Identifier (vq_...)
-            id: VQueueId => DataType::LargeUtf8,
+            id: VQueueId => DataType::Utf8,
             /// Whether this vqueue is active or not. An active vqueue
             /// is a vqueue that is not paused, and has non-finished
             /// items.
@@ -49,9 +49,9 @@ define_schema! {
             /// Service name linked to this vqueue
             service_name: Option<ReString> => DataType::LargeUtf8,
             /// The scope of this vqueue.
-            scope: Option<ReString> => DataType::LargeUtf8,
+            scope: Option<ReString> => DataType::Utf8,
             /// The name of the limit-key assigned to this vqueue
-            limit_key: Option<ReString> => DataType::LargeUtf8,
+            limit_key: Option<ReString> => DataType::Utf8,
             /// The name of the lock (in the format of `service/key`)
             ///
             /// This is only set if this is a vqueue for a virtual object.

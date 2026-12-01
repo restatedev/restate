@@ -1500,7 +1500,7 @@ mod tests {
         let service = predicate(
             col("target_service_name").eq(lit(ScalarValue::LargeUtf8(Some("Promises".into())))),
         );
-        let id = predicate(col("id").eq(lit(ScalarValue::LargeUtf8(Some(
+        let id = predicate(col("id").eq(lit(ScalarValue::Utf8(Some(
             restate_types::identifiers::InvocationId::mock_random().to_string(),
         )))));
         // `ORDER BY created_at DESC LIMIT 51` above the source's own predicate.
@@ -1620,7 +1620,7 @@ mod tests {
         // whatever the conditions; the fallback bound needs every condition
         // above the source in its predicate.
         let condition = |column: &str, value: &str| {
-            predicate(col(column).eq(lit(ScalarValue::LargeUtf8(Some(value.into())))))
+            predicate(col(column).eq(lit(ScalarValue::Utf8(Some(value.into())))))
         };
         let oldest = Demand {
             ordering: vec![PhysicalSortExpr {
@@ -1900,7 +1900,7 @@ mod tests {
             SessionContext::new()
                 .create_physical_expr(
                     col("stage")
-                        .eq(lit(ScalarValue::LargeUtf8(Some(stage.into()))))
+                        .eq(lit(ScalarValue::Utf8(Some(stage.into()))))
                         .and(if since {
                             time.gt_eq(at)
                         } else {

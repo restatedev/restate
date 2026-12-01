@@ -16,7 +16,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DFSchema;
 use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
@@ -368,6 +368,68 @@ fn all_table_representations_preserve_values_metadata_and_batch_reuse() {
             "signed narrowing is checked"
         );
     }
+}
+
+#[test]
+fn metadata_strings_build_both_engine_widths_without_losing_nulls_or_reuse() {
+    use crate::tables::stats::scope_stats::ScopeStatsBatchBuilder;
+
+    for data_type in [DataType::Utf8, DataType::LargeUtf8] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("status", data_type.clone(), true),
+            Field::new("scope", data_type.clone(), true),
+            Field::new("service_name", DataType::LargeUtf8, true),
+        ]));
+        let mut builder = ScopeStatsBatchBuilder::new(schema.clone());
+        for _ in 0..2 {
+            {
+                let mut row = builder.row();
+                row.scope("héllo");
+                row.service_name("héllo");
+                row.fmt_status(format_args!("ready-{}", 1));
+            }
+            {
+                let mut row = builder.row();
+                row.scope("");
+                row.service_name("");
+            }
+            drop(builder.row());
+            let batch = builder.finish().unwrap();
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.num_rows(), 3);
+            let expected: ArrayRef = match data_type {
+                DataType::Utf8 => Arc::new(StringArray::from(vec![Some("héllo"), Some(""), None])),
+                _ => Arc::new(LargeStringArray::from(vec![Some("héllo"), Some(""), None])),
+            };
+            assert_eq!(batch.column(1), &expected);
+            let expected: ArrayRef =
+                Arc::new(LargeStringArray::from(vec![Some("héllo"), Some(""), None]));
+            assert_eq!(batch.column(2), &expected);
+            let expected: ArrayRef = match data_type {
+                DataType::Utf8 => Arc::new(StringArray::from(vec![Some("ready-1"), None, None])),
+                _ => Arc::new(LargeStringArray::from(vec![Some("ready-1"), None, None])),
+            };
+            assert_eq!(batch.column(0), &expected);
+            // Physical offset buffers, rather than just logical types.
+            let offset_width = if data_type == DataType::Utf8 { 4 } else { 8 };
+            assert_eq!(
+                batch.column(1).to_data().buffers()[0].len(),
+                4 * offset_width
+            );
+        }
+        assert_eq!(builder.into_batch().unwrap().schema(), schema);
+    }
+
+    // A projection with another string type, as a remote reader could send,
+    // fails the batch instead of panicking.
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "scope",
+        DataType::Utf8View,
+        true,
+    )]));
+    let mut builder = ScopeStatsBatchBuilder::new(schema);
+    builder.row().scope("héllo");
+    assert!(builder.finish().is_err());
 }
 
 #[test]

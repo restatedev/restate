@@ -21,6 +21,7 @@ use crate::journal::schema::SysJournalTable;
 use crate::journal_events::schema::SysJournalEventsTable;
 use crate::locks::schema::SysLocksTable;
 use crate::migration_records::{MigrationJobsTable, RegistryTable, create_local_scanners};
+use crate::most_active_targets::schema::SysMostActiveTargetsTable;
 use crate::promise::schema::SysPromiseTable;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::scheduler_status::schema::SysSchedulerTable;
@@ -46,7 +47,10 @@ pub fn register_live_scanners(
         SysSchedulerTable::create_local_scanner(Arc::clone(&access)),
     ));
     remote_scanner_manager.register_partition_scanner::<SysUserLimitsTable>(Arc::new(
-        SysUserLimitsTable::create_local_scanner(access),
+        SysUserLimitsTable::create_local_scanner(Arc::clone(&access)),
+    ));
+    remote_scanner_manager.register_partition_scanner::<SysMostActiveTargetsTable>(Arc::new(
+        SysMostActiveTargetsTable::create_local_scanner(access),
     ));
 }
 

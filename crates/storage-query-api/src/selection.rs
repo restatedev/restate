@@ -72,7 +72,7 @@ pub use model::{
     ColumnPredicates, LiveSelection, Restriction, Selection, ValuePredicate, ValuePredicateBuilder,
 };
 pub use typed::{InList, comparison_domain, parse_clause};
-pub use value::{LiteralConversionError, SelectionLiteral, SelectionValue};
+pub use value::{LiteralConversionError, OrderedF64, SelectionLiteral, SelectionValue};
 
 /// Compiles supported static conjuncts against a logical table schema.
 ///

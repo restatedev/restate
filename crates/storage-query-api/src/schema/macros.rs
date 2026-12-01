@@ -116,8 +116,8 @@
 ///         },
 ///         columns {
 ///             partition_key: PartitionKey => DataType::UInt64,
-///             id: InvocationId => DataType::LargeUtf8,
-///             scope: Option<ReString> => DataType::LargeUtf8,
+///             id: InvocationId => DataType::Utf8,
+///             scope: Option<ReString> => DataType::Utf8,
 ///             target_service_key: Option<ReString> => DataType::LargeUtf8,
 ///         }
 ///     }
@@ -240,7 +240,7 @@
 ///
 /// Arrow representations follow the V1/V2 table syntax: `DataType::Utf8`,
 /// `DataType::LargeUtf8`, `DataType::Binary`, `DataType::LargeBinary`,
-/// `DataType::UInt32`, `DataType::UInt64`, `DataType::Int32`, `DataType::Boolean`,
+/// `DataType::UInt32`, `DataType::UInt64`, `DataType::Int32`, `DataType::Float64`, `DataType::Boolean`,
 /// and `DataType::Duration` (milliseconds), with `DataType` imported from Arrow.
 /// `TimestampMillisecond` (UTC), `UInt32List`, `Utf8List`, and `LargeUtf8List`
 /// are marker syntax for parameterized Arrow types. Lists use 32-bit offsets
@@ -248,7 +248,8 @@
 /// not large list offsets.
 ///
 /// Native values include `ReString`/`String`, IDs, `EntryKind`, `Stage`, and `Status`
-/// for SQL strings, `Vec<u8>` for binary data, integer/bool scalars, `MillisSinceEpoch`
+/// for SQL strings, `Vec<u8>` for binary data, integer/bool scalars, `OrderedF64` for
+/// `Float64`, `MillisSinceEpoch`
 /// (or `i64`) for millisecond timestamps,
 /// and `Vec<V>` for lists. `Option<V>` preserves NULL for columns and list items.
 /// `builder.row()` also provides a projection-aware writer for borrowed or formatted
@@ -1117,7 +1118,7 @@ macro_rules! define_schema {
 
             pub fn new(schema: $crate::schema::__private::datafusion::arrow::datatypes::SchemaRef) -> Self {
                 Self {
-                    $($column: schema.column_with_name(stringify!($column)).map(|_| $crate::define_schema!(@new $arrow $(:: $variant)?)),)+
+                    $($column: schema.column_with_name(stringify!($column)).map(|(_, field)| $crate::define_schema!(@new field, $arrow $(:: $variant)?)),)+
                     schema,
                     num_rows: 0,
                 }
@@ -1250,26 +1251,34 @@ macro_rules! define_schema {
     (@type_name LargeUtf8List) => { "Utf8 List" };
     (@type_name $arrow:ident) => { stringify!($arrow) };
 
-    (@builder $namespace:ident :: Utf8) => { $crate::schema::__private::datafusion::arrow::array::StringBuilder };
+    (@builder $namespace:ident :: Utf8) => { $crate::schema::rows::ProjectedStringBuilder };
     (@builder $namespace:ident :: LargeUtf8) => { $crate::schema::__private::datafusion::arrow::array::LargeStringBuilder };
     (@builder $namespace:ident :: Binary) => { $crate::schema::__private::datafusion::arrow::array::BinaryBuilder };
     (@builder $namespace:ident :: LargeBinary) => { $crate::schema::__private::datafusion::arrow::array::LargeBinaryBuilder };
     (@builder $namespace:ident :: UInt32) => { $crate::schema::__private::datafusion::arrow::array::UInt32Builder };
     (@builder $namespace:ident :: UInt64) => { $crate::schema::__private::datafusion::arrow::array::UInt64Builder };
     (@builder $namespace:ident :: Int32) => { $crate::schema::__private::datafusion::arrow::array::Int32Builder };
+    (@builder $namespace:ident :: Float64) => { $crate::schema::__private::datafusion::arrow::array::Float64Builder };
     (@builder $namespace:ident :: Boolean) => { $crate::schema::__private::datafusion::arrow::array::BooleanBuilder };
     (@builder TimestampMillisecond) => { $crate::schema::__private::datafusion::arrow::array::TimestampMillisecondBuilder };
     (@builder $namespace:ident :: Duration) => { $crate::schema::__private::datafusion::arrow::array::DurationMillisecondBuilder };
     (@builder UInt32List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::define_schema!(@builder DataType::UInt32)> };
-    (@builder Utf8List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::define_schema!(@builder DataType::Utf8)> };
+    (@builder Utf8List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::schema::__private::datafusion::arrow::array::StringBuilder> };
     (@builder LargeUtf8List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::define_schema!(@builder DataType::LargeUtf8)> };
 
-    (@new TimestampMillisecond) => {
-        $crate::schema::__private::datafusion::arrow::array::TimestampMillisecondBuilder::new().with_timezone("+00:00")
+    (@new $field:ident, $namespace:ident :: Utf8) => {
+        $crate::schema::rows::ProjectedStringBuilder::new($field.data_type())
     };
-    (@new $arrow:ident $(:: $variant:ident)?) => { <$crate::define_schema!(@builder $arrow $(:: $variant)?)>::default() };
+    (@new $field:ident, TimestampMillisecond) => {{
+        let _ = $field;
+        $crate::schema::__private::datafusion::arrow::array::TimestampMillisecondBuilder::new().with_timezone("+00:00")
+    }};
+    (@new $field:ident, $arrow:ident $(:: $variant:ident)?) => {{
+        let _ = $field;
+        <$crate::define_schema!(@builder $arrow $(:: $variant)?)>::default()
+    }};
 
-    (@append $namespace:ident :: Utf8 $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@string $builder $row $column) };
+    (@append $namespace:ident :: Utf8 $builder:ident $row:ident $column:ident) => { $builder.append_native(&$row.$column) };
     (@append $namespace:ident :: LargeUtf8 $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@string $builder $row $column) };
     (@append $namespace:ident :: Binary $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@binary $builder $row $column) };
     (@append $namespace:ident :: LargeBinary $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@binary $builder $row $column) };
@@ -1346,6 +1355,7 @@ macro_rules! define_schema {
     (@setter $column:ident $native:ty, $namespace:ident :: UInt64) => { $crate::define_schema!(@scalar_setter $column u64); };
     (@setter $column:ident $native:ty, $namespace:ident :: UInt32) => { $crate::define_schema!(@scalar_setter $column u32); };
     (@setter $column:ident $native:ty, $namespace:ident :: Int32) => { $crate::define_schema!(@scalar_setter $column i32); };
+    (@setter $column:ident $native:ty, $namespace:ident :: Float64) => { $crate::define_schema!(@scalar_setter $column f64); };
     (@setter $column:ident $native:ty, $namespace:ident :: Boolean) => { $crate::define_schema!(@scalar_setter $column bool); };
     (@setter $column:ident $native:ty, $namespace:ident :: Duration) => { $crate::define_schema!(@scalar_setter $column i64); };
     (@setter $column:ident $native:ty, TimestampMillisecond) => { $crate::define_schema!(@scalar_setter $column i64); };

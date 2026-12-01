@@ -212,7 +212,7 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
     let filter = col("id").in_list(
         [ids[3], ids[5], missing]
             .iter()
-            .map(|id| lit(ScalarValue::LargeUtf8(Some(id.to_string()))))
+            .map(|id| lit(ScalarValue::Utf8(Some(id.to_string()))))
             .collect(),
         false,
     );

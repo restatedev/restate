@@ -27,13 +27,13 @@ define_schema! {
             /// Internal column that is used for partitioning. Can be ignored.
             partition_key: PartitionKey => DataType::UInt64,
             /// The scope this counter belongs to.
-            scope: ReString => DataType::LargeUtf8,
+            scope: ReString => DataType::Utf8,
             /// The level-1 key component (null for scope-level counters).
-            l1: Option<ReString> => DataType::LargeUtf8,
+            l1: Option<ReString> => DataType::Utf8,
             /// The level-2 key component (null for scope-level and L1-level counters).
-            l2: Option<ReString> => DataType::LargeUtf8,
+            l2: Option<ReString> => DataType::Utf8,
             /// The hierarchy level: "Scope", "Level1", or "Level2".
-            level: ReString => DataType::LargeUtf8,
+            level: ReString => DataType::Utf8,
             /// Current concurrency usage at this counter.
             usage: u32 => DataType::UInt32,
             /// The configured concurrency limit (null if unlimited).
@@ -41,7 +41,7 @@ define_schema! {
             /// The rule pattern that defines the limit (null if unlimited).
             /// Resolved from the rule handle; shows "[removed]" if the rule was
             /// deleted since the counter was created.
-            rule_pattern: Option<ReString> => DataType::LargeUtf8,
+            rule_pattern: Option<ReString> => DataType::Utf8,
             /// Available capacity (limit - usage). Null if unlimited.
             available: Option<u32> => DataType::UInt32,
             /// Number of vqueues currently waiting behind this counter.

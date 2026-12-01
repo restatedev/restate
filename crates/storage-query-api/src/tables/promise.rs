@@ -37,7 +37,7 @@ define_schema! {
             partition_key: PartitionKey => DataType::UInt64,
             /// The scope of the workflow instance, if scoped. NULL for unscoped entries.
             /// Since v1.7.0
-            scope: Option<ReString> => DataType::LargeUtf8,
+            scope: Option<ReString> => DataType::Utf8,
             /// The name of the workflow service.
             service_name: ReString => DataType::LargeUtf8,
             /// The workflow ID.

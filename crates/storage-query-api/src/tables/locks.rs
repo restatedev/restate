@@ -39,13 +39,13 @@ define_schema! {
             partition_key: PartitionKey => DataType::UInt64,
             /// The scope of this lock. Only present if this is a scoped lock (i.e. a lock of a scoped virtual
             /// object).
-            scope: Option<ReString> => DataType::LargeUtf8,
+            scope: Option<ReString> => DataType::Utf8,
             /// The name of the lock (in the format of `service/key`)
             lock_name: ReString => DataType::LargeUtf8,
             /// Timestamp of lock acquisition
             acquired_at: MillisSinceEpoch => TimestampMillisecond,
             /// The invocation (or other operation) that acquired this lock.
-            acquired_by: Option<ReString> => DataType::LargeUtf8,
+            acquired_by: Option<ReString> => DataType::Utf8,
         }
     }
 }

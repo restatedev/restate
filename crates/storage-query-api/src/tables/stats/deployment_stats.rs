@@ -27,18 +27,18 @@ define_schema! {
         columns {
             /// The deployment identifier as exposed by the statistics table.
             #[starts_with]
-            deployment_id: ReString => DataType::LargeUtf8,
+            deployment_id: ReString => DataType::Utf8,
             /// The service name.
             #[starts_with]
             service_name: ReString => DataType::LargeUtf8,
             /// VQueue stage, including finished entries; NULL for a stage this version doesn't know.
             #[values(Stage::VALUES)]
-            stage: Stage => DataType::LargeUtf8,
+            stage: Stage => DataType::Utf8,
             /// The entries' effective status, as in `sys_vqueue_entry_status`:
             /// what they are doing now, which also tells their stage. NULL if this
             /// version can't tell it from their stored stage and status.
             #[values(EffectiveStatus::VALUES)]
-            status: EffectiveStatus => DataType::LargeUtf8,
+            status: EffectiveStatus => DataType::Utf8,
             /// Partition-local contribution; the public view sums contributions.
             num_entries: u64 => DataType::UInt64,
         }

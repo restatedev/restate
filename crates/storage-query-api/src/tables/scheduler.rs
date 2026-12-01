@@ -29,20 +29,20 @@ define_schema! {
             /// Internal column that is used for partitioning. Can be ignored.
             partition_key: PartitionKey => DataType::UInt64,
             /// Identifier of the scheduled vqueue (vq_...).
-            id: VQueueId => DataType::LargeUtf8,
+            id: VQueueId => DataType::Utf8,
             /// Number of entries currently waiting in the inbox stage.
             num_inbox: u64 => DataType::UInt64,
             /// High-level scheduler state (dormant, blocked, scheduled, ...).
-            status: ReString => DataType::LargeUtf8,
+            status: ReString => DataType::Utf8,
             /// Identifier of the head entry if the scheduler has already advanced to it.
             /// Null when the head has not yet been materialized
-            head_entry_id: Option<BaseEntryId> => DataType::LargeUtf8,
+            head_entry_id: Option<BaseEntryId> => DataType::Utf8,
             /// Earliest time when the head entry becomes runnable.
             ///
             /// Set only when status is `Scheduled`.
             scheduled_at: Option<MillisSinceEpoch> => TimestampMillisecond,
             /// The current resource blocking the queue from dequeuing.
-            blocked_on: Option<ReString> => DataType::LargeUtf8,
+            blocked_on: Option<ReString> => DataType::Utf8,
             /// Detailed blocking resource when status is `blocked`.
             blocked_on_json: Option<ReString> => DataType::LargeUtf8,
             /// Time the head entry spent waiting on global invoker concurrency.
