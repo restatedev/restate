@@ -71,9 +71,8 @@ pub(super) struct IngressLatencies {
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ProcessorLatencies {
-    pub(super) rpc_transit_us: Option<u64>,
+    pub(super) rpc_transit_us: u64,
     pub(super) rpc_dequeue_us: u64,
-    pub(super) propose_us: u64,
     pub(super) write_to_read_us: u64,
     pub(super) commit_us: u64,
     pub(super) total_us: u64,
@@ -145,7 +144,6 @@ where
             lsn,
             rpc_transit_us,
             rpc_dequeue_us,
-            propose_us,
             write_to_read_us,
             commit_us,
             total_us,
@@ -163,7 +161,6 @@ where
             processor: ProcessorLatencies {
                 rpc_transit_us,
                 rpc_dequeue_us,
-                propose_us,
                 write_to_read_us,
                 commit_us,
                 total_us,

@@ -21,7 +21,7 @@ use restate_types::{
     logs::{HasRecordKeys, Keys},
     message::MessageIndex,
     state_mut,
-    time::{MillisSinceEpoch, NanosSinceEpoch},
+    time::NanosSinceEpoch,
 };
 
 use super::sealed::Sealed;
@@ -178,7 +178,7 @@ pub struct ProbeCommand {
     pub request_id: PartitionProcessorRpcRequestId,
     /// When the source node sent the probe RPC, by its clock.
     #[bilrost(2)]
-    pub rpc_sent_at: Option<MillisSinceEpoch>,
+    pub rpc_sent_at: NanosSinceEpoch,
     /// When the leader received the probe RPC.
     #[bilrost(3)]
     pub rpc_received_at: NanosSinceEpoch,

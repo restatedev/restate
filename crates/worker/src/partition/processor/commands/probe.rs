@@ -35,7 +35,6 @@ impl ApplyPartitionCommand<ProbeCommand> for ProbeContext<'_, '_> {
     ) -> Result<NextStep, ProcessorError> {
         let applied_at = NanosSinceEpoch::from_system_now();
         let lsn = record.seq();
-        let created_at = record.created_at();
         let (header, probe) = record.into_inner().split()?;
 
         // Every replica writes the same payload, derived from the record's LSN.
@@ -55,12 +54,9 @@ impl ApplyPartitionCommand<ProbeCommand> for ProbeContext<'_, '_> {
                     leader: Some(self.my_node_id),
                     leader_epoch,
                     lsn,
-                    rpc_transit_us: probe.rpc_sent_at.map(|sent_at| {
-                        micros(probe.rpc_received_at.duration_since(sent_at.into()))
-                    }),
+                    rpc_transit_us: micros(probe.rpc_received_at.duration_since(probe.rpc_sent_at)),
                     rpc_dequeue_us: micros(probe.proposed_at.duration_since(probe.rpc_received_at)),
-                    propose_us: micros(created_at.duration_since(probe.proposed_at)),
-                    write_to_read_us: micros(applied_at.duration_since(created_at)),
+                    write_to_read_us: micros(applied_at.duration_since(probe.proposed_at)),
                     commit_us: 0,
                     total_us: 0,
                 },
@@ -107,7 +103,6 @@ mod tests {
     use restate_types::logs::{Keys, Lsn};
     use restate_types::partitions::Partition;
     use restate_types::sharding::{KeyRange, PartitionId};
-    use restate_types::time::MillisSinceEpoch;
     use restate_wal_protocol::v2::{self, Command};
 
     use super::*;
@@ -125,12 +120,19 @@ mod tests {
             .unwrap();
 
         let request_id = PartitionProcessorRpcRequestId::new();
-        let rpc_received_at = NanosSinceEpoch::from_system_now();
+        // Fixed timestamps in the past, so the latencies they span are exact.
+        let rpc_sent_at = NanosSinceEpoch::new(
+            NanosSinceEpoch::from_system_now()
+                .as_u64()
+                .saturating_sub(10_000_000),
+        );
+        let rpc_received_at = NanosSinceEpoch::new(rpc_sent_at.as_u64() + 300_000);
+        let proposed_at = NanosSinceEpoch::new(rpc_received_at.as_u64() + 200_000);
         let probe = ProbeCommand {
             request_id,
-            rpc_sent_at: Some(MillisSinceEpoch::now()),
+            rpc_sent_at,
             rpc_received_at,
-            proposed_at: rpc_received_at,
+            proposed_at,
             payload_size: 100,
         };
         let lsn = Lsn::from(7);
@@ -166,9 +168,14 @@ mod tests {
         assert_eq!(*replied_to, request_id);
         assert_eq!(reply.result.leader, Some(GenerationalNodeId::new(1, 2)));
         assert_eq!(reply.result.lsn, lsn);
-        assert!(reply.result.rpc_transit_us.is_some());
+        assert_eq!(reply.result.rpc_transit_us, 300);
+        assert_eq!(reply.result.rpc_dequeue_us, 200);
+        assert_eq!(
+            reply.result.write_to_read_us,
+            micros(reply.applied_at.duration_since(proposed_at))
+        );
+        assert!(reply.result.write_to_read_us >= 10_000 - 500);
         assert_eq!(reply.rpc_received_at, rpc_received_at);
-        assert!(reply.applied_at >= rpc_received_at);
 
         let payload = probe_payload(u64::from(lsn), 100);
         assert_eq!(payload.len(), 100);

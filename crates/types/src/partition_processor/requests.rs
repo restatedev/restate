@@ -40,6 +40,8 @@ use crate::net::partition_processor::{
     RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
 };
 
+use crate::time::NanosSinceEpoch;
+
 use super::client::{PartitionProcessorRpc, WireResponseError};
 
 type LegacyResponse = Result<PartitionProcessorRpcResponse, PartitionProcessorRpcError>;
@@ -282,6 +284,7 @@ impl PartitionProcessorRpc for Probe {
             header,
             partition_id: self.partition_id,
             payload_size: self.payload_size,
+            sent_at: NanosSinceEpoch::from_system_now(),
         }
     }
 }
