@@ -8,7 +8,7 @@ journal actions to stay within the configured rate:
 
 - `restate_invoker_action_throttled_total`: number of actions that had to wait for the action
   throttling limit.
-- `restate_invoker_action_throttling_wait_ms_total`: cumulative milliseconds actions spent
+- `restate_invoker_action_throttling_wait_micros_total`: cumulative microseconds actions spent
   waiting for the action throttling limit.
 
 ### Impact on Users

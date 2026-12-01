@@ -19,7 +19,7 @@ use metrics::{Counter, counter};
 use tokio::time::Instant;
 
 use crate::TokenBucket;
-use crate::metric_definitions::{INVOKER_ACTION_THROTTLED, INVOKER_ACTION_THROTTLING_WAIT_MS};
+use crate::metric_definitions::{INVOKER_ACTION_THROTTLED, INVOKER_ACTION_THROTTLING_WAIT_MICROS};
 
 type UnitWeightedStream<S> = WeightedStream<
     S,
@@ -30,14 +30,14 @@ type UnitWeightedStream<S> = WeightedStream<
 
 struct ThrottlingMetrics {
     throttled: Counter,
-    wait_ms: Counter,
+    wait_micros: Counter,
 }
 
 fn finish_wait(metrics: &Option<ThrottlingMetrics>, wait_started: &mut Option<Instant>) {
     if let (Some(metrics), Some(started)) = (metrics, wait_started.take()) {
         metrics
-            .wait_ms
-            .increment(started.elapsed().as_millis() as u64);
+            .wait_micros
+            .increment(started.elapsed().as_micros() as u64);
     }
 }
 
@@ -63,7 +63,7 @@ impl<S: Stream> ActionThrottledStream<S> {
     pub(super) fn new(inner: S, bucket: Option<TokenBucket>) -> Self {
         let metrics = bucket.as_ref().map(|_| ThrottlingMetrics {
             throttled: counter!(INVOKER_ACTION_THROTTLED),
-            wait_ms: counter!(INVOKER_ACTION_THROTTLING_WAIT_MS),
+            wait_micros: counter!(INVOKER_ACTION_THROTTLING_WAIT_MICROS),
         });
         Self::with_metrics(inner, bucket, metrics)
     }
@@ -130,10 +130,10 @@ mod tests {
     #[restate_core::test(start_paused = true)]
     async fn records_throttled_actions() {
         let throttled = Arc::new(AtomicU64::new(0));
-        let wait_ms = Arc::new(AtomicU64::new(0));
+        let wait_micros = Arc::new(AtomicU64::new(0));
         let metrics = ThrottlingMetrics {
             throttled: Counter::from_arc(Arc::clone(&throttled)),
-            wait_ms: Counter::from_arc(Arc::clone(&wait_ms)),
+            wait_micros: Counter::from_arc(Arc::clone(&wait_micros)),
         };
         let limit =
             Limit::per_second_and_burst(NonZeroU32::new(1).unwrap(), NonZeroU32::new(3).unwrap());
@@ -153,8 +153,8 @@ mod tests {
         assert_eq!(items, vec![1, 2, 3, 4, 5]);
         assert!(elapsed >= Duration::from_secs(2));
         assert_eq!(throttled.load(Ordering::Relaxed), 2);
-        let wait_ms = wait_ms.load(Ordering::Relaxed);
-        assert!((2000..=elapsed.as_millis() as u64).contains(&wait_ms));
+        let wait_micros = wait_micros.load(Ordering::Relaxed);
+        assert!((2_000_000..=elapsed.as_micros() as u64).contains(&wait_micros));
 
         let unthrottled = ActionThrottledStream::new(stream::iter(1..=5u32), None);
         assert!(unthrottled.metrics.is_none());

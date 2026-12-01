@@ -21,8 +21,8 @@ pub const INVOKER_RECEIVED_BYTES: &str = "restate.invoker.received.bytes.total";
 pub const INVOKER_CLIENT_REQUESTS: &str = "restate.invoker.client_requests.total";
 
 pub const INVOKER_ACTION_THROTTLED: &str = "restate.invoker.action_throttled.total";
-pub const INVOKER_ACTION_THROTTLING_WAIT_MS: &str =
-    "restate.invoker.action_throttling_wait_ms.total";
+pub const INVOKER_ACTION_THROTTLING_WAIT_MICROS: &str =
+    "restate.invoker.action_throttling_wait_micros.total";
 
 pub const TASK_OP_STARTED: &str = "started";
 pub const TASK_OP_SUSPENDED: &str = "suspended";
@@ -88,8 +88,8 @@ pub(crate) fn describe_metrics() {
     );
 
     describe_counter!(
-        INVOKER_ACTION_THROTTLING_WAIT_MS,
-        Unit::Count,
-        "Cumulative number of milliseconds actions waited on node-level action throttling"
+        INVOKER_ACTION_THROTTLING_WAIT_MICROS,
+        Unit::Microseconds,
+        "Cumulative number of microseconds actions waited on node-level action throttling"
     );
 }
