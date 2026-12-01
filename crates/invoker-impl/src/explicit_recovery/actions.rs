@@ -18,7 +18,7 @@ use bytestring::ByteString;
 
 use restate_service_protocol_explicit_recovery::codec::Message;
 use restate_service_protocol_explicit_recovery::proto::{
-    self, StateKeys, Value, Void, atomic_group_action_message::action::Action as GroupMember,
+    self, Value, Void, atomic_group_action_message::action::Action as GroupMember,
     attach_invocation_action_message::Target as AttachTarget,
     result_notification_message::Result as NotificationResult,
 };
@@ -892,11 +892,6 @@ fn attach_query(target: Option<AttachTarget>) -> Result<InvocationQuery, Violati
             t.workflow_key,
         )),
     })
-}
-
-/// The keys of a scope, as a result.
-pub(crate) fn state_keys(keys: Vec<Bytes>) -> NotificationResult {
-    NotificationResult::StateKeys(StateKeys { keys })
 }
 
 #[cfg(test)]

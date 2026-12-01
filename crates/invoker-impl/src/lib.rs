@@ -45,7 +45,7 @@ use restate_types::config::{Configuration, InvokerOptions, ServiceClientOptions}
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::PartitionId;
 use restate_types::identifiers::{DeploymentId, InvocationId, WithPartitionKey};
-use restate_types::invocation::{FencingToken, InvocationTarget};
+use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
 use restate_types::journal::EntryIndex;
 use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_events::{Event, PausedEvent, TransientErrorEvent};
@@ -63,8 +63,8 @@ use restate_util_time::DurationExt;
 use restate_worker_api::invoker::capacity::TokenBucket;
 use restate_worker_api::invoker::invocation_reader::InvocationReader;
 use restate_worker_api::invoker::{
-    Effect, EffectKind, FencedEffect, InvocationStatusReport, SuspensionDemand, SuspensionResource,
-    YieldReason,
+    Effect, EffectKind, ErAction, FencedEffect, InvocationStatusReport, SuspensionDemand,
+    SuspensionResource, YieldReason,
 };
 
 use crate::explicit_recovery::{
@@ -255,21 +255,21 @@ where
         spawn_invocation_task(
             task_pool,
             "explicit-recovery-task",
-            ErTask {
-                client: self.client.clone(),
-                schemas: self.schemas.clone(),
+            ErTask::new(
+                self.client.clone(),
+                self.schemas.clone(),
                 invocation_id,
                 invocation_target,
-                attempt: attempt.get(),
-                limit_key: (!limit_key.is_none()).then(|| limit_key.to_string().into()),
+                attempt.get(),
+                (!limit_key.is_none()).then(|| limit_key.to_string().into()),
                 idempotency_key,
-                default_inactivity_timeout: opts.inactivity_timeout.into(),
-                shutdown_timeout: opts.explicit_recovery_shutdown_timeout.into(),
-                eager_state_size_limit: opts.eager_state_size_limit(),
-                message_size_limit: opts.message_size_limit().get(),
+                opts.inactivity_timeout.into(),
+                opts.explicit_recovery_shutdown_timeout.into(),
+                opts.eager_state_size_limit(),
+                opts.message_size_limit().get(),
                 effects,
                 notifications,
-            }
+            )
             .run(storage_reader, budget),
         )
     }
@@ -519,7 +519,11 @@ where
                             "partition_id" => self.invoker_id_label.clone()
                         )
                         .increment(1);
-                        self.handle_vqueue_invoke(options, *command);
+                        if let Some(attempt) = command.explicit_recovery_attempt {
+                            self.handle_er_invoke(options, *command, attempt);
+                        } else {
+                            self.handle_vqueue_invoke(options, *command);
+                        }
                     },
                     // --- Other commands
                     InputCommand::Abort { ref invocation_id } => {
@@ -625,8 +629,50 @@ where
             () = self.invocation_state_machine_manager.eager_suspension_timer_fired() => {
                 self.handle_eager_suspension_timer(options);
             },
-            message = self.er_task_outputs.recv() => {
-                self.handle_er_task_message(message).await;
+            er_task_msg = self.er_task_outputs.recv() => {
+                let ErTaskMessage {
+                    invocation_id,
+                    fencing_token,
+                    effect
+                } = er_task_msg;
+                // Fence stale task output, as above: no attempt runs for the invocation, or a
+                // newer one does.
+                if self.er_state_machines.get(&invocation_id).is_none_or(|sm| sm.fencing_token != fencing_token) {
+                    trace!(restate.invocation.id = %invocation_id, "Dropping stale explicit recovery task output from a previous attempt");
+                } else {
+                match effect {
+                    ErTaskEffect::AttemptStarted { deployment_id, protocol_version } => {
+                        self.handle_er_attempt_started(
+                            invocation_id,
+                            fencing_token,
+                            deployment_id,
+                            protocol_version,
+                        ).await
+                    }
+                    ErTaskEffect::Action(action) => {
+                        self.handle_er_action(invocation_id, fencing_token, action).await
+                    }
+                    ErTaskEffect::JournalEvent(event) => {
+                        self.handle_er_journal_event(invocation_id, fencing_token, *event).await
+                    }
+                    ErTaskEffect::Ended(ErTaskOutput::End(output)) => {
+                        self.handle_er_task_end(invocation_id, fencing_token, output).await
+                    }
+                    ErTaskEffect::Ended(ErTaskOutput::Restart) => {
+                        self.handle_er_task_restart(invocation_id, fencing_token).await
+                    }
+                    ErTaskEffect::Ended(ErTaskOutput::Suspend { received_notifications }) => {
+                        self.handle_er_task_suspend(
+                            invocation_id,
+                            fencing_token,
+                            received_notifications,
+                        ).await
+                    }
+                    ErTaskEffect::Ended(ErTaskOutput::Failed(error)) => {
+                        self.handle_er_task_failed(invocation_id, fencing_token, error).await
+                    }
+                };
+                }
             },
             Some(expired) = self.retry_timers.next() => {
                 let timer_key = expired.key();
@@ -665,9 +711,6 @@ where
         )
     )]
     fn handle_vqueue_invoke(&mut self, options: &InvokerOptions, mut command: VQueueInvokeCommand) {
-        if let Some(attempt) = command.explicit_recovery_attempt {
-            return self.handle_er_invoke(options, command, attempt);
-        }
         let (mut retry_iter, on_max_attempts) =
             self.schemas.live_load().resolve_invocation_retry_policy(
                 None,
@@ -723,222 +766,6 @@ where
         self.handle_retry_event(options, invocation_id, |sm| {
             sm.notify_retry_timer_fired(timer_key)
         });
-    }
-
-    // --- The explicit recovery protocol family
-
-    /// Forwards to the running attempt of the invocation. Dropped when none runs.
-    fn handle_er_notification(
-        &mut self,
-        invocation_id: InvocationId,
-        notification: ErNotification,
-    ) {
-        match self.er_state_machines.get(&invocation_id) {
-            Some(sm) => {
-                let _ = sm.notifications_tx.send(notification);
-            }
-            None => {
-                trace!(restate.invocation.id = %invocation_id, ?notification, "Dropping explicit recovery notification: no attempt runs");
-            }
-        }
-    }
-
-    fn handle_er_invoke(
-        &mut self,
-        options: &InvokerOptions,
-        mut command: VQueueInvokeCommand,
-        attempt: NonZeroU32,
-    ) {
-        let invocation_id = command.invocation_id;
-        // A new attempt replaces the one that ran for the invocation, if any.
-        self.abort_er(&invocation_id);
-        let (mut retry_iter, on_max_attempts) =
-            self.schemas.live_load().resolve_invocation_retry_policy(
-                None,
-                command.invocation_target.service_name(),
-                command.invocation_target.handler_name(),
-            );
-        retry_iter.fast_forward(command.permit.metadata.retry_attempts as usize);
-
-        let (notifications_tx, notifications_rx) = mpsc::unbounded_channel();
-        let effects = EffectSink {
-            tx: Rc::new(
-                self.er_task_outputs
-                    .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
-            ),
-            invocation_id,
-            fencing_token: command.fencing_token,
-        };
-        let reader = self
-            .invocation_state_machine_manager
-            .storage_reader()
-            .clone();
-        // The scheduler supplies a pre-acquired lease, the initial memory of what the attempt
-        // reads from storage and sends to the SDK.
-        let budget = self.create_outbound_budget(options, command.permit.take_memory_budget());
-        let abort_handle = self.invocation_task_runner.start_er_task(
-            options,
-            invocation_id,
-            command.invocation_target.clone(),
-            attempt,
-            command.limit_key.clone(),
-            command.idempotency_key.clone(),
-            reader,
-            effects,
-            notifications_rx,
-            &mut self.invocation_tasks,
-            budget,
-        );
-        debug!(
-            restate.invocation.id = %invocation_id,
-            "Started explicit recovery attempt {attempt}"
-        );
-        self.status_store.on_start(invocation_id);
-        self.er_state_machines.insert(
-            invocation_id,
-            ErInvocationStateMachine {
-                _permit: command.permit,
-                fencing_token: command.fencing_token,
-                invocation_target: command.invocation_target,
-                attempt: attempt.get(),
-                retry_iter,
-                on_max_attempts,
-                notifications_tx,
-                abort_handle,
-            },
-        );
-    }
-
-    /// Aborts the running explicit recovery attempt of the invocation, if any.
-    fn abort_er(&mut self, invocation_id: &InvocationId) -> bool {
-        if let Some(sm) = self.er_state_machines.remove(invocation_id) {
-            trace!(restate.invocation.id = %invocation_id, "Aborting explicit recovery attempt {}", sm.attempt);
-            sm.abort_handle.abort();
-            self.status_store.on_end(invocation_id);
-            true
-        } else {
-            false
-        }
-    }
-
-    async fn handle_er_task_message(&mut self, message: ErTaskMessage) {
-        let ErTaskMessage {
-            invocation_id,
-            fencing_token,
-            effect,
-        } = message;
-        let Some(sm) = self.er_state_machines.get(&invocation_id) else {
-            trace!(restate.invocation.id = %invocation_id, "Dropping output of an explicit recovery task without state machine");
-            return;
-        };
-        if sm.fencing_token != fencing_token {
-            trace!(restate.invocation.id = %invocation_id, "Dropping output of a stale explicit recovery task");
-            return;
-        }
-        let kind = match effect {
-            ErTaskEffect::AttemptStarted {
-                deployment_id,
-                protocol_version,
-            } => EffectKind::ErAttemptStarted {
-                deployment_id,
-                protocol_version,
-            },
-            ErTaskEffect::Action(action) => EffectKind::ErAction { action },
-            ErTaskEffect::JournalEvent(event) => EffectKind::JournalEvent {
-                event: RawEvent::from(*event),
-            },
-            ErTaskEffect::Ended(output) => {
-                let mut sm = self
-                    .er_state_machines
-                    .remove(&invocation_id)
-                    .expect("checked above");
-                self.status_store.on_end(&invocation_id);
-                match output {
-                    ErTaskOutput::End(output) => EffectKind::ErEnd { output },
-                    // Not a failure: the invocation runs again, through the scheduler.
-                    ErTaskOutput::Restart => EffectKind::Yield {
-                        reason: YieldReason::ExplicitRecoveryRestart,
-                        error_event: None,
-                        resume_at: None,
-                    },
-                    ErTaskOutput::Suspend {
-                        received_notifications,
-                    } => EffectKind::ErSuspend {
-                        received_notifications,
-                    },
-                    ErTaskOutput::Failed(error) => {
-                        Self::er_failure_effect(&mut sm, invocation_id, error)
-                    }
-                }
-            }
-        };
-        let _ = self
-            .invocation_state_machine_manager
-            .partition_sender()
-            .send(FencedEffect {
-                fencing_token,
-                effect: Box::new(Effect {
-                    invocation_id,
-                    kind,
-                }),
-                received_at: None,
-            })
-            .await;
-    }
-
-    /// The effect of a failed attempt: the ones the durable execution family reports a failed
-    /// task with. Every retry goes through the scheduler.
-    fn er_failure_effect(
-        sm: &mut ErInvocationStateMachine,
-        invocation_id: InvocationId,
-        error: InvokerError,
-    ) -> EffectKind {
-        let outcome = sm.on_task_error(&error);
-        warn_it!(
-            error,
-            restate.invocation.id = %invocation_id,
-            restate.invocation.target = %sm.invocation_target,
-            "Explicit recovery attempt {} failed: {outcome:?}", sm.attempt
-        );
-        if let FailureOutcome::YieldForMemory { needed } = outcome {
-            return EffectKind::Yield {
-                reason: YieldReason::ExhaustedMemoryBudget {
-                    needed_memory: needed,
-                },
-                error_event: None,
-                resume_at: None,
-            };
-        }
-        let report = error.into_invocation_error_report();
-        let error_event = TransientErrorEvent {
-            error_code: report.err.code(),
-            error_message: report.err.message().to_owned(),
-            error_stacktrace: report.err.stacktrace().map(|s| s.to_owned()),
-            restate_doc_error_code: report.doc_error_code.map(|c| c.code().to_owned()),
-            related_command_index: None,
-            related_command_name: None,
-            related_command_type: None,
-        };
-        match outcome {
-            FailureOutcome::Retry {
-                resume_at,
-                retry_attempts,
-            } => EffectKind::Yield {
-                reason: YieldReason::TransientError {
-                    retry_attempts,
-                    retry_count_since_last_stored_command: 0,
-                },
-                error_event: Some(RawEvent::from(Event::TransientError(error_event))),
-                resume_at,
-            },
-            FailureOutcome::Pause => EffectKind::Paused {
-                paused_event: RawEvent::from(Event::Paused(PausedEvent {
-                    last_failure: Some(error_event),
-                })),
-            },
-            FailureOutcome::Fail(error) => EffectKind::Failed(error),
-            FailureOutcome::YieldForMemory { .. } => unreachable!("handled above"),
-        }
     }
 
     #[instrument(
@@ -1681,7 +1508,369 @@ where
         self.handle_abort_all();
     }
 
+    // --- The explicit recovery protocol family
+
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            rpc.service = %command.invocation_target.service_name(),
+            rpc.method = %command.invocation_target.handler_name(),
+            restate.invocation.id = %command.invocation_id,
+            restate.invocation.target = %command.invocation_target,
+        )
+    )]
+    fn handle_er_invoke(
+        &mut self,
+        options: &InvokerOptions,
+        mut command: VQueueInvokeCommand,
+        attempt: NonZeroU32,
+    ) {
+        let invocation_id = command.invocation_id;
+        // A new attempt replaces the one that ran for the invocation, if any.
+        self.abort_er(&invocation_id);
+        let (mut retry_iter, on_max_attempts) =
+            self.schemas.live_load().resolve_invocation_retry_policy(
+                None,
+                command.invocation_target.service_name(),
+                command.invocation_target.handler_name(),
+            );
+        retry_iter.fast_forward(command.permit.metadata.retry_attempts as usize);
+
+        let (notifications_tx, notifications_rx) = mpsc::unbounded_channel();
+        let effects = EffectSink {
+            tx: Rc::new(
+                self.er_task_outputs
+                    .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
+            ),
+            invocation_id,
+            fencing_token: command.fencing_token,
+        };
+        let reader = self
+            .invocation_state_machine_manager
+            .storage_reader()
+            .clone();
+        // The scheduler supplies a pre-acquired lease, the initial memory of what the attempt
+        // reads from storage and sends to the SDK.
+        let budget = self.create_outbound_budget(options, command.permit.take_memory_budget());
+        let abort_handle = self.invocation_task_runner.start_er_task(
+            options,
+            invocation_id,
+            command.invocation_target.clone(),
+            attempt,
+            command.limit_key.clone(),
+            command.idempotency_key.clone(),
+            reader,
+            effects,
+            notifications_rx,
+            &mut self.invocation_tasks,
+            budget,
+        );
+        debug!(
+            restate.invocation.id = %invocation_id,
+            "Started explicit recovery attempt {attempt}"
+        );
+        self.status_store.on_start(invocation_id);
+        self.er_state_machines.insert(
+            invocation_id,
+            ErInvocationStateMachine {
+                _permit: command.permit,
+                fencing_token: command.fencing_token,
+                invocation_target: command.invocation_target,
+                attempt: attempt.get(),
+                retry_iter,
+                on_max_attempts,
+                notifications_tx,
+                abort_handle,
+            },
+        );
+    }
+
+    /// Forwards to the running attempt of the invocation. Dropped when none runs.
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id
+        )
+    )]
+    fn handle_er_notification(
+        &mut self,
+        invocation_id: InvocationId,
+        notification: ErNotification,
+    ) {
+        match self.er_state_machines.get(&invocation_id) {
+            Some(sm) => {
+                let _ = sm.notifications_tx.send(notification);
+            }
+            None => {
+                trace!(restate.invocation.id = %invocation_id, ?notification, "Dropping explicit recovery notification: no attempt runs");
+            }
+        }
+    }
+
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id,
+            restate.deployment.id = %deployment_id
+        )
+    )]
+    async fn handle_er_attempt_started(
+        &mut self,
+        invocation_id: InvocationId,
+        fencing_token: FencingToken,
+        deployment_id: DeploymentId,
+        protocol_version: u16,
+    ) {
+        let _ = self
+            .invocation_state_machine_manager
+            .partition_sender()
+            .send(FencedEffect {
+                fencing_token,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind: EffectKind::ErAttemptStarted {
+                        deployment_id,
+                        protocol_version,
+                    },
+                }),
+                received_at: None,
+            })
+            .await;
+    }
+
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id
+        )
+    )]
+    async fn handle_er_action(
+        &mut self,
+        invocation_id: InvocationId,
+        fencing_token: FencingToken,
+        action: ErAction,
+    ) {
+        let _ = self
+            .invocation_state_machine_manager
+            .partition_sender()
+            .send(FencedEffect {
+                fencing_token,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind: EffectKind::ErAction { action },
+                }),
+                received_at: None,
+            })
+            .await;
+    }
+
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id
+        )
+    )]
+    async fn handle_er_journal_event(
+        &mut self,
+        invocation_id: InvocationId,
+        fencing_token: FencingToken,
+        event: Event,
+    ) {
+        let _ = self
+            .invocation_state_machine_manager
+            .partition_sender()
+            .send(FencedEffect {
+                fencing_token,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind: EffectKind::JournalEvent {
+                        event: RawEvent::from(event),
+                    },
+                }),
+                received_at: None,
+            })
+            .await;
+    }
+
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id
+        )
+    )]
+    async fn handle_er_task_end(
+        &mut self,
+        invocation_id: InvocationId,
+        fencing_token: FencingToken,
+        output: ResponseResult,
+    ) {
+        self.er_state_machines.remove(&invocation_id);
+        self.status_store.on_end(&invocation_id);
+        let _ = self
+            .invocation_state_machine_manager
+            .partition_sender()
+            .send(FencedEffect {
+                fencing_token,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind: EffectKind::ErEnd { output },
+                }),
+                received_at: None,
+            })
+            .await;
+    }
+
+    /// Not a failure: the invocation runs again, through the scheduler.
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id
+        )
+    )]
+    async fn handle_er_task_restart(
+        &mut self,
+        invocation_id: InvocationId,
+        fencing_token: FencingToken,
+    ) {
+        self.er_state_machines.remove(&invocation_id);
+        self.status_store.on_end(&invocation_id);
+        let _ = self
+            .invocation_state_machine_manager
+            .partition_sender()
+            .send(FencedEffect {
+                fencing_token,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind: EffectKind::Yield {
+                        reason: YieldReason::ExplicitRecoveryRestart,
+                        error_event: None,
+                        resume_at: None,
+                    },
+                }),
+                received_at: None,
+            })
+            .await;
+    }
+
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id
+        )
+    )]
+    async fn handle_er_task_suspend(
+        &mut self,
+        invocation_id: InvocationId,
+        fencing_token: FencingToken,
+        received_notifications: u32,
+    ) {
+        self.er_state_machines.remove(&invocation_id);
+        self.status_store.on_end(&invocation_id);
+        let _ = self
+            .invocation_state_machine_manager
+            .partition_sender()
+            .send(FencedEffect {
+                fencing_token,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind: EffectKind::ErSuspend {
+                        received_notifications,
+                    },
+                }),
+                received_at: None,
+            })
+            .await;
+    }
+
+    /// A failed attempt is reported with the effects of the durable execution family. Every
+    /// retry goes through the scheduler.
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            restate.invocation.id = %invocation_id
+        )
+    )]
+    async fn handle_er_task_failed(
+        &mut self,
+        invocation_id: InvocationId,
+        fencing_token: FencingToken,
+        error: InvokerError,
+    ) {
+        let Some(mut sm) = self.er_state_machines.remove(&invocation_id) else {
+            return;
+        };
+        self.status_store.on_end(&invocation_id);
+        let outcome = sm.on_task_error(&error);
+        warn_it!(
+            error,
+            restate.invocation.id = %invocation_id,
+            restate.invocation.target = %sm.invocation_target,
+            "Explicit recovery attempt {} failed: {outcome:?}", sm.attempt
+        );
+        let kind = match outcome {
+            FailureOutcome::YieldForMemory { needed } => EffectKind::Yield {
+                reason: YieldReason::ExhaustedMemoryBudget {
+                    needed_memory: needed,
+                },
+                error_event: None,
+                resume_at: None,
+            },
+            FailureOutcome::Retry {
+                resume_at,
+                retry_attempts,
+            } => EffectKind::Yield {
+                reason: YieldReason::TransientError {
+                    retry_attempts,
+                    retry_count_since_last_stored_command: 0,
+                },
+                error_event: Some(RawEvent::from(Event::TransientError(
+                    error.into_transient_error_event(),
+                ))),
+                resume_at,
+            },
+            FailureOutcome::Pause => EffectKind::Paused {
+                paused_event: RawEvent::from(Event::Paused(PausedEvent {
+                    last_failure: Some(error.into_transient_error_event()),
+                })),
+            },
+            FailureOutcome::Fail(error) => EffectKind::Failed(error),
+        };
+        let _ = self
+            .invocation_state_machine_manager
+            .partition_sender()
+            .send(FencedEffect {
+                fencing_token,
+                effect: Box::new(Effect {
+                    invocation_id,
+                    kind,
+                }),
+                received_at: None,
+            })
+            .await;
+    }
+
     // --- Helpers
+
+    /// Aborts the running explicit recovery attempt of the invocation, if any.
+    fn abort_er(&mut self, invocation_id: &InvocationId) -> bool {
+        if let Some(sm) = self.er_state_machines.remove(invocation_id) {
+            trace!(restate.invocation.id = %invocation_id, "Aborting explicit recovery attempt {}", sm.attempt);
+            sm.abort_handle.abort();
+            self.status_store.on_end(invocation_id);
+            true
+        } else {
+            false
+        }
+    }
 
     async fn handle_error_event(
         &mut self,
