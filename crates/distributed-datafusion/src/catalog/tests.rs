@@ -774,6 +774,7 @@ async fn shared_tables_preserve_v1_column_contracts() {
         "sys_scheduler",
         "sys_invocation_state",
         "sys_user_limits",
+        "sys_most_active_targets",
         "sys_invocation_status",
         "sys_invocation",
         "sys_journal",
@@ -1156,6 +1157,10 @@ async fn stats_tables_follow_indexing_and_index_tables_never_show() {
     // linked as a normal library with its original catalog.
     let engines = [("v1", v1, false), ("v2", v2, true)];
     let mut enabled_sessions = Vec::new();
+    config
+        .common
+        .experimental
+        .set_most_active_targets_table(true);
     for (indexes, disable_index_reads) in
         [(false, false), (true, false), (true, true), (false, false)]
     {
@@ -1171,6 +1176,7 @@ async fn stats_tables_follow_indexing_and_index_tables_never_show() {
                     "sys_scheduler",
                     "sys_invocation_state",
                     "sys_user_limits",
+                    "sys_most_active_targets",
                     "sys_invocation_status",
                     "sys_invocation",
                     "sys_journal",

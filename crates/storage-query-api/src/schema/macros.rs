@@ -240,7 +240,7 @@
 ///
 /// Arrow representations follow the V1/V2 table syntax: `DataType::Utf8`,
 /// `DataType::LargeUtf8`, `DataType::Binary`, `DataType::LargeBinary`,
-/// `DataType::UInt32`, `DataType::UInt64`, `DataType::Int32`, `DataType::Boolean`,
+/// `DataType::UInt32`, `DataType::UInt64`, `DataType::Int32`, `DataType::Float64`, `DataType::Boolean`,
 /// and `DataType::Duration` (milliseconds), with `DataType` imported from Arrow.
 /// `TimestampMillisecond` (UTC), `UInt32List`, `Utf8List`, and `LargeUtf8List`
 /// are marker syntax for parameterized Arrow types. Lists use 32-bit offsets
@@ -248,7 +248,8 @@
 /// not large list offsets.
 ///
 /// Native values include `ReString`/`String`, IDs, `EntryKind`, `Stage`, and `Status`
-/// for SQL strings, `Vec<u8>` for binary data, integer/bool scalars, `MillisSinceEpoch`
+/// for SQL strings, `Vec<u8>` for binary data, integer/bool scalars, `OrderedF64` for
+/// `Float64`, `MillisSinceEpoch`
 /// (or `i64`) for millisecond timestamps,
 /// and `Vec<V>` for lists. `Option<V>` preserves NULL for columns and list items.
 /// `builder.row()` also provides a projection-aware writer for borrowed or formatted
@@ -1257,6 +1258,7 @@ macro_rules! define_schema {
     (@builder $namespace:ident :: UInt32) => { $crate::schema::__private::datafusion::arrow::array::UInt32Builder };
     (@builder $namespace:ident :: UInt64) => { $crate::schema::__private::datafusion::arrow::array::UInt64Builder };
     (@builder $namespace:ident :: Int32) => { $crate::schema::__private::datafusion::arrow::array::Int32Builder };
+    (@builder $namespace:ident :: Float64) => { $crate::schema::__private::datafusion::arrow::array::Float64Builder };
     (@builder $namespace:ident :: Boolean) => { $crate::schema::__private::datafusion::arrow::array::BooleanBuilder };
     (@builder TimestampMillisecond) => { $crate::schema::__private::datafusion::arrow::array::TimestampMillisecondBuilder };
     (@builder $namespace:ident :: Duration) => { $crate::schema::__private::datafusion::arrow::array::DurationMillisecondBuilder };
@@ -1346,6 +1348,7 @@ macro_rules! define_schema {
     (@setter $column:ident $native:ty, $namespace:ident :: UInt64) => { $crate::define_schema!(@scalar_setter $column u64); };
     (@setter $column:ident $native:ty, $namespace:ident :: UInt32) => { $crate::define_schema!(@scalar_setter $column u32); };
     (@setter $column:ident $native:ty, $namespace:ident :: Int32) => { $crate::define_schema!(@scalar_setter $column i32); };
+    (@setter $column:ident $native:ty, $namespace:ident :: Float64) => { $crate::define_schema!(@scalar_setter $column f64); };
     (@setter $column:ident $native:ty, $namespace:ident :: Boolean) => { $crate::define_schema!(@scalar_setter $column bool); };
     (@setter $column:ident $native:ty, $namespace:ident :: Duration) => { $crate::define_schema!(@scalar_setter $column i64); };
     (@setter $column:ident $native:ty, TimestampMillisecond) => { $crate::define_schema!(@scalar_setter $column i64); };

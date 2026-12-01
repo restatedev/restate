@@ -39,6 +39,7 @@ pub(crate) mod locks;
 pub mod loglet_workers;
 pub(crate) mod logs;
 pub(crate) mod migration_records;
+pub(crate) mod most_active_targets;
 #[cfg(test)]
 mod native_order_tests;
 pub(crate) mod nodes;

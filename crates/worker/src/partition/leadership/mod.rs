@@ -1019,6 +1019,9 @@ impl<T> LeadershipState<T> {
                 rows.sort_by_key(|row| row.partition_key);
                 rows.into()
             }),
+            most_active_targets: requested
+                .most_active_targets
+                .then(|| leader.leader_context.most_active_targets()),
             // Read by the manager's handle after admission.
             invoker: None,
         })
@@ -1047,6 +1050,11 @@ impl<T> LeadershipState<T> {
             (State::Leader(leader_state), LeaderQueryRequest::UserLimitCounters { keys }) => {
                 let _ = response_tx.send(LeaderQueryResponse::UserLimitCounters(
                     leader_state.read_user_limit_counters(keys),
+                ));
+            }
+            (State::Leader(leader_state), LeaderQueryRequest::MostActiveTargets) => {
+                let _ = response_tx.send(LeaderQueryResponse::MostActiveTargets(
+                    leader_state.leader_context.most_active_targets(),
                 ));
             }
             (_, request) => {

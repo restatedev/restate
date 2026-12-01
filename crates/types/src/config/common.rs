@@ -1068,6 +1068,16 @@ experimental! {
     /// Since v1.8.2
     query_operator_tables,
 
+    /// # The `sys_most_active_targets` table
+    ///
+    /// Shows the `sys_most_active_targets` SQL table, the services and keys with
+    /// the most actions in each partition. Its columns may still change while
+    /// this option exists. Applies to both query engines, and to the sessions
+    /// created after it changes.
+    ///
+    /// Since v1.8.2
+    most_active_targets_table,
+
     /// # AWS-to-GCP workload identity federation
     ///
     /// Allows registering deployments that authenticate through a Google workload identity

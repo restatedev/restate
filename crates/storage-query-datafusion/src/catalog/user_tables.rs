@@ -27,6 +27,7 @@ use crate::invocation_status::schema::SysInvocationStatusTable;
 use crate::journal::schema::SysJournalTable;
 use crate::journal_events::schema::SysJournalEventsTable;
 use crate::locks::schema::SysLocksTable;
+use crate::most_active_targets::schema::SysMostActiveTargetsTable;
 use crate::promise::schema::SysPromiseTable;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::rules::schema::SysRulesTable;
@@ -210,6 +211,7 @@ where
             SysInvocationStateTable,
             SysSchedulerTable,
             SysUserLimitsTable,
+            SysMostActiveTargetsTable,
             SysInvocationStatusTable,
             SysLocksTable,
             StateTable,

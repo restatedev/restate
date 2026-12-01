@@ -55,7 +55,7 @@ use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
 use restate_worker_api::invoker::InvocationStatusReport;
 use restate_worker_api::{
-    OfflinePartitionQueryAccess, PartitionQueryAccess, PartitionQueryStream,
+    MostActiveTargetEntry, OfflinePartitionQueryAccess, PartitionQueryAccess, PartitionQueryStream,
     ProcessorsManagerCommand, ProcessorsManagerHandle, SchedulerStatusEntry, UserLimitCounterEntry,
 };
 
@@ -122,6 +122,14 @@ impl PartitionQueryAccess for TestInvokers {
         _: KeyRange,
     ) -> PartitionQueryStream<UserLimitCounterEntry> {
         unreachable!("the processor captures the user limits")
+    }
+
+    fn scan_most_active_targets(
+        &self,
+        _: PartitionId,
+        _: KeyRange,
+    ) -> PartitionQueryStream<MostActiveTargetEntry> {
+        unreachable!("the processor captures the most active targets")
     }
 }
 

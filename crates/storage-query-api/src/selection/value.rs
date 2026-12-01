@@ -359,6 +359,33 @@ impl SelectionValue for i32 {
     }
 }
 
+/// A native `f64` column value, ordered by [`f64::total_cmp`] as domains need. Conditions on it
+/// are left to DataFusion.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OrderedF64(pub f64);
+
+impl PartialEq for OrderedF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for OrderedF64 {}
+
+impl PartialOrd for OrderedF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl SelectionValue for OrderedF64 {}
+
 impl SelectionValue for bool {
     fn from_ordered_literal(literal: SelectionLiteral<'_>) -> Result<Self, LiteralConversionError> {
         Self::from_literal(literal)
