@@ -22,6 +22,7 @@ use restate_types::errors::{IdDecodeError, InvocationError, InvocationErrorCode,
 use restate_types::identifiers::DeploymentId;
 use restate_types::journal::raw::RawEntryCodecError;
 use restate_types::journal::{EntryIndex, EntryType};
+use restate_types::journal_events::TransientErrorEvent;
 use restate_types::journal_v2;
 use restate_types::journal_v2::CommandIndex;
 use restate_types::service_protocol::{
@@ -381,6 +382,29 @@ impl InvokerError {
             related_entry_index: maybe_related_entry.related_entry_index,
             related_entry_name: maybe_related_entry.related_entry_name,
             related_entry_type: maybe_related_entry.related_entry_type,
+        }
+    }
+
+    /// The journal event of an attempt that failed with this error.
+    pub(crate) fn into_transient_error_event(self) -> TransientErrorEvent {
+        let related_command_type = match &self {
+            InvokerError::SdkV2(SdkInvocationErrorV2 {
+                related_command: Some(related_command),
+                ..
+            }) => related_command
+                .related_entry_type
+                .and_then(|e| e.try_as_command_ref().copied()),
+            _ => None,
+        };
+        let report = self.into_invocation_error_report();
+        TransientErrorEvent {
+            error_code: report.err.code(),
+            error_message: report.err.message().to_owned(),
+            error_stacktrace: report.err.stacktrace().map(|s| s.to_owned()),
+            restate_doc_error_code: report.doc_error_code.map(|c| c.code().to_owned()),
+            related_command_index: report.related_entry_index,
+            related_command_name: report.related_entry_name,
+            related_command_type,
         }
     }
 }
