@@ -14,6 +14,7 @@ pub mod resources;
 
 mod leader_query;
 mod metric_definitions;
+mod most_active_targets;
 mod partition_capture;
 mod partition_processor_manager;
 mod partition_processor_rpc_client;
@@ -22,6 +23,7 @@ mod scheduler_status;
 mod user_limits;
 
 pub use leader_query::*;
+pub use most_active_targets::*;
 pub use partition_capture::*;
 pub use partition_processor_manager::*;
 pub use partition_processor_rpc_client::*;
