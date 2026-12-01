@@ -26,7 +26,8 @@ use restate_storage_api::promise_table::WritePromiseTable;
 use restate_storage_api::state_table::WriteStateTable;
 use restate_storage_api::timer_table::WriteTimerTable;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryStatusHeader, ReadVQueueTable, Stage, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryOrigin, EntryStatusHeader, ReadVQueueTable, Stage, StoredEntryRef,
+    WriteVQueueTable,
 };
 use restate_types::identifiers::{BaseEntryId, InvocationId, InvocationUuid};
 use restate_types::invocation::client::PurgeInvocationResponse;
@@ -88,6 +89,8 @@ where
 
                 let CompletedInvocation {
                     ref vqueue_id,
+                    ref source,
+                    ref limit_key,
                     invocation_target,
                     journal_metadata,
                     pinned_deployment,
@@ -125,6 +128,7 @@ where
                         &EntryContext {
                             qid: vqueue_id,
                             target: &invocation_target.entry_target_ref(),
+                            origin: EntryOrigin::of(source, limit_key),
                         },
                         StoredEntryRef::from_header(&header),
                     );

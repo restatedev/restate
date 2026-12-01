@@ -30,7 +30,7 @@ use restate_storage_api::promise_table::{ReadPromiseTable, WritePromiseTable};
 use restate_storage_api::service_status_table::WriteVirtualObjectStatusTable;
 use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
 use restate_storage_api::timer_table::WriteTimerTable;
-use restate_storage_api::vqueue_table::{self, ReadVQueueTable, WriteVQueueTable};
+use restate_storage_api::vqueue_table::{self, EntryOrigin, ReadVQueueTable, WriteVQueueTable};
 use restate_types::blob::BlobId;
 use restate_types::errors::{InvocationError, KILLED_INVOCATION_ERROR};
 use restate_types::identifiers::{BaseEntryId, InvocationId, InvocationUuid};
@@ -244,6 +244,10 @@ where
         let vqueue_id = invocation_metadata.vqueue_id.clone();
         // Before the metadata moves into the completed status.
         let finished_at = ctx.vqueue_finished_at(&invocation_metadata.timestamps);
+        let (source, limit_key) = (
+            invocation_metadata.source.clone(),
+            invocation_metadata.limit_key.clone(),
+        );
 
         // Killed/Failed are known upfront, End/Completed are refined from the output below
         let mut end_status = match &reason {
@@ -437,6 +441,7 @@ where
                 finished_at,
                 &entry_status,
                 &invocation_target.entry_target_ref(),
+                EntryOrigin::of(&source, &limit_key),
                 end_status,
                 completion_retention,
             );

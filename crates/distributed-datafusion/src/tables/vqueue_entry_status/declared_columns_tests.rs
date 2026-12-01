@@ -23,8 +23,8 @@ use restate_partition_store::invocation_status_table::{EntryIndexExecution, Entr
 use restate_partition_store::vqueue_table::test_changes::Change;
 use restate_partition_store::vqueue_table::{
     CreatedRead, EntryKeyRecords, EntryKeyRow, EntryKeyScan, EntryStatusKeys, EntryStatusScan,
-    EntryStatusTargetRecords, StageReads, StageRowRecords, StageRowScan, StatusCreatedRead,
-    StatusTransitionedRead,
+    EntryStatusTargetRecords, EntryStatusTargetScan, StageReads, StageRowRecords, StageRowScan,
+    StatusCreatedRead, StatusTransitionedRead, TargetFields,
 };
 use restate_partition_store::{PartitionStore, PartitionStoreManager, ReadSnapshot};
 use restate_rocksdb::RocksDbManager;
@@ -62,6 +62,9 @@ use super::schema::SysVqueueEntryStatusBuilder;
 /// entry status's too, written from the whole record: the stage tables', and
 /// each entry index's from its keys and values, its target included, which the
 /// status's row takes from the entry's queue and the creation index instead.
+///
+/// A status index's records show the origin only for a read that resolves it,
+/// from the creation index: then it equals the entry status's.
 ///
 /// Three wrong declarations fail: the deployment declared stored, in the
 /// metadata or in the statistics, exactly at the change of the metadata alone,
@@ -140,6 +143,37 @@ async fn declared_columns_are_written_as_the_entry_status_rows() {
             (Ok(()), Ok(()), Ok(()), Ok(())),
             "{change:?}"
         );
+        // A status index holds no origin: a read that shows it looks each
+        // entry's up in the creation index, and shows its entry's; a read
+        // that doesn't show it looks nothing up, and shows none.
+        let origin = {
+            use VqueueEntryStatusColumn::*;
+            [TargetServiceKey, InvokedByServiceName, LimitKey]
+        };
+        assert_eq!(
+            (
+                records.check(&records.by_status, &[], &[], &origin),
+                records.check(&records.by_transition, &[], &[], &origin),
+            ),
+            (Ok(()), Ok(())),
+            "{change:?}"
+        );
+        let shown = |records: &[Record], column: &str| {
+            records
+                .iter()
+                .filter(|record| record.whole[column] != "NULL")
+                .count()
+        };
+        assert_eq!(
+            [
+                shown(&records.by_status, "invoked_by_service_name"),
+                shown(&records.by_status_targets, "invoked_by_service_name"),
+                shown(&records.by_status_targets, "target_service_key"),
+                shown(&records.by_status_targets, "target_service_name"),
+            ],
+            [1, 0, 0, records.by_status_targets.len()],
+            "{change:?}"
+        );
 
         let wrong = [
             records.check(&records.stages, METADATA_STORED, &[], &[]),
@@ -201,6 +235,8 @@ struct Records {
     created: Vec<Record>,
     by_status: Vec<Record>,
     by_transition: Vec<Record>,
+    /// `by_status` read for the target alone, without the origin.
+    by_status_targets: Vec<Record>,
 }
 
 impl Records {
@@ -213,7 +249,10 @@ impl Records {
         let mut rows = HashMap::new();
         let mut cursor = <ReadSnapshot as CursorScan<EntryStatusTargetRecords>>::scan_cursor(
             &snapshot,
-            Arc::new(EntryStatusScan::Keys(Arc::clone(&statuses))),
+            Arc::new(EntryStatusTargetScan {
+                scan: EntryStatusScan::Keys(Arc::clone(&statuses)),
+                fields: TargetFields::WithOrigin,
+            }),
         )
         .unwrap();
         while step(&mut cursor) {
@@ -274,13 +313,13 @@ impl Records {
             read: Arc::new(CreatedRead::prepare(&Selection::All, forward).unwrap()),
             fallback: fallback(),
             execution,
-            targets: true,
+            targets: TargetFields::WithOrigin,
         });
         let by_status = index_keys(&snapshot, |execution| EntryKeyScan::StatusCreated {
             read: Arc::new(StatusCreatedRead::prepare(&Selection::All.into(), forward).unwrap()),
             fallback: fallback(),
             execution,
-            targets: true,
+            targets: TargetFields::WithOrigin,
         });
         let by_transition = index_keys(&snapshot, |execution| EntryKeyScan::StatusTransitioned {
             read: Arc::new(
@@ -288,7 +327,13 @@ impl Records {
             ),
             fallback: fallback(),
             execution,
-            targets: true,
+            targets: TargetFields::WithOrigin,
+        });
+        let by_status_targets = index_keys(&snapshot, |execution| EntryKeyScan::StatusCreated {
+            read: Arc::new(StatusCreatedRead::prepare(&Selection::All.into(), forward).unwrap()),
+            fallback: fallback(),
+            execution,
+            targets: TargetFields::Target,
         });
         Self {
             statuses: rows,
@@ -296,6 +341,7 @@ impl Records {
             created,
             by_status,
             by_transition,
+            by_status_targets,
         }
     }
 

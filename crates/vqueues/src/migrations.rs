@@ -33,7 +33,7 @@ use restate_storage_api::protobuf_types::{PartitionStoreProtobufValue, ProtobufS
 use restate_storage_api::timer_table::{TimerKey, WriteTimerTable};
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::{
-    EntryMetadata, ReadVQueueTable, Stage, Status, WriteVQueueTable,
+    EntryMetadata, EntryOrigin, ReadVQueueTable, Stage, Status, WriteVQueueTable,
 };
 use restate_storage_api::{StorageError, Transaction};
 use restate_types::identifiers::InvocationId;
@@ -182,6 +182,7 @@ pub async fn remove_pending_state_mutations(
                         at,
                         &header,
                         &input.entry_target_ref(),
+                        EntryOrigin::default(),
                         Status::Killed,
                         Duration::ZERO,
                     );
@@ -314,6 +315,7 @@ async fn migrate_inboxes(
                         inboxed.metadata.timestamps.creation_time(),
                     ),
                     &inboxed.metadata.invocation_target.entry_target_ref(),
+                    inboxed.metadata.entry_origin(),
                     // We use the original inbox sequence number to preserve ordering as best we
                     // can. One can formulate scenarios where this might diverge from the original
                     // inbox ordering in particular if the leader clock went backwards after restart
@@ -564,6 +566,7 @@ async fn migrate_scheduled_invocation(
     vqueue.enqueue_new(
         entry_created_at,
         &scheduled.metadata.invocation_target.entry_target_ref(),
+        scheduled.metadata.entry_origin(),
         seq,
         scheduled.metadata.execution_time,
         EntryId::from(invocation_id),

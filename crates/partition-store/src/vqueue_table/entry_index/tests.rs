@@ -8,6 +8,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::str::FromStr;
+
 use rocksdb::ReadOptions;
 use tokio_util::sync::CancellationToken;
 
@@ -17,8 +19,8 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryKey, EntryMetadata, EntryValue, ReadVQueueTable, Stage, Status, StoredEntryRef,
-    WriteVQueueTable,
+    EntryKey, EntryMetadata, EntryOrigin, EntryValue, ReadVQueueTable, Stage, Status,
+    StoredEntryRef, WriteVQueueTable,
 };
 use restate_storage_query_api::selection::ValuePredicate;
 use restate_types::config::Configuration;
@@ -140,9 +142,10 @@ fn tracking() -> Configuration {
 }
 
 /// `entry_by_created/1` keys every entry by creation hour, newest first, then
-/// service and newest created first, each with its handler and scope as the
-/// value. Stage and status changes don't write the index; deleting the entry
-/// removes its key.
+/// service and newest created first, each with its fixed fields as the value:
+/// handler, scope, service key, caller service and limit key, as the write
+/// passed them. Stage and status changes don't write the index; deleting the
+/// entry removes its key.
 #[restate_core::test]
 async fn keys_order_entries_and_change_only_on_create_and_delete() {
     RocksDbManager::init();
@@ -200,10 +203,34 @@ async fn keys_order_entries_and_change_only_on_create_and_delete() {
         );
         (target, key, EntryStatistics::new(created, key.run_at()))
     });
+    // How each was invoked: `run` by the service `Edge` with a two-level limit
+    // key, `other` from outside with a one-level one; the others, and the
+    // state mutation, without either.
+    let (two_levels, one_level) = (
+        LimitKey::<ReString>::from_str("tenant-a/eu").unwrap(),
+        LimitKey::<ReString>::from_str("tenant-b").unwrap(),
+    );
+    let origins = [
+        EntryOrigin::default(),
+        EntryOrigin::default(),
+        EntryOrigin {
+            invoked_by_service: Some("Edge"),
+            limit_key: &two_levels,
+        },
+        EntryOrigin::default(),
+        EntryOrigin {
+            invoked_by_service: None,
+            limit_key: &one_level,
+        },
+    ];
     let mut tx = store.transaction();
-    for (target, key, stats) in &entries {
+    for ((target, key, stats), origin) in entries.iter().zip(origins) {
         tx.create_vqueue_entry_status(
-            &EntryContext { qid: &qid, target },
+            &EntryContext {
+                qid: &qid,
+                target,
+                origin,
+            },
             EntryStateRef {
                 stage: Stage::Inbox,
                 status: Status::New,
@@ -235,10 +262,15 @@ async fn keys_order_entries_and_change_only_on_create_and_delete() {
                     },
                     &mut bytes,
                 );
-                let value = (
-                    target.handler().map(str::to_owned),
-                    target.scope().map(str::to_owned),
-                );
+                let origin = origins[i];
+                let value = [
+                    target.handler(),
+                    target.scope(),
+                    service_key(target),
+                    origin.invoked_by_service,
+                    limit_key_text(origin.limit_key).as_deref(),
+                ]
+                .map(|field| field.map(str::to_owned));
                 (bytes, value)
             })
             .collect::<Vec<_>>()
@@ -247,19 +279,41 @@ async fn keys_order_entries_and_change_only_on_create_and_delete() {
         entries_of(store, created_id)
             .into_iter()
             .map(|(key, value)| {
-                let value = EntryTargetValueRef::decode(&value).unwrap();
-                let value = (
-                    value.handler.map(str::to_owned),
-                    value.scope.map(str::to_owned),
-                );
+                let value = EntryByCreatedValueRef::decode(&value).unwrap();
+                let value = [
+                    value.handler,
+                    value.scope,
+                    value.service_key,
+                    value.invoked_by_service,
+                    value.limit_key,
+                ]
+                .map(|field| field.map(str::to_owned));
                 (key, value)
             })
             .collect::<Vec<_>>()
     };
     // The entry two hours later leads; the others share an hour and one
-    // service, newest first, with the state mutation's handler NULL and the
-    // scoped target's scope in the value.
+    // service, newest first, with the state mutation's handler NULL and its
+    // object's key, and the scoped target's scope and origin in the value.
     assert_eq!(created_entries(&store), expected_created(&[4, 1, 2, 0, 3]));
+    assert_eq!(
+        created_entries(&store)[2].1,
+        [
+            Some("run"),
+            Some("tenant-a"),
+            None,
+            Some("Edge"),
+            Some("tenant-a/eu")
+        ]
+        .map(|field| field.map(str::to_owned))
+    );
+    assert_eq!(
+        (
+            created_entries(&store)[0].1[4].as_deref(),
+            created_entries(&store)[4].1[2].as_deref()
+        ),
+        (Some("tenant-b"), Some("k"))
+    );
 
     // Running an entry changes its stage, status and transition time, not its key.
     let mut tx = store.transaction();
@@ -273,7 +327,11 @@ async fn keys_order_entries_and_change_only_on_create_and_delete() {
         .unwrap()
         .unwrap();
     tx.update_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: Default::default(),
+        },
         StoredEntryRef::from_header(&header),
         EntryStateRef {
             stage: Stage::Running,
@@ -295,7 +353,11 @@ async fn keys_order_entries_and_change_only_on_create_and_delete() {
         .unwrap()
         .unwrap();
     tx.delete_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: Default::default(),
+        },
         StoredEntryRef::from_header(&header),
     );
     tx.commit().await.unwrap();
@@ -305,7 +367,8 @@ async fn keys_order_entries_and_change_only_on_create_and_delete() {
 /// Backfilling existing entries gives the same keys as maintaining the indexes
 /// from the start: invocations through their invocation status, state
 /// mutations through their input. A reset deletes the keys; tracking again
-/// rebuilds them under new IDs. Values are compared too.
+/// rebuilds them under new IDs. Values are compared too, the origins the write
+/// path was given against those the backfill reads from the statuses.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_matches_live_maintenance_and_rebuilds_after_reset() {
     RocksDbManager::init();
@@ -344,6 +407,34 @@ async fn backfill_matches_live_maintenance_and_rebuilds_after_reset() {
         (149, 148, 148)
     );
     assert_eq!(payloads(&store), payloads(&reference));
+    // The values compared hold every field: the backfill read each origin from
+    // its invocation's status as the write path was given it, and each state
+    // mutation's key from its input.
+    let (_, created) = &payloads(&reference)[0];
+    let values: Vec<_> = created
+        .iter()
+        .map(|(_, value)| EntryByCreatedValueRef::decode(value).unwrap())
+        .collect();
+    let count = |field: for<'a> fn(&'a EntryByCreatedValueRef<'a>) -> Option<&'a str>,
+                 expected: &str| {
+        values
+            .iter()
+            .filter(|value| field(value) == Some(expected))
+            .count()
+    };
+    assert_eq!(
+        [
+            count(|value| value.invoked_by_service, "Edge"),
+            count(|value| value.limit_key, "tenant/eu"),
+            count(|value| value.limit_key, "tenant"),
+            count(|value| value.service_key, "shared"),
+            count(|value| value.service_key, "key"),
+        ],
+        // Of 48 invocations per partition key, those `i % 3 == 0`, `i % 5 == 0`
+        // and `i % 5 == 1`; the objects `shared`, with the state mutation, and
+        // the workflows `key`.
+        [16 * 3, 9 * 3, 10 * 3, 13 * 3, 12 * 3]
+    );
 
     // Turning indexes off deletes the keys and the maintained index.
     config.common.experimental.set_indexes(false);
@@ -395,6 +486,7 @@ async fn unusual(store: &mut PartitionStore) {
             &EntryContext {
                 qid: &qid,
                 target: &target.entry_target_ref(),
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage,
@@ -577,7 +669,11 @@ async fn stage_and_status_keys_follow_each_entry() {
     let mut tx = store.transaction();
     for (target, key, stats, stage, status) in &entries {
         tx.create_vqueue_entry_status(
-            &EntryContext { qid: &qid, target },
+            &EntryContext {
+                qid: &qid,
+                target,
+                origin: Default::default(),
+            },
             EntryStateRef {
                 stage: *stage,
                 status: *status,
@@ -590,7 +686,8 @@ async fn stage_and_status_keys_follow_each_entry() {
     tx.commit().await.unwrap();
 
     let canonical = |i: usize| entries[i].1.to_canonical_entry_id(qid.partition_key());
-    // The status indexes' entries: the key, then the target's handler and scope.
+    // The status indexes' entries: the key, then the target's handler and scope,
+    // and in the transition index the creation time.
     let status_entry = |index: u32, key: &dyn Fn(&mut Vec<u8>, IndexScope), i: usize| {
         let target = entries[i].0;
         let (mut bytes, mut value) = (Vec::new(), Vec::new());
@@ -601,11 +698,20 @@ async fn stage_and_status_keys_follow_each_entry() {
                 index,
             },
         );
-        EntryTargetValueRef {
-            handler: target.handler(),
-            scope: target.scope(),
+        if index == status_created {
+            EntryTargetValueRef {
+                handler: target.handler(),
+                scope: target.scope(),
+            }
+            .encode(&mut value);
+        } else {
+            EntryByStatusTransitionedValueRef {
+                handler: target.handler(),
+                scope: target.scope(),
+                created_at: entries[i].2.created_at,
+            }
+            .encode(&mut value);
         }
-        .encode(&mut value);
         (bytes, value)
     };
     let by_created = |stage: Stage, status: Status, i: usize| {
@@ -692,7 +798,11 @@ async fn stage_and_status_keys_follow_each_entry() {
         let mut moved = stats.clone();
         moved.transitioned_at = at(transitioned);
         tx.update_vqueue_entry_status(
-            &EntryContext { qid: &qid, target },
+            &EntryContext {
+                qid: &qid,
+                target,
+                origin: Default::default(),
+            },
             StoredEntryRef::from_header(&header),
             EntryStateRef {
                 stage,
@@ -710,7 +820,11 @@ async fn stage_and_status_keys_follow_each_entry() {
         .unwrap()
         .unwrap();
     tx.delete_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: Default::default(),
+        },
         StoredEntryRef::from_header(&header),
     );
     tx.commit().await.unwrap();
@@ -1388,14 +1502,28 @@ async fn stored_bytes_are_pinned() {
         stats: stats.clone(),
     };
     let none = EntryMetadata::default();
+    // The invocation was called by the service `Edge`, with a limit key; a
+    // state mutation has no origin.
+    let limit_key = LimitKey::<ReString>::from_str("tenant-a/eu").unwrap();
+    let origins = [
+        EntryOrigin {
+            invoked_by_service: Some("Edge"),
+            limit_key: &limit_key,
+        },
+        EntryOrigin::default(),
+    ];
 
     // Both enter the inbox, as new.
     let mut tx = store.transaction();
-    for (target, key, stats) in &entries {
+    for ((target, key, stats), origin) in entries.iter().zip(origins) {
         let value = value(Status::New, stats, &none);
         tx.put_vqueue_inbox(&qid, Stage::Inbox, key, &value);
         tx.create_vqueue_entry_status(
-            &EntryContext { qid: &qid, target },
+            &EntryContext {
+                qid: &qid,
+                target,
+                origin,
+            },
             EntryStateRef::from_value(Stage::Inbox, key, &value),
         );
     }
@@ -1403,18 +1531,21 @@ async fn stored_bytes_are_pinned() {
     // An index line: its definition, then the key's fields, `[stage rank,
     // status rank,] hour, service, time, canonical entry ID` (partition key,
     // sequence, kind, ID bytes), hours and times reversed so that the newest
-    // sort first; after `=`, which of handler and scope the value holds, then
-    // each, its length first. A stage line: `q` and the stage's letter, the
+    // sort first; after `=`, the value: a byte of flags saying which of its
+    // strings it holds, then each, its length first (the handler and the
+    // scope; in `entry_by_created/1` also the service key, the caller's
+    // service and the limit key), and in `entry_by_status_transitioned/1` the
+    // creation time, a varint. A stage line: `q` and the stage's letter, the
     // queue's partition key and ID, `00` if the entry holds its queue's lock
     // and `01` if not, run time, sequence, kind and ID bytes; after `=`, the
     // stored entry value: status, metadata and statistics.
     let created = [
-        "entry_by_created/1 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
-        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_created/1 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 84 016b",
+        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 9b 0372756e 0874656e616e742d61 0445646765 0b74656e616e742d612f6575",
         "entry_by_status_created/1 14 32 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
         "entry_by_status_created/1 14 32 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
-        "entry_by_status_transitioned/1 14 32 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
-        "entry_by_status_transitioned/1 14 32 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_transitioned/1 14 32 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 80 808080a089c9c2ff05",
+        "entry_by_status_transitioned/1 14 32 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 83 0372756e 0874656e616e742d61 808080d0f9c8c2ff05",
         "stage 7149 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 00000017fc291e68 0000000000000011 69 11111111111111111111111111111111 = 0601000000091b070000009a470aff05070000009a470aff052368ba180f96010000",
         "stage 7149 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 00000017fc292250 0000000000000022 73 22222222222222222222222222222222 = 0601000000091b0700000094480aff050700000094480aff052350be180f96010000",
     ];
@@ -1437,7 +1568,11 @@ async fn stored_bytes_are_pinned() {
     tx.delete_vqueue_inbox(&qid, Stage::Inbox, key);
     tx.put_vqueue_inbox(&qid, Stage::Running, &running_key, &value_running);
     tx.update_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: origins[0],
+        },
         StoredEntryRef::from_header(&header),
         EntryStateRef::from_value(Stage::Running, &running_key, &value_running),
     );
@@ -1450,18 +1585,22 @@ async fn stored_bytes_are_pinned() {
     let backing_off = value(Status::BackingOff, stats, &none);
     tx.put_vqueue_inbox(&qid, Stage::Inbox, key, &backing_off);
     tx.update_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: origins[1],
+        },
         StoredEntryRef::from_header(&header),
         EntryStateRef::from_value(Stage::Inbox, key, &backing_off),
     );
     tx.commit().await.unwrap();
     let changed = [
-        "entry_by_created/1 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
-        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_created/1 f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 84 016b",
+        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 9b 0372756e 0874656e616e742d61 0445646765 0b74656e616e742d612f6575",
         "entry_by_status_created/1 14 0a f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
         "entry_by_status_created/1 28 46 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
-        "entry_by_status_transitioned/1 14 0a f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 00",
-        "entry_by_status_transitioned/1 28 46 f9dc137f 5574696c7300000005 fa00e7f8ddffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_transitioned/1 14 0a f9dc218f 436f756e7465720007 fa00f5b76bffffff 0000000000000007 0000000000000022 73 22222222222222222222222222222222 = 80 808080a089c9c2ff05",
+        "entry_by_status_transitioned/1 28 46 f9dc137f 5574696c7300000005 fa00e7f8ddffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 83 0372756e 0874656e616e742d61 808080d0f9c8c2ff05",
         "stage 7149 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 00000017fc292250 0000000000000022 73 22222222222222222222222222222222 = 0604000000091b0700000094480aff050700000094480aff052350be180f96010000",
         "stage 7152 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 00 00000017fc291e68 0000000000000011 69 11111111111111111111111111111111 = 0603000000091b070000009a470aff0507000000220718ff052368ba180f96010000",
     ];
@@ -1482,7 +1621,11 @@ async fn stored_bytes_are_pinned() {
         ..EntryMetadata::default()
     };
     tx.update_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: origins[0],
+        },
         StoredEntryRef::from_header(&header),
         EntryStateRef {
             metadata: &deployed,
@@ -1508,7 +1651,11 @@ async fn stored_bytes_are_pinned() {
     tx.delete_vqueue_inbox(&qid, Stage::Running, &running_key);
     tx.put_vqueue_inbox(&qid, Stage::Finished, &finished_key, &value_finished);
     tx.update_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: origins[0],
+        },
         StoredEntryRef::from_header(&header),
         EntryStateRef::from_value(Stage::Finished, &finished_key, &value_finished),
     );
@@ -1520,15 +1667,302 @@ async fn stored_bytes_are_pinned() {
         .unwrap();
     tx.delete_vqueue_inbox(&qid, Stage::Inbox, key);
     tx.delete_vqueue_entry_status(
-        &EntryContext { qid: &qid, target },
+        &EntryContext {
+            qid: &qid,
+            target,
+            origin: origins[1],
+        },
         StoredEntryRef::from_header(&header),
     );
     tx.commit().await.unwrap();
     let ended = [
-        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_created/1 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 9b 0372756e 0874656e616e742d61 0445646765 0b74656e616e742d612f6575",
         "entry_by_status_created/1 0a 50 f9dc218f 5574696c7300000005 fa00f5b865ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
-        "entry_by_status_transitioned/1 0a 50 f9dc056f 5574696c7300000005 fa00da4125ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 03 0372756e 0874656e616e742d61",
+        "entry_by_status_transitioned/1 0a 50 f9dc056f 5574696c7300000005 fa00da4125ffffff 0000000000000007 0000000000000011 69 11111111111111111111111111111111 = 83 0372756e 0874656e616e742d61 808080d0f9c8c2ff05",
         "stage 7146 0000000000000007 108e35c2cd3bf6641bdb0e2050b76932cb 01 0000001801bd5768 0000000000000011 69 11111111111111111111111111111111 = 06090000000510050964705f70696e6e65640a02000000051b070000009a470aff0507000000dabe25ff052368ba180f96010000",
     ];
     assert_eq!(stored(&store), pinned(&ended), "finish and delete");
+}
+
+/// The values encode their strings as a byte of flags, one per field in field
+/// order, then each present one, its length first; the transition index's
+/// value ends with the creation time. The creation and transition indexes' set
+/// the flags' top bit too, the layout marker. Each decodes exactly what it
+/// encodes: every combination of present fields round-trips, and a flag of a
+/// field the value doesn't have, a missing or unexpected marker, a length past
+/// the end, a missing creation time or bytes left over are corrupt data. So a
+/// value written by a development build before the marker fails to decode
+/// instead of reading as an entry without an origin.
+#[test]
+fn values_round_trip_and_reject_what_they_did_not_write() {
+    let encoded = |value: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = Vec::new();
+        value(&mut bytes);
+        bytes
+    };
+    let corrupt = |result: crate::Result<()>| {
+        assert!(
+            matches!(result, Err(StorageError::DataIntegrityError)),
+            "{result:?}"
+        );
+    };
+
+    // Every combination of `entry_by_created/1`'s five fields.
+    let strings = ["run", "tenant-a", "c-7", "Edge", "tenant-a/eu"];
+    for mask in 0u8..32 {
+        let field = |bit: usize| (mask & (1 << bit) != 0).then_some(strings[bit]);
+        let value = EntryByCreatedValueRef {
+            handler: field(0),
+            scope: field(1),
+            service_key: field(2),
+            invoked_by_service: field(3),
+            limit_key: field(4),
+        };
+        let mut bytes = encoded(&|bytes| value.encode(bytes));
+        assert_eq!(bytes.len(), value.encoded_len(), "{mask:05b}");
+        assert_eq!(
+            bytes[0],
+            0x80 | mask,
+            "the marker, then one flag per field, in field order"
+        );
+        assert_eq!(EntryByCreatedValueRef::decode(&bytes).unwrap(), value);
+        bytes.push(0);
+        corrupt(EntryByCreatedValueRef::decode(&bytes).map(drop));
+    }
+    // The fields in their order: handler, scope, service key, caller, limit key.
+    let value = EntryByCreatedValueRef {
+        handler: Some("h"),
+        scope: Some("s"),
+        service_key: Some("k"),
+        invoked_by_service: Some("c"),
+        limit_key: Some("l"),
+    };
+    assert_eq!(
+        encoded(&|bytes| value.encode(bytes)),
+        [0b1001_1111, 1, b'h', 1, b's', 1, b'k', 1, b'c', 1, b'l']
+    );
+    corrupt(EntryByCreatedValueRef::decode(&[0b1010_0000]).map(drop));
+    corrupt(EntryByCreatedValueRef::decode(&[0b1000_0001, 5, b'h']).map(drop));
+    corrupt(EntryByCreatedValueRef::decode(&[]).map(drop));
+    // A handler without the marker, as development builds wrote it.
+    corrupt(EntryByCreatedValueRef::decode(&[0b1, 1, b'h']).map(drop));
+    // `entry_by_status_created/1`'s value has two fields: the origin's flags
+    // are unknown to it.
+    let target = EntryTargetValueRef {
+        handler: Some("run"),
+        scope: None,
+    };
+    assert_eq!(
+        EntryTargetValueRef::decode(&encoded(&|bytes| target.encode(bytes))).unwrap(),
+        target
+    );
+    corrupt(EntryTargetValueRef::decode(&[0b100, 1, b'k']).map(drop));
+    // Nor does it have the marker: its layout never changed.
+    corrupt(EntryTargetValueRef::decode(&[0b1000_0001, 3, b'r', b'u', b'n']).map(drop));
+
+    // The transition index's value keeps the full creation time, its logical
+    // clock included.
+    let millis =
+        UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(1_744_010_000_123)).unwrap();
+    let created_at = UniqueTimestamp::try_from(millis.as_u64() + 5).unwrap();
+    assert_ne!(created_at, millis);
+    for (handler, scope) in [(None, None), (Some("run"), Some("tenant-a"))] {
+        let value = EntryByStatusTransitionedValueRef {
+            handler,
+            scope,
+            created_at,
+        };
+        let mut bytes = encoded(&|bytes| value.encode(bytes));
+        assert_eq!(bytes.len(), value.encoded_len());
+        assert_eq!(
+            EntryByStatusTransitionedValueRef::decode(&bytes).unwrap(),
+            value
+        );
+        let mut unmarked = bytes.clone();
+        unmarked[0] &= !0x80;
+        corrupt(EntryByStatusTransitionedValueRef::decode(&unmarked).map(drop));
+        bytes.push(0);
+        corrupt(EntryByStatusTransitionedValueRef::decode(&bytes).map(drop));
+        bytes.truncate(bytes.len() - 2);
+        corrupt(EntryByStatusTransitionedValueRef::decode(&bytes).map(drop));
+    }
+    corrupt(EntryByStatusTransitionedValueRef::decode(&[0b1000_0100, 1, b'k', 1]).map(drop));
+}
+
+/// A read through a status index that shows the origin looks it up in
+/// `entry_by_created/1`; where that index doesn't hold the entry, an
+/// invocation's origin comes from its status, and a state mutation's key from
+/// the lock its queue links to, the queue its status names. A read that
+/// doesn't show the origin looks nothing up. Each source is written only for
+/// the read that must use it, so a read that takes the origin from another
+/// shows none.
+#[restate_core::test]
+async fn status_index_reads_find_origins_without_the_creation_index() {
+    use std::sync::Arc;
+
+    use restate_storage_api::invocation_status_table::{
+        InFlightInvocationMetadata, InvocationStatus, WriteInvocationStatusTable,
+    };
+    use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
+    use restate_storage_query_api::scan::{CursorScan, CursorStep, ReadCursor, ReadDirection};
+    use restate_storage_query_api::selection::domain::Domain;
+    use restate_types::LockName;
+    use restate_types::identifiers::{InvocationId, InvocationUuid};
+    use restate_types::invocation::{InvocationTarget, Source, VirtualObjectHandlerType};
+    use restate_types::vqueues::EntryTargetExt;
+
+    use crate::ReadSnapshot;
+    use crate::invocation_status_table::EntryIndexExecution;
+    use crate::vqueue_table::{
+        EntryKeyRecords, EntryKeyScan, EntryStatusKeys, StatusCreatedRead, TargetFields,
+    };
+
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    open(&mut store, &tracking()).await;
+
+    // An object's exclusive invocation, called by `Edge` with a limit key, and
+    // a state mutation of the same object, in the object's queue.
+    let qid = VQueueId::custom(7, "counter");
+    let invocation_id = InvocationId::from_parts(7, InvocationUuid::from_bytes([1; 16]));
+    let target = InvocationTarget::virtual_object(
+        "Counter",
+        "k",
+        "add",
+        VirtualObjectHandlerType::Exclusive,
+    );
+    let status = InvocationStatus::Invoked(InFlightInvocationMetadata {
+        invocation_target: target.clone(),
+        source: Source::Service(
+            InvocationId::from_parts(1, InvocationUuid::from_bytes([9; 16])),
+            InvocationTarget::service("Edge", "route"),
+        ),
+        limit_key: LimitKey::from_str("tenant").unwrap(),
+        ..InFlightInvocationMetadata::mock()
+    });
+    let mutation = EntryTargetRef::VirtualObject {
+        scope: None,
+        service: "Counter",
+        key: "k",
+        handler: HandlerRef::StateMutation,
+    };
+    let created =
+        UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(1_744_010_000_000)).unwrap();
+    let mut tx = store.transaction();
+    for (byte, entry_id, target, origin) in [
+        (
+            1,
+            EntryId::from(invocation_id),
+            target.entry_target_ref(),
+            status.entry_origin(),
+        ),
+        (
+            2,
+            EntryId::new(EntryKind::StateMutation, [2; 16]),
+            mutation,
+            EntryOrigin::default(),
+        ),
+    ] {
+        let key = EntryKey::new(false, created.to_unix_millis(), byte, entry_id);
+        tx.create_vqueue_entry_status(
+            &EntryContext {
+                qid: &qid,
+                target: &target,
+                origin,
+            },
+            EntryStateRef {
+                stage: Stage::Inbox,
+                status: Status::New,
+                entry_key: &key,
+                metadata: &EntryMetadata::default(),
+                stats: &EntryStatistics::new(created, key.run_at()),
+            },
+        );
+    }
+    tx.commit().await.unwrap();
+
+    // The origins each read shows, by entry, in key order.
+    let read = |store: &PartitionStore, fields| {
+        let (snapshot, _closed) = store.query_read(CancellationToken::new()).unwrap();
+        let fallback = Arc::new(EntryStatusKeys::prepare(&Selection::All, &Domain::all()).unwrap());
+        let execution = EntryIndexExecution::new(Box::new(()), |_| {}, |_, _| {});
+        let mut cursor = <ReadSnapshot as CursorScan<EntryKeyRecords>>::scan_cursor(
+            &snapshot,
+            Arc::new(EntryKeyScan::StatusCreated {
+                read: Arc::new(
+                    StatusCreatedRead::prepare(&Selection::All.into(), ReadDirection::Forward)
+                        .unwrap(),
+                ),
+                fallback,
+                execution: Arc::new(execution),
+                targets: fields,
+            }),
+        )
+        .unwrap();
+        let mut origins = Vec::new();
+        loop {
+            match cursor.advance().unwrap() {
+                CursorStep::Done => break,
+                CursorStep::Skipped => {}
+                CursorStep::Record => {
+                    let target = cursor.current().unwrap().target.unwrap();
+                    origins.push(
+                        [
+                            target.handler,
+                            target.service_key,
+                            target.invoked_by_service,
+                            target.limit_key,
+                        ]
+                        .map(|field| field.map(|field| field.to_string())),
+                    );
+                }
+            }
+        }
+        origins
+    };
+    let shown = |fields: [Option<&str>; 4]| fields.map(|field| field.map(str::to_owned));
+    let expected = [
+        shown([Some("add"), Some("k"), Some("Edge"), Some("tenant")]),
+        shown([None, Some("k"), None, None]),
+    ];
+    assert_eq!(read(&store, TargetFields::WithOrigin), expected);
+
+    // Without the creation index's keys, the same, from the status and the
+    // queue, written only now.
+    let created_index = maintained(&store, &ENTRY_BY_CREATED);
+    let db = store.partition_db();
+    for (key, _) in entries_of(&store, created_index) {
+        db.rocksdb()
+            .inner()
+            .as_raw_db()
+            .delete_cf(db.cf_handle(), key)
+            .unwrap();
+    }
+    assert!(keys_of(&store, created_index).is_empty());
+    let mut tx = store.transaction();
+    tx.create_vqueue(
+        &qid,
+        &VQueueMeta::new(
+            created,
+            None,
+            LimitKey::None,
+            VQueueLink::Lock(LockName::parse("Counter/k").unwrap()),
+        ),
+    );
+    tx.put_invocation_status(&invocation_id, &status).unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(read(&store, TargetFields::WithOrigin), expected);
+
+    // A read of the target alone shows no origin.
+    assert_eq!(
+        read(&store, TargetFields::Target),
+        [
+            shown([Some("add"), None, None, None]),
+            shown([None, None, None, None])
+        ]
+    );
 }

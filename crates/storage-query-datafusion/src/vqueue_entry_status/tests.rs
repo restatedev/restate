@@ -76,6 +76,7 @@ async fn vqueue_entry_status_not_in_returns_non_excluded_rows() {
                     service: "test",
                     handler: "handler",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Running,
@@ -211,6 +212,7 @@ async fn get_vqueue_entry_status_header_fields() {
                 service: "test",
                 handler: "handler",
             },
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Running,

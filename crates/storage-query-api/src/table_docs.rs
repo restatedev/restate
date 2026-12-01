@@ -226,6 +226,9 @@ pub fn sys_vqueues_table_docs() -> TableDocs {
             ColumnDocs { name: "target_service_name", column_type: "Utf8", description: " The service the entry targets: the invoked service for an invocation, the virtual object whose state a state mutation changes. As `target_service_name` in `sys_invocation_status`. Since v1.8.2.".to_owned() },
             ColumnDocs { name: "target_handler_name", column_type: "Utf8", description: " The handler the entry invokes, for an invocation; NULL for a state mutation, which invokes none. Since v1.8.2.".to_owned() },
             ColumnDocs { name: "scope", column_type: "Utf8", description: " The scope of the entry's target: an invocation's scope, or the scope of the virtual object a state mutation changes; NULL when unscoped. Since v1.8.2.".to_owned() },
+            ColumnDocs { name: "target_service_key", column_type: "Utf8", description: " The key of the virtual object or the workflow ID. Null for regular services. A state mutation shows the key of the virtual object whose state it changes. As `target_service_key` in `sys_invocation_status`. Since v1.8.2.".to_owned() },
+            ColumnDocs { name: "invoked_by_service_name", column_type: "Utf8", description: " The name of the caller service, if a service invoked the entry's invocation; NULL otherwise, and for a state mutation. As `invoked_by_service_name` in `sys_invocation_status`. Since v1.8.2.".to_owned() },
+            ColumnDocs { name: "limit_key", column_type: "Utf8", description: " The limit key that was used for the entry's invocation. NULL if no limit key was set, and for a state mutation. As `limit_key` in `sys_invocation_status`. Since v1.8.2.".to_owned() },
         ],
     }
 }

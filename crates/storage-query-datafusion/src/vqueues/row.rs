@@ -87,6 +87,21 @@ fn append_target(row: &mut SysVqueuesRowBuilder<'_>, target: Option<&EntryTarget
     {
         row.scope(scope);
     }
+    if row.is_target_service_key_defined()
+        && let Some(key) = &target.service_key
+    {
+        row.target_service_key(key);
+    }
+    if row.is_invoked_by_service_name_defined()
+        && let Some(caller) = &target.invoked_by_service
+    {
+        row.invoked_by_service_name(caller);
+    }
+    if row.is_limit_key_defined()
+        && let Some(limit_key) = &target.limit_key
+    {
+        row.limit_key(limit_key);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

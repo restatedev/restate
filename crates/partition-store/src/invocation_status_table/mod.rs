@@ -66,9 +66,9 @@ mod read_cursor;
 pub use entry_index_read::{EntryIndexExecution, EntryIndexPath, EntryIndexRead, ScanReason};
 pub use read_cursor::{
     InvocationEntry, InvocationKeyCursor, InvocationKeyRecord, InvocationKeyRecords,
-    InvocationKeyRow, InvocationKeyScan, InvocationStatusCursor, InvocationStatusEntryCursor,
-    InvocationStatusEntryRecords, InvocationStatusKeys, InvocationStatusRecords,
-    InvocationStatusScan,
+    InvocationKeyRow, InvocationKeyScan, InvocationOrigin, InvocationStatusCursor,
+    InvocationStatusEntryCursor, InvocationStatusEntryRecords, InvocationStatusKeys,
+    InvocationStatusRecords, InvocationStatusScan,
 };
 
 #[inline]

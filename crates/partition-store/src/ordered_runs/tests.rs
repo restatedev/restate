@@ -199,6 +199,7 @@ async fn store_with_entries() -> PartitionStore {
             &EntryContext {
                 qid: &qid,
                 target: &target,
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Inbox,
@@ -818,6 +819,7 @@ async fn store_with(entries: &[(&str, u64, u8)]) -> PartitionStore {
             &EntryContext {
                 qid: &qid,
                 target: &target,
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Inbox,

@@ -11,14 +11,13 @@
 use tracing::{debug, info};
 
 use restate_clock::{RoughTimestamp, UniqueTimestamp};
-use restate_storage_api::invocation_status_table::ReadInvocationStatusTable;
+use restate_storage_api::invocation_status_table::{InvocationStatus, ReadInvocationStatusTable};
 use restate_storage_api::lock_table::WriteLockTable;
 use restate_storage_api::vqueue_table::scheduler::YieldReason;
 use restate_storage_api::vqueue_table::{
     EntryStatusHeader, ReadVQueueTable, Stage, WriteVQueueTable,
 };
 use restate_types::identifiers::{BaseEntryId, InvocationId};
-use restate_types::invocation::InvocationTarget;
 use restate_types::vqueues::EntryTargetExt;
 use restate_vqueues::VQueue;
 use restate_vqueues::context::HasVQueuesMut;
@@ -33,8 +32,8 @@ use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyCo
 /// scheduler
 pub struct YieldInvocationCommand<'e> {
     pub invocation_id: &'e InvocationId,
-    /// Reuse the invoker effect's metadata; scheduler decisions carry only an ID.
-    pub invocation_target: Option<&'e InvocationTarget>,
+    /// Reuse the invoker effect's status; scheduler decisions carry only an ID.
+    pub invocation_status: Option<&'e InvocationStatus>,
     pub yield_reason: YieldReason,
     pub resume_at: Option<RoughTimestamp>,
 }
@@ -73,19 +72,20 @@ where
             return Ok(());
         }
 
-        let invocation_status;
-        let target = match self.invocation_target {
-            Some(target) => target,
+        let read_status;
+        let status = match self.invocation_status {
+            Some(status) => status,
             None => {
-                invocation_status = ctx
+                read_status = ctx
                     .storage
                     .get_invocation_status(self.invocation_id)
                     .await?;
-                invocation_status
-                    .invocation_target()
-                    .expect("running invocation has a target")
+                &read_status
             }
         };
+        let target = status
+            .invocation_target()
+            .expect("running invocation has a target");
 
         VQueue::get(
             header.vqueue_id(),
@@ -99,6 +99,7 @@ where
             at,
             &header,
             &target.entry_target_ref(),
+            status.entry_origin(),
             self.resume_at,
             self.yield_reason,
         );

@@ -22,5 +22,8 @@ CREATE VIEW restate.public.sys_vqueues AS SELECT
     es.canonical_id,
     es.target_service_name,
     es.target_handler_name,
-    es.scope
+    es.scope,
+    es.target_service_key,
+    es.invoked_by_service_name,
+    es.limit_key
 FROM restate.public.sys_vqueue_entry_status AS es

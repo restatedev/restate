@@ -475,7 +475,7 @@ mod tests {
     use restate_storage_api::vqueue_table::scheduler::SchedulerAction;
     use restate_storage_api::vqueue_table::stats::WaitStats;
     use restate_storage_api::vqueue_table::{
-        EntryKey, EntryMetadata, EntryStatusHeader, ReadVQueueTable, Stage, Status,
+        EntryKey, EntryMetadata, EntryOrigin, EntryStatusHeader, ReadVQueueTable, Stage, Status,
     };
     use restate_types::ServiceName;
     use restate_types::clock::UniqueTimestamp;
@@ -575,6 +575,7 @@ mod tests {
         vqueue.enqueue_new(
             created_at,
             &entry_target(),
+            EntryOrigin::default(),
             seq,
             Some(run_at),
             entry_id,
@@ -616,6 +617,7 @@ mod tests {
             at,
             &header,
             &entry_target(),
+            EntryOrigin::default(),
             WaitStats::default(),
             Status::Started,
         )
@@ -650,7 +652,13 @@ mod tests {
         .await
         .expect("vqueue should be created");
 
-        vqueue.reschedule(&header, &entry_target(), run_at, None);
+        vqueue.reschedule(
+            &header,
+            &entry_target(),
+            EntryOrigin::default(),
+            run_at,
+            None,
+        );
     }
 
     /// Parks a running entry into the Suspended stage.
@@ -681,7 +689,7 @@ mod tests {
         .await
         .expect("vqueue should be created");
 
-        vqueue.suspend_entry(at, &header, &entry_target());
+        vqueue.suspend_entry(at, &header, &entry_target(), EntryOrigin::default());
     }
 
     async fn read_header(
@@ -909,7 +917,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
-            .pause_entry(at, &header, &entry_target());
+            .pause_entry(at, &header, &entry_target(), EntryOrigin::default());
         txn.commit().await.unwrap();
         drop(txn);
         for event in events {
@@ -1004,6 +1012,7 @@ mod tests {
                 UniqueTimestamp::try_from(1_200u64).unwrap(),
                 &header,
                 &entry_target(),
+                EntryOrigin::default(),
                 WaitStats::default(),
                 Status::Succeeded,
             );
@@ -1559,7 +1568,7 @@ mod tests {
             if pause_queue {
                 queue.pause_queue(at);
             } else {
-                queue.pause_entry(at, &header, &entry_target());
+                queue.pause_entry(at, &header, &entry_target(), EntryOrigin::default());
             }
             txn.commit().await.unwrap();
             drop(txn);

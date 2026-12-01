@@ -33,7 +33,9 @@ use restate_storage_query_api::selection::Selection;
 use restate_types::Scope;
 use restate_types::config::Configuration;
 use restate_types::identifiers::{BaseEntryId, InvocationId, InvocationUuid, PartitionId};
-use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType, WorkflowHandlerType};
+use restate_types::invocation::{
+    InvocationTarget, Source, VirtualObjectHandlerType, WorkflowHandlerType,
+};
 use restate_types::logs::Lsn;
 use restate_types::partition_table::Partition;
 use restate_types::sharding::KeyRange;
@@ -53,7 +55,10 @@ use crate::{PartitionStore, PartitionStoreManager};
 use super::*;
 
 /// 147 entries over three partition keys, with invocation statuses and a state
-/// mutation input as their targets.
+/// mutation input as their targets. A third of the invocations were called by
+/// the service `Edge`, the others from outside; two fifths have a limit key, of
+/// one or two levels. Each entry is written with its status's origin, as the
+/// write path writes it.
 pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, InvocationStatus) {
     let mut tx = store.transaction();
     let mut last = None;
@@ -95,6 +100,17 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
             let mut metadata = InFlightInvocationMetadata::mock_with_vqueue(partition_key);
             metadata.vqueue_id = Some(qid.clone());
             metadata.invocation_target = target.clone();
+            if i % 3 == 0 {
+                metadata.source = Source::Service(
+                    InvocationId::from_parts(partition_key, InvocationUuid::from_bytes([99; 16])),
+                    InvocationTarget::service("Edge", "route"),
+                );
+            }
+            metadata.limit_key = match i % 5 {
+                0 => "tenant/eu".parse().unwrap(),
+                1 => "tenant".parse().unwrap(),
+                _ => LimitKey::None,
+            };
             let invocation = InvocationStatus::Invoked(metadata);
             tx.put_invocation_status(&id, &invocation).unwrap();
             let key = EntryKey::new(
@@ -123,6 +139,7 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
                 &EntryContext {
                     qid: &qid,
                     target: &target.entry_target_ref(),
+                    origin: invocation.entry_origin(),
                 },
                 EntryStateRef {
                     stage,
@@ -162,6 +179,7 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
             &EntryContext {
                 qid: &qid,
                 target: &input.entry_target_ref(),
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Inbox,
@@ -345,6 +363,7 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
             &EntryContext {
                 qid: &qid,
                 target: &last_status.invocation_target().unwrap().entry_target_ref(),
+                origin: Default::default(),
             },
             StoredEntryRef::from_header(&header),
         );

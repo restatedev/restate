@@ -202,6 +202,7 @@ async fn every_write_stores_the_maintaining_instances() {
     let context = EntryContext {
         qid: &qid,
         target: &TARGET,
+        origin: Default::default(),
     };
     let metadata = EntryMetadata::default();
     let state = |stage, status| EntryStateRef {
@@ -272,6 +273,7 @@ async fn untouched_entries_are_adopted_and_touched_ones_maintained() {
     let context = EntryContext {
         qid: &qid,
         target: &TARGET,
+        origin: Default::default(),
     };
     let metadata = EntryMetadata::default();
     let at = |seconds: u64| {
@@ -418,6 +420,7 @@ async fn stale_before_images_are_detected_in_tests() {
         &EntryContext {
             qid: &qid,
             target: &TARGET,
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Inbox,
@@ -455,6 +458,7 @@ async fn malformed_tokens_are_a_data_integrity_error() {
         &EntryContext {
             qid: &qid,
             target: &TARGET,
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Inbox,

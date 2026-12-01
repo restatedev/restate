@@ -468,6 +468,7 @@ mod tests {
                     &EntryContext {
                         qid,
                         target: &target,
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage,

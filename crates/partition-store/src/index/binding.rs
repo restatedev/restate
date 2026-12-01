@@ -171,7 +171,7 @@ pub trait ViewBinding: IndexView {
     /// ```
     /// use restate_partition_store::vqueue_table::EntryTargetValueRef;
     ///
-    /// // `entry_by_created/1`'s value: a handler, none for a state mutation, and a scope.
+    /// // `entry_by_status_created/1`'s value: a handler, none for a state mutation, and a scope.
     /// const _: fn(EntryTargetValueRef<'_>) -> (Option<&str>, Option<&str>) = |value| {
     ///     let EntryTargetValueRef { handler, scope } = value;
     ///     (handler, scope)

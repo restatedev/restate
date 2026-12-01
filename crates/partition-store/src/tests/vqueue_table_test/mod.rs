@@ -573,6 +573,7 @@ async fn entry_status_scan_batches_large_id_set(rocksdb: &mut PartitionStore) {
                         service: "test",
                         handler: "handler",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Running,
@@ -632,6 +633,7 @@ async fn entry_lifecycle_preserves_identity_and_transactional_state(rocksdb: &mu
     let context = EntryContext {
         qid: &qid,
         target: &target,
+        origin: Default::default(),
     };
     let (key, value) = default_entry(1);
     let initial = EntryStateRef::from_value(Stage::Inbox, &key, &value);
