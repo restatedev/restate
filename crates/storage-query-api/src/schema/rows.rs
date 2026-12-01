@@ -195,6 +195,12 @@ impl<V: Copy> PrimitiveValue<V> for Option<V> {
     }
 }
 
+impl PrimitiveValue<f64> for crate::selection::OrderedF64 {
+    fn primitive_value(&self) -> Option<f64> {
+        Some(self.0)
+    }
+}
+
 impl PrimitiveValue<i64> for MillisSinceEpoch {
     fn primitive_value(&self) -> Option<i64> {
         Some(self.as_u64() as i64)

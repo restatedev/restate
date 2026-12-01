@@ -108,6 +108,7 @@ fn capture_live(
             }]
             .into()
         }),
+        most_active_targets: requirements.most_active_targets.then(Arc::default),
     }
 }
 

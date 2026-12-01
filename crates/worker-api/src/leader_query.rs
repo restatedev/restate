@@ -10,13 +10,15 @@
 
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use tokio::sync::mpsc;
 
 use restate_futures_util::command::{Command, UnboundedCommandReceiver, UnboundedCommandSender};
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::VQueueId;
 
-use crate::{UserLimitCounterEntry, VQueueSchedulerStatus};
+use crate::{MostActiveTargetEntry, UserLimitCounterEntry, VQueueSchedulerStatus};
 
 /// Queries that route through the partition processor's main `select!` loop.
 ///
@@ -27,12 +29,20 @@ use crate::{UserLimitCounterEntry, VQueueSchedulerStatus};
 pub enum LeaderQueryKind {
     SchedulerStatus,
     UserLimitCounters,
+    MostActiveTargets,
 }
 
 #[derive(Debug, Clone)]
 pub enum LeaderQueryRequest {
-    SchedulerStatus { keys: KeyRange },
-    UserLimitCounters { keys: KeyRange },
+    SchedulerStatus {
+        keys: KeyRange,
+    },
+    UserLimitCounters {
+        keys: KeyRange,
+    },
+    /// Answered with all of them, which the caller filters, to keep the leader's work to a
+    /// reference count.
+    MostActiveTargets,
 }
 
 impl LeaderQueryRequest {
@@ -40,6 +50,7 @@ impl LeaderQueryRequest {
         match self {
             Self::SchedulerStatus { .. } => LeaderQueryKind::SchedulerStatus,
             Self::UserLimitCounters { .. } => LeaderQueryKind::UserLimitCounters,
+            Self::MostActiveTargets => LeaderQueryKind::MostActiveTargets,
         }
     }
 }
@@ -50,6 +61,8 @@ pub type SchedulerStatusEntry = (VQueueId, VQueueSchedulerStatus);
 pub enum LeaderQueryResponse {
     SchedulerStatus(Vec<SchedulerStatusEntry>),
     UserLimitCounters(Vec<UserLimitCounterEntry>),
+    /// Sorted by partition key.
+    MostActiveTargets(Arc<[MostActiveTargetEntry]>),
     NotLeader(LeaderQueryKind),
 }
 

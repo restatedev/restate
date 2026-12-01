@@ -16,6 +16,7 @@ use crate::tables::invocation_status::SysInvocationStatusTable;
 use crate::tables::journal::SysJournalTable;
 use crate::tables::journal_events::SysJournalEventsTable;
 use crate::tables::locks::SysLocksTable;
+use crate::tables::most_active_targets::SysMostActiveTargetsTable;
 use crate::tables::promise::SysPromiseTable;
 use crate::tables::rules::schema::SysRulesTable;
 use crate::tables::scheduler_status::schema::SysSchedulerTable;
@@ -104,6 +105,14 @@ where
             "public",
             &SysUserLimitsTable::identity(),
             SysUserLimitsTable::create_provider(self.partition_selector.clone(), &self.sources),
+        )?;
+        inventory.add::<SysMostActiveTargetsTable>(
+            "public",
+            &SysMostActiveTargetsTable::identity(),
+            SysMostActiveTargetsTable::create_provider(
+                self.partition_selector.clone(),
+                &self.sources,
+            ),
         )?;
         inventory.add::<SysInvocationStatusTable>(
             "public",
