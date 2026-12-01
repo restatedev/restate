@@ -16,6 +16,7 @@
 
 mod aggregated_stat_table;
 pub(crate) mod deployment_stats;
+pub(crate) mod scope_stats;
 pub(crate) mod service_stats;
 pub(crate) mod virtual_object_stats;
 

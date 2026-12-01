@@ -9,12 +9,12 @@
 // by the Apache License, Version 2.0.
 
 //! The statistics tables of the V1 engine: `sys_service_stats`,
-//! `sys_deployment_stats` and `sys_virtual_object_stats`, with the same columns
-//! and sums as V2.
+//! `sys_deployment_stats`, `sys_virtual_object_stats` and `sys_scope_stats`,
+//! with the same columns and sums as V2.
 //!
 //! Each partition stores its own counts. For example, if partitions 1 and 2
 //! count 2 and 3 running entries of `counter/inc`, the service table must show
-//! one row with 5. So the service and deployment tables are views that sum the
+//! one row with 5. So the service, deployment and scope tables are views that sum the
 //! partitions' rows first: a filter such as `num_entries > 4`, an `ORDER BY` or
 //! a `LIMIT` then sees 5, never 2 or 3. Queries can't see the per-partition
 //! rows behind the views. Virtual-object rows aren't summed: each keeps its
@@ -23,7 +23,7 @@
 //!
 //! A scan reads only statistics that are Complete in its read snapshot. If a
 //! partition can't provide them, the query fails:
-//! - The service and deployment views wait for every partition before they
+//! - The service, deployment and scope views wait for every partition before they
 //!   return a row, so they fail before any row, whatever the query selects and
 //!   also with a `LIMIT`: never a partial total.
 //! - `sys_virtual_object_stats` streams each partition's rows as it reads them,
@@ -44,13 +44,14 @@ use datafusion::logical_expr::{LogicalPlanBuilder, col};
 use datafusion::physical_plan::PhysicalExpr;
 
 use restate_partition_store::stats::aggregated::{
-    DeploymentStatsBinding, ServiceStatsBinding, VirtualObjectStatsBinding,
+    DeploymentStatsBinding, ScopeStatsBinding, ServiceStatsBinding, VirtualObjectStatsBinding,
 };
 use restate_partition_store::{PartitionStoreManager, QueryIoExecutor, ReadSnapshot};
 use restate_storage_api::scan::ScanOutcome;
 use restate_storage_query_api::scan::{CursorScan, Table};
 use restate_storage_query_api::selection::{Selection, ValuePredicate, compile};
 use restate_storage_query_api::tables::stats::deployment_stats::DeploymentStats;
+use restate_storage_query_api::tables::stats::scope_stats::ScopeStats;
 use restate_storage_query_api::tables::stats::service_stats::ServiceStats;
 use restate_storage_query_api::tables::stats::virtual_object_stats::{
     VirtualObjectStats, VirtualObjectStatsClause,
@@ -90,6 +91,7 @@ macro_rules! table_identity {
 table_identity!(SysServiceStatsTable, ServiceStats);
 table_identity!(SysDeploymentStatsTable, DeploymentStats);
 table_identity!(SysVirtualObjectStatsTable, VirtualObjectStats);
+table_identity!(SysScopeStatsTable, ScopeStats);
 
 type StatSchema<T> = <<T as StatTable>::Binding as SchemaBinding>::Schema;
 type StatStorage<T> = <<T as StatTable>::Binding as SchemaBinding>::Table;
@@ -164,6 +166,18 @@ impl StatTable for SysDeploymentStatsTable {
         _range: KeyRange,
         initial: Option<&Arc<dyn PhysicalExpr>>,
     ) -> Selection<DeploymentStats> {
+        compile(initial)
+    }
+}
+
+impl StatTable for SysScopeStatsTable {
+    type Binding = ScopeStatsBinding;
+    const SUM_PARTITIONS: bool = true;
+
+    fn selection(
+        _range: KeyRange,
+        initial: Option<&Arc<dyn PhysicalExpr>>,
+    ) -> Selection<ScopeStats> {
         compile(initial)
     }
 }

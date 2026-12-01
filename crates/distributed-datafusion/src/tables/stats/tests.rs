@@ -20,10 +20,11 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef, ReadVQueueTable,
-    Stage, Status, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryOrigin, EntryStateRef,
+    ReadVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_storage_query_api::{QueryOptions, QuerySession, SessionOptions};
+use restate_types::LimitKey;
 use restate_types::clock::UniqueTimestamp;
 use restate_types::config::{Configuration, QueryEngineOptions};
 use restate_types::errors::GenericError;
@@ -32,6 +33,7 @@ use restate_types::partition_table::Partition;
 use restate_types::sharding::{KeyRange, PartitionId};
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{EntryTargetRef, HandlerRef, VQueueId};
+use restate_util_string::{ReString, RestrictedValue};
 
 use crate::context::{DataFusionQueryEngine, SelectPartitions};
 use crate::local_scanners::register_partition_scanners;
@@ -49,13 +51,17 @@ impl SelectPartitions for Partitions {
 }
 
 /// Checks that statistics queries fail, with an error containing `reason`, when
-/// a partition they read has no Complete gauge. The summed service and
-/// deployment tables must fail before they return any row, whatever they select
+/// a partition they read has no Complete gauge. The summed service, deployment
+/// and scope tables must fail before they return any row, whatever they select
 /// and also with a `LIMIT`: a client that already got rows couldn't tell them
 /// from a complete total. `sys_virtual_object_stats` streams each partition's
 /// rows, so it may return rows first; it must still fail.
 pub(crate) async fn assert_queries_fail(session: &dyn QuerySession, reason: &str) {
-    for table in ["sys_service_stats", "sys_deployment_stats"] {
+    for table in [
+        "sys_service_stats",
+        "sys_deployment_stats",
+        "sys_scope_stats",
+    ] {
         for sql in [
             format!("SELECT * FROM {table}"),
             format!("SELECT * FROM {table} LIMIT 1"),
@@ -155,6 +161,11 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
     let deployment = DeploymentId::new().to_string();
     let now = MillisSinceEpoch::new(1_744_010_000_000);
     let created_at = UniqueTimestamp::try_from_unix_millis(now).unwrap();
+    // The invocation of 4337 carries the limit key `acme/eu`.
+    let limit_key = LimitKey::L2(
+        RestrictedValue::new(ReString::from_static("acme")).unwrap(),
+        RestrictedValue::new(ReString::from_static("eu")).unwrap(),
+    );
     let mut stores = Vec::new();
     for (_, partition) in &partitions.0 {
         let mut store = manager.open(partition, None).await.unwrap();
@@ -189,7 +200,14 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
                             HandlerRef::StateMutation
                         },
                     },
-                    origin: Default::default(),
+                    origin: if pk == 4337 {
+                        EntryOrigin {
+                            invoked_by_service: None,
+                            limit_key: &limit_key,
+                        }
+                    } else {
+                        EntryOrigin::default()
+                    },
                 },
                 EntryStateRef {
                     stage: if invocation {
@@ -243,6 +261,24 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
         &[&["3"]],
     )
     .await;
+    // The unscoped entry of 5337 doesn't count.
+    assert_rows(session, "SELECT scope, COALESCE(l1, '-'), COALESCE(l2, '-'), kind, stage, num_entries FROM sys_scope_stats WHERE service_name = 'counter'", &[
+        &["tenant", "-", "-", "invocation", "running", "1"],
+        &["tenant", "-", "-", "state-mutation", "inbox", "1"],
+        &["tenant", "acme", "eu", "invocation", "running", "1"],
+    ]).await;
+    for (predicate, total) in [
+        ("scope LIKE 'ten%'", "3"),
+        ("scope = 'tenant' AND l1 = 'acme' AND l2 = 'eu'", "1"),
+        ("scope = 'tenant' AND l1 IS NULL", "2"),
+    ] {
+        assert_rows(
+            session,
+            &format!("SELECT SUM(num_entries) FROM sys_scope_stats WHERE {predicate}"),
+            &[&[total]],
+        )
+        .await;
+    }
     assert_rows(
         session,
         "SELECT num_entries FROM sys_deployment_stats WHERE num_entries > 1",

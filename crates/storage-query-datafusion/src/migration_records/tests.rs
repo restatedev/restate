@@ -124,7 +124,7 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
                AND approx_size_bytes IS NOT NULL"
         )
         .await,
-        6
+        8
     );
     assert_eq!(
         count(
@@ -140,7 +140,7 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
                AND passes = 0 AND progress_percent IS NULL AND finished_at IS NOT NULL"
         )
         .await,
-        12
+        14
     );
     // Without sizes, every index renders NULL: a report that skips them has
     // none, as one for a query that doesn't select the column.
@@ -162,7 +162,7 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
     };
     let rendered = render(&report);
     let sizes = rendered[0].column_by_name("approx_size_bytes").unwrap();
-    assert_eq!((sizes.len(), sizes.null_count()), (14, 14));
+    assert_eq!((sizes.len(), sizes.null_count()), (16, 16));
 
     // A replica's registry row comes first, then its indexes, then its
     // migrations: one in progress, with its job, and one complete, with its
@@ -187,7 +187,7 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
     let (kind, status) = (text("kind"), text("status"));
     let (job, completed) = (column("job_id"), column("completed_at"));
     assert_eq!(
-        [0, 7, 8].map(|row| (kind.value(row), status.value(row), job.is_null(row))),
+        [0, 8, 9].map(|row| (kind.value(row), status.value(row), job.is_null(row))),
         [
             ("registry", "present", true),
             ("migration", "in_progress", false),
@@ -197,16 +197,16 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
     assert_eq!(text("definition").value(0), "registry");
     assert_eq!(
         job.as_primitive::<datafusion::arrow::datatypes::UInt32Type>()
-            .value(7),
+            .value(8),
         running
     );
     assert_eq!(
         completed
             .as_primitive::<datafusion::arrow::datatypes::TimestampMillisecondType>()
-            .value(8),
+            .value(9),
         2_000
     );
-    assert!(completed.is_null(7) && column("approx_size_bytes").is_null(8));
+    assert!(completed.is_null(8) && column("approx_size_bytes").is_null(9));
 
     // `blocked_by` renders the reason the replica's driver reports for an
     // unfinished job, and NULL for a finished one. A job whose migration this
@@ -273,8 +273,8 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
     // an empty projection used for counts. `registry` has one more row per
     // replica, the registry's own.
     for (scanner, schema, all) in [
-        (&registry, RegistryBuilder::schema(), vec![8, 6]),
-        (&jobs, MigrationJobsBuilder::schema(), vec![8, 4]),
+        (&registry, RegistryBuilder::schema(), vec![8, 8]),
+        (&jobs, MigrationJobsBuilder::schema(), vec![8, 6]),
     ] {
         for (batch_size, limit, expected) in [
             (8, None, all.clone()),
@@ -313,8 +313,8 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
     tx.commit().await.unwrap();
     drop(tx);
     for (table, scanner, schema, first) in [
-        ("registry", &registry, RegistryBuilder::schema(), 7),
-        ("migration_jobs", &jobs, MigrationJobsBuilder::schema(), 6),
+        ("registry", &registry, RegistryBuilder::schema(), 8),
+        ("migration_jobs", &jobs, MigrationJobsBuilder::schema(), 7),
     ] {
         let items: Vec<_> = scanner.scan(schema, &[], 4, None).collect().await;
         assert_eq!(items.len(), 3, "two healthy batches followed by one error");
@@ -373,7 +373,7 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
         .unwrap();
     assert_eq!(
         count("SELECT count(*) FROM registry WHERE partition_id = 3 AND kind <> 'registry'").await,
-        6
+        7
     );
     assert_eq!(
         count("SELECT count(*) FROM migration_jobs WHERE partition_id = 3").await,

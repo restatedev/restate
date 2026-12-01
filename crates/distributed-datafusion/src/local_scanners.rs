@@ -36,6 +36,7 @@ use crate::tables::state::StateTable;
 use crate::tables::stats::deployment_stats::schema::{
     DeploymentStatsSource, SysDeploymentStatsTable,
 };
+use crate::tables::stats::scope_stats::schema::{ScopeStatsSource, SysScopeStatsTable};
 use crate::tables::stats::service_stats::schema::{ServiceStatsSource, SysServiceStatsTable};
 use crate::tables::stats::virtual_object_stats::schema::{
     SysVirtualObjectStatsTable, VirtualObjectStatsSource,
@@ -143,6 +144,9 @@ fn register_storage_sources(sources: &SourceRegistry) {
     ));
     sources.register_declared_scanner::<VirtualObjectStatsSource>(Arc::new(
         SysVirtualObjectStatsTable::create_local_scanner(),
+    ));
+    sources.register_declared_scanner::<ScopeStatsSource>(Arc::new(
+        SysScopeStatsTable::create_local_scanner(),
     ));
 }
 

@@ -37,10 +37,11 @@ use crate::mocks::{MockSchemas, rows};
 use crate::source_registry::SourceRegistry;
 use crate::{ClusterTables, DataFusionEnv, UserTables};
 
-const STATS: [&str; 3] = [
+const STATS: [&str; 4] = [
     "sys_service_stats",
     "sys_deployment_stats",
     "sys_virtual_object_stats",
+    "sys_scope_stats",
 ];
 /// Every index the planner can read: none of them is a table.
 const INDEXES: [&str; 6] = [
@@ -698,8 +699,8 @@ async fn migration_tables_serve_the_default_engine_rows() {
         .unwrap();
     // The registry has one more row per replica: the registry's own.
     for (sql, expected, len) in [
-        ("SELECT * FROM cluster.registry", &legacy[0], 14),
-        ("SELECT * FROM cluster.migration_jobs", &legacy[1], 12),
+        ("SELECT * FROM cluster.registry", &legacy[0], 16),
+        ("SELECT * FROM cluster.migration_jobs", &legacy[1], 14),
     ] {
         let mut actual = rows(session.as_ref(), sql).await;
         actual.sort();
@@ -714,7 +715,7 @@ async fn migration_tables_serve_the_default_engine_rows() {
         "SELECT COUNT(*) FROM cluster.migration_jobs
          WHERE status = 'completed' AND blocked_by IS NULL",
     ] {
-        assert_eq!(rows(session.as_ref(), sql).await, [["12"]], "{sql}");
+        assert_eq!(rows(session.as_ref(), sql).await, [["14"]], "{sql}");
     }
 }
 

@@ -22,6 +22,7 @@ use crate::tables::scheduler_status::schema::SysSchedulerTable;
 use crate::tables::service::schema::SysServiceTable;
 use crate::tables::state::StateTable;
 use crate::tables::stats::deployment_stats::schema::SysDeploymentStatsTable;
+use crate::tables::stats::scope_stats::schema::SysScopeStatsTable;
 use crate::tables::stats::service_stats::schema::SysServiceStatsTable;
 use crate::tables::stats::virtual_object_stats::schema::SysVirtualObjectStatsTable;
 use crate::tables::user_limits::SysUserLimitsTable;
@@ -184,6 +185,11 @@ where
                 self.partition_selector.clone(),
                 &self.sources,
             )?,
+        )?;
+        inventory.add::<SysScopeStatsTable>(
+            "public",
+            &SysScopeStatsTable::identity(),
+            SysScopeStatsTable::create_provider(self.partition_selector.clone(), &self.sources)?,
         )?;
         inventory
             .add_view("sys_invocation", "public", include_str!("invocation.sql"))

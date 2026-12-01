@@ -9446,6 +9446,7 @@ dependencies = [
  "restate-util-bytecount",
  "restate-util-string",
  "restate-util-time",
+ "restate-vqueues",
  "restate-worker-api",
  "restate-workspace-hack",
  "rust-rocksdb",

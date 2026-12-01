@@ -10,7 +10,7 @@
 
 use restate_storage_query_api::LogicalSchema;
 use restate_storage_query_api::tables::stats::{
-    deployment_stats::DeploymentStats, service_stats::ServiceStats,
+    deployment_stats::DeploymentStats, scope_stats::ScopeStats, service_stats::ServiceStats,
     virtual_object_stats::VirtualObjectStats,
 };
 use restate_storage_query_api::tables::{
@@ -70,4 +70,5 @@ pub const ALL_TABLE_DOCS: &[StaticTableDocs] = &[
     table_docs!(DeploymentStats),
     table_docs!(ServiceStats),
     table_docs!(VirtualObjectStats),
+    table_docs!(ScopeStats),
 ];

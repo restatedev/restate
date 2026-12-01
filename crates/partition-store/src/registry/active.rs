@@ -114,6 +114,7 @@ pub(crate) const INDEX_DEFINITIONS: &[&IndexDefinition] = &[
     &crate::vqueue_table::SERVICE_STATS,
     &crate::vqueue_table::DEPLOYMENT_STATS,
     &crate::vqueue_table::VIRTUAL_OBJECT_STATS,
+    &crate::vqueue_table::SCOPE_STATS,
     &crate::vqueue_table::ENTRY_BY_CREATED,
     &crate::vqueue_table::ENTRY_BY_STATUS_CREATED,
     &crate::vqueue_table::ENTRY_BY_STATUS_TRANSITIONED,
@@ -358,7 +359,7 @@ impl PublishedRegistry {
 mod tests {
     use crate::index::RegisteredIndex;
     use crate::stats::Stat;
-    use crate::stats::aggregated::{DeploymentStats, ServiceStats, VirtualObjectStats};
+    use crate::stats::aggregated::{DeploymentStats, ScopeStats, ServiceStats, VirtualObjectStats};
     use crate::vqueue_table::{EntryByCreated, EntryByStatusCreated, EntryByStatusTransitioned};
 
     use super::*;
@@ -375,6 +376,7 @@ mod tests {
                 VirtualObjectStats::DEFINITION,
                 VirtualObjectStats::INTRODUCED,
             ),
+            (ScopeStats::DEFINITION, ScopeStats::INTRODUCED),
             (EntryByCreated::DEFINITION, EntryByCreated::INTRODUCED),
             (
                 EntryByStatusCreated::DEFINITION,

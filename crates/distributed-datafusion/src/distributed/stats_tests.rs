@@ -19,8 +19,8 @@ use restate_partition_store::keys::header::IndexScope;
 use restate_partition_store::registry::IndexKind;
 use restate_partition_store::stats::Stat;
 use restate_partition_store::stats::aggregated::{
-    DeploymentStats, DeploymentStatsKey, ServiceStats, ServiceStatsKey, VirtualObjectStats,
-    VirtualObjectStatsKey,
+    DeploymentStats, DeploymentStatsKey, ScopeStats, ScopeStatsKey, ServiceStats, ServiceStatsKey,
+    VirtualObjectStats, VirtualObjectStatsKey,
 };
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, ReadVQueueTable, Stage, Status,
@@ -34,6 +34,7 @@ use crate::UserTables;
 use crate::tables::stats::deployment_stats::schema::{
     DeploymentStatsSource, SysDeploymentStatsTable,
 };
+use crate::tables::stats::scope_stats::schema::{ScopeStatsSource, SysScopeStatsTable};
 use crate::tables::stats::service_stats::schema::{ServiceStatsSource, SysServiceStatsTable};
 use crate::tables::stats::tests::assert_queries_fail;
 use crate::tables::stats::virtual_object_stats::schema::{
@@ -64,6 +65,9 @@ pub(super) fn register_scanners(
     scanners.register_partition_scanner::<VirtualObjectStatsSource>(checked(Arc::new(
         SysVirtualObjectStatsTable::create_local_scanner(),
     )));
+    scanners.register_partition_scanner::<ScopeStatsSource>(checked(Arc::new(
+        SysScopeStatsTable::create_local_scanner(),
+    )));
 }
 
 /// Opens `store` with `configure` applied, as a restart with that configuration.
@@ -78,9 +82,9 @@ async fn reopen(store: &mut PartitionStore, configure: impl FnOnce(&mut Configur
 }
 
 /// Tracks the status gauges of `store` and returns its Complete indexes: the
-/// service, deployment and virtual-object gauges. `store` has no entries, so
+/// service, deployment, virtual-object and scope gauges. `store` has no entries, so
 /// there's nothing to backfill and the gauges are Complete at once.
-async fn complete(store: &mut PartitionStore) -> [IndexScope; 3] {
+async fn complete(store: &mut PartitionStore) -> [IndexScope; 4] {
     reopen(store, |config| config.common.experimental.set_indexes(true)).await;
     indexes(store)
 }
@@ -126,12 +130,13 @@ async fn set_entry(store: &mut PartitionStore, exists: bool) {
 }
 
 /// The Complete status-gauge indexes of `store`.
-fn indexes(store: &PartitionStore) -> [IndexScope; 3] {
+fn indexes(store: &PartitionStore) -> [IndexScope; 4] {
     let (snapshot, _) = store.query_read(CancellationToken::new()).unwrap();
     [
         ServiceStats::DEFINITION,
         DeploymentStats::DEFINITION,
         VirtualObjectStats::DEFINITION,
+        ScopeStats::DEFINITION,
     ]
     .map(|definition| IndexScope {
         partition: store.partition_id(),
@@ -142,12 +147,12 @@ fn indexes(store: &PartitionStore) -> [IndexScope; 3] {
 }
 
 fn full_keys(
-    [service_stats, deployment_stats, object_stats]: [IndexScope; 3],
+    [service_stats, deployment_stats, object_stats, scope_stats]: [IndexScope; 4],
     deployment: &str,
     service: &str,
     pk: u64,
-) -> [Vec<u8>; 3] {
-    let mut keys = [Vec::new(), Vec::new(), Vec::new()];
+) -> [Vec<u8>; 4] {
+    let mut keys = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     ServiceStats::encode_key(
         service_stats,
         ServiceStatsKey::borrowed(service, Some("run"), EntryKind::Invocation),
@@ -170,13 +175,25 @@ fn full_keys(
         ),
         &mut keys[2],
     );
+    ScopeStats::encode_key(
+        scope_stats,
+        ScopeStatsKey::borrowed(
+            "tenant",
+            None::<&str>,
+            None::<&str>,
+            service,
+            EntryKind::Invocation,
+        ),
+        &mut keys[3],
+    );
     keys
 }
 
-const TABLES: [&str; 3] = [
+const TABLES: [&str; 4] = [
     "sys_service_stats",
     "sys_deployment_stats",
     "sys_virtual_object_stats",
+    "sys_scope_stats",
 ];
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
@@ -383,7 +400,7 @@ async fn ordered_count_limits_apply_after_cross_partition_sums() {
             if service == "gamma" && index != 0 {
                 continue;
             }
-            let [service_key, _, _] = full_keys(indexes, &deployment, service, pk);
+            let [service_key, ..] = full_keys(indexes, &deployment, service, pk);
             let mut value = vec![Stage::Running as u8, Status::Started as u8];
             value.extend_from_slice(&count.to_be_bytes());
             tx.raw_put_cf(KeyKind::Stats, service_key, &value);

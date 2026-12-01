@@ -89,12 +89,14 @@ impl DataFusionQueryEngine {
         // gauges through their own reader.
         if !config.common.experimental.is_indexes_enabled() {
             use crate::tables::stats::deployment_stats::schema::SysDeploymentStatsTable;
+            use crate::tables::stats::scope_stats::schema::SysScopeStatsTable;
             use crate::tables::stats::service_stats::schema::SysServiceStatsTable;
             use crate::tables::stats::virtual_object_stats::schema::SysVirtualObjectStatsTable;
             opts.excluded_tables.extend([
                 SysServiceStatsTable::identity(),
                 SysDeploymentStatsTable::identity(),
                 SysVirtualObjectStatsTable::identity(),
+                SysScopeStatsTable::identity(),
             ]);
         }
         let ctx = self.env.create_session(&opts)?;

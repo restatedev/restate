@@ -28,19 +28,21 @@ use restate_partition_store::stats::aggregated::{
 use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, Stage, Status, WriteVQueueTable,
-    stats::EntryStatistics,
+    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, Stage, Status,
+    WriteVQueueTable, stats::EntryStatistics,
 };
 use restate_storage_query_api::{
     QueryEngine, QueryOptions, QuerySession, SessionOptions, SessionTable,
 };
 use restate_types::GenerationalNodeId;
+use restate_types::LimitKey;
 use restate_types::cluster_state::NodeState;
 use restate_types::config::Configuration;
 use restate_types::errors::GenericError;
 use restate_types::identifiers::PartitionId;
 use restate_types::partitions::Partition;
 use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId};
+use restate_util_string::RestrictedValue;
 
 use crate::context::DataFusionQueryEngine;
 use crate::local_scanners::register_partition_scanners;
@@ -52,10 +54,11 @@ use crate::{DataFusionEnv, UserTables};
 
 use super::*;
 
-const TABLES: [&str; 3] = [
+const TABLES: [&str; 4] = [
     "sys_service_stats",
     "sys_deployment_stats",
     "sys_virtual_object_stats",
+    "sys_scope_stats",
 ];
 
 #[derive(Clone, Debug)]
@@ -129,6 +132,9 @@ impl Fixture {
                 env.io_executor().clone(),
             ),
         ));
+        worker.register_partition_scanner::<SysScopeStatsTable>(Arc::new(
+            SysScopeStatsTable::create_local_scanner(manager.clone(), env.io_executor().clone()),
+        ));
         if remote_objects {
             worker.register_partition_scanner::<SysVirtualObjectStatsTable>(Arc::new(
                 SysVirtualObjectStatsTable::create_local_scanner(
@@ -194,14 +200,18 @@ async fn query(session: &dyn QuerySession, sql: &str) -> anyhow::Result<Vec<Reco
 }
 
 /// Checks that statistics queries fail, with an error containing `reason`, when
-/// a partition they read has no Complete gauge. The summed service and
-/// deployment tables must fail before they return any row, whatever they select
+/// a partition they read has no Complete gauge. The summed service, deployment
+/// and scope tables must fail before they return any row, whatever they select
 /// and also with a `LIMIT`: a client that already got rows couldn't tell them
 /// from a complete total. `sys_virtual_object_stats` streams each partition's
 /// rows, so it may return rows first; it must still fail.
 async fn assert_queries_fail(session: &dyn QuerySession) {
     let reason = "not complete";
-    for table in ["sys_service_stats", "sys_deployment_stats"] {
+    for table in [
+        "sys_service_stats",
+        "sys_deployment_stats",
+        "sys_scope_stats",
+    ] {
         for sql in [
             format!("SELECT * FROM {table}"),
             format!("SELECT * FROM {table} LIMIT 1"),
@@ -278,6 +288,11 @@ async fn populate(store: &mut PartitionStore, second: bool) {
     let now = MillisSinceEpoch::new(1_744_010_000_000);
     let created = UniqueTimestamp::try_from_unix_millis(now).unwrap();
     let pk = if second { 110 } else { 10 };
+    // The object's invocations carry the limit key `acme/eu`.
+    let limit_key = LimitKey::L2(
+        RestrictedValue::new(ReString::from_static("acme")).unwrap(),
+        RestrictedValue::new(ReString::from_static("eu")).unwrap(),
+    );
     let mut tx = store.transaction();
     let mut id = 0u8;
     for (target, partition_key, stage, status, deployment, count) in [
@@ -344,6 +359,13 @@ async fn populate(store: &mut PartitionStore, second: bool) {
         } else {
             EntryKind::Invocation
         };
+        let origin = match (&target, kind) {
+            (EntryTargetRef::VirtualObject { .. }, EntryKind::Invocation) => EntryOrigin {
+                invoked_by_service: None,
+                limit_key: &limit_key,
+            },
+            _ => EntryOrigin::default(),
+        };
         let qid = VQueueId::custom(partition_key, "stats-test");
         for _ in 0..count {
             id += 1;
@@ -352,7 +374,7 @@ async fn populate(store: &mut PartitionStore, second: bool) {
                 &EntryContext {
                     qid: &qid,
                     target: &target,
-                    origin: Default::default(),
+                    origin,
                 },
                 EntryStateRef {
                     stage,
@@ -387,6 +409,7 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
         ServiceStats::arrow_schema(),
         DeploymentStats::arrow_schema(),
         VirtualObjectStats::arrow_schema(),
+        ScopeStats::arrow_schema(),
     ]) {
         let result = session
             .execute(&format!("SELECT * FROM {table}"), QueryOptions {})
@@ -439,7 +462,19 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
             &[s("counter"), s("tenant"), s("object"), s("inc"), s("invocation"), s("running"), s("running"), s("2"), s("10")],
             &[s("counter"), s("tenant"), s("object"), s("inc"), s("invocation"), s("running"), s("running"), s("3"), s("110")],
         ]).await;
-    for table in ["sys_service_stats", "sys_deployment_stats"] {
+    // Unscoped entries don't count; the empty scope is a scope.
+    assert_rows(session.as_ref(),
+        "SELECT * FROM sys_scope_stats ORDER BY scope, l1 NULLS FIRST, l2 NULLS FIRST, service_name, kind, stage, status",
+        &[
+            &[s(""), None, None, s("counter"), s("state-mutation"), s("inbox"), s("new"), s("1")],
+            &[s("tenant"), s("acme"), s("eu"), s("counter"), s("invocation"), s("finished"), s("succeeded"), s("1")],
+            &[s("tenant"), s("acme"), s("eu"), s("counter"), s("invocation"), s("running"), s("running"), s("5")],
+        ]).await;
+    for table in [
+        "sys_service_stats",
+        "sys_deployment_stats",
+        "sys_scope_stats",
+    ] {
         for suffix in ["WHERE num_entries > 4", "ORDER BY num_entries DESC LIMIT 1"] {
             assert_rows(
                 session.as_ref(),
@@ -566,11 +601,11 @@ async fn visibility_follows_index_reads_per_session_and_remote_failures_never_be
     let visible_aliases = fixture.engine.create_session(aliases()).unwrap();
     assert_rows(visible.as_ref(),
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%stats%'",
-        &[&[Some("3")]]).await;
+        &[&[Some("4")]]).await;
     assert_rows(
         visible_aliases.as_ref(),
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'",
-        &[&[Some("3")]],
+        &[&[Some("4")]],
     )
     .await;
     assert!(

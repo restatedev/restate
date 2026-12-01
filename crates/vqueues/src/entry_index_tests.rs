@@ -188,13 +188,12 @@ fn expected_key(
 }
 
 /// The writes a stage or status change of an entry of `target` makes to the
-/// status gauges, which indexes maintain too: one to the service gauge, and one
-/// more to the virtual-object gauge for a virtual object's entry.
+/// status gauges, which indexes maintain too: one to the service gauge, one
+/// more to the virtual-object gauge for a virtual object's entry, and one more
+/// to the scope gauge for a scoped entry.
 fn gauge_writes(target: &EntryTargetRef<'_>) -> u64 {
-    match target {
-        EntryTargetRef::VirtualObject { .. } => 2,
-        _ => 1,
-    }
+    let object = matches!(target, EntryTargetRef::VirtualObject { .. });
+    1 + u64::from(object) + u64::from(target.scope().is_some())
 }
 
 /// RocksDB's latest sequence number: each write in a batch takes one, so a

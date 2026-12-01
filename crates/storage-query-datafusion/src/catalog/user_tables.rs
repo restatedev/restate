@@ -34,7 +34,8 @@ use crate::scheduler_status::schema::SysSchedulerTable;
 use crate::service::schema::SysServiceTable;
 use crate::state::schema::StateTable;
 use crate::stats::{
-    StatTable, SysDeploymentStatsTable, SysServiceStatsTable, SysVirtualObjectStatsTable,
+    StatTable, SysDeploymentStatsTable, SysScopeStatsTable, SysServiceStatsTable,
+    SysVirtualObjectStatsTable,
 };
 use crate::user_limits::schema::SysUserLimitsTable;
 use crate::vqueue_entry_status::schema::SysVqueueEntryStatusTable;
@@ -236,7 +237,8 @@ where
         add_statistics!(
             SysServiceStatsTable,
             SysDeploymentStatsTable,
-            SysVirtualObjectStatsTable
+            SysVirtualObjectStatsTable,
+            SysScopeStatsTable,
         );
         inventory
             .add_view("sys_invocation", "public", SYS_INVOCATION_VIEW)

@@ -37,6 +37,7 @@ mod deployment_stats;
 mod gauge;
 #[cfg(test)]
 mod logical_scan_tests;
+mod scope_stats;
 mod service_stats;
 mod virtual_object_stats;
 
@@ -99,6 +100,7 @@ pub use bucketed_gauge::{
 
 pub use deployment_stats::{DeploymentStats, DeploymentStatsBinding, DeploymentStatsKey};
 pub use gauge::{Gauge, GaugeOp};
+pub use scope_stats::{ScopeStats, ScopeStatsBinding, ScopeStatsKey};
 pub use service_stats::{ServiceStats, ServiceStatsBinding, ServiceStatsKey};
 pub use virtual_object_stats::{
     VirtualObjectStats, VirtualObjectStatsBinding, VirtualObjectStatsKey,

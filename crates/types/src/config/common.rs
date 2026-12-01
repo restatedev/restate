@@ -1290,7 +1290,7 @@ experimental! {
     /// - **On a query coordinator**, the V2 planner reads the entry indexes where
     ///   they are complete, unless `admin.query-engine.disable-index-reads` is set,
     ///   and both engines show the statistics tables (`sys_service_stats`,
-    ///   `sys_deployment_stats`, `sys_virtual_object_stats`). Their queries fail
+    ///   `sys_deployment_stats`, `sys_virtual_object_stats`, `sys_scope_stats`). Their queries fail
     ///   until the statistics are complete on every partition. Only new query
     ///   sessions see a change.
     ///

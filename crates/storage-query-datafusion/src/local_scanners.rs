@@ -26,7 +26,8 @@ use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::scheduler_status::schema::SysSchedulerTable;
 use crate::state::schema::StateTable;
 use crate::stats::{
-    StatTable, SysDeploymentStatsTable, SysServiceStatsTable, SysVirtualObjectStatsTable,
+    StatTable, SysDeploymentStatsTable, SysScopeStatsTable, SysServiceStatsTable,
+    SysVirtualObjectStatsTable,
 };
 use crate::user_limits::schema::SysUserLimitsTable;
 use crate::vqueue_entry_status::schema::SysVqueueEntryStatusTable;
@@ -69,7 +70,8 @@ pub fn register_partition_scanners(
     register_statistics!(
         SysServiceStatsTable,
         SysDeploymentStatsTable,
-        SysVirtualObjectStatsTable
+        SysVirtualObjectStatsTable,
+        SysScopeStatsTable,
     );
     remote_scanner_manager.register_partition_scanner::<StateTable>(Arc::new(
         StateTable::create_local_scanner(Arc::clone(&partition_store_manager), io_executor.clone()),

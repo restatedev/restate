@@ -17,7 +17,8 @@ With it, each partition maintains:
   - all of them in a known stage by stage and status, newest created first, and again by stage
     and status, newest by when they entered their stage.
 - **Status gauges**: how many entries are in each stage and status, counted by service, by
-  deployment and by virtual object. The status is the one `sys_vqueue_entry_status` shows, such
+  deployment, by virtual object, and for entries with a scope by scope, limit key and service.
+  The status is the one `sys_vqueue_entry_status` shows, such
   as `ready` in the inbox or `running`. The counts include invocations and state mutations, and
   keep completed entries until they are deleted.
 
@@ -41,8 +42,8 @@ On the nodes that run queries, the same option makes queries use them:
   difference between your nodes. On
   `sys_vqueue_entry_status` and `sys_vqueues`, a query for the newest or oldest entries under a
   `LIMIT`, of every stage or of some, reads an entry index too. Other queries read as before.
-- Both query engines show the statistics tables `sys_service_stats`, `sys_deployment_stats` and
-  `sys_virtual_object_stats`.
+- Both query engines show the statistics tables `sys_service_stats`, `sys_deployment_stats`,
+  `sys_virtual_object_stats` and `sys_scope_stats`.
 
 The option takes effect when partition processors start. On the query side, the next query reads the
 indexes, or stops reading them; the statistics tables appear or disappear in new query sessions.
@@ -60,8 +61,8 @@ serving while they are built.
 - A partition reads through an index only once that index is complete there; until then, and
   while some worker node still runs an older version, queries read as before.
 - A query of the statistics tables fails until the statistics are complete on every partition it
-  reads. `sys_service_stats` and `sys_deployment_stats` fail before returning any row, so they
-  never return a partial total. `sys_virtual_object_stats` returns each partition's rows as they
+  reads. `sys_service_stats`, `sys_deployment_stats` and `sys_scope_stats` fail before returning
+  any row, so they never return a partial total. `sys_virtual_object_stats` returns each partition's rows as they
   are read, so a query can return some rows and then fail; check that `/version` reports
   `query_engine.stats_tables: true` before relying on it, as the Web UI does.
 - With the option on, every invocation and state mutation also writes small index keys and counter

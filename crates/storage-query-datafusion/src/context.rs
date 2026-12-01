@@ -96,13 +96,15 @@ impl DataFusionQueryEngine {
             .is_indexes_enabled()
         {
             use crate::stats::{
-                SysDeploymentStatsTable, SysServiceStatsTable, SysVirtualObjectStatsTable,
+                SysDeploymentStatsTable, SysScopeStatsTable, SysServiceStatsTable,
+                SysVirtualObjectStatsTable,
             };
 
             opts.excluded_tables.extend([
                 SysServiceStatsTable::identity(),
                 SysDeploymentStatsTable::identity(),
                 SysVirtualObjectStatsTable::identity(),
+                SysScopeStatsTable::identity(),
             ]);
         }
         let ctx = self.env.create_session(&opts)?;

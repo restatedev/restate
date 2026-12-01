@@ -70,7 +70,9 @@ pub use stage_reads::{StagePrefilter, StageReadCounters, StageReads};
 pub use stage_rows::{
     StageRowCounters, StageRowRecords, StageRowRef, StageRowScan, StageRowsCursor,
 };
-pub(crate) use stats::{DEPLOYMENT_STATS, SERVICE_STATS, STATUS_GAUGES, VIRTUAL_OBJECT_STATS};
+pub(crate) use stats::{
+    DEPLOYMENT_STATS, SCOPE_STATS, SERVICE_STATS, STATUS_GAUGES, VIRTUAL_OBJECT_STATS,
+};
 
 use anyhow::Context;
 use bilrost::{BorrowedMessage, Message, OwnedMessage};

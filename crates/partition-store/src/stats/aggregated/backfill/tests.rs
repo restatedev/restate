@@ -46,7 +46,8 @@ use crate::keys::KeyKind;
 use crate::registry::records::get_registry;
 use crate::registry::{DropReason, IndexNotComplete, IndexStatus};
 use crate::stats::aggregated::{
-    DeploymentStatsBinding, ServiceStatsBinding, StageStatusCounts, VirtualObjectStatsBinding,
+    DeploymentStatsBinding, ScopeStatsBinding, ServiceStatsBinding, StageStatusCounts,
+    VirtualObjectStatsBinding,
 };
 use crate::stats::{AggregateKeyPrefix, StatKind, StatValueCodec};
 use crate::walk::engine;
@@ -55,7 +56,8 @@ use crate::{PartitionStore, PartitionStoreManager};
 use super::*;
 
 /// 147 entries over three partition keys, with invocation statuses and a state
-/// mutation input as their targets. A third of the invocations were called by
+/// mutation input as their targets; the 49 of the first partition key are
+/// unscoped, the others in scope `tenant`. A third of the invocations were called by
 /// the service `Edge`, the others from outside; two fifths have a limit key, of
 /// one or two levels. Each entry is written with its status's origin, as the
 /// write path writes it.
@@ -64,6 +66,8 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
     let mut last = None;
     for partition_key in [10, 11, 12] {
         let qid = VQueueId::custom(partition_key, "backfill");
+        // The entries of the first partition key are unscoped.
+        let scope = (partition_key != 10).then(|| Scope::try_non_interned("tenant").unwrap());
         // These rows sort before and after the live entries and must not be counted.
         for byte in [0, 255] {
             tx.put_invocation_status(
@@ -96,7 +100,7 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
                     VirtualObjectHandlerType::Exclusive,
                 ),
             }
-            .with_scope(Some(Scope::try_non_interned("tenant").unwrap()));
+            .with_scope(scope.clone());
             let mut metadata = InFlightInvocationMetadata::mock_with_vqueue(partition_key);
             metadata.vqueue_id = Some(qid.clone());
             metadata.invocation_target = target.clone();
@@ -153,11 +157,7 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
         }
 
         let input = StateMutationInput {
-            service_id: ServiceId::new(
-                Some(Scope::try_non_interned("tenant").unwrap()),
-                "object",
-                "shared",
-            ),
+            service_id: ServiceId::new(scope, "object", "shared"),
             version: None,
             state: [(
                 bytes::Bytes::from_static(b"state"),
@@ -244,6 +244,7 @@ fn ids(store: &PartitionStore) -> Vec<(u32, IndexStatus)> {
         "service_stats/1",
         "deployment_stats/1",
         "virtual_object_stats/1",
+        "scope_stats/1",
     ]
     .map(|name| {
         let index = registry.maintained(name).unwrap();
@@ -256,9 +257,9 @@ fn is_not_complete(err: &StorageError) -> bool {
     matches!(err, StorageError::Generic(err) if err.downcast_ref::<IndexNotComplete>().is_some())
 }
 
-/// The totals of the three statistics tables, as a snapshot read sees them.
+/// The totals of the four statistics tables, as a snapshot read sees them.
 /// `None` when they fail because the gauges are not Complete.
-async fn totals(store: &PartitionStore) -> Option<[u64; 3]> {
+async fn totals(store: &PartitionStore) -> Option<[u64; 4]> {
     let (snapshot, _) = store.query_read(CancellationToken::new()).unwrap();
     macro_rules! total {
         ($binding:ty) => {{
@@ -289,6 +290,7 @@ async fn totals(store: &PartitionStore) -> Option<[u64; 3]> {
         total!(ServiceStatsBinding),
         total!(DeploymentStatsBinding),
         total!(VirtualObjectStatsBinding),
+        total!(ScopeStatsBinding),
     ])
 }
 
@@ -329,7 +331,7 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     // to backfill and were Complete at once.
     assert_eq!(
         totals(&reference).await,
-        Some([147, 96, 75]),
+        Some([147, 96, 75, 98]),
         "gauges_of_an_empty_partition_are_complete_at_once"
     );
 
@@ -345,9 +347,10 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     let expected = read_all(&reference);
     assert_eq!(read_all(&store), expected, "backfill_matches_maintenance");
     // Per partition key: 48 invocations and one mutation, 32 pinned invocations,
-    // and 24 virtual-object invocations and one mutation (workflows excluded).
-    assert_eq!(totals(&store).await, Some([147, 96, 75]));
-    assert_eq!(totals(&reference).await, Some([147, 96, 75]));
+    // and 24 virtual-object invocations and one mutation (workflows excluded);
+    // the scoped entries of two partition keys.
+    assert_eq!(totals(&store).await, Some([147, 96, 75, 98]));
+    assert_eq!(totals(&reference).await, Some([147, 96, 75, 98]));
 
     // Live changes apply to the completed counts. The last entry is an unpinned
     // service invocation.
@@ -363,7 +366,7 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
             &EntryContext {
                 qid: &qid,
                 target: &last_status.invocation_target().unwrap().entry_target_ref(),
-                origin: Default::default(),
+                origin: last_status.entry_origin(),
             },
             StoredEntryRef::from_header(&header),
         );
@@ -371,7 +374,7 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
         tx.commit().await.unwrap();
     }
     assert_eq!(read_all(&store), read_all(&reference));
-    assert_eq!(totals(&store).await, Some([146, 96, 75]));
+    assert_eq!(totals(&store).await, Some([146, 96, 75, 97]));
 
     // Reopening keeps the Complete gauges.
     let completed = ids(&store);
@@ -417,5 +420,5 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     );
     assert_ne!(rebuilt, ids(&reference));
     assert_eq!(read_all(&store), read_all(&reference));
-    assert_eq!(totals(&store).await, Some([146, 96, 75]));
+    assert_eq!(totals(&store).await, Some([146, 96, 75, 97]));
 }

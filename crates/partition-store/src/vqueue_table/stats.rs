@@ -13,9 +13,10 @@
 //!
 //! Each gauge is a registered statistic: every entry write applies its change to
 //! each maintained index (see [`crate::registry`]), with the before-image of an
-//! entry the index does not reflect yet treated as absent. Service and object
-//! dimensions are fixed by `EntryContext`; deployment can change independently of
-//! stage/status. Each projection removes the before-contribution and adds the
+//! entry the index does not reflect yet treated as absent. Service, object, scope
+//! and limit-key dimensions are fixed by `EntryContext`: every write of an entry
+//! carries its target and origin unchanged. Deployment can change independently
+//! of stage/status. Each projection removes the before-contribution and adds the
 //! after-contribution, skipping writes when its membership is unchanged. Finished
 //! entries remain counted until deletion. Timestamps and attempt counters do not
 //! affect these gauges.
@@ -26,8 +27,9 @@ use restate_types::vqueues::EntryKind;
 use crate::PartitionStoreTransaction;
 use crate::registry::{Family, IndexDefinition, IndexKind};
 use crate::stats::aggregated::{
-    AggregatedStat, AggregatedStatsMut, DeploymentStats, DeploymentStatsKey, ServiceStats,
-    ServiceStatsKey, StageStatus, StageStatusGauge, VirtualObjectStats, VirtualObjectStatsKey,
+    AggregatedStat, AggregatedStatsMut, DeploymentStats, DeploymentStatsKey, ScopeStats,
+    ScopeStatsKey, ServiceStats, ServiceStatsKey, StageStatus, StageStatusGauge,
+    VirtualObjectStats, VirtualObjectStatsKey,
 };
 use crate::stats::{EncodeStatKey, Stat};
 
@@ -58,9 +60,23 @@ pub(crate) static VIRTUAL_OBJECT_STATS: IndexDefinition = IndexDefinition {
     can_fill: true,
 };
 
+/// Counts of scoped entries by scope, limit key, service and entry kind.
+pub(crate) static SCOPE_STATS: IndexDefinition = IndexDefinition {
+    name: ScopeStats::DEFINITION,
+    introduced: ScopeStats::INTRODUCED,
+    kind: IndexKind::Aggregate,
+    apply: apply_scope_stats,
+    can_fill: true,
+};
+
 /// The status gauges, released together.
 pub(crate) const STATUS_GAUGES: Family = Family {
-    definitions: &[&SERVICE_STATS, &DEPLOYMENT_STATS, &VIRTUAL_OBJECT_STATS],
+    definitions: &[
+        &SERVICE_STATS,
+        &DEPLOYMENT_STATS,
+        &VIRTUAL_OBJECT_STATS,
+        &SCOPE_STATS,
+    ],
     requires_vqueues: true,
 };
 
@@ -114,6 +130,35 @@ fn apply_virtual_object_stats(
             target.handler(),
             kind,
             context.qid.partition_key(),
+        ),
+        before.map(bucket),
+        after.map(bucket),
+    );
+}
+
+/// A scoped entry counts under its scope and the levels of its limit key, for
+/// example `tenant-a │ eu │ NULL` for limit key `eu`. Unscoped entries do not
+/// contribute.
+fn apply_scope_stats(
+    storage: &mut PartitionStoreTransaction<'_>,
+    id: u32,
+    context: &EntryContext<'_>,
+    before: Option<&EntryStateRef<'_>>,
+    after: Option<&EntryStateRef<'_>>,
+) {
+    let target = context.target;
+    let (Some(kind), Some(scope)) = (kind(before, after), target.scope()) else {
+        return;
+    };
+    let limit_key = context.origin.limit_key;
+    update_stage_status::<ScopeStats, _>(
+        &mut storage.aggregated_stats(id),
+        ScopeStatsKey::borrowed(
+            scope,
+            limit_key.level1().map(|l1| l1.as_str()),
+            limit_key.level2().map(|l2| l2.as_str()),
+            target.service(),
+            kind,
         ),
         before.map(bucket),
         after.map(bucket),
@@ -186,6 +231,7 @@ fn update_stage_status<S, K>(
 #[cfg(test)]
 mod tests {
     use restate_clock::{RoughTimestamp, UniqueTimestamp};
+    use restate_limiter::LimitKey;
     use restate_rocksdb::RocksDbManager;
     use restate_storage_api::Transaction;
     use restate_storage_api::vqueue_table::stats::EntryStatistics;
@@ -196,8 +242,9 @@ mod tests {
     use restate_types::partition_table::Partition;
     use restate_types::sharding::{KeyRange, PartitionId};
     use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId};
+    use restate_util_string::{ReString, RestrictedValue};
 
-    use restate_storage_api::vqueue_table::EntryChange;
+    use restate_storage_api::vqueue_table::{EntryChange, EntryOrigin};
 
     use crate::keys::KeyKind;
     use crate::keys::header::IndexScope;
@@ -240,10 +287,17 @@ mod tests {
             scope: Some("tenant"),
             handler: HandlerRef::UserHandler("increment"),
         };
+        let limit_key = LimitKey::L2(
+            RestrictedValue::new(ReString::from_static("acme")).unwrap(),
+            RestrictedValue::new(ReString::from_static("eu")).unwrap(),
+        );
         let context = EntryContext {
             qid: &qid,
             target: &target,
-            origin: Default::default(),
+            origin: EntryOrigin {
+                invoked_by_service: None,
+                limit_key: &limit_key,
+            },
         };
         let key = EntryKey::new(
             false,
@@ -276,6 +330,13 @@ mod tests {
             EntryKind::Invocation,
             qid.partition_key(),
         );
+        let scope_key = ScopeStatsKey::borrowed(
+            "tenant",
+            Some("acme"),
+            Some("eu"),
+            "counter",
+            EntryKind::Invocation,
+        );
         let deployment_a = DeploymentStatsKey::borrowed("dp_a", "counter");
         let deployment_b = DeploymentStatsKey::borrowed("dp_b", "counter");
 
@@ -289,6 +350,7 @@ mod tests {
         let mut tx = store.transaction();
         assert!(read::<ServiceStats>(&tx, &service_key).is_empty());
         assert!(read::<VirtualObjectStats>(&tx, &object_key).is_empty());
+        assert!(read::<ScopeStats>(&tx, &scope_key).is_empty());
         assert!(
             read::<DeploymentStats>(&tx, DeploymentStatsKey::borrowed("dp_initial", "counter"))
                 .is_empty()
@@ -302,6 +364,13 @@ mod tests {
         );
         assert_eq!(
             read::<VirtualObjectStats>(&tx, &object_key)
+                .iter()
+                .collect::<Vec<_>>(),
+            [(StageStatus::new(Stage::Inbox, Status::New), 1)]
+        );
+        // The limit key `acme/eu` counts under both of its levels.
+        assert_eq!(
+            read::<ScopeStats>(&tx, &scope_key)
                 .iter()
                 .collect::<Vec<_>>(),
             [(StageStatus::new(Stage::Inbox, Status::New), 1)]
@@ -383,6 +452,7 @@ mod tests {
             for counts in [
                 read::<ServiceStats>(&tx, &service_key),
                 read::<VirtualObjectStats>(&tx, &object_key),
+                read::<ScopeStats>(&tx, &scope_key),
             ] {
                 assert_eq!(
                     counts.iter().collect::<Vec<_>>(),
@@ -432,6 +502,12 @@ mod tests {
             [(StageStatus::new(Stage::Finished, Status::Succeeded), 1)]
         );
         assert_eq!(
+            read::<ScopeStats>(&tx, &scope_key)
+                .iter()
+                .collect::<Vec<_>>(),
+            [(StageStatus::new(Stage::Finished, Status::Succeeded), 1)]
+        );
+        assert_eq!(
             read::<DeploymentStats>(&tx, &deployment_a)
                 .iter()
                 .collect::<Vec<_>>(),
@@ -441,6 +517,7 @@ mod tests {
         tx.delete_vqueue_entry_status(&context, StoredEntryRef::from_header(&header));
         assert!(read::<ServiceStats>(&tx, &service_key).is_empty());
         assert!(read::<VirtualObjectStats>(&tx, &object_key).is_empty());
+        assert!(read::<ScopeStats>(&tx, &scope_key).is_empty());
         assert!(read::<DeploymentStats>(&tx, &deployment_a).is_empty());
         tx.commit().await.unwrap();
     }
