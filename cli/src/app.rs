@@ -20,6 +20,7 @@ use restate_cli_util::{CliContext, CommonOpts, c_warn};
 use crate::cli_env::{CliEnv, LEGACY_PROFILE_ENV, PROFILE_ENV, ProfileSource};
 use crate::commands::completions::Completions;
 use crate::commands::*;
+use crate::ui::fmt::OutputFormat;
 
 /// Restate command-line interface
 ///
@@ -79,7 +80,7 @@ const ROOT_LONG_HELP: &str = concat!(
 
 /// Global options also listed in subcommand help, the ones agents and scripts need most.
 /// `restate --help` lists all of them.
-const SUBCOMMAND_HELP_GLOBALS: [&str; 3] = ["json", "yes", "profile"];
+const SUBCOMMAND_HELP_GLOBALS: [&str; 4] = ["json", "yes", "profile", "output"];
 
 const SUBCOMMAND_HELP_TEMPLATE: &str = "\
 {before-help}{about-with-newline}
@@ -129,6 +130,10 @@ pub struct GlobalOpts {
         short_alias = 'e'
     )]
     pub profile: Option<figment::Profile>,
+
+    /// Output format: plaintable (default), bordertable, humanlist, json, jsonl.
+    #[arg(long, global = true, value_enum)]
+    pub output: Option<OutputFormat>,
 }
 
 #[derive(Run, Subcommand, Clone)]
@@ -244,6 +249,9 @@ pub enum Command {
 
 fn init(common_opts: &CommonOpts, global_opts: &GlobalOpts) -> Result<State<CliEnv>> {
     CliContext::new(common_opts.clone()).set_as_global();
+    if let Some(output) = global_opts.output {
+        crate::ui::fmt::set_output_format(output);
+    }
     if let Some(path) = dotenv_with_restate_vars(Path::new(".")) {
         c_warn!(
             "Found {} but the CLI no longer loads `.env` files; export its variables, or run \

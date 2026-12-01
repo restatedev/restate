@@ -40,6 +40,7 @@
 //! ```
 
 use std::borrow::Borrow;
+use std::sync::OnceLock;
 
 use chrono::{DateTime, Local};
 use comfy_table::{Cell, Table};
@@ -53,6 +54,27 @@ use restate_cli_util::ui::stylesheet::Style;
 use restate_cli_util::{CliContext, exit};
 
 use crate::error::{ErrorKind, RestateCliError};
+
+/// Output format requested with `--output`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    PlainTable,
+    BorderTable,
+    HumanList,
+    Json,
+    Jsonl,
+}
+
+static SELECTED_OUTPUT: OnceLock<OutputFormat> = OnceLock::new();
+
+/// Sets the output format for the current invocation, from the `--output` option.
+pub fn set_output_format(format: OutputFormat) {
+    let _ = SELECTED_OUTPUT.set(format);
+}
+
+fn selected_output_format() -> Option<OutputFormat> {
+    SELECTED_OUTPUT.get().copied()
+}
 
 /// A single output value: a JSON-native value, an optional human-display override,
 /// and an optional semantic [`Style`].
@@ -730,6 +752,26 @@ impl Formatter {
     /// need from it is captured here, at creation.
     pub fn new() -> Self {
         let ctx = CliContext::get();
+        if let Some(format) = selected_output_format() {
+            return match format {
+                OutputFormat::Json => Formatter::Json(JsonFormatter {
+                    auto_confirm: ctx.auto_confirm(),
+                    ..Default::default()
+                }),
+                OutputFormat::Jsonl => Formatter::Json(JsonFormatter {
+                    auto_confirm: ctx.auto_confirm(),
+                    lines: true,
+                    ..Default::default()
+                }),
+                OutputFormat::PlainTable => Formatter::Human(HumanFormatter {
+                    plain: true,
+                    ..Default::default()
+                }),
+                OutputFormat::BorderTable | OutputFormat::HumanList => {
+                    Formatter::Human(HumanFormatter::default())
+                }
+            };
+        }
         if ctx.json_output() {
             Formatter::Json(JsonFormatter {
                 auto_confirm: ctx.auto_confirm(),
@@ -823,6 +865,8 @@ pub struct HumanFormatter {
     fields: Vec<(String, Field)>,
     /// Something was printed already, so a top-level title needs a blank line above.
     printed: bool,
+    /// Plain-table mode: skip item detail lines and styling.
+    plain: bool,
 }
 
 impl HumanFormatter {
@@ -1108,6 +1152,9 @@ impl OutputFormatter for HumanFormatter {
         self.println(&columns.header(&headers));
         for (row, item) in rows.iter().zip(items) {
             self.println(&columns.line(row));
+            if self.plain {
+                continue;
+            }
             let details = item.details();
             for (i, detail) in details.iter().enumerate() {
                 if detail.trim().is_empty() {
@@ -1203,6 +1250,9 @@ pub struct JsonFormatter {
     /// `--yes` (or CI): [`confirm`](OutputFormatter::confirm) applies instead of
     /// emitting the plan.
     auto_confirm: bool,
+    /// JSON-lines mode: `list` prints one item per line and `finish` prints only the
+    /// remaining document, if any.
+    lines: bool,
 }
 
 /// An open list or item of the [`JsonFormatter`].
@@ -1387,6 +1437,13 @@ impl OutputFormatter for JsonFormatter {
         items: &[T],
         _if_empty: IfEmpty,
     ) -> anyhow::Result<()> {
+        if self.lines {
+            for item in items {
+                let value = serde_json::to_value(item)?;
+                restate_cli_util::c_println!("{}", serde_json::to_string(&value)?);
+            }
+            return Ok(());
+        }
         let items = items
             .iter()
             .map(serde_json::to_value)
@@ -1448,6 +1505,15 @@ impl OutputFormatter for JsonFormatter {
     }
 
     fn finish(self) -> anyhow::Result<()> {
+        if self.lines {
+            let JsonFormatter { doc, .. } = self;
+            if doc.is_empty() {
+                return Ok(());
+            }
+            let rendered = serde_json::to_string(&Value::Object(doc))?;
+            restate_cli_util::c_println!("{rendered}");
+            return Ok(());
+        }
         let rendered = serde_json::to_string_pretty(&self.into_document())?;
         restate_cli_util::c_println!("{rendered}");
         Ok(())
