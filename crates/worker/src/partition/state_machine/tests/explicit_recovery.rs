@@ -22,8 +22,8 @@ use restate_clock::RoughTimestamp;
 use restate_storage_api::blob_table::{RawParts, ReadBlobTable};
 use restate_storage_api::explicit_recovery_table::ReadExplicitRecoveryTable;
 use restate_storage_api::invocation_status_table::{
-    CompletedInvocation, CompletedResult, ExplicitRecoveryStatus, InvocationStatus,
-    ReadInvocationStatusTable, ResponseResultRef,
+    CompletedInvocation, CompletedResult, ExplicitRecoveryAttemptStatus, ExplicitRecoveryStatus,
+    InvocationStatus, ReadInvocationStatusTable, ResponseResultRef,
 };
 use restate_storage_api::journal_table_v2::ReadJournalTable;
 use restate_storage_api::outbox_table::OutboxMessage;
@@ -254,6 +254,13 @@ fn suspend(received_notifications: u32) -> InvokerEffectKind {
     }
 }
 
+/// No attempt runs, and the next one will start for `next_cause`.
+fn not_running(next_cause: AttemptCause) -> ExplicitRecoveryAttemptStatus {
+    ExplicitRecoveryAttemptStatus::NotRunning {
+        next_cause: Some(next_cause),
+    }
+}
+
 fn ended(attempt: u32, outcome: AttemptOutcome) -> Event {
     Event::AttemptEnded(AttemptEndedEvent { attempt, outcome })
 }
@@ -424,10 +431,10 @@ async fn actions_are_applied_acked_and_recorded() {
             .unwrap(),
         Some(Bytes::from_static(b"invocation"))
     );
-    let er = env.er_status(inv.id).await;
-    assert_eq!(er.next_result_id.get(), 10 + 1 + 256);
+    let explicit_recovery_status = env.er_status(inv.id).await;
+    assert_eq!(explicit_recovery_status.next_result_id.get(), 10 + 1);
     assert_eq!(
-        er.awaited_recorded_results,
+        explicit_recovery_status.awaited_recorded_results,
         BTreeMap::from([
             (NonZeroU32::new(7).unwrap(), RecordLevel::Full),
             (NonZeroU32::new(10).unwrap(), RecordLevel::Summary)
@@ -477,9 +484,12 @@ async fn actions_are_applied_acked_and_recorded() {
             signal_id: eq(SignalId::for_builtin_signal(BuiltInSignal::Cancel))
         }))
     );
-    let er = env.er_status(inv.id).await;
-    assert_eq!(er.forwarded_notifications, 5);
-    assert!(er.cancelled && er.awaited_recorded_results.is_empty());
+    let explicit_recovery_status = env.er_status(inv.id).await;
+    assert_eq!(explicit_recovery_status.forwarded_notifications, 5);
+    assert!(
+        explicit_recovery_status.cancelled
+            && explicit_recovery_status.awaited_recorded_results.is_empty()
+    );
     // Nothing of this was written to the journal.
     assert_that!(
         env.status(inv.id).await,
@@ -629,8 +639,8 @@ async fn failed_restarted_and_suspended_attempts_are_recorded() {
         vec![ended(2, AttemptOutcome::Restarted)]
     );
     assert_eq!(
-        env.er_status(inv.id).await.cause,
-        Some(AttemptCause::Restart)
+        env.er_status(inv.id).await.attempt_status,
+        not_running(AttemptCause::Restart)
     );
 
     // 3. Shut down while waiting, but a forwarded notification did not reach it (D34): a
@@ -669,8 +679,8 @@ async fn failed_restarted_and_suspended_attempts_are_recorded() {
     assert_eq!(env.stage(inv.id).await, Stage::Suspended);
     env.apply(named_signal(inv.id, "approval")).await;
     assert_eq!(
-        env.er_status(inv.id).await.cause,
-        Some(AttemptCause::WakeUp {
+        env.er_status(inv.id).await.attempt_status,
+        not_running(AttemptCause::WakeUp {
             woken_by: WokenBy::Signal {
                 signal_name: "approval".to_owned()
             }
@@ -969,8 +979,8 @@ async fn suspended_wakes_on_anything() {
         )
     );
     assert_eq!(
-        env.er_status(inv.id).await.cause,
-        Some(AttemptCause::WakeUp {
+        env.er_status(inv.id).await.attempt_status,
+        not_running(AttemptCause::WakeUp {
             woken_by: WokenBy::Result { result_id: 999 }
         })
     );
@@ -995,11 +1005,11 @@ async fn suspended_wakes_on_anything() {
     env.run(inv.id, 4).await;
     env.effect(inv.id, suspend(0)).await;
     env.apply(cancel(inv.id)).await;
-    let er = env.er_status(inv.id).await;
-    assert!(er.cancelled);
+    let explicit_recovery_status = env.er_status(inv.id).await;
+    assert!(explicit_recovery_status.cancelled);
     assert_eq!(
-        er.cause,
-        Some(AttemptCause::WakeUp {
+        explicit_recovery_status.attempt_status,
+        not_running(AttemptCause::WakeUp {
             woken_by: WokenBy::Cancel
         })
     );

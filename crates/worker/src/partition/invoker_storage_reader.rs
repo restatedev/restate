@@ -355,13 +355,15 @@ impl InvocationReaderTransaction for InvokerStorageReaderTransaction<'_> {
         let InvocationStatus::Invoked(metadata) = status else {
             return Ok(None);
         };
-        Ok(metadata.explicit_recovery.map(|er| ErAttemptMetadata {
-            attempt: er.attempt,
-            pinned_deployment_id: er.pinned_deployment_id,
-            next_result_id: er.next_result_id,
-            cancelled: er.cancelled,
-            span_context: metadata.journal_metadata.span_context,
-        }))
+        Ok(metadata
+            .explicit_recovery
+            .map(|explicit_recovery_status| ErAttemptMetadata {
+                attempt: explicit_recovery_status.attempt,
+                pinned_deployment_id: explicit_recovery_status.pinned_deployment_id,
+                next_result_id: explicit_recovery_status.next_result_id,
+                cancelled: explicit_recovery_status.cancelled,
+                span_context: metadata.journal_metadata.span_context,
+            }))
     }
 
     async fn read_er_input_budgeted(
@@ -462,7 +464,7 @@ mod tests {
         let target = InvocationTarget::mock_virtual_object();
         let service_id = target.as_keyed_service_id().unwrap();
         let invocation_id = InvocationId::mock_generate(&target);
-        let er = ExplicitRecoveryStatus {
+        let explicit_recovery_status = ExplicitRecoveryStatus {
             attempt: 2,
             pinned_deployment_id: Some(DeploymentId::new()),
             cancelled: true,
@@ -475,7 +477,7 @@ mod tests {
             &invocation_id,
             &InvocationStatus::Invoked(InFlightInvocationMetadata {
                 invocation_target: target,
-                explicit_recovery: Some(er.clone()),
+                explicit_recovery: Some(explicit_recovery_status.clone()),
                 ..InFlightInvocationMetadata::mock()
             }),
         )
@@ -521,10 +523,10 @@ mod tests {
                     metadata.cancelled
                 ),
                 (
-                    er.attempt,
-                    er.pinned_deployment_id,
-                    er.next_result_id,
-                    er.cancelled
+                    explicit_recovery_status.attempt,
+                    explicit_recovery_status.pinned_deployment_id,
+                    explicit_recovery_status.next_result_id,
+                    explicit_recovery_status.cancelled
                 )
             );
 

@@ -52,7 +52,9 @@ use restate_storage_api::invocation_status_table::{
     PreFlightInvocationJournal, PreFlightInvocationMetadata, ReadInvocationStatusTable,
     StatusTimestamps, WriteInvocationStatusTable,
 };
-use restate_storage_api::invocation_status_table::{InvocationStatus, ScheduledInvocation};
+use restate_storage_api::invocation_status_table::{
+    InvocationStatus, NotOnExplicitRecoveryProtocol, ScheduledInvocation,
+};
 use restate_storage_api::journal_events::WriteJournalEventsTable;
 use restate_storage_api::journal_table::ReadJournalTable;
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
@@ -178,6 +180,10 @@ pub enum Error {
     UnknownCommandKind,
     #[error("Failed to encode outbox message: {0}")]
     Outbox(StorageEncodeError),
+    #[error("{0}. This indicates data corruption.")]
+    NotOnExplicitRecoveryProtocol(
+        #[from] restate_storage_api::invocation_status_table::NotOnExplicitRecoveryProtocol,
+    ),
 }
 
 #[macro_export]
@@ -743,13 +749,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 let invocation_status = self
                     .get_invocation_status(&notify_signal_request.invocation_id)
                     .await?;
-                // The cancel signal goes through the cancel path, for both families.
-                if invocation_status.explicit_recovery().is_some()
-                    && notify_signal_request.signal.id
-                        != journal_v2::SignalId::for_builtin_signal(
-                            journal_v2::BuiltInSignal::Cancel,
-                        )
-                {
+                if invocation_status.explicit_recovery().is_some() {
                     return explicit_recovery::OnSignal {
                         invocation_id: notify_signal_request.invocation_id,
                         status: invocation_status,
@@ -2771,19 +2771,47 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             return Ok(());
         }
 
-        // An attempt of an invocation on the explicit recovery protocol reported its own end:
-        // that is recorded in one place, for every effect that ends an attempt.
+        // What an attempt of an invocation on the explicit recovery protocol reports: its start,
+        // its actions, and its own end, which is recorded in one place for every effect that ends
+        // an attempt. Its journal events are written like those of the durable execution family.
         let invocation_status = match invocation_status {
             InvocationStatus::Invoked(metadata)
-                if effect.kind.is_terminal() && metadata.explicit_recovery.is_some() =>
+                if metadata.explicit_recovery.is_some()
+                    && (effect.kind.is_terminal()
+                        || matches!(
+                            effect.kind,
+                            InvokerEffectKind::ErAttemptStarted { .. }
+                                | InvokerEffectKind::ErAction { .. }
+                        )) =>
             {
-                return explicit_recovery::on_attempt_end_effect(
-                    self,
-                    effect.invocation_id,
-                    metadata,
-                    effect.kind,
-                )
-                .await;
+                return match effect.kind {
+                    InvokerEffectKind::ErAttemptStarted {
+                        deployment_id,
+                        protocol_version,
+                    } => {
+                        explicit_recovery::on_attempt_started(
+                            self,
+                            effect.invocation_id,
+                            metadata,
+                            deployment_id,
+                            protocol_version,
+                        )
+                        .await
+                    }
+                    InvokerEffectKind::ErAction { action } => {
+                        explicit_recovery::on_action(self, effect.invocation_id, metadata, action)
+                            .await
+                    }
+                    kind => {
+                        explicit_recovery::on_attempt_end_effect(
+                            self,
+                            effect.invocation_id,
+                            metadata,
+                            kind,
+                        )
+                        .await
+                    }
+                };
             }
             invocation_status => invocation_status,
         };
@@ -2967,29 +2995,13 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 .apply(self)
                 .await?;
             }
-            InvokerEffectKind::ErAttemptStarted {
-                deployment_id,
-                protocol_version,
-            } => {
-                explicit_recovery::on_attempt_started(
-                    self,
-                    effect.invocation_id,
-                    invocation_status,
-                    deployment_id,
-                    protocol_version,
-                )
-                .await?;
-            }
-            InvokerEffectKind::ErAction { action } => {
-                explicit_recovery::on_action(self, effect.invocation_id, invocation_status, action)
-                    .await?;
-            }
-            InvokerEffectKind::ErEnd { .. } | InvokerEffectKind::ErSuspend { .. } => {
-                // Handled above for an invocation on the explicit recovery protocol.
-                warn!(
-                    restate.invocation.id = %effect.invocation_id,
-                    "Dropping the end of an explicit recovery attempt: the invocation is not on that protocol"
-                );
+            InvokerEffectKind::ErAttemptStarted { .. }
+            | InvokerEffectKind::ErAction { .. }
+            | InvokerEffectKind::ErEnd { .. }
+            | InvokerEffectKind::ErSuspend { .. } => {
+                // Handled above for an invocation on the explicit recovery protocol: only its
+                // attempts report these.
+                return Err(NotOnExplicitRecoveryProtocol.into());
             }
         }
 

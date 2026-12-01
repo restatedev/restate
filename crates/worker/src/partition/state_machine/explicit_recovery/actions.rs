@@ -16,7 +16,14 @@ use std::num::NonZeroU32;
 
 use tracing::warn;
 
-use restate_storage_api::invocation_status_table::{InFlightInvocationMetadata, InvocationStatus};
+use restate_storage_api::explicit_recovery_table::WriteExplicitRecoveryTable;
+use restate_storage_api::fsm_table::WriteFsmTable;
+use restate_storage_api::invocation_status_table::{
+    InFlightInvocationMetadata, InvocationStatus, WriteInvocationStatusTable,
+};
+use restate_storage_api::journal_events::{EventView, WriteJournalEventsTable};
+use restate_storage_api::outbox_table::WriteOutboxTable;
+use restate_storage_api::state_table::WriteStateTable;
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::{
     AttachInvocationRequest, InvocationQuery, NotifySignalRequest, ResponseResult,
@@ -30,8 +37,6 @@ use restate_types::journal_v2::{BuiltInSignal, CallRequest, Signal, SignalId, Si
 use restate_wal_protocol::v2::commands;
 use restate_worker_api::invoker::{ErAction, ErStateScope};
 
-use super::attempt::not_on_the_family;
-use super::{ErStorage, RESULT_ID_BLOCK, er_of, put_event};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{Action, Error, StateMachineApplyContext};
 
@@ -40,21 +45,18 @@ use crate::partition::state_machine::{Action, Error, StateMachineApplyContext};
 pub(in crate::partition::state_machine) async fn on_action<S, P>(
     ctx: &mut StateMachineApplyContext<'_, S, P>,
     invocation_id: InvocationId,
-    status: InvocationStatus,
+    mut metadata: InFlightInvocationMetadata,
     action: ErAction,
 ) -> Result<(), Error>
 where
-    S: ErStorage,
+    S: WriteExplicitRecoveryTable
+        + WriteFsmTable
+        + WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + WriteOutboxTable
+        + WriteStateTable,
     P: ProcessorContext,
 {
-    let InvocationStatus::Invoked(mut metadata) = status else {
-        return Ok(());
-    };
-    if metadata.explicit_recovery.is_none() {
-        not_on_the_family(&invocation_id);
-        return Ok(());
-    }
-
     // What the journal keeps of the action is taken from it before it is applied, and the
     // recorded calls and attaches are noted: their results are recorded when they arrive.
     let mut awaited = Awaited::new();
@@ -63,22 +65,33 @@ where
 
     apply_action(ctx, &invocation_id, &metadata, action).await?;
 
-    let er = er_of(&mut metadata);
+    let journal_length = metadata.journal_metadata.length;
+    let explicit_recovery_status = metadata.explicit_recovery_mut()?;
     let mut changed = !awaited.is_empty();
-    er.awaited_recorded_results.append(&mut awaited);
+    explicit_recovery_status
+        .awaited_recorded_results
+        .append(&mut awaited);
     if let Some(highest) = highest_result_id
-        && highest >= er.next_result_id
+        && highest >= explicit_recovery_status.next_result_id
     {
-        // No result id at or above the mark was ever applied.
-        er.next_result_id = highest.saturating_add(1).saturating_add(RESULT_ID_BLOCK);
+        // No result id at or above the mark was ever applied. The invoker refuses the last id,
+        // so this never saturates.
+        explicit_recovery_status.next_result_id = highest.saturating_add(1);
         changed = true;
     }
     if let Some(action) = recorded {
-        let event = Event::ActionRecorded(ActionRecordedEvent {
-            attempt: er.attempt,
-            action,
-        });
-        put_event(ctx, &invocation_id, &metadata, event)?;
+        ctx.storage.put_journal_event(
+            &invocation_id,
+            EventView::new(
+                ctx.record_created_at,
+                journal_length.saturating_sub(1),
+                ctx.record_lsn.as_u64(),
+                Event::ActionRecorded(ActionRecordedEvent {
+                    attempt: explicit_recovery_status.attempt,
+                    action,
+                }),
+            ),
+        )?;
     }
     if changed {
         ctx.storage
@@ -260,7 +273,7 @@ async fn apply_action<S, P>(
     action: ErAction,
 ) -> Result<(), Error>
 where
-    S: ErStorage,
+    S: WriteExplicitRecoveryTable + WriteFsmTable + WriteOutboxTable + WriteStateTable,
     P: ProcessorContext,
 {
     match action {

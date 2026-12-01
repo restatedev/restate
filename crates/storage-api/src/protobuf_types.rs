@@ -490,8 +490,7 @@ pub mod v1 {
                     er_cancelled,
                     er_forwarded_notifications,
                     er_attempt_cause,
-                    er_attempt_ended,
-                    er_run_at,
+                    er_attempt_running,
                     er_awaited_recorded_results,
                 } = value;
 
@@ -503,6 +502,17 @@ pub mod v1 {
                 let mut deployment_id = deployment_id;
                 let explicit_recovery = if explicit_recovery {
                     let cause = er_attempt_cause.map(TryInto::try_into).transpose()?;
+                    let attempt_status = if er_attempt_running {
+                        crate::invocation_status_table::ExplicitRecoveryAttemptStatus::Running {
+                            cause: cause.ok_or_else(|| {
+                                ConversionError::invalid_data_static("er_attempt_cause")
+                            })?,
+                        }
+                    } else {
+                        crate::invocation_status_table::ExplicitRecoveryAttemptStatus::NotRunning {
+                            next_cause: cause,
+                        }
+                    };
                     let awaited_recorded_results = er_awaited_recorded_results
                         .into_iter()
                         .map(|(result_id, level)| {
@@ -540,9 +550,7 @@ pub mod v1 {
                         )?,
                         cancelled: er_cancelled,
                         forwarded_notifications: er_forwarded_notifications,
-                        cause,
-                        attempt_ended: er_attempt_ended,
-                        run_at: er_run_at.map(MillisSinceEpoch::new),
+                        attempt_status,
                         awaited_recorded_results,
                     })
                 } else {
@@ -856,8 +864,8 @@ pub mod v1 {
             fn from(mut value: crate::invocation_status_table::InvocationStatus) -> Self {
                 let explicit_recovery = value.explicit_recovery_mut().map(std::mem::take);
                 let mut status = Self::from_status_without_explicit_recovery(value);
-                if let Some(er) = explicit_recovery {
-                    status.set_explicit_recovery(er);
+                if let Some(explicit_recovery_status) = explicit_recovery {
+                    status.set_explicit_recovery(explicit_recovery_status);
                 }
                 status
             }
@@ -923,7 +931,7 @@ pub mod v1 {
             /// deployment_id, which the regular pinned deployment never sets on this family.
             fn set_explicit_recovery(
                 &mut self,
-                er: crate::invocation_status_table::ExplicitRecoveryStatus,
+                explicit_recovery_status: crate::invocation_status_table::ExplicitRecoveryStatus,
             ) {
                 let crate::invocation_status_table::ExplicitRecoveryStatus {
                     pinned_deployment_id,
@@ -931,11 +939,9 @@ pub mod v1 {
                     next_result_id,
                     cancelled,
                     forwarded_notifications,
-                    cause,
-                    attempt_ended,
-                    run_at,
+                    attempt_status,
                     awaited_recorded_results,
-                } = er;
+                } = explicit_recovery_status;
                 debug_assert!(
                     self.deployment_id.is_none() && self.service_protocol_version.is_none(),
                     "an explicit recovery invocation has no regular pinned deployment"
@@ -946,9 +952,16 @@ pub mod v1 {
                 self.er_next_result_id = next_result_id.get();
                 self.er_cancelled = cancelled;
                 self.er_forwarded_notifications = forwarded_notifications;
+                let (running, cause) = match attempt_status {
+                    crate::invocation_status_table::ExplicitRecoveryAttemptStatus::Running {
+                        cause,
+                    } => (true, Some(cause)),
+                    crate::invocation_status_table::ExplicitRecoveryAttemptStatus::NotRunning {
+                        next_cause,
+                    } => (false, next_cause),
+                };
+                self.er_attempt_running = running;
                 self.er_attempt_cause = cause.map(Into::into);
-                self.er_attempt_ended = attempt_ended;
-                self.er_run_at = run_at.map(|t| t.as_u64());
                 self.er_awaited_recorded_results = awaited_recorded_results
                     .into_iter()
                     .map(|(result_id, level)| {
@@ -5572,21 +5585,20 @@ mod tests {
 
     #[test]
     fn explicit_recovery_status_roundtrip() {
-        let er = ExplicitRecoveryStatus {
+        let explicit_recovery_status = ExplicitRecoveryStatus {
             pinned_deployment_id: Some(DeploymentId::new()),
             attempt: 3,
             next_result_id: NonZeroU32::new(300).unwrap(),
             cancelled: true,
             forwarded_notifications: 2,
-            cause: Some(restate_types::journal_events::AttemptCause::WakeUp {
-                woken_by: restate_types::journal_events::WokenBy::Signal {
-                    signal_name: "approved".to_owned(),
+            attempt_status:
+                crate::invocation_status_table::ExplicitRecoveryAttemptStatus::NotRunning {
+                    next_cause: Some(restate_types::journal_events::AttemptCause::WakeUp {
+                        woken_by: restate_types::journal_events::WokenBy::Signal {
+                            signal_name: "approved".to_owned(),
+                        },
+                    }),
                 },
-            }),
-            attempt_ended: true,
-            run_at: Some(restate_types::time::MillisSinceEpoch::new(
-                1_700_000_000_000,
-            )),
             awaited_recorded_results: [
                 (
                     NonZeroU32::new(7).unwrap(),
@@ -5600,7 +5612,7 @@ mod tests {
             .into(),
         };
         let metadata = InFlightInvocationMetadata {
-            explicit_recovery: Some(er.clone()),
+            explicit_recovery: Some(explicit_recovery_status.clone()),
             ..InFlightInvocationMetadata::mock()
         };
 
@@ -5615,11 +5627,11 @@ mod tests {
             >()),
         };
         let decoded = roundtrip(suspended);
-        assert_eq!(decoded.explicit_recovery(), Some(&er));
+        assert_eq!(decoded.explicit_recovery(), Some(&explicit_recovery_status));
         assert!(matches!(decoded, InvocationStatus::Suspended { .. }));
 
         let completed = InvocationStatus::Completed(CompletedInvocation {
-            explicit_recovery: Some(er),
+            explicit_recovery: Some(explicit_recovery_status),
             ..CompletedInvocation::mock_neo()
         });
         assert_eq!(roundtrip(completed.clone()), completed);

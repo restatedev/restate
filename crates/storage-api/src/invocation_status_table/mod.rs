@@ -481,12 +481,38 @@ pub enum InvocationStatusDiscriminants {
     Completed,
 }
 
+/// Whether an attempt of an explicit recovery invocation runs.
+///
+/// The invoked status alone does not say: the invocation stays invoked between an attempt that
+/// failed or was shut down and the next one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitRecoveryAttemptStatus {
+    /// The scheduler ran the current attempt, and its end is not recorded. An attempt that a new
+    /// one replaces in this phase was lost.
+    Running {
+        /// Why the attempt started.
+        cause: AttemptCause,
+    },
+    /// No attempt runs: none ran yet, or the end of the last one is recorded.
+    NotRunning {
+        /// Why the next attempt will start. `None` when that is known only later, at the wake-up
+        /// or the resume, or when no attempt follows.
+        next_cause: Option<AttemptCause>,
+    },
+}
+
+impl ExplicitRecoveryAttemptStatus {
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+}
+
 /// What the status keeps of an invocation on the explicit recovery protocol family.
 ///
 /// Present iff the invocation is on that family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplicitRecoveryStatus {
-    /// Pinned at the first attempt. No protocol version: it is negotiated per attempt.
+    /// Pinned at the first attempt.
     pub pinned_deployment_id: Option<DeploymentId>,
     /// Number of the current (or last) attempt. 0 before the first run.
     pub attempt: u32,
@@ -496,14 +522,8 @@ pub struct ExplicitRecoveryStatus {
     pub cancelled: bool,
     /// Notifications forwarded to the invoker in the current attempt (D34).
     pub forwarded_notifications: u32,
-    /// Why the current attempt started; once it ended, why the next one will. `None` before
-    /// the first attempt.
-    pub cause: Option<AttemptCause>,
-    /// The end of the current attempt was recorded. An attempt that a new one replaces without
-    /// it was lost.
-    pub attempt_ended: bool,
-    /// When the scheduler ran the current attempt.
-    pub run_at: Option<MillisSinceEpoch>,
+    /// Whether an attempt runs, and why it started or why the next one will.
+    pub attempt_status: ExplicitRecoveryAttemptStatus,
     /// The record level of the recorded calls and attaches of the current attempt whose result
     /// did not arrive yet, by result id. When the result arrives, its event is written at that
     /// level and the entry is removed. Only for the journal of the attempt: an action that is
@@ -519,9 +539,9 @@ impl ExplicitRecoveryStatus {
             next_result_id: NonZeroU32::MIN,
             cancelled: false,
             forwarded_notifications: 0,
-            cause: None,
-            attempt_ended: false,
-            run_at: None,
+            attempt_status: ExplicitRecoveryAttemptStatus::NotRunning {
+                next_cause: Some(AttemptCause::First),
+            },
             awaited_recorded_results: BTreeMap::new(),
         }
     }
@@ -811,11 +831,25 @@ pub struct InFlightInvocationMetadata {
     pub explicit_recovery: Option<ExplicitRecoveryStatus>,
 }
 
+/// The invocation is not on the explicit recovery protocol family.
+#[derive(Debug, thiserror::Error)]
+#[error("expecting an invocation on the explicit recovery protocol, but wasn't")]
+pub struct NotOnExplicitRecoveryProtocol;
+
 impl InFlightInvocationMetadata {
     /// The origin of the invocation's vqueue entry: its caller's service and
     /// its limit key.
     pub fn entry_origin(&self) -> EntryOrigin<'_> {
         EntryOrigin::of(&self.source, &self.limit_key)
+    }
+
+    /// The explicit recovery part of the status.
+    pub fn explicit_recovery_mut(
+        &mut self,
+    ) -> Result<&mut ExplicitRecoveryStatus, NotOnExplicitRecoveryProtocol> {
+        self.explicit_recovery
+            .as_mut()
+            .ok_or(NotOnExplicitRecoveryProtocol)
     }
 
     pub fn from_pre_flight_invocation_metadata(

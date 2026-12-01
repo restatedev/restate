@@ -99,6 +99,10 @@ impl AttemptState {
     }
 
     fn check_id(&self, id: u32) -> Result<(), Violation> {
+        // The last id is never used: the id after the highest one always exists.
+        if id == u32::MAX {
+            return Err(Violation::new("the invocation ran out of result ids"));
+        }
         if id < self.floor {
             return Err(Violation::new(format!(
                 "result id {id} is below next_result_id {}",

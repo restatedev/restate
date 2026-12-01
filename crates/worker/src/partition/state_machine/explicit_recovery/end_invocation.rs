@@ -17,12 +17,25 @@
 //! its content blob if the result is large enough to have one. Otherwise it is inlined.
 
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
+use restate_storage_api::blob_table::WriteBlobTable;
+use restate_storage_api::explicit_recovery_table::WriteExplicitRecoveryTable;
+use restate_storage_api::fsm_table::WriteFsmTable;
+use restate_storage_api::inbox_table::WriteInboxTable;
 use restate_storage_api::invocation_status_table::{
     CompletedInvocation, CompletedResult, CompletionStatus, InFlightInvocationMetadata,
-    JournalRetentionPolicy, ResponseResultRef,
+    JournalRetentionPolicy, ReadInvocationStatusTable, ResponseResultRef,
+    WriteInvocationStatusTable,
 };
+use restate_storage_api::journal_events::WriteJournalEventsTable;
+use restate_storage_api::journal_table;
 use restate_storage_api::journal_table_v2;
+use restate_storage_api::lock_table::WriteLockTable;
+use restate_storage_api::outbox_table::WriteOutboxTable;
+use restate_storage_api::service_status_table::WriteVirtualObjectStatusTable;
+use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
+use restate_storage_api::timer_table::WriteTimerTable;
 use restate_storage_api::vqueue_table;
+use restate_storage_api::vqueue_table::{ReadVQueueTable, WriteVQueueTable};
 use restate_types::errors::codes;
 use restate_types::identifiers::{BaseEntryId, InvocationId};
 use restate_types::invocation::{ResponseResult, TerminationFlavor};
@@ -33,7 +46,6 @@ use restate_vqueues::VQueue;
 
 use restate_worker_api::processor::PartitionFeatures;
 
-use super::ErEndStorage;
 use crate::partition::processor::{FsmAccess, ProcessorContext};
 use crate::partition::state_machine::{Error, StateMachineApplyContext};
 
@@ -45,7 +57,25 @@ pub(crate) async fn end_invocation<S, P>(
     response_result: ResponseResult,
 ) -> Result<(), Error>
 where
-    S: ErEndStorage,
+    S: WriteBlobTable
+        + WriteExplicitRecoveryTable
+        + WriteFsmTable
+        + WriteInboxTable
+        + ReadInvocationStatusTable
+        + WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + journal_table::ReadJournalTable
+        + journal_table::WriteJournalTable
+        + journal_table_v2::ReadJournalTable
+        + journal_table_v2::WriteJournalTable
+        + WriteLockTable
+        + WriteOutboxTable
+        + WriteVirtualObjectStatusTable
+        + ReadStateTable
+        + WriteStateTable
+        + WriteTimerTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
     let invocation_target = invocation_metadata.invocation_target.clone();

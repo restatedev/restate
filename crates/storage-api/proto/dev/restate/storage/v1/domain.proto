@@ -324,14 +324,12 @@ message InvocationStatusV2 {
       Empty woken_by_cancel = 7;
     }
   }
-  // Explicit recovery only. Why the current attempt started; once it ended, why the next one
-  // will. Absent: not known yet.
+  // Explicit recovery only. While an attempt runs (er_attempt_running), why it started: always
+  // set. Otherwise why the next attempt will start; absent when not known yet, or when no
+  // attempt follows.
   ErAttemptCause er_attempt_cause = 47;
-  // Explicit recovery only. The end of the current attempt was recorded.
-  bool er_attempt_ended = 48;
-  // Explicit recovery only. When the scheduler ran the current attempt, in milliseconds since
-  // the UNIX epoch. Unlike running_transition_time (21), set again at every attempt.
-  optional uint64 er_run_at = 49;
+  reserved 48;
+  reserved 49;
 
   // Explicit recovery only. How much of an action the journal of the attempt keeps.
   enum ErRecordLevel {
@@ -342,6 +340,9 @@ message InvocationStatusV2 {
   // Explicit recovery only. The record level of the recorded calls and attaches of the current
   // attempt whose result did not arrive yet, by result id.
   map<uint32, ErRecordLevel> er_awaited_recorded_results = 50;
+  // Explicit recovery only. An attempt runs: the scheduler ran it, and its end is not recorded
+  // yet. Unset before the first attempt, and between attempts.
+  bool er_attempt_running = 51;
 }
 
 

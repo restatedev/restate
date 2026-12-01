@@ -10,14 +10,26 @@
 
 use tracing::{debug, trace};
 
-use restate_storage_api::invocation_status_table::InvocationStatus;
+use restate_storage_api::blob_table::WriteBlobTable;
+use restate_storage_api::explicit_recovery_table::WriteExplicitRecoveryTable;
+use restate_storage_api::fsm_table::WriteFsmTable;
+use restate_storage_api::inbox_table::WriteInboxTable;
+use restate_storage_api::invocation_status_table::{
+    ExplicitRecoveryAttemptStatus, InvocationStatus, WriteInvocationStatusTable,
+};
+use restate_storage_api::journal_events::WriteJournalEventsTable;
+use restate_storage_api::journal_table;
+use restate_storage_api::journal_table_v2;
+use restate_storage_api::lock_table::WriteLockTable;
+use restate_storage_api::outbox_table::WriteOutboxTable;
+use restate_storage_api::timer_table::WriteTimerTable;
+use restate_storage_api::vqueue_table::{ReadVQueueTable, WriteVQueueTable};
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::client::CancelInvocationResponse;
 use restate_types::invocation::{InvocationMutationResponseSink, TerminationFlavor};
 use restate_types::journal_events::{AttemptCause, WokenBy};
 use restate_types::journal_v2::{BuiltInSignal, SignalId};
 
-use super::{ErEndStorage, er_of};
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
 
@@ -31,7 +43,21 @@ pub struct OnCancel {
 
 impl<'ctx, 's: 'ctx, S, P> CommandHandler<&'ctx mut StateMachineApplyContext<'s, S, P>> for OnCancel
 where
-    S: ErEndStorage,
+    S: WriteBlobTable
+        + WriteExplicitRecoveryTable
+        + WriteFsmTable
+        + WriteInboxTable
+        + WriteInvocationStatusTable
+        + WriteJournalEventsTable
+        + journal_table::ReadJournalTable
+        + journal_table::WriteJournalTable
+        + journal_table_v2::ReadJournalTable
+        + journal_table_v2::WriteJournalTable
+        + WriteLockTable
+        + WriteOutboxTable
+        + WriteTimerTable
+        + ReadVQueueTable
+        + WriteVQueueTable,
     P: ProcessorContext,
 {
     async fn apply(self, ctx: &'ctx mut StateMachineApplyContext<'s, S, P>) -> Result<(), Error> {
@@ -57,13 +83,16 @@ where
                 ctx.reply_to_cancel(response_sink, CancelInvocationResponse::Done);
             }
             InvocationStatus::Invoked(mut metadata) => {
-                let er = er_of(&mut metadata);
-                if er.cancelled {
-                    already_cancelled(&invocation_id);
+                let explicit_recovery_status = metadata.explicit_recovery_mut()?;
+                if explicit_recovery_status.cancelled {
+                    trace!(
+                        restate.invocation.id = %invocation_id,
+                        "The invocation is already cancelled"
+                    );
                 } else {
                     // Counted, and delivered to the running attempt (D34, D60).
-                    er.cancelled = true;
-                    er.forwarded_notifications += 1;
+                    explicit_recovery_status.cancelled = true;
+                    explicit_recovery_status.forwarded_notifications += 1;
                     ctx.storage.put_invocation_status(
                         &invocation_id,
                         &InvocationStatus::Invoked(metadata),
@@ -80,15 +109,21 @@ where
             }
             InvocationStatus::Suspended { mut metadata, .. }
             | InvocationStatus::Paused(mut metadata) => {
-                let er = er_of(&mut metadata);
-                if er.cancelled {
-                    already_cancelled(&invocation_id);
+                let explicit_recovery_status = metadata.explicit_recovery_mut()?;
+                if explicit_recovery_status.cancelled {
+                    trace!(
+                        restate.invocation.id = %invocation_id,
+                        "The invocation is already cancelled"
+                    );
                 } else {
                     // A waiting invocation gets a new attempt, once, which starts cancelled.
-                    er.cancelled = true;
-                    er.cause = Some(AttemptCause::WakeUp {
-                        woken_by: WokenBy::Cancel,
-                    });
+                    explicit_recovery_status.cancelled = true;
+                    explicit_recovery_status.attempt_status =
+                        ExplicitRecoveryAttemptStatus::NotRunning {
+                            next_cause: Some(AttemptCause::WakeUp {
+                                woken_by: WokenBy::Cancel,
+                            }),
+                        };
                     ctx.do_resume_service(invocation_id, metadata).await?;
                 }
                 ctx.reply_to_cancel(response_sink, CancelInvocationResponse::Appended);
@@ -106,12 +141,4 @@ where
         }
         Ok(())
     }
-}
-
-fn already_cancelled(invocation_id: &InvocationId) {
-    // A second cancel signal changes nothing, and wakes nothing.
-    trace!(
-        restate.invocation.id = %invocation_id,
-        "The invocation is already cancelled"
-    );
 }
