@@ -52,6 +52,12 @@ crate::tables::table_adapter!(RoleProbeTable, RoleProbe);
 #[derive(Clone, Debug, Default)]
 struct ServiceCatalog(Arc<Mutex<MockServiceMetadataResolver>>);
 
+impl restate_types::Versioned for ServiceCatalog {
+    fn version(&self) -> restate_types::Version {
+        restate_types::Version::MIN
+    }
+}
+
 impl ServiceMetadataResolver for ServiceCatalog {
     fn resolve_latest_service(&self, name: impl AsRef<str>) -> Option<ServiceMetadata> {
         self.0.lock().resolve_latest_service(name)

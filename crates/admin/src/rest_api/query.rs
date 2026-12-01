@@ -31,7 +31,7 @@ use serde::Serialize;
 
 use restate_admin_rest_model::query::QueryRequest;
 use restate_core::network::TransportConnect;
-use restate_storage_query_api::errors::{QueryExecutionError, SessionError};
+use restate_storage_query_api::errors::{QueryExecutionError, SessionError, is_schema_not_loaded};
 use restate_storage_query_api::{
     QueryEngine, QueryEngineTable, QueryEngineVersion, QueryOptions, QuerySession,
     RecordBatchWriter, SessionOptions, WriteRecordBatchStream,
@@ -100,6 +100,10 @@ impl IntoResponse for QueryError {
     fn into_response(self) -> Response {
         let mut headers = http::HeaderMap::new();
         let status_code = match &self {
+            QueryError::Datafusion(err) if is_schema_not_loaded(err) => {
+                headers.insert(RETRY_AFTER_HEADER, HeaderValue::from_static("1"));
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             QueryError::Datafusion(datafusion::error::DataFusionError::Plan(_))
             | QueryError::Datafusion(datafusion::error::DataFusionError::SchemaError(_, _))
             | QueryError::Datafusion(datafusion::error::DataFusionError::SQL(_, _)) => {

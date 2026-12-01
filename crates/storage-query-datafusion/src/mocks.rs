@@ -133,6 +133,12 @@ pub(crate) struct MockSchemas(
     pub(crate) MockDeploymentMetadataRegistry,
 );
 
+impl restate_types::Versioned for MockSchemas {
+    fn version(&self) -> Version {
+        Version::MIN
+    }
+}
+
 impl ServiceMetadataResolver for MockSchemas {
     fn resolve_latest_service(&self, service_name: impl AsRef<str>) -> Option<ServiceMetadata> {
         self.0.resolve_latest_service(service_name)
@@ -283,6 +289,7 @@ impl MockQueryEngine {
         status: impl PartitionQueryAccess,
         schemas: impl DeploymentResolver
         + ServiceMetadataResolver
+        + restate_types::Versioned
         + Send
         + Sync
         + Debug
@@ -302,6 +309,7 @@ impl MockQueryEngine {
         status: impl PartitionQueryAccess,
         schemas: impl DeploymentResolver
         + ServiceMetadataResolver
+        + restate_types::Versioned
         + Send
         + Sync
         + Debug

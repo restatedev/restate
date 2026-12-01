@@ -28,7 +28,9 @@ use serde::Serialize;
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
+use restate_core::Metadata as NodeMetadata;
 use restate_core::network::TransportConnect;
+use restate_types::Versioned;
 use restate_types::invocation::client::InvocationClient;
 use restate_types::schema::registry::{DiscoveryClient, MetadataService, TelemetryClient};
 
@@ -85,8 +87,6 @@ where
     let router = {
         #[allow(deprecated)]
         OpenApiRouter::with_openapi(AdminApiDoc::openapi())
-            .routes(routes!(health::health))
-            .routes(routes!(version::version))
             // Deployment endpoints
             .routes(routes!(deployments::list_deployments))
             .routes(routes!(deployments::create_deployment))
@@ -94,6 +94,12 @@ where
             .routes(routes!(deployments::delete_deployment))
             .routes(routes!(deployments::bulk_delete_deployments))
             .routes(routes!(deployments::update_deployment))
+            // The PUT route is deprecated and intentionally not documented in OpenAPI
+            // Only PATCH has #[utoipa::path], PUT is kept for backward compatibility only
+            .route(
+                "/deployments/{deployment}",
+                axum::routing::put(deployments::update_deployment),
+            )
             // Service endpoints
             .routes(routes!(services::list_services))
             .routes(routes!(services::get_service))
@@ -103,16 +109,6 @@ where
             // Handler endpoints
             .routes(routes!(handlers::list_service_handlers))
             .routes(routes!(handlers::get_service_handler))
-            // Invocation endpoints
-            .routes(routes!(invocations::delete_invocation))
-            .routes(routes!(invocations::kill_invocation))
-            .routes(routes!(invocations::cancel_invocation))
-            .routes(routes!(invocations::purge_invocation))
-            .routes(routes!(invocations::purge_journal))
-            .routes(routes!(invocations::restart_as_new_invocation))
-            .routes(routes!(invocations::resume_invocation))
-            .routes(routes!(invocations::pause_invocation))
-            .routes(routes!(invocations::send_invocation_signal))
             // Subscription endpoints
             .routes(routes!(subscriptions::create_subscription))
             .routes(routes!(subscriptions::list_subscriptions))
@@ -124,74 +120,102 @@ where
             .routes(routes!(kafka_clusters::get_kafka_cluster))
             .routes(routes!(kafka_clusters::update_kafka_cluster))
             .routes(routes!(kafka_clusters::delete_kafka_cluster))
+            .route(
+                "/internal/services/{service}/serdes/decode/{*serde_name}",
+                axum::routing::post(serdes::decode),
+            )
+            .route(
+                "/internal/services/{service}/serdes/encode/{*serde_name}",
+                axum::routing::post(serdes::encode),
+            )
+            // `route_layer` applies only to the routes added before it: everything above reads the
+            // node's schema; `/query` gates `sys_deployment` and `sys_service` at the table level,
+            // and the remaining routes below do not read the schema.
+            .route_layer(axum::middleware::from_fn(require_schema))
+            // Query endpoint
+            .routes(routes!(query::query))
+            // Invocation endpoints
+            .routes(routes!(invocations::delete_invocation))
+            .routes(routes!(invocations::kill_invocation))
+            .routes(routes!(invocations::cancel_invocation))
+            .routes(routes!(invocations::purge_invocation))
+            .routes(routes!(invocations::purge_journal))
+            .routes(routes!(invocations::restart_as_new_invocation))
+            .routes(routes!(invocations::resume_invocation))
+            .routes(routes!(invocations::pause_invocation))
+            .routes(routes!(invocations::send_invocation_signal))
+            // Internal batch operation routes (for UI only, not documented in OpenAPI)
+            .route(
+                "/internal/invocations_batch_operations/kill",
+                axum::routing::post(invocations::batch_kill_invocations),
+            )
+            .route(
+                "/internal/invocations_batch_operations/cancel",
+                axum::routing::post(invocations::batch_cancel_invocations),
+            )
+            .route(
+                "/internal/invocations_batch_operations/purge",
+                axum::routing::post(invocations::batch_purge_invocations),
+            )
+            .route(
+                "/internal/invocations_batch_operations/purge-journal",
+                axum::routing::post(invocations::batch_purge_journal),
+            )
+            .route(
+                "/internal/invocations_batch_operations/restart-as-new",
+                axum::routing::post(invocations::batch_restart_as_new_invocations),
+            )
+            .route(
+                "/internal/invocations_batch_operations/resume",
+                axum::routing::post(invocations::batch_resume_invocations),
+            )
+            .route(
+                "/internal/invocations_batch_operations/pause",
+                axum::routing::post(invocations::batch_pause_invocations),
+            )
+            // TODO: re-enable OpenAPI docs for these (and the "vqueue" tag) once vqueue pausing/resuming is fixed
+            .route(
+                "/vqueues/{vqueue_id}/pause",
+                axum::routing::post(vqueues::pause_vqueue),
+            )
+            .route(
+                "/vqueues/{vqueue_id}/resume",
+                axum::routing::post(vqueues::resume_vqueue),
+            )
             // Rule book endpoints
             .routes(routes!(rules::upsert_rules))
             .routes(routes!(rules::delete_rules))
-            // Query endpoint
-            .routes(routes!(query::query))
+            .routes(routes!(health::health))
+            .routes(routes!(version::version))
     };
 
     let (router, api) = router.split_for_parts();
 
-    // The PUT route is deprecated and intentionally not documented in OpenAPI
-    // Only PATCH has #[utoipa::path], PUT is kept for backward compatibility only
-    axum::Router::new()
-        .merge(router)
-        .route(
-            "/deployments/{deployment}",
-            axum::routing::put(deployments::update_deployment),
-        )
-        // Internal batch operation routes (for UI only, not documented in OpenAPI)
-        .route(
-            "/internal/invocations_batch_operations/kill",
-            axum::routing::post(invocations::batch_kill_invocations),
-        )
-        .route(
-            "/internal/invocations_batch_operations/cancel",
-            axum::routing::post(invocations::batch_cancel_invocations),
-        )
-        .route(
-            "/internal/invocations_batch_operations/purge",
-            axum::routing::post(invocations::batch_purge_invocations),
-        )
-        .route(
-            "/internal/invocations_batch_operations/purge-journal",
-            axum::routing::post(invocations::batch_purge_journal),
-        )
-        .route(
-            "/internal/invocations_batch_operations/restart-as-new",
-            axum::routing::post(invocations::batch_restart_as_new_invocations),
-        )
-        .route(
-            "/internal/invocations_batch_operations/resume",
-            axum::routing::post(invocations::batch_resume_invocations),
-        )
-        .route(
-            "/internal/invocations_batch_operations/pause",
-            axum::routing::post(invocations::batch_pause_invocations),
-        )
-        // TODO: re-enable OpenAPI docs for these (and the "vqueue" tag) once vqueue pausing/resuming is fixed
-        .route(
-            "/vqueues/{vqueue_id}/pause",
-            axum::routing::post(vqueues::pause_vqueue),
-        )
-        .route(
-            "/vqueues/{vqueue_id}/resume",
-            axum::routing::post(vqueues::resume_vqueue),
-        )
-        .route(
-            "/internal/services/{service}/serdes/decode/{*serde_name}",
-            axum::routing::post(serdes::decode),
-        )
-        .route(
-            "/internal/services/{service}/serdes/encode/{*serde_name}",
-            axum::routing::post(serdes::encode),
-        )
+    router
         .route(
             "/openapi",
             axum::routing::get(|| async move { axum::Json(api) }),
         )
         .with_state(state)
+}
+
+/// Answers 503 until the node has loaded a valid schema; until then, schema-backed routes would
+/// answer from an empty catalog.
+async fn require_schema(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if NodeMetadata::with_current(|m| m.schema().valid()) {
+        return next.run(request).await;
+    }
+    axum::response::IntoResponse::into_response((
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, "1")],
+        axum::Json(ErrorDescriptionResponse {
+            message: "This node has not loaded the schema yet".to_owned(),
+            restate_code: None,
+        }),
+    ))
 }
 
 /// # Error description response
