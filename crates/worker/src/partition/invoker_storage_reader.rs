@@ -360,7 +360,6 @@ impl InvocationReaderTransaction for InvokerStorageReaderTransaction<'_> {
             pinned_deployment_id: er.pinned_deployment_id,
             next_result_id: er.next_result_id,
             cancelled: er.cancelled,
-            idle_restart_streak: er.idle_restart_streak,
             span_context: metadata.journal_metadata.span_context,
         }))
     }
@@ -467,7 +466,6 @@ mod tests {
             attempt: 2,
             pinned_deployment_id: Some(DeploymentId::new()),
             cancelled: true,
-            idle_restart_streak: 3,
             ..ExplicitRecoveryStatus::new()
         };
         let (a, b) = (Bytes::from_static(b"a"), Bytes::from_static(b"b"));
@@ -520,15 +518,13 @@ mod tests {
                     metadata.attempt,
                     metadata.pinned_deployment_id,
                     metadata.next_result_id,
-                    metadata.cancelled,
-                    metadata.idle_restart_streak
+                    metadata.cancelled
                 ),
                 (
                     er.attempt,
                     er.pinned_deployment_id,
                     er.next_result_id,
-                    er.cancelled,
-                    er.idle_restart_streak
+                    er.cancelled
                 )
             );
 

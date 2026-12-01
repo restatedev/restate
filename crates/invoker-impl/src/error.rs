@@ -212,10 +212,10 @@ pub(crate) enum InvokerError {
     #[code(unknown)]
     ErMissingSignal { name: String, index: u32 },
     #[error(
-        "the handler was restarted {0} times in a row without applying any action. Handlers on the explicit recovery protocol must send heartbeats while they work"
+        "the handler was shut down for inactivity and did not send its last message within {0:?}"
     )]
     #[code(unknown)]
-    ErIdleRestartLoop(u32),
+    ErShutdownNotAnswered(Duration),
     #[error(
         "the handler {service}/{handler} is on the {expected:?} protocol family, but the invocation was created for the {actual:?} family. The family of an invocation is fixed at creation"
     )]
