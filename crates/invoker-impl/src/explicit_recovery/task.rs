@@ -8,10 +8,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! One attempt: resolves the deployment and the version, records the start, reads the
-//! snapshot and opens the stream. Then its loop: reads the SDK's messages, proposes actions,
-//! serves reads after the barrier, writes results and the cancel signal, closes on silence, and
-//! decides between restart and suspend.
+//! One attempt, in three steps:
+//!
+//! * Preflight: reads the status of the invocation, picks the deployment and the protocol
+//!   version, prepares the request and records the start of the attempt.
+//! * Handshake: reads the input and the state to preload, opens the stream and sends the
+//!   `StartMessage`.
+//! * Loop: reads the SDK's messages, proposes actions, serves reads after the barrier, writes
+//!   results and the cancel signal, closes on silence, and decides between restart and suspend.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -21,6 +25,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use bytestring::ByteString;
+use futures::stream::LocalBoxStream;
 use futures::{Stream, StreamExt};
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue};
@@ -33,28 +38,30 @@ use restate_memory::{LendableMemoryPool, LocalMemoryLease, LocalMemoryPool, NonZ
 use restate_service_client::{Endpoint, Method, Parts, Request, ServiceClient};
 use restate_service_protocol_explicit_recovery::codec::{Decoder, Message, encode};
 use restate_service_protocol_explicit_recovery::proto::{
-    self, BuiltInSignal, ResultNotificationMessage, SignalNotificationMessage, StateScope,
-    result_notification_message::Result as NotificationResult, start_message,
+    self, BuiltInSignal, ResultNotificationMessage, SignalNotificationMessage, StateKeys,
+    StateScope, result_notification_message::Result as NotificationResult, start_message,
 };
 use restate_service_protocol_explicit_recovery::{CONTENT_TYPE_V1, MAX_VERSION, MIN_VERSION};
 use restate_types::errors::InvocationError;
 use restate_types::identifiers::{InvocationId, ServiceId};
-use restate_types::invocation::{InvocationTarget, ResponseResult};
+use restate_types::invocation::{InvocationTarget, ResponseResult, ServiceInvocationSpanContext};
 use restate_types::journal_events::{Event, RecordLevel, ResultReceivedEvent};
 use restate_types::journal_v2::SignalResult;
 use restate_types::live::Live;
 use restate_types::schema::deployment::{DeploymentResolver, DeploymentType, ProtocolType};
-use restate_types::schema::invocation_target::InvocationTargetResolver;
+use restate_types::schema::invocation_target::{
+    InvocationAttemptOptions, InvocationTargetResolver,
+};
 use restate_types::service_protocol::ProtocolFamily;
 use restate_util_string::ReString;
 use restate_worker_api::invoker::ErStateScope;
 use restate_worker_api::invoker::invocation_reader::{
-    InvocationReader, InvocationReaderTransaction,
+    ErAttemptMetadata, InvocationReader, InvocationReaderTransaction,
 };
 
 use super::actions::{
     ActionContext, Classified, Read, from_response_result, from_signal_result, recorded_signal,
-    state_keys, to_invocation_error, value, void,
+    to_invocation_error, value, void,
 };
 use super::attempt_state::AttemptState;
 use super::decision::{Decision, ShutdownFacts, decide};
@@ -73,24 +80,86 @@ const SERVICE_KEY_HEADER_NAME: HeaderName = HeaderName::from_static("x-restate-s
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct ErTask<Schemas> {
-    pub client: ServiceClient,
-    pub schemas: Live<Schemas>,
-    pub invocation_id: InvocationId,
-    pub invocation_target: InvocationTarget,
-    pub attempt: u32,
-    pub limit_key: Option<ReString>,
-    pub idempotency_key: Option<ReString>,
-    pub default_inactivity_timeout: Duration,
-    pub shutdown_timeout: Duration,
-    pub eager_state_size_limit: usize,
-    pub message_size_limit: usize,
-    pub effects: EffectSink,
-    pub notifications: mpsc::UnboundedReceiver<ErNotification>,
+    client: ServiceClient,
+    schemas: Live<Schemas>,
+    invocation_id: InvocationId,
+    invocation_target: InvocationTarget,
+    attempt: u32,
+    limit_key: Option<ReString>,
+    idempotency_key: Option<ReString>,
+    /// The default, until the preflight resolves the handler's own.
+    inactivity_timeout: Duration,
+    shutdown_timeout: Duration,
+    eager_state_size_limit: usize,
+    message_size_limit: usize,
+    /// Non-terminal effects go here, in order.
+    effects: EffectSink,
+    notifications: mpsc::UnboundedReceiver<ErNotification>,
+
+    // -- Set by the preflight, from the status of the invocation.
+    span_context: ServiceInvocationSpanContext,
+    state: AttemptState,
+
+    // -- The stream.
+    /// The runtime's side: opened by the handshake, `None` once closed.
+    body: Option<BodySender>,
+    last_activity: Instant,
+    /// The read that waits for every earlier action to be applied. Nothing is read from the SDK
+    /// meanwhile.
+    blocked: Option<Read>,
+
+    // -- What the restart-or-suspend decision needs.
+    closed_at: Option<Instant>,
+    crossed: bool,
+    notified_after_close: bool,
+}
+
+impl<Schemas> ErTask<Schemas> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        client: ServiceClient,
+        schemas: Live<Schemas>,
+        invocation_id: InvocationId,
+        invocation_target: InvocationTarget,
+        attempt: u32,
+        limit_key: Option<ReString>,
+        idempotency_key: Option<ReString>,
+        default_inactivity_timeout: Duration,
+        shutdown_timeout: Duration,
+        eager_state_size_limit: usize,
+        message_size_limit: usize,
+        effects: EffectSink,
+        notifications: mpsc::UnboundedReceiver<ErNotification>,
+    ) -> Self {
+        Self {
+            client,
+            schemas,
+            invocation_id,
+            invocation_target,
+            attempt,
+            limit_key,
+            idempotency_key,
+            inactivity_timeout: default_inactivity_timeout,
+            shutdown_timeout,
+            eager_state_size_limit,
+            message_size_limit,
+            effects,
+            notifications,
+            span_context: ServiceInvocationSpanContext::empty(),
+            state: AttemptState::new(1, false),
+            body: None,
+            last_activity: Instant::now(),
+            blocked: None,
+            closed_at: None,
+            crossed: false,
+            notified_after_close: false,
+        }
+    }
 }
 
 impl<Schemas> ErTask<Schemas>
 where
-    Schemas: DeploymentResolver + InvocationTargetResolver,
+    Schemas: InvocationTargetResolver,
 {
     /// `budget` is the memory of what the attempt reads from storage and sends to the SDK.
     #[instrument(
@@ -105,6 +174,7 @@ where
     )]
     pub(crate) async fn run<R>(mut self, reader: R, budget: LocalMemoryPool)
     where
+        Schemas: DeploymentResolver,
         R: InvocationReader + Clone,
     {
         // What the invocation needs at least to run again, should it yield for memory.
@@ -121,23 +191,66 @@ where
         }
     }
 
-    /// Runs the attempt, and reports how it ended unless it fails.
+    /// Runs the attempt, and reports how it ended unless it fails: preflight, handshake, loop.
     async fn run_inner<R>(
         &mut self,
         mut reader: R,
         budget: LocalMemoryPool,
     ) -> Result<(), InvokerError>
     where
+        Schemas: DeploymentResolver,
         R: InvocationReader + Clone,
     {
-        let service_name = self.invocation_target.service_name().clone();
-        let handler_name = self.invocation_target.handler_name().clone();
-        let mut budget = LendableMemoryPool::new(budget);
-
         // The snapshot the attempt starts from.
         let mut txn = reader
             .transaction()
             .map_err(InvokerError::from_journal_reader)?;
+
+        let (metadata, options, request) = self.preflight(&mut txn).await?;
+        let (mut input_stream, budget) = self
+            .handshake(
+                txn,
+                &metadata,
+                &options,
+                request,
+                LendableMemoryPool::new(budget),
+            )
+            .await?;
+
+        let mut reads = StoreReads {
+            reader,
+            budget,
+            invocation_id: self.invocation_id,
+            service_id: self.invocation_target.as_keyed_service_id(),
+        };
+        let output = self.bidi_stream_loop(&mut input_stream, &mut reads).await;
+        debug!(?output, "Explicit recovery attempt ended");
+        self.effects.ended(output);
+
+        // The runtime closed its side; the SDK closes after it (D35). Drain what is left, so the
+        // stream ends cleanly instead of being reset.
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+            while let Some(Ok(_)) = input_stream.next().await {}
+        })
+        .await;
+        Ok(())
+    }
+
+    // --- Preflight
+
+    /// Before anything is read or sent: reads the status of the invocation, picks the deployment
+    /// and the protocol version, prepares the request, and reports the start of the attempt.
+    async fn preflight<Txn>(
+        &mut self,
+        txn: &mut Txn,
+    ) -> Result<(ErAttemptMetadata, InvocationAttemptOptions, Parts), InvokerError>
+    where
+        Schemas: DeploymentResolver,
+        Txn: InvocationReaderTransaction,
+    {
+        let service_name = self.invocation_target.service_name();
+        let handler_name = self.invocation_target.handler_name();
+
         let metadata = txn
             .read_er_metadata(&self.invocation_id)
             .await
@@ -152,11 +265,11 @@ where
                 .get_deployment(&id)
                 .ok_or(InvokerError::UnknownDeployment(id))?,
             None => schemas
-                .resolve_latest_deployment_for_service(&service_name)
+                .resolve_latest_deployment_for_service(service_name)
                 .ok_or(InvokerError::NoDeploymentForService)?,
         };
         let options = schemas
-            .resolve_invocation_attempt_options(&deployment.id, &service_name, &handler_name)
+            .resolve_invocation_attempt_options(&deployment.id, service_name, handler_name)
             .ok_or(InvokerError::NoDeploymentForService)?;
         // D36: the family is fixed at creation; the handler must still be on it.
         if options.protocol_family != ProtocolFamily::ExplicitRecovery {
@@ -190,13 +303,71 @@ where
         else {
             return Err(InvokerError::ErNeedsHttp2Bidi(deployment.id));
         };
-        let inactivity_timeout = options
-            .inactivity_timeout
-            .unwrap_or(self.default_inactivity_timeout);
+
+        // The request.
+        let path: PathAndQuery = format!("/invoke/{service_name}/{handler_name}")
+            .try_into()
+            .expect("valid invocation path");
+        let content_type = HeaderValue::from_static(CONTENT_TYPE_V1);
+        let mut headers = HeaderMap::from_iter([
+            (http::header::CONTENT_TYPE, content_type.clone()),
+            (http::header::ACCEPT, content_type),
+            (
+                INVOCATION_ID_HEADER_NAME,
+                HeaderValue::try_from(self.invocation_id.to_string())
+                    .expect("invocation id is a valid header"),
+            ),
+        ]);
+        if let Some(key) = self.invocation_target.key()
+            && let Ok(value) = HeaderValue::from_str(urlencoding::encode(key).as_ref())
+        {
+            headers.insert(SERVICE_KEY_HEADER_NAME, value);
+        }
+        headers.extend(deployment.additional_headers.clone());
+        let mut request = Parts::new(
+            Method::Post,
+            Endpoint::Http(address.clone(), Some(http::Version::HTTP_2), auth.clone()),
+            path,
+            headers,
+        );
+        if let Some(key) = self.invocation_target.key() {
+            request = request.with_request_identity_sub_field(key.clone());
+        }
+
+        if let Some(inactivity_timeout) = options.inactivity_timeout {
+            self.inactivity_timeout = inactivity_timeout;
+        }
+        self.span_context = metadata.span_context.clone();
+        self.state = AttemptState::new(metadata.next_result_id.get(), metadata.cancelled);
 
         self.effects
             .attempt_started(deployment.id, u16::try_from(version).unwrap_or(u16::MAX));
 
+        Ok((metadata, options, request))
+    }
+
+    // --- Handshake
+
+    /// Reads the input and the state to preload, opens the stream and sends the `StartMessage`.
+    /// Returns the SDK's side of the stream, and the budget for the reads of the loop. The
+    /// response headers are checked by the loop, when they arrive.
+    async fn handshake<Txn>(
+        &mut self,
+        mut txn: Txn,
+        metadata: &ErAttemptMetadata,
+        options: &InvocationAttemptOptions,
+        request: Parts,
+        mut budget: LendableMemoryPool,
+    ) -> Result<
+        (
+            LocalBoxStream<'static, Result<InputItem, InvokerError>>,
+            LocalMemoryPool,
+        ),
+        InvokerError,
+    >
+    where
+        Txn: InvocationReaderTransaction,
+    {
         // The input and the preloaded state: invocation scope first, then object scope, in one
         // size limit. Each read takes its memory from the budget before it copies anything.
         let (headers, input, mut start_lease) = txn
@@ -289,81 +460,455 @@ where
         };
 
         // Open the stream.
-        let path: PathAndQuery = format!("/invoke/{service_name}/{handler_name}")
-            .try_into()
-            .expect("valid invocation path");
-        let content_type = HeaderValue::from_static(CONTENT_TYPE_V1);
-        let mut request_headers = HeaderMap::from_iter([
-            (http::header::CONTENT_TYPE, content_type.clone()),
-            (http::header::ACCEPT, content_type),
-            (
-                INVOCATION_ID_HEADER_NAME,
-                HeaderValue::try_from(self.invocation_id.to_string())
-                    .expect("invocation id is a valid header"),
-            ),
-        ]);
-        if let Some(key) = self.invocation_target.key()
-            && let Ok(value) = HeaderValue::from_str(urlencoding::encode(key).as_ref())
-        {
-            request_headers.insert(SERVICE_KEY_HEADER_NAME, value);
-        }
-        request_headers.extend(deployment.additional_headers.clone());
-        let mut parts = Parts::new(
-            Method::Post,
-            Endpoint::Http(address.clone(), Some(http::Version::HTTP_2), auth.clone()),
-            path,
-            request_headers,
-        );
-        if let Some(key) = self.invocation_target.key() {
-            parts = parts.with_request_identity_sub_field(key.clone());
-        }
         let (body_tx, body_rx) = mpsc::unbounded_channel();
-        let request = Request::new(parts, new_invoker_body(body_rx));
+        let request = Request::new(request, new_invoker_body(body_rx));
         let response = ResponseStream::new(Box::pin(self.client.call(request)));
-        let input_stream = ErDecoderStream::new(response, self.message_size_limit);
+        let input_stream: LocalBoxStream<'static, _> =
+            Box::pin(ErDecoderStream::new(response, self.message_size_limit));
+        self.body = Some(body_tx);
 
         // The start's memory is released once its bytes are on the wire.
-        body_tx
-            .send(Ok(leased_frame(
-                encode(&Message::Start(start)),
-                Some(start_lease),
-            )))
-            .map_err(|_| InvokerError::UnexpectedClosedRequestStream)?;
+        if !self.write(Message::Start(start), Some(start_lease)) {
+            return Err(InvokerError::UnexpectedClosedRequestStream);
+        }
 
-        let state = AttemptState::new(metadata.next_result_id.get(), metadata.cancelled);
-        let reads = StoreReads {
-            reader,
-            budget,
-            invocation_id: self.invocation_id,
-            service_id,
-        };
-        let attempt_loop = AttemptLoop::new(
-            ActionContext {
-                invocation_id: self.invocation_id,
-                invocation_target: &self.invocation_target,
-                span_context: &metadata.span_context,
-                attempt: self.attempt,
-            },
-            schemas,
-            reads,
-            state,
-            self.effects.clone(),
-            body_tx,
-            inactivity_timeout,
-            self.shutdown_timeout,
-        );
-        let notifications = std::mem::replace(&mut self.notifications, mpsc::unbounded_channel().1);
-        let mut input_stream = Box::pin(input_stream);
-        let output = attempt_loop.run(&mut input_stream, notifications).await;
-        debug!(?output, "Explicit recovery attempt ended");
-        self.effects.ended(output);
-        // The runtime closed its side; the SDK closes after it (D35). Drain what is left, so the
-        // stream ends cleanly instead of being reset.
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            while let Some(Ok(_)) = input_stream.next().await {}
-        })
-        .await;
+        Ok((input_stream, budget))
+    }
+
+    /// Runs the attempt until it ends. `input` is the SDK's side of the stream.
+    async fn bidi_stream_loop<S>(&mut self, input: &mut S, reads: &mut impl ErReads) -> ErTaskOutput
+    where
+        S: Stream<Item = Result<InputItem, InvokerError>> + Unpin,
+    {
+        // The main loop holds the sender while the attempt runs; once it is gone nothing more
+        // arrives, and the task is about to be aborted.
+        let mut notifications_open = true;
+        let mut was_full = false;
+        loop {
+            // Stop reading from the SDK while the main loop hasn't caught up with the effects.
+            let has_capacity = self.effects.has_capacity();
+            if was_full && has_capacity {
+                // Not reading while the queue was full is neither silence nor a missing answer.
+                let now = Instant::now();
+                self.last_activity = now;
+                if self.closed_at.is_some() {
+                    self.closed_at = Some(now);
+                }
+            }
+            was_full = !has_capacity;
+            let silence_deadline = (has_capacity
+                && self.closed_at.is_none()
+                && !self.state.owes()
+                && self.blocked.is_none())
+            .then(|| self.last_activity + self.inactivity_timeout);
+            let shutdown_deadline = self
+                .closed_at
+                .filter(|_| has_capacity)
+                .map(|at| at + self.shutdown_timeout);
+
+            tokio::select! {
+                biased;
+                notification = self.notifications.recv(), if notifications_open => {
+                    let Some(notification) = notification else {
+                        notifications_open = false;
+                        continue;
+                    };
+                    if let Err(output) = self.on_notification(notification, reads).await {
+                        return output;
+                    }
+                }
+                _ = self.effects.capacity(), if !has_capacity => {}
+                item = input.next(), if self.blocked.is_none() && has_capacity => {
+                    match item {
+                        Some(Ok(InputItem::Headers(parts))) => {
+                            if let Err(e) = Self::check_headers(parts) {
+                                return ErTaskOutput::Failed(e);
+                            }
+                        }
+                        Some(Ok(InputItem::Partial)) => {
+                            // The bytes of a message not complete yet end the silence (D56).
+                            self.last_activity = Instant::now();
+                        }
+                        Some(Ok(InputItem::Message(message))) => {
+                            self.last_activity = Instant::now();
+                            if let Some(output) = self.on_message(message, reads).await {
+                                return output;
+                            }
+                        }
+                        // Before or after the close: an end without a last message is a failure.
+                        Some(Err(e)) => {
+                            return ErTaskOutput::Failed(e);
+                        }
+                        None => {
+                            return ErTaskOutput::Failed(InvokerError::ErProtocolViolation(
+                                "the stream ended without a last message".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                _ = sleep_until(silence_deadline.unwrap_or_else(Instant::now)), if silence_deadline.is_some() => {
+                    self.close();
+                }
+                _ = sleep_until(shutdown_deadline.unwrap_or_else(Instant::now)), if shutdown_deadline.is_some() => {
+                    // No last message in the shutdown window: a failure.
+                    return ErTaskOutput::Failed(InvokerError::ErShutdownNotAnswered(
+                        self.shutdown_timeout,
+                    ));
+                }
+                else => {
+                    // Nothing can make progress any more.
+                    return ErTaskOutput::Failed(InvokerError::UnexpectedClosedRequestStream);
+                }
+            }
+        }
+    }
+
+    fn check_headers(mut parts: http::response::Parts) -> Result<(), InvokerError> {
+        if !parts.status.is_success() {
+            return Err(InvokerError::UnexpectedResponse(parts.status));
+        }
+        let expected = HeaderValue::from_static(CONTENT_TYPE_V1);
+        match parts.headers.remove(http::header::CONTENT_TYPE) {
+            Some(ct) if ct == expected => Ok(()),
+            other => Err(InvokerError::UnexpectedContentType(other, expected)),
+        }
+    }
+
+    /// Handles one message of the SDK. `Some` ends the attempt.
+    async fn on_message(
+        &mut self,
+        message: Message,
+        reads: &mut impl ErReads,
+    ) -> Option<ErTaskOutput> {
+        let closed = self.closed_at.is_some();
+        match message {
+            Message::Shutdown(m) => {
+                // The last message: the runtime closes its side as well.
+                self.body = None;
+                if !closed {
+                    // Unasked: a shutdown not for inactivity (D51).
+                    return Some(ErTaskOutput::Restart);
+                }
+                Some(self.decided(m.processed_notifications))
+            }
+            Message::End(m) => {
+                // D35: the runtime closes as soon as it has the last message.
+                self.body = None;
+                Some(match m.output {
+                    Some(proto::end_message::Output::Value(v)) => {
+                        ErTaskOutput::End(ResponseResult::Success(v.content))
+                    }
+                    Some(proto::end_message::Output::Failure(f)) => {
+                        ErTaskOutput::End(ResponseResult::Failure(to_invocation_error(f)))
+                    }
+                    None => ErTaskOutput::Failed(InvokerError::ErProtocolViolation(
+                        "EndMessage without an output".to_owned(),
+                    )),
+                })
+            }
+            Message::Error(m) => {
+                self.body = None;
+                let behavior = match proto::ErrorBehavior::try_from(m.behavior)
+                    .unwrap_or(proto::ErrorBehavior::Retry)
+                {
+                    proto::ErrorBehavior::Retry => {
+                        RequestedErrorBehavior::retry(m.next_retry_delay.map(Duration::from_millis))
+                    }
+                    proto::ErrorBehavior::Pause => RequestedErrorBehavior::Pause,
+                    proto::ErrorBehavior::Fail => RequestedErrorBehavior::Fail,
+                };
+                let mut error =
+                    InvocationError::new(u16::try_from(m.code).unwrap_or(500), m.message)
+                        .with_metadata_vec(
+                            m.metadata.into_iter().map(|m| (m.key, m.value)).collect(),
+                        );
+                if !m.stacktrace.is_empty() {
+                    error = error.with_stacktrace(m.stacktrace);
+                }
+                Some(ErTaskOutput::Failed(InvokerError::SdkV2(
+                    SdkInvocationErrorV2 {
+                        related_command: None,
+                        requested_error_behavior: behavior,
+                        error: error.into(),
+                    },
+                )))
+            }
+            Message::Heartbeat(_) => {
+                if closed {
+                    self.crossed = true;
+                }
+                None
+            }
+            Message::Start(_) | Message::ResultNotification(_) | Message::SignalNotification(_) => {
+                Some(ErTaskOutput::Failed(InvokerError::ErProtocolViolation(
+                    format!("message {:?} sent in the wrong direction", message.ty()),
+                )))
+            }
+            action => {
+                if closed {
+                    // D39: the action crossed the shutdown. It is still applied.
+                    self.crossed = true;
+                }
+                let classified = ActionContext {
+                    invocation_id: self.invocation_id,
+                    invocation_target: &self.invocation_target,
+                    span_context: &self.span_context,
+                    attempt: self.attempt,
+                }
+                .classify(action, &mut self.state, self.schemas.live_load());
+                match classified {
+                    Err(v) => Some(ErTaskOutput::Failed(InvokerError::ErProtocolViolation(v.0))),
+                    Ok(Classified::Propose {
+                        action,
+                        internal,
+                        external,
+                        events,
+                    }) => {
+                        for event in events {
+                            self.effects.journal_event(event);
+                        }
+                        self.state.propose(internal, external);
+                        self.effects.action(action);
+                        None
+                    }
+                    Ok(Classified::Events { events, internal }) => {
+                        for event in events {
+                            self.effects.journal_event(event);
+                        }
+                        // Nothing to apply: what it owes waits only for what came before.
+                        for (result_id, result) in self.state.owe(internal) {
+                            self.write_result(result_id, result, None);
+                        }
+                        None
+                    }
+                    Ok(Classified::Answer(results)) => {
+                        for (result_id, result) in results {
+                            self.write_result(result_id, result, None);
+                        }
+                        None
+                    }
+                    Ok(Classified::Read { read, event }) => {
+                        if let Some(event) = event {
+                            self.effects.journal_event(event);
+                        }
+                        if self.state.all_applied() {
+                            self.serve(read, reads)
+                                .await
+                                .err()
+                                .map(ErTaskOutput::Failed)
+                        } else {
+                            // Stop reading until every earlier action is applied (G6).
+                            self.blocked = Some(read);
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles what the partition processor forwards to the attempt. `Err` ends the attempt.
+    async fn on_notification(
+        &mut self,
+        notification: ErNotification,
+        reads: &mut impl ErReads,
+    ) -> Result<(), ErTaskOutput> {
+        match notification {
+            ErNotification::Applied => {
+                for (result_id, result) in self.state.applied() {
+                    self.write_result(result_id, result, None);
+                }
+                if self.state.all_applied()
+                    && let Some(read) = self.blocked.take()
+                {
+                    self.serve(read, reads)
+                        .await
+                        .map_err(ErTaskOutput::Failed)?;
+                }
+            }
+            ErNotification::Result { result_id, result } => {
+                if self.state.on_result_forward(result_id) {
+                    self.write_result(result_id, from_response_result(result), None);
+                } else {
+                    trace!("Dropping result {result_id}: the attempt does not wait for it");
+                }
+            }
+            ErNotification::Signal { name, index } => {
+                // Counted whether or not a read waits for it (D34).
+                let waiters = self.state.on_signal_forward(&name, index);
+                if waiters.is_empty() {
+                    return Ok(());
+                }
+                if self.body.is_none() {
+                    // After the close nothing can be sent: the reads stay unanswered.
+                    self.notified_after_close = true;
+                    return Ok(());
+                }
+                // The value is stored before the notification is sent: read it now that a read
+                // waits for it.
+                let (result, lease) = reads
+                    .read_signal(&name, index)
+                    .await
+                    .map_err(ErTaskOutput::Failed)?
+                    .ok_or_else(|| {
+                        ErTaskOutput::Failed(InvokerError::ErMissingSignal {
+                            name: name.to_string(),
+                            index,
+                        })
+                    })?;
+                // The lease goes with the last frame that carries the value.
+                let mut lease = Some(lease);
+                let last = waiters.len() - 1;
+                for (i, (result_id, record)) in waiters.into_iter().enumerate() {
+                    let lease = if i == last { lease.take() } else { None };
+                    self.deliver_signal(result_id, record, result.clone(), lease);
+                }
+            }
+            ErNotification::Cancel => {
+                if self.state.on_cancel_forward() {
+                    self.notify(
+                        SignalNotificationMessage {
+                            signal_id: BuiltInSignal::Cancel.into(),
+                        }
+                        .into(),
+                        None,
+                    );
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Serves a read of the latest committed state: every action sent before it is applied.
+    async fn serve(&mut self, read: Read, reads: &mut impl ErReads) -> Result<(), InvokerError> {
+        trace!(?read, "Serving a read");
+        match read {
+            Read::GetState {
+                scope,
+                key,
+                result_id,
+            } => match reads.get_state(scope, &key).await? {
+                Some((content, lease)) => self.write_result(result_id, value(content), Some(lease)),
+                None => self.write_result(result_id, void(), None),
+            },
+            Read::GetStateKeys { scope, result_id } => {
+                let (keys, lease) = reads.get_state_keys(scope).await?;
+                self.write_result(
+                    result_id,
+                    NotificationResult::StateKeys(StateKeys { keys }),
+                    Some(lease),
+                );
+            }
+            Read::Signal {
+                name,
+                index,
+                result_id,
+                record,
+            } => match reads.read_signal(&name, index).await? {
+                Some((result, lease)) => {
+                    self.deliver_signal(result_id, record, result, Some(lease))
+                }
+                None => self.state.wait_signal(name, index, result_id, record),
+            },
+            Read::Barrier { result_id } => self.write_result(result_id, void(), None),
+        }
+        Ok(())
+    }
+
+    /// The SDK answered the shutdown with its last message: restart or suspend.
+    fn decided(&self, processed: u32) -> ErTaskOutput {
+        let facts = ShutdownFacts {
+            closed_for_inactivity: self.closed_at.is_some(),
+            processed,
+            sent: self.state.sent,
+            notified_after_close: self.notified_after_close,
+            crossed: self.crossed,
+            external_outstanding: self.state.has_external(),
+            received_forwards: self.state.received_forwards,
+        };
+        let decision = decide(&facts);
+        debug!(?facts, ?decision, "Attempt shut down");
+        match decision {
+            Decision::Restart(_) => ErTaskOutput::Restart,
+            Decision::Suspend {
+                received_notifications,
+            } => ErTaskOutput::Suspend {
+                received_notifications,
+            },
+            Decision::Violation(v) => ErTaskOutput::Failed(InvokerError::ErProtocolViolation(v)),
+        }
+    }
+
+    // --- Writes to the SDK
+
+    /// Writes a message to the SDK. `lease` is released once the bytes are on the wire. Returns
+    /// false when the runtime's side is closed.
+    fn write(&mut self, message: Message, lease: Option<LocalMemoryLease>) -> bool {
+        let Some(body) = &self.body else {
+            return false;
+        };
+        if body
+            .send(Ok(leased_frame(encode(&message), lease)))
+            .is_err()
+        {
+            // The request body is gone: what the SDK did not get counts as not sent.
+            return false;
+        }
+        self.last_activity = Instant::now();
+        true
+    }
+
+    /// Writes a notification: counted in `sent`, or, after the close, in `notified_after_close`.
+    fn notify(&mut self, message: Message, lease: Option<LocalMemoryLease>) {
+        if self.write(message, lease) {
+            self.state.sent += 1;
+        } else {
+            self.notified_after_close = true;
+        }
+    }
+
+    fn write_result(
+        &mut self,
+        result_id: u32,
+        result: NotificationResult,
+        lease: Option<LocalMemoryLease>,
+    ) {
+        self.notify(
+            ResultNotificationMessage {
+                result_id,
+                result: Some(result),
+            }
+            .into(),
+            lease,
+        );
+    }
+
+    /// Writes what a signal read gets. The invoker answers it itself, so it also generates the
+    /// event of the result, when the read is recorded and the result can still reach the SDK.
+    fn deliver_signal(
+        &mut self,
+        result_id: u32,
+        record: Option<RecordLevel>,
+        result: SignalResult,
+        lease: Option<LocalMemoryLease>,
+    ) {
+        if let Some(level) = record
+            && self.body.is_some()
+        {
+            self.effects
+                .journal_event(Event::ResultReceived(ResultReceivedEvent {
+                    attempt: self.attempt,
+                    result_id,
+                    result: recorded_signal(&result, level),
+                }));
+        }
+        self.write_result(result_id, from_signal_result(result), lease);
+    }
+
+    fn close(&mut self) {
+        debug!("Closing the runtime's side of the stream: silent for the inactivity timeout");
+        self.body = None;
+        self.closed_at = Some(Instant::now());
     }
 }
 
@@ -516,467 +1061,6 @@ trait ErReads {
 /// Where the attempt writes the frames of the request body.
 type BodySender = mpsc::UnboundedSender<Result<Frame<Bytes>, Infallible>>;
 
-struct AttemptLoop<'a, RD, RS> {
-    pub ctx: ActionContext<'a>,
-    pub resolver: &'a RS,
-    pub reads: RD,
-    pub state: AttemptState,
-    /// Non-terminal effects go here, in order.
-    pub effects: EffectSink,
-    pub body: Option<BodySender>,
-    pub inactivity_timeout: Duration,
-    pub shutdown_timeout: Duration,
-    // -- What the decision needs.
-    closed_at: Option<Instant>,
-    crossed: bool,
-    notified_after_close: bool,
-    last_activity: Instant,
-    blocked: Option<Read>,
-}
-
-impl<'a, RD: ErReads, RS: InvocationTargetResolver> AttemptLoop<'a, RD, RS> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        ctx: ActionContext<'a>,
-        resolver: &'a RS,
-        reads: RD,
-        state: AttemptState,
-        effects: EffectSink,
-        body: BodySender,
-        inactivity_timeout: Duration,
-        shutdown_timeout: Duration,
-    ) -> Self {
-        Self {
-            ctx,
-            resolver,
-            reads,
-            state,
-            effects,
-            body: Some(body),
-            inactivity_timeout,
-            shutdown_timeout,
-            closed_at: None,
-            crossed: false,
-            notified_after_close: false,
-            last_activity: Instant::now(),
-            blocked: None,
-        }
-    }
-
-    /// Writes a message to the SDK. `lease` is released once the bytes are on the wire. Returns
-    /// false when the runtime's side is closed.
-    fn write(&mut self, message: Message, lease: Option<LocalMemoryLease>) -> bool {
-        let Some(body) = &self.body else {
-            return false;
-        };
-        if body
-            .send(Ok(leased_frame(encode(&message), lease)))
-            .is_err()
-        {
-            // The request body is gone: what the SDK did not get counts as not sent.
-            return false;
-        }
-        self.last_activity = Instant::now();
-        true
-    }
-
-    /// Writes a notification: counted in `sent`, or, after the close, in `notified_after_close`.
-    fn notify(&mut self, message: Message, lease: Option<LocalMemoryLease>) {
-        if self.write(message, lease) {
-            self.state.sent += 1;
-        } else {
-            self.notified_after_close = true;
-        }
-    }
-
-    fn write_result(
-        &mut self,
-        result_id: u32,
-        result: NotificationResult,
-        lease: Option<LocalMemoryLease>,
-    ) {
-        self.notify(
-            ResultNotificationMessage {
-                result_id,
-                result: Some(result),
-            }
-            .into(),
-            lease,
-        );
-    }
-
-    fn close(&mut self) {
-        debug!("Closing the runtime's side of the stream: silent for the inactivity timeout");
-        self.body = None;
-        self.closed_at = Some(Instant::now());
-    }
-
-    /// Writes what a signal read gets. The invoker answers it itself, so it also generates the
-    /// event of the result, when the read is recorded and the result can still reach the SDK.
-    fn deliver_signal(
-        &mut self,
-        result_id: u32,
-        record: Option<RecordLevel>,
-        result: SignalResult,
-        lease: Option<LocalMemoryLease>,
-    ) {
-        if let Some(level) = record
-            && self.body.is_some()
-        {
-            self.effects
-                .journal_event(Event::ResultReceived(ResultReceivedEvent {
-                    attempt: self.ctx.attempt,
-                    result_id,
-                    result: recorded_signal(&result, level),
-                }));
-        }
-        self.write_result(result_id, from_signal_result(result), lease);
-    }
-
-    async fn serve(&mut self, read: Read) -> Result<(), InvokerError> {
-        trace!(?read, "Serving a read");
-        match read {
-            Read::GetState {
-                scope,
-                key,
-                result_id,
-            } => match self.reads.get_state(scope, &key).await? {
-                Some((content, lease)) => self.write_result(result_id, value(content), Some(lease)),
-                None => self.write_result(result_id, void(), None),
-            },
-            Read::GetStateKeys { scope, result_id } => {
-                let (keys, lease) = self.reads.get_state_keys(scope).await?;
-                self.write_result(result_id, state_keys(keys), Some(lease));
-            }
-            Read::Signal {
-                name,
-                index,
-                result_id,
-                record,
-            } => match self.reads.read_signal(&name, index).await? {
-                Some((result, lease)) => {
-                    self.deliver_signal(result_id, record, result, Some(lease))
-                }
-                None => self.state.wait_signal(name, index, result_id, record),
-            },
-            Read::Barrier { result_id } => self.write_result(result_id, void(), None),
-        }
-        Ok(())
-    }
-
-    async fn on_notification(&mut self, notification: ErNotification) -> Result<(), ErTaskOutput> {
-        match notification {
-            ErNotification::Applied => {
-                for (result_id, result) in self.state.applied() {
-                    self.write_result(result_id, result, None);
-                }
-                if self.state.all_applied()
-                    && let Some(read) = self.blocked.take()
-                {
-                    self.serve(read).await.map_err(ErTaskOutput::Failed)?;
-                }
-            }
-            ErNotification::Result { result_id, result } => {
-                if self.state.on_result_forward(result_id) {
-                    self.write_result(result_id, from_response_result(result), None);
-                } else {
-                    trace!("Dropping result {result_id}: the attempt does not wait for it");
-                }
-            }
-            ErNotification::Signal { name, index } => {
-                // Counted whether or not a read waits for it (D34).
-                let waiters = self.state.on_signal_forward(&name, index);
-                if waiters.is_empty() {
-                    return Ok(());
-                }
-                if self.body.is_none() {
-                    // After the close nothing can be sent: the reads stay unanswered.
-                    self.notified_after_close = true;
-                    return Ok(());
-                }
-                // The value is stored before the notification is sent: read it now that a read
-                // waits for it.
-                let (result, lease) = self
-                    .reads
-                    .read_signal(&name, index)
-                    .await
-                    .map_err(ErTaskOutput::Failed)?
-                    .ok_or_else(|| {
-                        ErTaskOutput::Failed(InvokerError::ErMissingSignal {
-                            name: name.to_string(),
-                            index,
-                        })
-                    })?;
-                // The lease goes with the last frame that carries the value.
-                let mut lease = Some(lease);
-                let last = waiters.len() - 1;
-                for (i, (result_id, record)) in waiters.into_iter().enumerate() {
-                    let lease = if i == last { lease.take() } else { None };
-                    self.deliver_signal(result_id, record, result.clone(), lease);
-                }
-            }
-            ErNotification::Cancel => {
-                if self.state.on_cancel_forward() {
-                    self.notify(
-                        SignalNotificationMessage {
-                            signal_id: BuiltInSignal::Cancel.into(),
-                        }
-                        .into(),
-                        None,
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn check_headers(&mut self, mut parts: http::response::Parts) -> Result<(), InvokerError> {
-        if !parts.status.is_success() {
-            return Err(InvokerError::UnexpectedResponse(parts.status));
-        }
-        let expected = HeaderValue::from_static(CONTENT_TYPE_V1);
-        match parts.headers.remove(http::header::CONTENT_TYPE) {
-            Some(ct) if ct == expected => Ok(()),
-            other => Err(InvokerError::UnexpectedContentType(other, expected)),
-        }
-    }
-
-    /// The SDK answered the shutdown with its last message: restart or suspend.
-    fn decided(&self, processed: u32) -> ErTaskOutput {
-        let facts = ShutdownFacts {
-            closed_for_inactivity: self.closed_at.is_some(),
-            processed,
-            sent: self.state.sent,
-            notified_after_close: self.notified_after_close,
-            crossed: self.crossed,
-            external_outstanding: self.state.has_external(),
-            received_forwards: self.state.received_forwards,
-        };
-        let decision = decide(&facts);
-        debug!(?facts, ?decision, "Attempt shut down");
-        match decision {
-            Decision::Restart(_) => ErTaskOutput::Restart,
-            Decision::Suspend {
-                received_notifications,
-            } => ErTaskOutput::Suspend {
-                received_notifications,
-            },
-            Decision::Violation(v) => ErTaskOutput::Failed(InvokerError::ErProtocolViolation(v)),
-        }
-    }
-
-    /// Handles one message of the SDK. `Some` ends the attempt.
-    async fn on_message(&mut self, message: Message) -> Option<ErTaskOutput> {
-        let closed = self.closed_at.is_some();
-        match message {
-            Message::Shutdown(m) => {
-                // The last message: the runtime closes its side as well.
-                self.body = None;
-                if !closed {
-                    // Unasked: a shutdown not for inactivity (D51).
-                    return Some(ErTaskOutput::Restart);
-                }
-                Some(self.decided(m.processed_notifications))
-            }
-            Message::End(m) => {
-                // D35: the runtime closes as soon as it has the last message.
-                self.body = None;
-                Some(match m.output {
-                    Some(proto::end_message::Output::Value(v)) => {
-                        ErTaskOutput::End(ResponseResult::Success(v.content))
-                    }
-                    Some(proto::end_message::Output::Failure(f)) => {
-                        ErTaskOutput::End(ResponseResult::Failure(to_invocation_error(f)))
-                    }
-                    None => ErTaskOutput::Failed(InvokerError::ErProtocolViolation(
-                        "EndMessage without an output".to_owned(),
-                    )),
-                })
-            }
-            Message::Error(m) => {
-                self.body = None;
-                let behavior = match proto::ErrorBehavior::try_from(m.behavior)
-                    .unwrap_or(proto::ErrorBehavior::Retry)
-                {
-                    proto::ErrorBehavior::Retry => {
-                        RequestedErrorBehavior::retry(m.next_retry_delay.map(Duration::from_millis))
-                    }
-                    proto::ErrorBehavior::Pause => RequestedErrorBehavior::Pause,
-                    proto::ErrorBehavior::Fail => RequestedErrorBehavior::Fail,
-                };
-                let mut error =
-                    InvocationError::new(u16::try_from(m.code).unwrap_or(500), m.message)
-                        .with_metadata_vec(
-                            m.metadata.into_iter().map(|m| (m.key, m.value)).collect(),
-                        );
-                if !m.stacktrace.is_empty() {
-                    error = error.with_stacktrace(m.stacktrace);
-                }
-                Some(ErTaskOutput::Failed(InvokerError::SdkV2(
-                    SdkInvocationErrorV2 {
-                        related_command: None,
-                        requested_error_behavior: behavior,
-                        error: error.into(),
-                    },
-                )))
-            }
-            Message::Heartbeat(_) => {
-                if closed {
-                    self.crossed = true;
-                }
-                None
-            }
-            Message::Start(_) | Message::ResultNotification(_) | Message::SignalNotification(_) => {
-                Some(ErTaskOutput::Failed(InvokerError::ErProtocolViolation(
-                    format!("message {:?} sent in the wrong direction", message.ty()),
-                )))
-            }
-            action => {
-                if closed {
-                    // D39: the action crossed the shutdown. It is still applied.
-                    self.crossed = true;
-                }
-                match self.ctx.classify(action, &mut self.state, self.resolver) {
-                    Err(v) => Some(ErTaskOutput::Failed(InvokerError::ErProtocolViolation(v.0))),
-                    Ok(Classified::Propose {
-                        action,
-                        internal,
-                        external,
-                        events,
-                    }) => {
-                        for event in events {
-                            self.effects.journal_event(event);
-                        }
-                        self.state.propose(internal, external);
-                        self.effects.action(action);
-                        None
-                    }
-                    Ok(Classified::Events { events, internal }) => {
-                        for event in events {
-                            self.effects.journal_event(event);
-                        }
-                        // Nothing to apply: what it owes waits only for what came before.
-                        for (result_id, result) in self.state.owe(internal) {
-                            self.write_result(result_id, result, None);
-                        }
-                        None
-                    }
-                    Ok(Classified::Answer(results)) => {
-                        for (result_id, result) in results {
-                            self.write_result(result_id, result, None);
-                        }
-                        None
-                    }
-                    Ok(Classified::Read { read, event }) => {
-                        if let Some(event) = event {
-                            self.effects.journal_event(event);
-                        }
-                        if self.state.all_applied() {
-                            self.serve(read).await.err().map(ErTaskOutput::Failed)
-                        } else {
-                            // Stop reading until every earlier action is applied (G6).
-                            self.blocked = Some(read);
-                            None
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Runs the attempt until it ends. `input` is the SDK's side of the stream.
-    async fn run<S>(
-        mut self,
-        input: &mut S,
-        mut notifications: mpsc::UnboundedReceiver<ErNotification>,
-    ) -> ErTaskOutput
-    where
-        S: Stream<Item = Result<InputItem, InvokerError>> + Unpin,
-    {
-        // The main loop holds the sender while the attempt runs; once it is gone nothing more
-        // arrives, and the task is about to be aborted.
-        let mut notifications_open = true;
-        let mut was_full = false;
-        loop {
-            // Stop reading from the SDK while the main loop hasn't caught up with the effects.
-            let has_capacity = self.effects.has_capacity();
-            if was_full && has_capacity {
-                // Not reading while the queue was full is neither silence nor a missing answer.
-                let now = Instant::now();
-                self.last_activity = now;
-                if self.closed_at.is_some() {
-                    self.closed_at = Some(now);
-                }
-            }
-            was_full = !has_capacity;
-            let silence_deadline = (has_capacity
-                && self.closed_at.is_none()
-                && !self.state.owes()
-                && self.blocked.is_none())
-            .then(|| self.last_activity + self.inactivity_timeout);
-            let shutdown_deadline = self
-                .closed_at
-                .filter(|_| has_capacity)
-                .map(|at| at + self.shutdown_timeout);
-
-            tokio::select! {
-                biased;
-                notification = notifications.recv(), if notifications_open => {
-                    let Some(notification) = notification else {
-                        notifications_open = false;
-                        continue;
-                    };
-                    if let Err(output) = self.on_notification(notification).await {
-                        return output;
-                    }
-                }
-                _ = self.effects.capacity(), if !has_capacity => {}
-                item = input.next(), if self.blocked.is_none() && has_capacity => {
-                    match item {
-                        Some(Ok(InputItem::Headers(parts))) => {
-                            if let Err(e) = self.check_headers(parts) {
-                                return ErTaskOutput::Failed(e);
-                            }
-                        }
-                        Some(Ok(InputItem::Partial)) => {
-                            // The bytes of a message not complete yet end the silence (D56).
-                            self.last_activity = Instant::now();
-                        }
-                        Some(Ok(InputItem::Message(message))) => {
-                            self.last_activity = Instant::now();
-                            if let Some(output) = self.on_message(message).await {
-                                return output;
-                            }
-                        }
-                        // Before or after the close: an end without a last message is a failure.
-                        Some(Err(e)) => {
-                            return ErTaskOutput::Failed(e);
-                        }
-                        None => {
-                            return ErTaskOutput::Failed(InvokerError::ErProtocolViolation(
-                                "the stream ended without a last message".to_owned(),
-                            ));
-                        }
-                    }
-                }
-                _ = sleep_until(silence_deadline.unwrap_or_else(Instant::now)), if silence_deadline.is_some() => {
-                    self.close();
-                }
-                _ = sleep_until(shutdown_deadline.unwrap_or_else(Instant::now)), if shutdown_deadline.is_some() => {
-                    // No last message in the shutdown window: a failure.
-                    return ErTaskOutput::Failed(InvokerError::ErShutdownNotAnswered(
-                        self.shutdown_timeout,
-                    ));
-                }
-                else => {
-                    // Nothing can make progress any more.
-                    return ErTaskOutput::Failed(InvokerError::UnexpectedClosedRequestStream);
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -991,9 +1075,9 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
-    use restate_types::invocation::{
-        InvocationTargetType, ServiceInvocationSpanContext, ServiceType, VirtualObjectHandlerType,
-    };
+    use restate_service_client::AssumeRoleCacheMode;
+    use restate_types::config::ServiceClientOptions;
+    use restate_types::invocation::{InvocationTargetType, ServiceType, VirtualObjectHandlerType};
     use restate_types::journal_events::{
         ActionRecordedEvent, Payload, RecordedAction, RecordedResult, SpanStartedEvent,
     };
@@ -1116,7 +1200,6 @@ mod tests {
         driver: impl FnOnce(Harness) -> F,
     ) -> ErTaskOutput {
         let target = InvocationTarget::mock_virtual_object();
-        let span_context = ServiceInvocationSpanContext::empty();
         let mut resolver = MockInvocationTargetResolver::default();
         resolver.add(
             "callee",
@@ -1135,28 +1218,36 @@ mod tests {
         let effects_tx = Rc::new(effects_rx.sender(NonZeroUsize::new(capacity).unwrap()));
         let (body_tx, body_rx) = mpsc::unbounded_channel();
         let signals = Signals::default();
-        let attempt_loop = AttemptLoop::new(
-            ActionContext {
-                invocation_id,
-                invocation_target: &target,
-                span_context: &span_context,
-                attempt: 1,
-            },
-            &resolver,
-            FakeReads {
-                pool: LocalMemoryPool::unlimited(),
-                signals: Rc::clone(&signals),
-            },
-            AttemptState::new(1, false),
+        let mut task = ErTask::new(
+            // Not used: the loop gets its stream from the test.
+            ServiceClient::from_options(
+                &ServiceClientOptions::default(),
+                AssumeRoleCacheMode::None,
+            )
+            .unwrap(),
+            Live::from_value(resolver),
+            invocation_id,
+            target,
+            1,
+            None,
+            None,
+            TIMEOUT,
+            TIMEOUT,
+            usize::MAX,
+            usize::MAX,
             EffectSink {
                 tx: effects_tx,
                 invocation_id,
                 fencing_token: 0,
             },
-            body_tx,
-            TIMEOUT,
-            TIMEOUT,
+            notifications_rx,
         );
+        // What the handshake leaves: the runtime's side of the stream, open.
+        task.body = Some(body_tx);
+        let mut reads = FakeReads {
+            pool: LocalMemoryPool::unlimited(),
+            signals: Rc::clone(&signals),
+        };
         let harness = Harness {
             input: input_tx,
             notifications: notifications_tx,
@@ -1167,11 +1258,7 @@ mod tests {
         };
         let (output, ()) = join(
             async move {
-                attempt_loop
-                    .run(
-                        &mut UnboundedReceiverStream::new(input_rx),
-                        notifications_rx,
-                    )
+                task.bidi_stream_loop(&mut UnboundedReceiverStream::new(input_rx), &mut reads)
                     .await
             },
             driver(harness),
