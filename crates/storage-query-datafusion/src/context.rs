@@ -85,16 +85,13 @@ impl DataFusionQueryEngine {
         {
             limiter.try_consume_one()?;
         }
-        if Configuration::pinned().common.disable_config_sql_table {
+        let config = Configuration::pinned();
+        if config.common.disable_config_sql_table {
             opts.excluded_tables.push(ConfigTable::identity());
         }
         // The statistics tables are shown where indexing is enabled, also when
         // `disable-index-reads` turns off the planner's index reads.
-        if !Configuration::pinned()
-            .common
-            .experimental
-            .is_indexes_enabled()
-        {
+        if !config.common.experimental.is_indexes_enabled() {
             use crate::stats::{
                 SysDeploymentStatsTable, SysServiceStatsTable, SysVirtualObjectStatsTable,
             };
@@ -104,6 +101,15 @@ impl DataFusionQueryEngine {
                 SysDeploymentStatsTable::identity(),
                 SysVirtualObjectStatsTable::identity(),
             ]);
+        }
+        if !config
+            .common
+            .experimental
+            .is_most_active_targets_table_enabled()
+        {
+            use crate::most_active_targets::schema::SysMostActiveTargetsTable;
+            opts.excluded_tables
+                .push(SysMostActiveTargetsTable::identity());
         }
         let ctx = self.env.create_session(&opts)?;
         Ok(Arc::new(RestateQuerySession {

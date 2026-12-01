@@ -34,6 +34,7 @@ mod live_scanners;
 mod locks;
 pub mod log;
 pub mod loglet_worker;
+mod most_active_targets;
 pub mod node;
 pub mod node_fan_out;
 pub mod partition;

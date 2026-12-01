@@ -11,6 +11,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ahash::RandomState;
@@ -22,7 +23,9 @@ use tokio::time::Instant;
 
 use restate_types::identifiers::PartitionKey;
 use restate_types::invocation::InvocationTarget;
+use restate_types::time::MillisSinceEpoch;
 use restate_util_string::ReString;
+use restate_worker_api::MostActiveTargetEntry;
 
 /// Length of the window over which the actions of a partition key are summed up.
 const WINDOW: Duration = Duration::from_mins(1);
@@ -33,9 +36,14 @@ const CAPACITY: usize = 1024;
 const TARGETS_PER_KEY: usize = 4;
 /// Number of counters of the admission filter, used once all `CAPACITY` slots are taken.
 const FILTER_BUCKETS: usize = 16 * 1024;
+/// Number of partition keys with the most own actions reported per window.
+const TOP_PARTITION_KEYS: usize = 25;
+/// Partition keys with less own actions than this percentage of their partition's are not
+/// reported, so that partitions without a busy key report nothing.
+const MIN_PARTITION_KEY_PERCENT: u64 = 1;
 
-/// Counts the partition keys whose actions within a window reach a threshold, using Filtered
-/// Space-Saving (Homem and Carvalho, 2010):
+/// Finds the partition keys with the most actions within a window, and counts those reaching a
+/// threshold, using Filtered Space-Saving (Homem and Carvalho, 2010):
 ///
 /// - Up to `CAPACITY` partition keys are tracked in slots, each with a count and the part of that
 ///   count it inherited when it took the slot, so its own actions are `count - inherited`.
@@ -56,9 +64,14 @@ const FILTER_BUCKETS: usize = 16 * 1024;
 ///
 /// Each tracked partition key also breaks its actions down by service and key, because several
 /// services, keys and scopes can share a partition key. See [`record_target`].
+///
+/// Invocations of services without key or scope only count towards the partition's actions.
 #[derive(Debug)]
 pub(super) struct HotKeyTracker {
-    threshold: NonZeroU64,
+    /// The hot partition keys of a window are counted if set.
+    threshold: Option<NonZeroU64>,
+    /// Actions of the current window, across all partition keys.
+    partition_actions: u64,
     /// The tracked partition keys, allocated for all `CAPACITY` of them up front. A slot keeps its
     /// index until it is evicted, so the heap can refer to it.
     slots: IndexMap<PartitionKey, Slot, RandomState>,
@@ -77,6 +90,11 @@ pub(super) struct HotKeyTracker {
     /// Picks the service and key that takes over a breakdown entry.
     rng: SmallRng,
     window_started_at: Instant,
+    /// Wall-clock time of `window_started_at`, as shown to users.
+    window_started_at_ms: MillisSinceEpoch,
+    /// Services and keys of the top partition keys of the last completed window, in ascending
+    /// order of partition key and then descending order of actions.
+    last_window: Arc<[MostActiveTargetEntry]>,
 }
 
 #[derive(Debug)]
@@ -88,15 +106,18 @@ struct Slot {
 }
 
 impl HotKeyTracker {
-    pub(super) fn new(threshold: NonZeroU64) -> Self {
+    pub(super) fn new(threshold: Option<NonZeroU64>) -> Self {
         Self {
             threshold,
+            partition_actions: 0,
             slots: IndexMap::with_capacity_and_hasher(CAPACITY, RandomState::new()),
             heap: BinaryHeap::new(),
             filter: Box::default(),
             lowest_hint: 0,
             rng: rand::make_rng(),
             window_started_at: Instant::now(),
+            window_started_at_ms: MillisSinceEpoch::now(),
+            last_window: Arc::default(),
         }
     }
 
@@ -106,6 +127,12 @@ impl HotKeyTracker {
         target: &InvocationTarget,
         actions: u64,
     ) {
+        self.partition_actions = self.partition_actions.saturating_add(actions);
+        // An invocation of a service without key or scope gets the partition key of its random
+        // invocation id, so its partition key can't be hot and would only crowd out others.
+        if target.key().is_none() && target.scope().is_none() {
+            return;
+        }
         if let Some(slot) = self.slots.get_mut(&partition_key) {
             slot.count = slot.count.saturating_add(actions);
             record_target(&mut slot.targets, target, actions, &mut self.rng);
@@ -193,23 +220,74 @@ impl HotKeyTracker {
         }
     }
 
-    /// Returns the number of hot partition keys if the current window has elapsed, and starts a
-    /// new one.
-    pub(super) fn maybe_rotate(&mut self, now: Instant) -> Option<usize> {
+    /// Ends the current window if it has elapsed, keeping its `TOP_PARTITION_KEYS` partition keys
+    /// with the most own actions, and starts a new one. Returns the number of partition keys whose
+    /// own actions reached the threshold, if one is set. `now_ms` is the wall-clock time of `now`.
+    pub(super) fn maybe_rotate(&mut self, now: Instant, now_ms: MillisSinceEpoch) -> Option<usize> {
         if now.duration_since(self.window_started_at) < WINDOW {
             return None;
         }
 
-        let count = self
+        // (own actions, index) of the slots, most own actions first.
+        let mut ranked: Vec<_> = self
             .slots
-            .drain(..)
-            .filter(|(_, slot)| slot.count.saturating_sub(slot.inherited) >= self.threshold.get())
-            .count();
+            .values()
+            .map(|slot| slot.count.saturating_sub(slot.inherited))
+            .enumerate()
+            .filter(|&(_, own)| own > 0)
+            .map(|(index, own)| (own, index))
+            .collect();
+        let hot = self.threshold.map(|threshold| {
+            ranked
+                .iter()
+                .filter(|(own, _)| *own >= threshold.get())
+                .count()
+        });
+        ranked.retain(|&(own, _)| {
+            own.saturating_mul(100)
+                >= self
+                    .partition_actions
+                    .saturating_mul(MIN_PARTITION_KEY_PERCENT)
+        });
+        ranked.sort_unstable_by_key(|&(own, _)| Reverse(own));
+        ranked.truncate(TOP_PARTITION_KEYS);
+
+        let mut entries = Vec::new();
+        for (partition_key_actions, index) in ranked {
+            let Some((&partition_key, slot)) = self.slots.get_index_mut(index) else {
+                continue;
+            };
+            entries.extend(std::mem::take(&mut slot.targets).into_iter().map(|target| {
+                MostActiveTargetEntry {
+                    partition_key,
+                    partition_key_actions,
+                    partition_actions: self.partition_actions,
+                    actions: target.count.saturating_sub(target.inherited),
+                    scope: target.scope,
+                    service_name: target.service_name,
+                    service_key: target.service_key,
+                    window_start: self.window_started_at_ms,
+                    window_end: now_ms,
+                }
+            }));
+        }
+        entries.sort_unstable_by_key(|entry| (entry.partition_key, Reverse(entry.actions)));
+        self.last_window = entries.into();
+
+        self.slots.clear();
         self.heap.clear();
         self.filter.fill(0);
         self.lowest_hint = 0;
+        self.partition_actions = 0;
         self.window_started_at = now;
-        Some(count)
+        self.window_started_at_ms = now_ms;
+        hot
+    }
+
+    /// Services and keys of the top partition keys of the last completed window, in ascending
+    /// order of partition key and then descending order of actions.
+    pub(super) fn last_window(&self) -> &Arc<[MostActiveTargetEntry]> {
+        &self.last_window
     }
 }
 
@@ -327,10 +405,12 @@ mod tests {
 
     #[test]
     fn counts_partition_keys_reaching_threshold_per_window() {
-        let mut tracker = HotKeyTracker::new(NonZeroU64::new(10).unwrap());
+        let mut tracker = HotKeyTracker::new(NonZeroU64::new(10));
         let start = tracker.window_started_at;
-        let rotate =
-            |tracker: &mut HotKeyTracker, elapsed: Duration| tracker.maybe_rotate(start + elapsed);
+        let start_ms = tracker.window_started_at_ms;
+        let rotate = |tracker: &mut HotKeyTracker, elapsed: Duration| {
+            tracker.maybe_rotate(start + elapsed, start_ms + elapsed)
+        };
         let greeter = InvocationTarget::scoped_service(
             ByteString::from_static("Greeter"),
             ByteString::from_static("greet"),
@@ -351,13 +431,48 @@ mod tests {
         );
 
         assert_eq!(rotate(&mut tracker, WINDOW - Duration::from_secs(1)), None);
+        assert!(tracker.last_window().is_empty());
         assert_eq!(rotate(&mut tracker, WINDOW), Some(2));
+        let entry = |partition_key, partition_key_actions, target: &InvocationTarget, actions| {
+            MostActiveTargetEntry {
+                partition_key,
+                partition_key_actions,
+                partition_actions: 44,
+                scope: target.scope().map(|scope| ReString::new(scope.as_str())),
+                service_name: ReString::new(target.service_name()),
+                service_key: target.key().map(ReString::new),
+                actions,
+                window_start: start_ms,
+                window_end: start_ms + WINDOW,
+            }
+        };
+        // The top partition keys are reported whether hot or not, sorted by partition key, then by
+        // descending actions.
+        assert_eq!(
+            *tracker.last_window(),
+            [
+                entry(1, 10, &object("Cart", "a", "add"), 6),
+                entry(1, 10, &object("Profile", "a", "get"), 4),
+                entry(2, 9, &object("Cart", "b", "add"), 9),
+                entry(3, 25, &greeter, 25),
+            ]
+            .into()
+        );
+        assert_eq!(tracker.last_window()[3].scope.as_deref(), Some("tenant"));
 
         // Counts don't carry over, and the next window starts at the rotation.
         tracker.record(3, &greeter, 5);
         assert_eq!(count(&tracker, 3), Some((5, 0)));
         assert_eq!(rotate(&mut tracker, WINDOW + Duration::from_secs(59)), None);
         assert_eq!(rotate(&mut tracker, 2 * WINDOW), Some(0));
+        assert_eq!(
+            tracker
+                .last_window()
+                .iter()
+                .map(|entry| (entry.partition_key, entry.actions, entry.partition_actions))
+                .collect::<Vec<_>>(),
+            [(3, 5, 5)]
+        );
 
         // Once all services and keys of a partition key are taken, the actions of a new one go to
         // the entry with the lowest count: they take it over at random, inheriting its count, or
@@ -394,12 +509,22 @@ mod tests {
                 .iter()
                 .any(|(target, count, inherited)| target == "Cart/busy" && count > inherited)
         );
+        // Only the actions guaranteed to belong to each service and key are reported, so they add up
+        // to less than the partition key's, in descending order.
         assert_eq!(rotate(&mut tracker, 3 * WINDOW), Some(1));
+        let rows = tracker.last_window();
+        assert_eq!(rows.len(), TARGETS_PER_KEY);
+        assert!(
+            rows.iter()
+                .all(|row| row.partition_key_actions == 617 && row.partition_actions == 617)
+        );
+        assert!(rows.iter().map(|row| row.actions).sum::<u64>() < 617);
+        assert!(rows.is_sorted_by_key(|row| Reverse(row.actions)));
     }
 
     #[test]
     fn full_tracker_admits_through_the_filter_and_reports_only_guaranteed_counts() {
-        let mut tracker = HotKeyTracker::new(NonZeroU64::new(100).unwrap());
+        let mut tracker = HotKeyTracker::new(NonZeroU64::new(100));
         let start = tracker.window_started_at;
         let hot = PartitionKey::MAX;
         let newcomer = PartitionKey::MAX - 1;
@@ -446,7 +571,26 @@ mod tests {
         assert_eq!(count(&tracker, 0), Some((200, 0)));
 
         // Only the keys whose own actions reach the threshold are hot.
-        assert_eq!(tracker.maybe_rotate(start + WINDOW), Some(2));
+        tracker.record(0, &target, 600);
+        assert_eq!(
+            tracker.maybe_rotate(start + WINDOW, MillisSinceEpoch::now()),
+            Some(2)
+        );
+        // Only the partition keys with at least 1% of the partition's 55,133 actions are reported,
+        // with all of their services and keys, and only their guaranteed counts.
+        assert_eq!(
+            tracker
+                .last_window()
+                .iter()
+                .map(|entry| (
+                    entry.partition_key,
+                    entry.actions,
+                    entry.partition_key_actions,
+                    entry.partition_actions
+                ))
+                .collect::<Vec<_>>(),
+            [(0, 750, 800, 55_133), (0, 50, 800, 55_133)]
+        );
 
         // Counts saturate instead of overflowing.
         tracker.record(1, &target, u64::MAX);

@@ -23,6 +23,7 @@ use std::fmt::Debug;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::RangeBounds;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use assert2::assert;
@@ -124,6 +125,7 @@ use restate_wal_protocol::timer::TimerKeyDisplay;
 use restate_wal_protocol::timer::TimerKeyValue;
 use restate_wal_protocol::v2::{self};
 use restate_wal_protocol::v2::{CommandKind, commands};
+use restate_worker_api::MostActiveTargetEntry;
 use restate_worker_api::invoker::Effect;
 use restate_worker_api::processor::PartitionFeatures;
 
@@ -211,8 +213,9 @@ macro_rules! info_span_if_leader {
 pub struct LeaderContext {
     /// Enables the quantized action count metric if set.
     quantized_action_size: Option<NonZeroUsize>,
-    /// Enables the hot key count metric if set.
-    hot_keys: Option<Box<HotKeyTracker>>,
+    /// Tracks the top partition keys, and counts the hot ones for the hot key metric if a
+    /// threshold is set.
+    hot_keys: Box<HotKeyTracker>,
 }
 
 impl LeaderContext {
@@ -222,7 +225,7 @@ impl LeaderContext {
     ) -> Self {
         Self {
             quantized_action_size,
-            hot_keys: hot_key_threshold.map(|threshold| Box::new(HotKeyTracker::new(threshold))),
+            hot_keys: Box::new(HotKeyTracker::new(hot_key_threshold)),
         }
     }
 
@@ -243,18 +246,24 @@ impl LeaderContext {
             counter!(USAGE_LEADER_QUANTIZED_ACTION_COUNT, "entry" => entry)
                 .increment(quantized_actions);
         }
-        if let Some(hot_keys) = &mut self.hot_keys {
-            hot_keys.record(partition_key, target, quantized_actions.unwrap_or(1));
-        }
+        self.hot_keys
+            .record(partition_key, target, quantized_actions.unwrap_or(1));
     }
 
-    /// Reports the number of hot keys once the current hot key window has elapsed.
+    /// Ends the current hot key window once it has elapsed, and reports the number of hot keys if
+    /// a threshold is set.
     pub fn maybe_report_hot_keys(&mut self) {
-        if let Some(hot_keys) = &mut self.hot_keys
-            && let Some(count) = hot_keys.maybe_rotate(tokio::time::Instant::now())
+        if let Some(count) = self
+            .hot_keys
+            .maybe_rotate(tokio::time::Instant::now(), MillisSinceEpoch::now())
         {
             counter!(USAGE_LEADER_HOT_KEY_COUNT).increment(count as u64);
         }
+    }
+
+    /// The top partition keys of the last completed hot key window, in ascending order.
+    pub fn most_active_targets(&self) -> Arc<[MostActiveTargetEntry]> {
+        Arc::clone(self.hot_keys.last_window())
     }
 }
 

@@ -16,7 +16,7 @@ use restate_futures_util::command::{Command, UnboundedCommandReceiver, Unbounded
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::VQueueId;
 
-use crate::{UserLimitCounterEntry, VQueueSchedulerStatus};
+use crate::{MostActiveTargetEntry, UserLimitCounterEntry, VQueueSchedulerStatus};
 
 /// Queries that route through the partition processor's main `select!` loop.
 ///
@@ -27,12 +27,14 @@ use crate::{UserLimitCounterEntry, VQueueSchedulerStatus};
 pub enum LeaderQueryKind {
     SchedulerStatus,
     UserLimitCounters,
+    MostActiveTargets,
 }
 
 #[derive(Debug, Clone)]
 pub enum LeaderQueryRequest {
     SchedulerStatus { keys: KeyRange },
     UserLimitCounters { keys: KeyRange },
+    MostActiveTargets { keys: KeyRange },
 }
 
 impl LeaderQueryRequest {
@@ -40,6 +42,7 @@ impl LeaderQueryRequest {
         match self {
             Self::SchedulerStatus { .. } => LeaderQueryKind::SchedulerStatus,
             Self::UserLimitCounters { .. } => LeaderQueryKind::UserLimitCounters,
+            Self::MostActiveTargets { .. } => LeaderQueryKind::MostActiveTargets,
         }
     }
 }
@@ -50,6 +53,7 @@ pub type SchedulerStatusEntry = (VQueueId, VQueueSchedulerStatus);
 pub enum LeaderQueryResponse {
     SchedulerStatus(Vec<SchedulerStatusEntry>),
     UserLimitCounters(Vec<UserLimitCounterEntry>),
+    MostActiveTargets(Vec<MostActiveTargetEntry>),
     NotLeader(LeaderQueryKind),
 }
 

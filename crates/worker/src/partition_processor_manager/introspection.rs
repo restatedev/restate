@@ -27,8 +27,8 @@ use restate_types::sharding::KeyRange;
 use restate_worker_api::invoker::InvocationStatusReport;
 use restate_worker_api::{
     LeaderQueryKind, LeaderQueryRequest, LeaderQueryResponse, LeaderQuerySender,
-    PartitionQueryAccess, PartitionQueryError, PartitionQueryStream, SchedulerStatusEntry,
-    UserLimitCounterEntry,
+    MostActiveTargetEntry, PartitionQueryAccess, PartitionQueryError, PartitionQueryStream,
+    SchedulerStatusEntry, UserLimitCounterEntry,
 };
 
 type Epoch = u64;
@@ -128,6 +128,7 @@ impl PartitionLeaderHandlesRegistry {
         let request = match kind {
             LeaderQueryKind::SchedulerStatus => LeaderQueryRequest::SchedulerStatus { keys },
             LeaderQueryKind::UserLimitCounters => LeaderQueryRequest::UserLimitCounters { keys },
+            LeaderQueryKind::MostActiveTargets => LeaderQueryRequest::MostActiveTargets { keys },
         };
         let (command, response) = restate_futures_util::command::Command::prepare(request);
         entry
@@ -241,6 +242,25 @@ impl PartitionQueryAccess for PartitionLeaderHandlesRegistry {
                     rows.sort_by_key(|row| row.partition_key);
                     Ok(rows)
                 }
+                Some(_) => Err(PartitionQueryError::UnexpectedResponse(partition_id)),
+            }
+        })
+    }
+
+    fn scan_most_active_targets(
+        &self,
+        partition_id: PartitionId,
+        keys: KeyRange,
+    ) -> PartitionQueryStream<MostActiveTargetEntry> {
+        let registry = self.clone();
+        rows_stream(async move {
+            match registry
+                .query_leader(partition_id, keys, LeaderQueryKind::MostActiveTargets)
+                .await?
+            {
+                None => Ok(Vec::new()),
+                // The leader answers in ascending partition-key order, within `keys`.
+                Some((_, LeaderQueryResponse::MostActiveTargets(rows))) => Ok(rows),
                 Some(_) => Err(PartitionQueryError::UnexpectedResponse(partition_id)),
             }
         })
