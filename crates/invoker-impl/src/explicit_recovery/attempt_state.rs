@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! The bookkeeping of one attempt: result ids, effects proposed and applied, results owed,
+//! The state of one attempt: result ids, effects proposed and applied, results owed,
 //! external results outstanding, notifications sent and forwards received. Pure.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -32,7 +32,7 @@ impl Violation {
 /// journal of the attempt keeps when it arrives.
 pub(crate) type SignalWaiter = (u32, Option<RecordLevel>);
 
-pub(crate) struct AttemptBook {
+pub(crate) struct AttemptState {
     /// `StartMessage.next_result_id`: no id of this attempt is below it.
     floor: u32,
     /// The highest result id used so far, 0 if none.
@@ -57,7 +57,7 @@ pub(crate) struct AttemptBook {
     spans: HashSet<u32>,
 }
 
-impl AttemptBook {
+impl AttemptState {
     pub(crate) fn new(floor: u32, cancelled: bool) -> Self {
         Self {
             floor,
@@ -197,11 +197,6 @@ impl AttemptBook {
         !self.all_applied()
     }
 
-    /// The attempt proposed an action.
-    pub(crate) fn proposed_any(&self) -> bool {
-        self.proposed > 0
-    }
-
     pub(crate) fn has_external(&self) -> bool {
         !self.external.is_empty() || !self.signal_waiters.is_empty()
     }
@@ -253,62 +248,62 @@ mod tests {
 
     #[test]
     fn result_ids_and_spans() {
-        let mut book = AttemptBook::new(10, false);
+        let mut state = AttemptState::new(10, false);
         // Below the floor.
-        assert!(book.use_id(9).is_err());
+        assert!(state.use_id(9).is_err());
         // A call's ids in either order, then a group's members and its own id.
-        book.use_id_pair(12, 11).unwrap();
-        assert!(book.use_id(12).is_err(), "not greater than the last one");
-        book.use_id(13).unwrap();
-        book.use_id(0).unwrap();
-        book.use_id(15).unwrap();
-        assert!(book.use_id_pair(16, 16).is_err());
+        state.use_id_pair(12, 11).unwrap();
+        assert!(state.use_id(12).is_err(), "not greater than the last one");
+        state.use_id(13).unwrap();
+        state.use_id(0).unwrap();
+        state.use_id(15).unwrap();
+        assert!(state.use_id_pair(16, 16).is_err());
 
-        assert!(book.start_span(0).is_err());
-        book.start_span(1).unwrap();
-        assert!(book.start_span(1).is_err());
-        book.check_parent_span(1).unwrap();
-        assert!(book.check_parent_span(2).is_err());
-        book.end_span(1).unwrap();
-        assert!(book.end_span(2).is_err());
+        assert!(state.start_span(0).is_err());
+        state.start_span(1).unwrap();
+        assert!(state.start_span(1).is_err());
+        state.check_parent_span(1).unwrap();
+        assert!(state.check_parent_span(2).is_err());
+        state.end_span(1).unwrap();
+        assert!(state.end_span(2).is_err());
     }
 
     #[test]
     fn acks_are_counted_and_forwards_too() {
-        let mut book = AttemptBook::new(1, true);
+        let mut state = AttemptState::new(1, true);
         // Nothing proposed: nothing is owed, and what waits for nothing is due at once.
-        assert!(!book.owes() && !book.proposed_any());
-        assert_eq!(book.owe(vec![(9, void())]), vec![(9, void())]);
-        assert!(book.applied().is_empty(), "an ack nobody waits for");
+        assert!(!state.owes());
+        assert_eq!(state.owe(vec![(9, void())]), vec![(9, void())]);
+        assert!(state.applied().is_empty(), "an ack nobody waits for");
 
         // Two actions; a result that is not an action's waits for both.
-        book.propose(vec![(1, void())], []);
-        book.propose(vec![(2, void())], [3]);
-        assert!(book.owe(vec![(4, void())]).is_empty());
-        assert!(book.owes() && book.proposed_any());
+        state.propose(vec![(1, void())], []);
+        state.propose(vec![(2, void())], [3]);
+        assert!(state.owe(vec![(4, void())]).is_empty());
+        assert!(state.owes());
         // The n-th ack is for the n-th action.
-        assert_eq!(book.applied(), vec![(1, void())]);
-        assert!(!book.all_applied());
-        assert_eq!(book.applied(), vec![(2, void()), (4, void())]);
-        assert!(!book.owes());
-        assert!(book.has_external());
+        assert_eq!(state.applied(), vec![(1, void())]);
+        assert!(!state.all_applied());
+        assert_eq!(state.applied(), vec![(2, void()), (4, void())]);
+        assert!(!state.owes());
+        assert!(state.has_external());
 
         // An unknown id is dropped and counted; the awaited one is delivered once.
-        assert!(!book.on_result_forward(99));
-        assert!(book.on_result_forward(3));
-        assert!(!book.on_result_forward(3));
-        assert!(!book.has_external());
+        assert!(!state.on_result_forward(99));
+        assert!(state.on_result_forward(3));
+        assert!(!state.on_result_forward(3));
+        assert!(!state.has_external());
 
         // Cancelled at the start: the cancel forward is counted, and not delivered.
-        assert!(!book.on_cancel_forward());
+        assert!(!state.on_cancel_forward());
 
-        book.wait_signal("s".into(), 0, 5, Some(RecordLevel::Full));
-        assert!(book.has_external());
-        assert!(book.on_signal_forward(&"s".into(), 1).is_empty());
+        state.wait_signal("s".into(), 0, 5, Some(RecordLevel::Full));
+        assert!(state.has_external());
+        assert!(state.on_signal_forward(&"s".into(), 1).is_empty());
         assert_eq!(
-            book.on_signal_forward(&"s".into(), 0),
+            state.on_signal_forward(&"s".into(), 0),
             vec![(5, Some(RecordLevel::Full))]
         );
-        assert_eq!(book.received_forwards, 6);
+        assert_eq!(state.received_forwards, 6);
     }
 }

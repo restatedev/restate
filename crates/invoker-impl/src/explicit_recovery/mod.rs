@@ -12,9 +12,8 @@
 //! attempt, kept apart from the durable execution ones.
 
 mod actions;
-mod book;
+mod attempt_state;
 mod decision;
-mod runner;
 mod task;
 
 pub(crate) use task::ErTask;
@@ -32,21 +31,16 @@ use restate_types::clock::RoughTimestamp;
 use restate_types::errors::InvocationError;
 use restate_types::identifiers::{DeploymentId, InvocationId};
 use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
-use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_events::{Event, Payload, RecordedAction, RecordedResult};
 use restate_types::journal_v2::SignalResult;
 use restate_types::retries::RetryIter;
 use restate_types::schema::invocation_target::OnMaxAttempts;
 use restate_types::time::MillisSinceEpoch;
-use restate_worker_api::invoker::{Effect, EffectKind, ErAction};
+use restate_worker_api::invoker::ErAction;
 use restate_worker_api::resources::ReservedResources;
 
 use crate::error::{InvokerError, RequestedErrorBehavior};
-use crate::fair_channel;
-
-/// Restarts in a row of attempts that applied no action, after which the next one is reported
-/// as a failure (D63).
-pub(crate) const MAX_IDLE_RESTARTS: u32 = 3;
+use crate::fair_channel::{self, UNMEASURED_PAYLOAD_WEIGHT, Weight};
 
 /// What the SDK's side of the stream yields.
 #[derive(Debug)]
@@ -77,10 +71,8 @@ pub(crate) enum ErNotification {
 #[derive(Debug)]
 pub(crate) enum ErTaskOutput {
     End(ResponseResult),
-    /// `idle`: the attempt proposed no action, and was shut down under a rule that may be idle.
-    Restart {
-        idle: bool,
-    },
+    /// The attempt was shut down and nothing can wake it up: it runs again. Not a failure.
+    Restart,
     Suspend {
         received_notifications: u32,
     },
@@ -88,14 +80,18 @@ pub(crate) enum ErTaskOutput {
 }
 
 #[derive(Debug)]
-pub(crate) enum ErTaskEvent {
-    /// A non-terminal effect: the attempt start, an action, a journal event. `payload_weight`
-    /// is the size of what the deployment controls in it.
-    Effect {
-        effect: Box<Effect>,
-        payload_weight: usize,
+pub(crate) enum ErTaskEffect {
+    /// The attempt picked its deployment and protocol version.
+    AttemptStarted {
+        deployment_id: DeploymentId,
+        protocol_version: u16,
     },
-    Terminal(ErTaskOutput),
+    /// An action for the partition processor to apply: the only one it acks.
+    Action(ErAction),
+    /// An event of the journal of the attempt that the invoker generates.
+    JournalEvent(Box<Event>),
+    /// The attempt ended. Nothing follows.
+    Ended(ErTaskOutput),
 }
 
 /// Task -> main loop.
@@ -103,76 +99,85 @@ pub(crate) enum ErTaskEvent {
 pub(crate) struct ErTaskMessage {
     pub invocation_id: InvocationId,
     pub fencing_token: FencingToken,
-    pub event: ErTaskEvent,
+    pub effect: ErTaskEffect,
 }
 
-/// Rough weight of the heap allocations of events whose payload isn't measured.
-const UNMEASURED_PAYLOAD_WEIGHT: usize = 64;
-
-impl fair_channel::Weight for ErTaskMessage {
+impl Weight for ErTaskMessage {
     fn weight(&self) -> usize {
         // Like the durable task's outputs: every event counts its inline size, and the payloads
         // the deployment controls are measured.
-        size_of::<Self>()
-            + match &self.event {
-                ErTaskEvent::Effect { payload_weight, .. } => *payload_weight,
-                ErTaskEvent::Terminal(ErTaskOutput::End(ResponseResult::Success(output))) => {
-                    output.len()
-                }
-                ErTaskEvent::Terminal(_) => UNMEASURED_PAYLOAD_WEIGHT,
-            }
+        size_of::<Self>() + self.effect.weight()
     }
 }
 
-fn action_weight(action: &ErAction) -> usize {
-    match action {
-        ErAction::SetState {
-            key, value, name, ..
-        } => key.len() + value.len() + name.len(),
-        ErAction::ClearState { key, name, .. } => key.len() + name.len(),
-        ErAction::Call { request, name, .. } => request.parameter.len() + name.len(),
-        ErAction::SendSignal {
-            result: SignalResult::Success(value),
-            name,
-            ..
-        } => value.len() + name.len(),
-        ErAction::Group { actions, name, .. } => {
-            actions.iter().map(action_weight).sum::<usize>() + name.len()
+impl Weight for ErTaskEffect {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Action(action) => action.weight(),
+            Self::JournalEvent(event) => event.weight(),
+            Self::Ended(ErTaskOutput::End(ResponseResult::Success(output))) => output.len(),
+            Self::AttemptStarted { .. } | Self::Ended(_) => UNMEASURED_PAYLOAD_WEIGHT,
         }
-        ErAction::ClearAllState { name, .. }
-        | ErAction::Attach { name, .. }
-        | ErAction::CancelInvocation { name, .. }
-        | ErAction::SendSignal { name, .. } => UNMEASURED_PAYLOAD_WEIGHT + name.len(),
     }
 }
 
-fn payload_weight(payload: &Payload) -> usize {
-    match payload {
-        Payload::Summary { .. } => 0,
-        Payload::Full { payload } => payload.len(),
-    }
-}
-
-fn result_weight(result: &RecordedResult) -> usize {
-    match result {
-        RecordedResult::Void => 0,
-        RecordedResult::Value(payload) => payload_weight(payload),
-        RecordedResult::Failure(failure) => failure.message().len(),
+impl Weight for ErAction {
+    fn weight(&self) -> usize {
+        match self {
+            Self::SetState {
+                key, value, name, ..
+            } => key.len() + value.len() + name.len(),
+            Self::ClearState { key, name, .. } => key.len() + name.len(),
+            Self::Call { request, name, .. } => request.parameter.len() + name.len(),
+            Self::SendSignal {
+                result: SignalResult::Success(value),
+                name,
+                ..
+            } => value.len() + name.len(),
+            Self::Group { actions, name, .. } => {
+                actions.iter().map(Weight::weight).sum::<usize>() + name.len()
+            }
+            Self::ClearAllState { name, .. }
+            | Self::Attach { name, .. }
+            | Self::CancelInvocation { name, .. }
+            | Self::SendSignal { name, .. } => UNMEASURED_PAYLOAD_WEIGHT + name.len(),
+        }
     }
 }
 
 /// The size of what the deployment controls in a journal event the invoker generates.
-fn event_weight(event: &Event) -> usize {
-    UNMEASURED_PAYLOAD_WEIGHT
-        + match event {
-            Event::ActionRecorded(e) => match &e.action {
-                RecordedAction::Call { parameter, .. } => payload_weight(parameter),
+impl Weight for Event {
+    fn weight(&self) -> usize {
+        UNMEASURED_PAYLOAD_WEIGHT
+            + match self {
+                Self::ActionRecorded(e) => match &e.action {
+                    RecordedAction::Call { parameter, .. } => parameter.weight(),
+                    _ => 0,
+                },
+                Self::SpanEnded(e) => e.result.weight(),
+                Self::ResultReceived(e) => e.result.weight(),
                 _ => 0,
-            },
-            Event::SpanEnded(e) => result_weight(&e.result),
-            Event::ResultReceived(e) => result_weight(&e.result),
-            _ => 0,
+            }
+    }
+}
+
+impl Weight for RecordedResult {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Void => 0,
+            Self::Value(payload) => payload.weight(),
+            Self::Failure(failure) => failure.message().len(),
         }
+    }
+}
+
+impl Weight for Payload {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Summary { .. } => 0,
+            Self::Full { payload } => payload.len(),
+        }
+    }
 }
 
 /// Sends the task's events to the invoker's main loop, through the attempt's bounded queue.
@@ -185,47 +190,25 @@ pub(crate) struct EffectSink {
 
 impl EffectSink {
     pub(crate) fn attempt_started(&self, deployment_id: DeploymentId, protocol_version: u16) {
-        self.effect(
-            EffectKind::ErAttemptStarted {
-                deployment_id,
-                protocol_version,
-            },
-            UNMEASURED_PAYLOAD_WEIGHT,
-        );
-    }
-
-    /// An action for the partition processor to apply: the only effect it acks.
-    pub(crate) fn action(&self, action: ErAction) {
-        let payload_weight = action_weight(&action);
-        self.effect(EffectKind::ErAction { action }, payload_weight);
-    }
-
-    /// An event of the journal of the attempt that the invoker generates. Not acked.
-    pub(crate) fn journal_event(&self, event: Event) {
-        let payload_weight = event_weight(&event);
-        self.effect(
-            EffectKind::JournalEvent {
-                event: RawEvent::from(event),
-            },
-            payload_weight,
-        );
-    }
-
-    fn effect(&self, kind: EffectKind, payload_weight: usize) {
-        self.send(ErTaskEvent::Effect {
-            effect: Box::new(Effect {
-                invocation_id: self.invocation_id,
-                kind,
-            }),
-            payload_weight,
+        self.send(ErTaskEffect::AttemptStarted {
+            deployment_id,
+            protocol_version,
         });
     }
 
-    pub(crate) fn terminal(&self, output: ErTaskOutput) {
-        self.send(ErTaskEvent::Terminal(output));
+    pub(crate) fn action(&self, action: ErAction) {
+        self.send(ErTaskEffect::Action(action));
     }
 
-    /// Whether the main loop has caught up with the queued events. The runner stops reading
+    pub(crate) fn journal_event(&self, event: Event) {
+        self.send(ErTaskEffect::JournalEvent(Box::new(event)));
+    }
+
+    pub(crate) fn ended(&self, output: ErTaskOutput) {
+        self.send(ErTaskEffect::Ended(output));
+    }
+
+    /// Whether the main loop has caught up with the queued events. The task stops reading
     /// from the SDK while it hasn't.
     pub(crate) fn has_capacity(&self) -> bool {
         self.tx.has_capacity()
@@ -236,12 +219,12 @@ impl EffectSink {
         self.tx.capacity().await
     }
 
-    fn send(&self, event: ErTaskEvent) {
+    fn send(&self, effect: ErTaskEffect) {
         // The queue never closes: the main loop aborts the task when it goes away.
         self.tx.send(ErTaskMessage {
             invocation_id: self.invocation_id,
             fencing_token: self.fencing_token,
-            event,
+            effect,
         })
     }
 }

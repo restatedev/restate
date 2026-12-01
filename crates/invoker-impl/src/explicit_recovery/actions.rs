@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Validates an action message and turns it into what the runner does with it: an action to
+//! Validates an action message and turns it into what the task does with it: an action to
 //! propose with the results it owes, an answer at once, or a read.
 
 use std::num::NonZeroU32;
@@ -40,7 +40,7 @@ use restate_types::time::MillisSinceEpoch;
 use restate_util_string::ReString;
 use restate_worker_api::invoker::{ErAction, ErStateScope};
 
-use super::book::{AttemptBook, Violation};
+use super::attempt_state::{AttemptState, Violation};
 
 /// What the action is about: the invocation that runs it, and its attempt.
 pub(crate) struct ActionContext<'a> {
@@ -301,16 +301,16 @@ impl ActionContext<'_> {
     pub(crate) fn classify(
         &self,
         message: Message,
-        book: &mut AttemptBook,
+        state: &mut AttemptState,
         resolver: &impl InvocationTargetResolver,
     ) -> Result<Classified, Violation> {
         Ok(match message {
             Message::GetStateAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let scope = scope_of(m.scope)?;
                 self.check_object_scope(scope, false)?;
                 let result_id = required(m.result_id, "GetState")?;
-                book.use_id(result_id)?;
+                state.use_id(result_id)?;
                 let key = state_key(m.key)?;
                 let display = display!(m);
                 let event = display.level(false).map(|_| {
@@ -332,11 +332,11 @@ impl ActionContext<'_> {
                 }
             }
             Message::GetStateKeysAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let scope = scope_of(m.scope)?;
                 self.check_object_scope(scope, false)?;
                 let result_id = required(m.result_id, "GetStateKeys")?;
-                book.use_id(result_id)?;
+                state.use_id(result_id)?;
                 let display = display!(m);
                 let event = display.level(false).map(|_| {
                     self.recorded(RecordedAction::GetStateKeys {
@@ -352,9 +352,9 @@ impl ActionContext<'_> {
                 }
             }
             Message::ReadSignalAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let result_id = required(m.result_id, "ReadSignal")?;
-                book.use_id(result_id)?;
+                state.use_id(result_id)?;
                 let display = display!(m);
                 let record = display.level(false);
                 let event = record.map(|_| {
@@ -377,9 +377,9 @@ impl ActionContext<'_> {
                 }
             }
             Message::FlushAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let result_id = required(m.result_id, "Flush")?;
-                book.use_id(result_id)?;
+                state.use_id(result_id)?;
                 let display = display!(m);
                 let event = display.level(false).map(|_| {
                     self.recorded(RecordedAction::Flush {
@@ -395,8 +395,8 @@ impl ActionContext<'_> {
             }
             // A span changes nothing but the journal of the attempt, where it always is.
             Message::SpanStartAction(m) => {
-                book.check_parent_span(m.parent_span_id)?;
-                book.start_span(m.span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
+                state.start_span(m.span_id)?;
                 Classified::Events {
                     events: vec![Event::SpanStarted(SpanStartedEvent {
                         attempt: self.attempt,
@@ -408,8 +408,8 @@ impl ActionContext<'_> {
                 }
             }
             Message::SpanEndAction(m) => {
-                book.check_parent_span(m.parent_span_id)?;
-                book.end_span(m.span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
+                state.end_span(m.span_id)?;
                 let result = match m.result {
                     None | Some(proto::span_end_action_message::Result::Void(_)) => {
                         RecordedResult::Void
@@ -431,9 +431,9 @@ impl ActionContext<'_> {
                 }
             }
             Message::AttachInvocationAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let result_id = required(m.result_id, "AttachInvocation")?;
-                book.use_id(result_id)?;
+                state.use_id(result_id)?;
                 let display = display!(m);
                 // Ids are deterministic: an attach by idempotency key or by workflow is one by
                 // invocation id.
@@ -463,7 +463,7 @@ impl ActionContext<'_> {
                 }
             }
             Message::AtomicGroupAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 if m.actions.is_empty() {
                     return Err(Violation::new("an atomic group with no member"));
                 }
@@ -484,7 +484,7 @@ impl ActionContext<'_> {
                         GroupMember::CancelInvocation(m) => Message::CancelInvocationAction(m),
                         GroupMember::SendSignal(m) => Message::SendSignalAction(m),
                     };
-                    match self.classify(message, book, resolver)? {
+                    match self.classify(message, state, resolver)? {
                         Classified::Propose {
                             action,
                             internal: member_internal,
@@ -511,7 +511,7 @@ impl ActionContext<'_> {
                         }
                     }
                 }
-                book.use_id(m.result_id)?;
+                state.use_id(m.result_id)?;
                 if m.result_id != 0 {
                     internal.push((m.result_id, void()));
                 }
@@ -528,10 +528,10 @@ impl ActionContext<'_> {
                 }
             }
             Message::SetStateAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let scope = scope_of(m.scope)?;
                 self.check_object_scope(scope, true)?;
-                book.use_id(m.result_id)?;
+                state.use_id(m.result_id)?;
                 let value = content(m.value.take());
                 let display = display!(m);
                 propose_void(
@@ -547,10 +547,10 @@ impl ActionContext<'_> {
                 )
             }
             Message::ClearStateAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let scope = scope_of(m.scope)?;
                 self.check_object_scope(scope, true)?;
-                book.use_id(m.result_id)?;
+                state.use_id(m.result_id)?;
                 let display = display!(m);
                 propose_void(
                     ErAction::ClearState {
@@ -564,10 +564,10 @@ impl ActionContext<'_> {
                 )
             }
             Message::ClearAllStateAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let scope = scope_of(m.scope)?;
                 self.check_object_scope(scope, true)?;
-                book.use_id(m.result_id)?;
+                state.use_id(m.result_id)?;
                 let display = display!(m);
                 propose_void(
                     ErAction::ClearAllState {
@@ -580,9 +580,9 @@ impl ActionContext<'_> {
                 )
             }
             Message::CancelInvocationAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let target = parse_invocation_id(&m.invocation_id)?;
-                book.use_id(m.result_id)?;
+                state.use_id(m.result_id)?;
                 let display = display!(m);
                 propose_void(
                     ErAction::CancelInvocation {
@@ -595,9 +595,9 @@ impl ActionContext<'_> {
                 )
             }
             Message::SendSignalAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let target = parse_invocation_id(&m.target_invocation_id)?;
-                book.use_id(m.result_id)?;
+                state.use_id(m.result_id)?;
                 let result = match m.result.take() {
                     None | Some(proto::send_signal_action_message::Result::Void(_)) => {
                         SignalResult::Void
@@ -623,9 +623,9 @@ impl ActionContext<'_> {
                 )
             }
             Message::CallAction(mut m) => {
-                book.check_parent_span(m.parent_span_id)?;
+                state.check_parent_span(m.parent_span_id)?;
                 let id_result_id = required(m.invocation_id_result_id, "Call")?;
-                book.use_id_pair(id_result_id, m.result_id)?;
+                state.use_id_pair(id_result_id, m.result_id)?;
                 let result_id = NonZeroU32::new(m.result_id);
                 let execution_time =
                     (m.invoke_time != 0).then(|| MillisSinceEpoch::new(m.invoke_time));
@@ -956,7 +956,7 @@ mod tests {
                 )),
             )],
         );
-        let mut book = AttemptBook::new(5, false);
+        let mut state = AttemptState::new(5, false);
 
         // A group: a write of each scope and a call; ids in wire order, the group's last. Every
         // member carries its own display fields: the invocation-scope write is not recorded.
@@ -993,7 +993,7 @@ mod tests {
                     ],
                     9,
                 )),
-                &mut book,
+                &mut state,
                 &resolver,
             )
             .unwrap()
@@ -1044,7 +1044,7 @@ mod tests {
             ..call
         };
         let Classified::Events { events, internal } = ctx
-            .classify(Message::CallAction(unknown.clone()), &mut book, &resolver)
+            .classify(Message::CallAction(unknown.clone()), &mut state, &resolver)
             .unwrap()
         else {
             panic!("nothing to apply");
@@ -1086,7 +1086,7 @@ mod tests {
                     record: proto::RecordLevel::RecordNone.into(),
                     ..unknown.clone()
                 }),
-                &mut book,
+                &mut state,
                 &resolver,
             )
             .unwrap()
@@ -1112,7 +1112,7 @@ mod tests {
                     ],
                     17,
                 )),
-                &mut book,
+                &mut state,
                 &resolver,
             )
             .unwrap()
@@ -1139,7 +1139,7 @@ mod tests {
                 ..set_state(proto::StateScope::Object, 0)
             }),
         ] {
-            assert!(ctx.classify(message, &mut book, &resolver).is_err());
+            assert!(ctx.classify(message, &mut state, &resolver).is_err());
         }
 
         // An attach by workflow is an attach to the invocation id; to itself: answered at once
@@ -1155,7 +1155,7 @@ mod tests {
                     result_id: 20,
                     ..Default::default()
                 }),
-                &mut book,
+                &mut state,
                 &resolver
             )
             .unwrap(),
@@ -1172,7 +1172,7 @@ mod tests {
                     result_id: 21,
                     ..Default::default()
                 }),
-                &mut book,
+                &mut state,
                 &resolver
             )
             .unwrap(),
@@ -1189,7 +1189,7 @@ mod tests {
                     record: proto::RecordLevel::RecordSummary.into(),
                     ..Default::default()
                 }),
-                &mut book,
+                &mut state,
                 &resolver
             )
             .unwrap(),
@@ -1208,7 +1208,7 @@ mod tests {
                     name: "step".into(),
                     ..Default::default()
                 }),
-                &mut book,
+                &mut state,
                 &resolver
             )
             .unwrap(),

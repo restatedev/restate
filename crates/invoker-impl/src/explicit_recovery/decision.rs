@@ -8,15 +8,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Restart or suspend, after a shutdown: the six rules of 10 §10.5, in order.
+//! Restart or suspend, after a shutdown the SDK answered: the rules of 10 §10.5, in order. A
+//! shutdown without an answer is a failure, and never gets here.
 
 /// The rule of the restart-or-suspend decision that asked for a restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RestartRule {
     /// 1: not closed for inactivity: an unasked `ShutdownMessage`, for instance.
     OwnReason = 1,
-    /// 2: no last message after the shutdown.
-    NoAnswer = 2,
     /// 3: fewer notifications processed than the attempt had.
     Unprocessed = 3,
     /// 4: a message crossed the shutdown.
@@ -25,21 +24,12 @@ pub(crate) enum RestartRule {
     NothingOutstanding = 5,
 }
 
-impl RestartRule {
-    /// A restart under rules 2 to 5 of an attempt that proposed no action is idle (D63).
-    pub(crate) fn may_be_idle(self) -> bool {
-        self != RestartRule::OwnReason
-    }
-}
-
-/// What the runner knew when the attempt ended with a shutdown.
+/// What the task knew when the attempt ended with a shutdown.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ShutdownFacts {
     /// The runtime closed its side because the attempt was silent for the inactivity timeout.
     /// False when the SDK sent `ShutdownMessage` without being asked.
     pub closed_for_inactivity: bool,
-    /// A `ShutdownMessage` came after the close.
-    pub answered: bool,
     /// `ShutdownMessage.processed_notifications`.
     pub processed: u32,
     /// Notifications the runtime sent in the attempt.
@@ -64,9 +54,6 @@ pub(crate) enum Decision {
 pub(crate) fn decide(facts: &ShutdownFacts) -> Decision {
     if !facts.closed_for_inactivity {
         return Decision::Restart(RestartRule::OwnReason);
-    }
-    if !facts.answered {
-        return Decision::Restart(RestartRule::NoAnswer);
     }
     if facts.processed > facts.sent {
         return Decision::Violation(format!(
@@ -97,7 +84,6 @@ mod tests {
         // Rule 6: silent, answered, everything processed, waiting on something.
         let suspend = ShutdownFacts {
             closed_for_inactivity: true,
-            answered: true,
             processed: 2,
             sent: 2,
             external_outstanding: true,
@@ -118,15 +104,6 @@ mod tests {
                     ..suspend
                 },
                 Decision::Restart(RestartRule::OwnReason),
-            ),
-            (
-                ShutdownFacts {
-                    answered: false,
-                    // Rule 2 comes before the processed count is even looked at.
-                    processed: 9,
-                    ..suspend
-                },
-                Decision::Restart(RestartRule::NoAnswer),
             ),
             (
                 ShutdownFacts {

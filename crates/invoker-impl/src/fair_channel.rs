@@ -33,6 +33,9 @@ pub(crate) trait Weight {
     fn weight(&self) -> usize;
 }
 
+/// Rough weight of the heap allocations of a message whose payload isn't measured.
+pub(crate) const UNMEASURED_PAYLOAD_WEIGHT: usize = 64;
+
 struct ReadyQueue<T> {
     /// The queues with messages, in the order the receiver drains them.
     queues: RefCell<VecDeque<Rc<SenderQueue<T>>>>,

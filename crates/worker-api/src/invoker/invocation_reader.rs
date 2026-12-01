@@ -91,8 +91,6 @@ pub struct ErAttemptMetadata {
     pub next_result_id: NonZeroU32,
     /// The invocation received the cancel signal.
     pub cancelled: bool,
-    /// Restarts in a row of attempts that applied no action, before this attempt.
-    pub idle_restart_streak: u32,
     pub span_context: ServiceInvocationSpanContext,
 }
 

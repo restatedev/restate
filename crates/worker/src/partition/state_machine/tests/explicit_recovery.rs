@@ -240,9 +240,9 @@ fn action(action: ErAction) -> InvokerEffectKind {
     InvokerEffectKind::ErAction { action }
 }
 
-fn restart(idle: bool) -> InvokerEffectKind {
+fn restart() -> InvokerEffectKind {
     InvokerEffectKind::Yield {
-        reason: YieldReason::ExplicitRecoveryRestart { idle },
+        reason: YieldReason::ExplicitRecoveryRestart,
         error_event: None,
         resume_at: None,
     }
@@ -425,7 +425,6 @@ async fn actions_are_applied_acked_and_recorded() {
         Some(Bytes::from_static(b"invocation"))
     );
     let er = env.er_status(inv.id).await;
-    assert!(er.action_applied);
     assert_eq!(er.next_result_id.get(), 10 + 1 + 256);
     assert_eq!(
         er.awaited_recorded_results,
@@ -562,8 +561,7 @@ async fn actions_are_applied_acked_and_recorded() {
 }
 
 /// An attempt that fails and is retried, restarts or suspends: its end is recorded once, with
-/// why the next attempt starts; the idle restarts are counted for the invoker, which bounds
-/// them.
+/// why the next attempt starts.
 #[restate_core::test]
 async fn failed_restarted_and_suspended_attempts_are_recorded() {
     let mut env = Env::with_vqueues().await;
@@ -602,7 +600,7 @@ async fn failed_restarted_and_suspended_attempts_are_recorded() {
     );
     assert_eq!(env.stage(inv.id).await, Stage::Inbox);
 
-    // 2. Starts with why, on the pinned deployment, and writes no status. Then an idle restart.
+    // 2. Starts with why, on the pinned deployment, and writes no status. Then a restart.
     env.run(inv.id, 2).await;
     let run_lsn = env.lsn;
     let before = env.status(inv.id).await;
@@ -625,19 +623,18 @@ async fn failed_restarted_and_suspended_attempts_are_recorded() {
         Some(deployment_id)
     );
     let lsn = env.lsn;
-    env.effect(inv.id, restart(true)).await;
+    env.effect(inv.id, restart()).await;
     assert_eq!(
         env.events_after(inv.id, lsn).await,
         vec![ended(2, AttemptOutcome::Restarted)]
     );
-    let er = env.er_status(inv.id).await;
     assert_eq!(
-        (er.idle_restart_streak, er.cause),
-        (1, Some(AttemptCause::Restart))
+        env.er_status(inv.id).await.cause,
+        Some(AttemptCause::Restart)
     );
 
-    // 3. Shut down while waiting, but a forwarded notification did not reach it (D34): an
-    // idle restart, not a suspension.
+    // 3. Shut down while waiting, but a forwarded notification did not reach it (D34): a
+    // restart, not a suspension.
     env.run(inv.id, 3).await;
     env.apply(named_signal(inv.id, "approval")).await;
     let lsn = env.lsn;
@@ -646,19 +643,16 @@ async fn failed_restarted_and_suspended_attempts_are_recorded() {
         env.events_after(inv.id, lsn).await,
         vec![ended(3, AttemptOutcome::Restarted)]
     );
-    assert_eq!(env.er_status(inv.id).await.idle_restart_streak, 2);
     assert_eq!(env.stage(inv.id).await, Stage::Inbox);
 
-    // 4. An applied action ends the streak; a restart that is not idle does not count.
+    // 4. A restart after an applied action.
     env.run(inv.id, 4).await;
     env.effect(
         inv.id,
         action(set_state(ErStateScope::Invocation, "k", "v", None)),
     )
     .await;
-    assert_eq!(env.er_status(inv.id).await.idle_restart_streak, 0);
-    env.effect(inv.id, restart(false)).await;
-    assert_eq!(env.er_status(inv.id).await.idle_restart_streak, 0);
+    env.effect(inv.id, restart()).await;
 
     // 5. Suspends with matching counts, and a signal wakes it.
     env.run(inv.id, 5).await;

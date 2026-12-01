@@ -153,7 +153,6 @@ where
         er.run_at = Some(ctx.record_created_at);
         er.attempt += 1;
         er.forwarded_notifications = 0;
-        er.action_applied = false;
         er.awaited_recorded_results.clear();
         let attempt = er.attempt;
         metadata.timestamps.update(ctx.record_created_at);

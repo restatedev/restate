@@ -496,10 +496,6 @@ pub struct ExplicitRecoveryStatus {
     pub cancelled: bool,
     /// Notifications forwarded to the invoker in the current attempt (D34).
     pub forwarded_notifications: u32,
-    /// Idle restarts in a row (D63).
-    pub idle_restart_streak: u32,
-    /// An action of the current attempt was applied (D63).
-    pub action_applied: bool,
     /// Why the current attempt started; once it ended, why the next one will. `None` before
     /// the first attempt.
     pub cause: Option<AttemptCause>,
@@ -523,8 +519,6 @@ impl ExplicitRecoveryStatus {
             next_result_id: NonZeroU32::MIN,
             cancelled: false,
             forwarded_notifications: 0,
-            idle_restart_streak: 0,
-            action_applied: false,
             cause: None,
             attempt_ended: false,
             run_at: None,
