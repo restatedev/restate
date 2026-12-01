@@ -152,6 +152,7 @@ where
             if let Some(leader) = ctx.leader.as_deref_mut() {
                 leader.record_journal_entry_usage(
                     new_invocation_id.partition_key(),
+                    &completed_invocation.invocation_target,
                     entry.ty().prometheus_label(),
                     entry.content_len(),
                 );
@@ -215,6 +216,7 @@ where
                 if let Some(leader) = ctx.leader.as_deref_mut() {
                     leader.record_journal_entry_usage(
                         new_invocation_id.partition_key(),
+                        &completed_invocation.invocation_target,
                         entry.ty().prometheus_label(),
                         entry.content_len(),
                     );

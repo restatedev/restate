@@ -229,6 +229,7 @@ impl LeaderContext {
     fn record_journal_entry_usage(
         &mut self,
         partition_key: PartitionKey,
+        target: &InvocationTarget,
         entry: &'static str,
         serialized_length: usize,
     ) {
@@ -243,7 +244,7 @@ impl LeaderContext {
                 .increment(quantized_actions);
         }
         if let Some(hot_keys) = &mut self.hot_keys {
-            hot_keys.record(partition_key, quantized_actions.unwrap_or(1));
+            hot_keys.record(partition_key, target, quantized_actions.unwrap_or(1));
         }
     }
 
@@ -908,6 +909,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             if let Some(leader) = self.leader.as_deref_mut() {
                 leader.record_journal_entry_usage(
                     invocation_id.partition_key(),
+                    &pre_flight_invocation_metadata.invocation_target,
                     new_raw_entry.ty().prometheus_label(),
                     new_raw_entry.serialized_length(),
                 );
@@ -1427,6 +1429,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             if let Some(leader) = self.leader.as_deref_mut() {
                 leader.record_journal_entry_usage(
                     invocation_id.partition_key(),
+                    &in_flight_invocation_metadata.invocation_target,
                     new_raw_entry.ty().prometheus_label(),
                     new_raw_entry.serialized_length(),
                 );
@@ -1460,6 +1463,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             if let Some(leader) = self.leader.as_deref_mut() {
                 leader.record_journal_entry_usage(
                     invocation_id.partition_key(),
+                    &in_flight_invocation_metadata.invocation_target,
                     "Command/Input",
                     input_entry.serialized_entry().len(),
                 );
