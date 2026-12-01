@@ -50,7 +50,7 @@
 //!     S                             ┘
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::Result;
@@ -98,6 +98,42 @@ impl Demands {
     pub(crate) fn on(&self, scan: &dyn ExecutionPlan) -> Option<&Demand> {
         self.0.get(&address(scan)).map(|(_, demand)| demand)
     }
+}
+
+/// The table scans of a plan that feed a JOIN, at any depth below it. A JOIN
+/// may merge on a scan's key order, or turn the other side's keys into lookups
+/// on it, so access selection keeps such a scan rather than walk an index
+/// instead (rule G6).
+pub(crate) struct JoinInputs(HashSet<*const ()>);
+
+impl JoinInputs {
+    pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>) -> Self {
+        fn visit(plan: &Arc<dyn ExecutionPlan>, under_join: bool, found: &mut HashSet<*const ()>) {
+            let under_join = under_join || joins(plan.as_ref());
+            if under_join && plan.downcast_ref::<TableScanExec>().is_some() {
+                found.insert(address(plan.as_ref()));
+            }
+            for child in plan.children() {
+                visit(child, under_join, found);
+            }
+        }
+        let mut found = HashSet::new();
+        visit(plan, false, &mut found);
+        Self(found)
+    }
+
+    /// Whether `scan`, a table scan of the plan, feeds a JOIN.
+    pub(crate) fn contains(&self, scan: &dyn ExecutionPlan) -> bool {
+        self.0.contains(&address(scan))
+    }
+}
+
+/// Whether `plan` joins its inputs. Every join executor DataFusion plans is
+/// named `…JoinExec`: matching the name instead of a list of types also covers
+/// those a DataFusion upgrade adds, as 56 added `AsOfJoinExec` and
+/// `PiecewiseMergeJoinExec`.
+fn joins(plan: &dyn ExecutionPlan) -> bool {
+    plan.name().ends_with("JoinExec")
 }
 
 fn address(plan: &dyn ExecutionPlan) -> *const () {
@@ -239,4 +275,71 @@ fn remap(demand: Demand, input: impl Fn(usize) -> Option<Column>) -> Option<Dema
         fetch: demand.fetch,
         residual: demand.residual.iter().map(rewrite).collect::<Option<_>>()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::datasource::MemTable;
+    use datafusion::physical_plan::ExecutionPlan;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    use super::joins;
+
+    /// Every join DataFusion plans is one, whichever executor it picks: a hash
+    /// join for an equality, a piecewise merge join for one range condition
+    /// where enabled, a nested loop join for others, a cross join; a union of
+    /// two inputs is none.
+    #[tokio::test]
+    async fn every_join_executor_joins() {
+        let mut config = SessionConfig::new();
+        config.options_mut().optimizer.enable_piecewise_merge_join = true;
+        let ctx = SessionContext::new_with_config(config);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        for name in ["l", "r"] {
+            let table = MemTable::try_new(Arc::clone(&schema), vec![vec![batch.clone()]]).unwrap();
+            ctx.register_table(name, Arc::new(table)).unwrap();
+        }
+        fn found(plan: &Arc<dyn ExecutionPlan>, names: &mut Vec<String>) {
+            if joins(plan.as_ref()) {
+                names.push(plan.name().to_owned());
+            }
+            for child in plan.children() {
+                found(child, names);
+            }
+        }
+        for (sql, expected) in [
+            ("SELECT * FROM l JOIN r ON l.a = r.a", &["HashJoinExec"][..]),
+            (
+                "SELECT * FROM l JOIN r ON l.a < r.a",
+                &["PiecewiseMergeJoinExec"],
+            ),
+            (
+                "SELECT * FROM l JOIN r ON l.a < r.a OR l.a > r.a + 1",
+                &["NestedLoopJoinExec"],
+            ),
+            ("SELECT * FROM l CROSS JOIN r", &["CrossJoinExec"]),
+            ("SELECT a FROM l UNION ALL SELECT a FROM r", &[]),
+        ] {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let mut names = Vec::new();
+            found(&plan, &mut names);
+            assert_eq!(names, expected, "{sql}");
+        }
+    }
 }

@@ -543,14 +543,14 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         view_status_page.to_owned(),
         view_page.to_owned(),
     ];
-    // Scanned: another order, a tie-breaker, or no LIMIT.
-    let scans = [
-        page.replace("NULLS LAST", "NULLS LAST, id"),
-        "SELECT target_service_name, COUNT(*) FROM sys_invocation_status \
-         WHERE target_service_name IN ('Promises', 'Utils', 'Missing') \
-         GROUP BY target_service_name ORDER BY target_service_name"
-            .into(),
-    ];
+    // Scanned: another order, or a tie-breaker.
+    let scans = [page.replace("NULLS LAST", "NULLS LAST, id")];
+    // No LIMIT, and only what the status index's keys hold: its keys alone,
+    // instead of a scan (G6). Not `Promises`, whose impossible orphan no index
+    // finds.
+    let walked = "SELECT target_service_name, COUNT(*) FROM sys_invocation_status \
+         WHERE target_service_name IN ('Utils', 'Missing') \
+         GROUP BY target_service_name ORDER BY target_service_name";
     let sorted = |mut rows: Vec<Vec<String>>| {
         rows.sort();
         rows
@@ -633,6 +633,11 @@ async fn invocations_read_through_the_entry_index_match_v1() {
         plan.contains("index=entry_by_created/1"),
         "{every_lane}: {plan}"
     );
+    let plan = explained(walked).await;
+    assert!(
+        plan.contains("index=entry_by_status_created/1"),
+        "{walked}: {plan}"
+    );
     for sql in &scans {
         let plan = explained(sql).await;
         assert!(
@@ -661,6 +666,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     for sql in indexed.iter().chain(&scans) {
         matches_v1(sql, false).await;
     }
+    matches_v1(walked, false).await;
     let plan = analyzed(page).await;
     assert!(
         plan.contains("entry_index_scans=1") && !plan.contains("entry_index_reads=1"),
@@ -691,6 +697,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
     for sql in indexed.iter().chain(&scans) {
         matches_v1(sql, false).await;
     }
+    matches_v1(walked, false).await;
     assert!(!orphaned().await);
 
     // Each invocation shows its entry's stage and effective status, whether a
@@ -1433,6 +1440,91 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
                 .to_owned(),
             "entry_by_created/1",
         ),
+        // Every invocation, without a time or a LIMIT: the keys alone of the
+        // first index that holds every column read, instead of a scan (G6).
+        (
+            "SELECT target_service_name, target_handler_name, scope, count(*) \
+             FROM sys_invocation_status GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+                .to_owned(),
+            "entry_by_status_created/1",
+        ),
+        (
+            "SELECT count(*) FROM sys_invocation_status WHERE invoked_by_service_name = 'Edge'"
+                .to_owned(),
+            "entry_by_created/1",
+        ),
+        // Conditions on what each index's values hold, checked on its keys and
+        // values alone: no status is fetched to filter. Scopes are tested by
+        // their presence: an equality on `scope`, a sharding column, keeps the
+        // partitions it derives, which these IDs don't come from.
+        // The creation index's values: handler, scope, object key, caller and
+        // limit key, NULLs included.
+        (
+            "SELECT id FROM sys_invocation_status WHERE target_handler_name = 'hi' \
+             ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "entry_by_created/1",
+        ),
+        (
+            "SELECT id FROM sys_invocation_status WHERE scope IS NOT NULL \
+             ORDER BY created_at ASC LIMIT 100"
+                .to_owned(),
+            "entry_by_created/1",
+        ),
+        (
+            "SELECT id FROM sys_invocation_status WHERE target_service_name = 'Counter' \
+             AND target_service_key IN ('k2', 'k5', 'k11') ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "entry_by_created/1",
+        ),
+        (
+            "SELECT id FROM sys_invocation_status WHERE invoked_by_service_name IS NULL \
+             ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "entry_by_created/1",
+        ),
+        (
+            "SELECT id, limit_key FROM sys_invocation_status WHERE limit_key IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "entry_by_created/1",
+        ),
+        (
+            "SELECT id FROM sys_invocation_status \
+             WHERE invoked_by_service_name = 'Edge' OR scope IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "entry_by_created/1",
+        ),
+        // The status indexes' values: handler and scope, under the lanes.
+        (
+            "SELECT id FROM sys_invocation_status WHERE status = 'completed' \
+             AND target_handler_name = 'hi' ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "entry_by_status_created/1",
+        ),
+        (
+            "SELECT id FROM sys_invocation_status WHERE effective_status = 'killed' \
+             AND scope IS NULL ORDER BY created_at ASC LIMIT 100"
+                .to_owned(),
+            "entry_by_status_created/1",
+        ),
+        (
+            "SELECT id, transitioned_at FROM sys_invocation_status WHERE completed \
+             AND scope IS NOT NULL ORDER BY transitioned_at DESC LIMIT 100"
+                .to_owned(),
+            "entry_by_status_transitioned/1",
+        ),
+        // No LIMIT: the first index whose keys and values hold the condition,
+        // instead of a scan (G6).
+        (
+            "SELECT count(*) FROM sys_invocation_status WHERE scope IS NOT NULL".to_owned(),
+            "entry_by_status_created/1",
+        ),
+        (
+            "SELECT count(*) FROM sys_invocation_status WHERE limit_key IS NOT NULL".to_owned(),
+            "entry_by_created/1",
+        ),
     ];
     let source = async |sql: &str| {
         rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
@@ -1483,6 +1575,18 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             };
             assert_eq!(metric(&read, path), Some(1), "{read}");
             assert_eq!(metric(&read, "entry_index_statuses"), Some(0), "{read}");
+        }
+        // A condition on a value the chosen index doesn't hold: the status
+        // index's values hold no caller, so each status is fetched to check it.
+        let mixed = "SELECT id FROM sys_invocation_status WHERE status = 'completed' \
+            AND invoked_by_service_name = 'Edge' ORDER BY created_at DESC LIMIT 100";
+        let expected = rows(old.as_ref(), mixed).await;
+        assert!(!expected.is_empty(), "{mixed}");
+        assert_eq!(rows(new.as_ref(), mixed).await, expected, "{mixed}");
+        if migrated {
+            let read = source(mixed).await;
+            assert!(read.contains("index=entry_by_status_created/1"), "{read}");
+            assert!(metric(&read, "entry_index_statuses") > Some(0), "{read}");
         }
         // `canonical_id` is fetched: the old status shows none.
         let expected = rows(old.as_ref(), canonical).await;
@@ -1850,8 +1954,11 @@ async fn status_follows_the_entry() {
         assert_eq!(rows(new.as_ref(), &sql).await, shown(view), "{sql}");
         assert_eq!(rows(old.as_ref(), &sql).await, shown(view), "V1: {sql}");
     }
-    // `status` or `completion_result` alone reads the entries too.
-    let sql = "SELECT id, status, completion_result FROM sys_invocation_status ORDER BY id";
+    // `status` or `completion_result` alone reads the entries too, in a scan:
+    // the LIMIT keeps it one, where the status index's keys alone would be
+    // read instead (G6), which can't find the orphans.
+    let sql = "SELECT id, status, completion_result FROM sys_invocation_status ORDER BY id \
+        LIMIT 1000";
     let statuses: Vec<_> = shown(false)
         .into_iter()
         .map(|row| row[..3].to_vec())
@@ -1910,11 +2017,13 @@ async fn status_follows_the_entry() {
                 "{page}: {plan}"
             );
         }
+        // A scan, which fetches every status: the LIMIT keeps it one, where
+        // the status index's keys alone would be read instead (G6).
         let scanned = rows(
             new.as_ref(),
             &format!(
                 "SELECT id FROM sys_invocation_status WHERE {condition} \
-                 ORDER BY created_at DESC NULLS LAST, id"
+                 ORDER BY created_at DESC NULLS LAST, id LIMIT 1000"
             ),
         )
         .await;
