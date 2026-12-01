@@ -435,6 +435,10 @@ impl CliEnv {
 
 /// Atomically write `config_file` with `0600` permissions on Unix.
 pub(crate) fn write_config_atomic(config_file: &Path, config: &str) -> Result<()> {
+    // Follow symlinks (e.g. dotfile managers) so persist() updates the target instead of replacing
+    // the symlink itself with a regular file.
+    let config_file =
+        std::fs::canonicalize(config_file).unwrap_or_else(|_| config_file.to_path_buf());
     let parent = match config_file.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -461,7 +465,7 @@ pub(crate) fn write_config_atomic(config_file: &Path, config: &str) -> Result<()
     temp.as_file()
         .sync_all()
         .with_context(|| format!("Failed to sync {}", config_file.display()))?;
-    temp.persist(config_file)
+    temp.persist(&config_file)
         .map_err(|err| err.error)
         .with_context(|| format!("Failed to write {}", config_file.display()))?;
 
@@ -958,5 +962,28 @@ mod tests {
         os_env.insert(RESTATE_AUTH_TOKEN_ENV, "token".to_string());
         let cli_env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
         assert_eq!(cli_env.config.bearer_token, Some("token".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_atomic_preserves_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-restate.toml");
+        std::fs::write(&target, "[global]\n").unwrap();
+        let link = dir.path().join(CONFIG_FILENAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_config_atomic(&link, "[global]\nprofile = \"prod\"\n").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "[global]\nprofile = \"prod\"\n"
+        );
     }
 }

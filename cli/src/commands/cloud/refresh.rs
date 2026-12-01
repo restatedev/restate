@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use toml_edit::{DocumentMut, table, value};
 
-use restate_cli_util::CliContext;
+use restate_cli_util::{CliContext, c_warn};
 
 use super::{CloudConfig, Credentials, TokenClaims};
 use crate::build_info;
@@ -529,8 +529,8 @@ where
                     &access_token,
                     next_refresh_token.as_deref(),
                 ) {
-                    tracing::warn!(
-                        "Refreshed Restate Cloud credentials for {who}, but failed to save them to {}: {err:#}",
+                    c_warn!(
+                        "Refreshed Restate Cloud credentials for {who}, but failed to save them to {}: {err:#}. Run `restate cloud login` if the next command fails.",
                         config_file.display()
                     );
                 }
@@ -548,8 +548,8 @@ where
 
                 let after = now();
                 if current.is_valid_at(after) {
-                    tracing::warn!(
-                        "Restate Cloud token refresh for {who} was rejected (HTTP {status}: {detail}); using remaining cached access token"
+                    c_warn!(
+                        "Restate Cloud token refresh for {who} was rejected (HTTP {status}: {detail}); using remaining cached access token. Run `restate cloud login` to log in again."
                     );
                     return Ok(current.raw_access_token().to_owned());
                 }
