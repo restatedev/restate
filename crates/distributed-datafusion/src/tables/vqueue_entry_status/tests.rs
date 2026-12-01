@@ -485,6 +485,39 @@ async fn vqueues_view_matches_v1_stage_reads() {
         [["10", "2"]],
         "run_at_is_present_only_for_inbox_entries"
     );
+    // `run_at` is a one-branch CASE on the inbox's `next_at`: a condition on it
+    // reaches V2's read as one on the stage and `next_at`, which bound the
+    // stage tables' keys. V1's rows; under NOT, where NULL and false differ,
+    // the condition stays as it is, with V1's rows too.
+    let due = "stage = 'inbox' AND entry_kind = 'invocation' \
+               AND run_at <= to_timestamp_millis(1744010001000)";
+    for (sql, count) in [
+        (
+            format!("SELECT entry_id FROM sys_vqueues WHERE {due} ORDER BY entry_id"),
+            2,
+        ),
+        (
+            "SELECT entry_id FROM sys_vqueues \
+             WHERE run_at < to_timestamp_millis(1744010001000) ORDER BY entry_id"
+                .to_owned(),
+            0,
+        ),
+        (
+            format!("SELECT entry_id FROM sys_vqueues WHERE NOT ({due}) ORDER BY entry_id"),
+            8,
+        ),
+    ] {
+        let read = rows(new.as_ref(), &sql).await;
+        assert_eq!(read.len(), count, "{sql}");
+        assert_eq!(read, rows(old.as_ref(), &sql).await, "{sql}");
+    }
+    // The CASE pushed down first stays among the read's conditions too.
+    let explained = plan(Arc::clone(&new), due.to_owned()).await;
+    let read = explained
+        .lines()
+        .find(|line| line.contains("ScanExec"))
+        .unwrap_or_else(|| panic!("a read: {explained}"));
+    assert!(read.contains(" AND next_at@"), "{read}");
     // Each row shows its effective status, in both engines: the stage's own
     // for running, suspended and paused entries whatever they stored, and
     // NULL for a Finished entry without an outcome, the `unknown` sentinel,
