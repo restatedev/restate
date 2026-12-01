@@ -233,6 +233,8 @@ pub(super) struct StagesCursor {
     /// Multi-get position of the matched status the cursor is positioned on.
     current: Option<usize>,
     counters: StageReadCounters,
+    /// Windows fetched so far.
+    fetches: u64,
     /// Last: the stage cursor and the fetched window above are dropped before
     /// the query snapshot, so the read's completion is signalled only once they
     /// released their storage, however the cursor ends.
@@ -258,6 +260,7 @@ impl StagesCursor {
             results: None,
             current: None,
             counters: StageReadCounters::default(),
+            fetches: 0,
         }
     }
 
@@ -355,7 +358,21 @@ impl StagesCursor {
                 .map_err(|error| StorageError::Generic(error.into()))?
                 .into_owned(),
         );
+        self.fetches += 1;
         Ok(())
+    }
+
+    /// Windows fetched so far.
+    pub(super) fn fetches(&self) -> u64 {
+        self.fetches
+    }
+
+    /// The statuses the last window fetched, with their base IDs.
+    pub(super) fn fetched(&self) -> impl Iterator<Item = Result<(BaseEntryId, &[u8])>> {
+        self.ids.iter().enumerate().filter_map(|(slot, id)| {
+            let value = self.value(slot).transpose()?;
+            Some(value.map(|value| (*id, value)))
+        })
     }
 
     fn check(&mut self, index: usize) -> Result<CursorStep> {

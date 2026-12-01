@@ -28,9 +28,10 @@ use restate_partition_store::invocation_status_table::{
 use restate_partition_store::keys::selection::KeySelection;
 use restate_partition_store::vqueue_table::{
     CreatedRead, EntryKeyRecords, EntryKeyScan, EntryStatusCursor, EntryStatusKey, EntryStatusKeys,
-    EntryStatusRecords, EntryStatusScan, StagePrefilter, StageReads, StageRowRecords, StageRowScan,
+    EntryStatusScan, EntryTarget, StagePrefilter, StageReads, StageRowRecords, StageRowScan,
     StageRowsCursor, StatusCreatedRead, StatusTransitionedRead,
 };
+use restate_storage_api::vqueue_table::RawStatusHeaderRef;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_query_api::scan::{CursorScan, CursorStep, ReadCursor, Table};
 use restate_storage_query_api::schema::index::index_restriction;
@@ -60,7 +61,7 @@ use crate::table_providers::{
 
 use super::row::{
     EntryPlace, EntryState, append_entry_row, append_index_key_row, append_vqueue_entry_status_row,
-    covered_row,
+    covered_row, reads_targets,
 };
 use super::schema::{
     CreatedIndex, StageIndex, StatusCreatedIndex, StatusTransitionedIndex,
@@ -487,22 +488,26 @@ enum Keys {
 }
 
 impl Keys {
-    fn scan(self, execution: Arc<EntryIndexExecution>) -> EntryKeyScan {
+    /// The read of the keys, with each entry's target if it reads `targets`.
+    fn scan(self, execution: Arc<EntryIndexExecution>, targets: bool) -> EntryKeyScan {
         match self {
             Self::StatusCreated { read, fallback } => EntryKeyScan::StatusCreated {
                 read,
                 fallback,
                 execution,
+                targets,
             },
             Self::StatusTransitioned { read, fallback } => EntryKeyScan::StatusTransitioned {
                 read,
                 fallback,
                 execution,
+                targets,
             },
             Self::Created { read, fallback } => EntryKeyScan::Created {
                 read,
                 fallback,
                 execution,
+                targets,
             },
         }
     }
@@ -663,6 +668,8 @@ impl EntryStatusRead {
         let (store, executor) = context.storage_read()?;
         let (store, executor) = (store.clone(), executor.clone());
         let projection = Arc::clone(&self.projection);
+        // Only a read that shows or filters on a target resolves the entries'.
+        let targets = reads_targets(&projection);
         let access = self.access.clone();
         let limit = self.limit;
         let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&projection), 1);
@@ -681,7 +688,7 @@ impl EntryStatusRead {
                     return scan_rows_into::<EntryKeyRecords, VqueueEntryStatus, _>(
                         store,
                         &executor,
-                        Arc::new(keys.scan(execution)),
+                        Arc::new(keys.scan(execution, targets)),
                         BatchSink::new(
                             Batches::<VqueueEntryStatus>::new(
                                 projection,
@@ -737,7 +744,7 @@ impl EntryStatusRead {
                                 seq: row.seq,
                             };
                             if let ControlFlow::Break(result) = batches.append_with(|builder| {
-                                append_entry_row(builder, &id, &place, state.as_ref());
+                                append_entry_row(builder, &id, &place, state.as_ref(), None);
                                 Ok(())
                             }) {
                                 result?;
@@ -808,6 +815,7 @@ impl EntryStatusRead {
                     scan: filter,
                     metrics: index_metrics,
                     window,
+                    targets,
                 }),
                 BatchSink::new(
                     Batches::<VqueueEntryStatus>::new(
@@ -818,10 +826,10 @@ impl EntryStatusRead {
                     ),
                     tx.clone(),
                 ),
-                move |(id, header), batches: &mut Batches<VqueueEntryStatus>| {
+                move |(id, header, target), batches: &mut Batches<VqueueEntryStatus>| {
                     batches.set_record(&id);
                     if let ControlFlow::Break(result) = batches.append_with(|builder| {
-                        append_vqueue_entry_status_row(builder, &id, &header);
+                        append_vqueue_entry_status_row(builder, &id, &header, target);
                         Ok(())
                     }) {
                         result?;
@@ -901,18 +909,22 @@ impl ReadCursor<CountedEntryStatusRecords> for CountedCursor {
         self.cursor.advance()
     }
 
-    fn current(&self) -> restate_storage_api::Result<<EntryStatusRecords as Table>::Record<'_>> {
-        self.cursor.current()
+    fn current(
+        &self,
+    ) -> restate_storage_api::Result<(BaseEntryId, RawStatusHeaderRef<'_>, Option<&EntryTarget>)>
+    {
+        let (id, header) = self.cursor.current()?;
+        Ok((id, header, self.cursor.target()))
     }
 }
 
 /// Entry statuses read through a [`CountedCursor`], so that the query IO pool's
 /// worker, which opens and drives the cursor, still records an index read's
-/// counters when it drops it.
+/// counters when it drops it. Each with its target, if the read resolves them.
 pub(crate) struct CountedEntryStatusRecords;
 
 impl Table for CountedEntryStatusRecords {
-    type Record<'a> = <EntryStatusRecords as Table>::Record<'a>;
+    type Record<'a> = (BaseEntryId, RawStatusHeaderRef<'a>, Option<&'a EntryTarget>);
     type Scan = CountedEntryStatusScan;
 }
 
@@ -923,6 +935,8 @@ pub(crate) struct CountedEntryStatusScan {
     metrics: Option<IndexMetrics>,
     /// The most statuses one multi-get fetches: the query's row batch size.
     window: NonZeroUsize,
+    /// Whether the read resolves each entry's target.
+    targets: bool,
 }
 
 impl CursorScan<CountedEntryStatusRecords> for ReadSnapshot {
@@ -936,11 +950,14 @@ impl CursorScan<CountedEntryStatusRecords> for ReadSnapshot {
             scan,
             metrics,
             window,
+            targets,
         } = Arc::unwrap_or_clone(request);
-        Ok(CountedCursor {
-            cursor: self.entry_status_cursor_with_window(scan, window)?,
-            metrics,
-        })
+        let cursor = if targets {
+            self.entry_status_cursor_with_targets(scan, window)?
+        } else {
+            self.entry_status_cursor_with_window(scan, window)?
+        };
+        Ok(CountedCursor { cursor, metrics })
     }
 }
 

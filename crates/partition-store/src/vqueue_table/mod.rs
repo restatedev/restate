@@ -12,6 +12,7 @@
 mod binding_tests;
 mod entry;
 mod entry_index;
+mod entry_targets;
 mod inbox;
 mod inbox_reader;
 mod indexed_read;
@@ -44,6 +45,7 @@ pub use entry_index::{
     EntryByStatusTransitioned, EntryByStatusTransitionedKey, EntryTargetValue, EntryTargetValueRef,
     HOUR, hour_bucket, status_indexes_hold,
 };
+pub use entry_targets::{EntryRef, EntryTarget, EntryTargets, TargetSource};
 pub use inbox::InboxKey;
 pub use indexed_read::{CreatedRead, IndexedRead, StatusCreatedRead, StatusTransitionedRead};
 pub use input::InputPayloadKey;
@@ -52,7 +54,7 @@ pub use meta_cursor::{VQueueMetaCursor, VQueueMetaRecords};
 pub use metadata::*;
 pub use read_cursor::{
     EntryKeyCursor, EntryKeyRecords, EntryKeyRow, EntryKeyScan, EntryStatusCursor, EntryStatusKeys,
-    EntryStatusRecords, EntryStatusScan,
+    EntryStatusRecords, EntryStatusScan, EntryStatusTargetCursor, EntryStatusTargetRecords,
 };
 pub use stage_index::{
     AssembledReference, FinishedIndexBinding, FinishedIndexTable, InboxIndexBinding,

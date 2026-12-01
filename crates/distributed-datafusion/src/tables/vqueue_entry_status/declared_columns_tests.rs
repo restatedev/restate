@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use restate_partition_store::invocation_status_table::{EntryIndexExecution, EntryIndexPath};
 use restate_partition_store::vqueue_table::test_changes::Change;
 use restate_partition_store::vqueue_table::{
-    CreatedRead, EntryKeyRecords, EntryKeyRow, EntryKeyScan, EntryStatusKeys, EntryStatusRecords,
-    EntryStatusScan, StageReads, StageRowRecords, StageRowScan, StatusCreatedRead,
+    CreatedRead, EntryKeyRecords, EntryKeyRow, EntryKeyScan, EntryStatusKeys, EntryStatusScan,
+    EntryStatusTargetRecords, StageReads, StageRowRecords, StageRowScan, StatusCreatedRead,
     StatusTransitionedRead,
 };
 use restate_partition_store::{PartitionStore, PartitionStoreManager, ReadSnapshot};
@@ -60,7 +60,8 @@ use super::schema::SysVqueueEntryStatusBuilder;
 /// keys-only read of an entry index writes it (`append_index_key_row`). Every
 /// column a description says a keys-only read covers ([`describe`]) equals the
 /// entry status's too, written from the whole record: the stage tables', and
-/// each entry index's from its keys.
+/// each entry index's from its keys and values, its target included, which the
+/// status's row takes from the entry's queue and the creation index instead.
 ///
 /// Three wrong declarations fail: the deployment declared stored, in the
 /// metadata or in the statistics, exactly at the change of the metadata alone,
@@ -207,17 +208,21 @@ impl Records {
         let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
         let statuses = Arc::new(EntryStatusKeys::prepare(&Selection::All, &Domain::all()).unwrap());
 
+        // The statuses, each with its target as a read without an entry index
+        // resolves it: so each index's targets are checked against it.
         let mut rows = HashMap::new();
-        let mut cursor = <ReadSnapshot as CursorScan<EntryStatusRecords>>::scan_cursor(
+        let mut cursor = <ReadSnapshot as CursorScan<EntryStatusTargetRecords>>::scan_cursor(
             &snapshot,
             Arc::new(EntryStatusScan::Keys(Arc::clone(&statuses))),
         )
         .unwrap();
         while step(&mut cursor) {
-            let (id, header) = cursor.current().unwrap();
+            let (id, header, target) = cursor.current().unwrap();
             rows.insert(
                 id,
-                written(|builder| append_vqueue_entry_status_row(builder, &id, &header)),
+                written(|builder| {
+                    append_vqueue_entry_status_row(builder, &id, &header, Some(target))
+                }),
             );
         }
 
@@ -248,28 +253,34 @@ impl Records {
             };
             stages.push(Record {
                 id,
-                whole: written(|builder| append_entry_row(builder, &id, &place, Some(&state))),
+                whole: written(|builder| {
+                    append_entry_row(builder, &id, &place, Some(&state), None)
+                }),
                 reference: alone(EntryKeyRow {
                     id: id.canonicalize(row.seq),
                     lane: None,
                     created_at: None,
                     transitioned_at: None,
+                    target: None,
                 }),
             });
         }
 
-        // The keys of each entry index, as a keys-only read takes them.
+        // The keys of each entry index, with their targets, as a keys-only read
+        // of every column takes them.
         let fallback = || Arc::clone(&statuses);
         let forward = ReadDirection::Forward;
         let created = index_keys(&snapshot, |execution| EntryKeyScan::Created {
             read: Arc::new(CreatedRead::prepare(&Selection::All, forward).unwrap()),
             fallback: fallback(),
             execution,
+            targets: true,
         });
         let by_status = index_keys(&snapshot, |execution| EntryKeyScan::StatusCreated {
             read: Arc::new(StatusCreatedRead::prepare(&Selection::All.into(), forward).unwrap()),
             fallback: fallback(),
             execution,
+            targets: true,
         });
         let by_transition = index_keys(&snapshot, |execution| EntryKeyScan::StatusTransitioned {
             read: Arc::new(
@@ -277,6 +288,7 @@ impl Records {
             ),
             fallback: fallback(),
             execution,
+            targets: true,
         });
         Self {
             statuses: rows,
@@ -397,6 +409,7 @@ fn alone(key: EntryKeyRow) -> Row {
         lane: None,
         created_at: None,
         transitioned_at: None,
+        target: None,
     };
     written(|builder| append_index_key_row(builder, &reference))
 }

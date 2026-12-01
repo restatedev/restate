@@ -24,7 +24,9 @@
 //!
 //! The cursor ([`EntryStatusCursor`]) does bounded work per step and hands out
 //! the current status's base ID and decoded header, so a query task can
-//! interleave the read with other work.
+//! interleave the read with other work. A read that shows the entries' targets
+//! also resolves each one's as it steps ([`EntryTargets`]), those of a fetched
+//! window at once.
 //! `ReadSnapshot::for_each_vqueue_entry_status_blocking` runs such a read to the
 //! end on the caller's thread.
 
@@ -55,6 +57,7 @@ use crate::scan::{PhysicalScan, TableScan};
 use crate::table::{MultiGetCursor, MultiGetTable, PhysicalTable, TableCursor};
 use crate::{ReadSnapshot, Result};
 
+use super::entry_targets::{EntryRef, EntryTarget, EntryTargets, TargetSource};
 use super::indexed_read::{
     CreatedRead, EntryIndex, IndexedCursor, KeySteps, StatusCreatedRead, StatusTransitionedRead,
 };
@@ -230,6 +233,54 @@ impl Table for EntryStatusRecords {
 pub struct EntryStatusCursor {
     mode: Mode,
     first: bool,
+    /// The entries' targets, if the read asks for them ([`Self::target`]).
+    targets: Option<Box<Targets>>,
+}
+
+/// A read's entry targets, and the windows of statuses it looked them up for.
+struct Targets {
+    resolver: EntryTargets,
+    fetches: u64,
+}
+
+impl Targets {
+    fn new(snapshot: &ReadSnapshot) -> Box<Self> {
+        Box::new(Self {
+            resolver: EntryTargets::new(snapshot.clone()),
+            fetches: 0,
+        })
+    }
+
+    /// Resolves the target of the record a step of `mode` produced, after
+    /// looking up at once those of a window the step fetched.
+    fn step(&mut self, mode: &Mode, step: CursorStep) -> Result<()> {
+        let fetches = mode.fetches();
+        if fetches != self.fetches {
+            self.fetches = fetches;
+            let window = mode.fetched()?;
+            let mut entries = Vec::with_capacity(window.len());
+            for (id, mut value) in window {
+                entries.push(EntryRef::of(
+                    &id,
+                    &RawStatusHeaderRef::decode_stored(&mut value)?,
+                ));
+            }
+            self.resolver.prefetch(&entries)?;
+        }
+        if step != CursorStep::Record {
+            return Ok(());
+        }
+        if let Mode::Indexed(cursor) = mode {
+            let target = cursor.target()?.ok_or(StorageError::DataIntegrityError)?;
+            self.resolver.resolve(TargetSource::Index(target))?;
+        } else {
+            let (id, mut value) = mode.current()?;
+            let header = RawStatusHeaderRef::decode_stored(&mut value)?;
+            self.resolver
+                .resolve(TargetSource::Entry(EntryRef::of(&id, &header)))?;
+        }
+        Ok(())
+    }
 }
 
 enum Mode {
@@ -250,6 +301,16 @@ impl ReadSnapshot {
         self.entry_status_cursor_with_window(scan, ENTRY_STATUS_MULTI_GET_BATCH_SIZE)
     }
 
+    /// [`Self::entry_status_cursor_with_window`], also resolving each entry's
+    /// target ([`EntryStatusCursor::target`]).
+    pub fn entry_status_cursor_with_targets(
+        &self,
+        scan: impl Into<EntryStatusScan>,
+        window: NonZeroUsize,
+    ) -> Result<EntryStatusCursor> {
+        self.open_entry_status_cursor(scan.into(), window, true)
+    }
+
     /// [`Self::entry_status_cursor`], fetching at most `window` statuses per
     /// multi-get, and never more than [`ENTRY_STATUS_MULTI_GET_BATCH_SIZE`]. A
     /// query passes its row batch size, which execution already lowers to a
@@ -262,55 +323,71 @@ impl ReadSnapshot {
         scan: impl Into<EntryStatusScan>,
         window: NonZeroUsize,
     ) -> Result<EntryStatusCursor> {
+        self.open_entry_status_cursor(scan.into(), window, false)
+    }
+
+    fn open_entry_status_cursor(
+        &self,
+        scan: EntryStatusScan,
+        window: NonZeroUsize,
+        targets: bool,
+    ) -> Result<EntryStatusCursor> {
         self.check_active()?;
         let window = window.min(ENTRY_STATUS_MULTI_GET_BATCH_SIZE);
-        let filter = match scan.into() {
+        let cursor = |mode| EntryStatusCursor {
+            mode,
+            first: true,
+            targets: targets.then(|| Targets::new(self)),
+        };
+        let filter = match scan {
             EntryStatusScan::Filter(filter) => filter,
             EntryStatusScan::Keys(request) => {
-                let cursor = <Self as CursorScan<EntryStatusKeys>>::scan_cursor(self, request)?;
-                return Ok(EntryStatusCursor {
-                    mode: Mode::Navigate(Box::new(cursor)),
-                    first: true,
-                });
+                let keys = <Self as CursorScan<EntryStatusKeys>>::scan_cursor(self, request)?;
+                return Ok(cursor(Mode::Navigate(Box::new(keys))));
             }
             EntryStatusScan::Stages(reads) => {
-                return Ok(EntryStatusCursor {
-                    mode: Mode::Stages(Box::new(StagesCursor::new(self.clone(), reads, window))),
-                    first: true,
-                });
+                return Ok(cursor(Mode::Stages(Box::new(StagesCursor::new(
+                    self.clone(),
+                    reads,
+                    window,
+                )))));
             }
             EntryStatusScan::StatusCreated {
                 read,
                 fallback,
                 execution,
             } => {
-                let cursor = IndexedCursor::status_created(self, &read, &execution, window, false)?;
-                return self.indexed_or(cursor, fallback);
+                let indexed =
+                    IndexedCursor::status_created(self, &read, &execution, window, false, targets)?;
+                return Ok(cursor(self.indexed_or(indexed, fallback)?));
             }
             EntryStatusScan::StatusTransitioned {
                 read,
                 fallback,
                 execution,
             } => {
-                let cursor =
-                    IndexedCursor::status_transitioned(self, &read, &execution, window, false)?;
-                return self.indexed_or(cursor, fallback);
+                let indexed = IndexedCursor::status_transitioned(
+                    self, &read, &execution, window, false, targets,
+                )?;
+                return Ok(cursor(self.indexed_or(indexed, fallback)?));
             }
             EntryStatusScan::Created {
                 read,
                 fallback,
                 execution,
             } => {
-                let cursor = IndexedCursor::created(self, &read, &execution, window, false)?;
-                return self.indexed_or(cursor, fallback);
+                let indexed =
+                    IndexedCursor::created(self, &read, &execution, window, false, targets)?;
+                return Ok(cursor(self.indexed_or(indexed, fallback)?));
             }
         };
         let scan = match filter {
             ScanEntryIdFilter::EntryIdSet(ids) => {
-                return Ok(EntryStatusCursor {
-                    mode: Mode::Keys(MultiGetCursor::with_batch_size(self.clone(), ids, window)),
-                    first: true,
-                });
+                return Ok(cursor(Mode::Keys(MultiGetCursor::with_batch_size(
+                    self.clone(),
+                    ids,
+                    window,
+                ))));
             }
             ScanEntryIdFilter::PartitionKey(range) => {
                 TableScan::ScanPartitionKeyRange::<EntryStatusKey>(range)
@@ -327,7 +404,7 @@ impl ReadSnapshot {
             Some(scan) => Mode::Scan(self.physical_cursor(scan)?),
             None => Mode::Empty,
         };
-        Ok(EntryStatusCursor { mode, first: true })
+        Ok(cursor(mode))
     }
 }
 
@@ -337,14 +414,13 @@ impl ReadSnapshot {
         &self,
         cursor: Option<IndexedCursor<I>>,
         fallback: Arc<KeySelection<EntryStatusKey>>,
-    ) -> Result<EntryStatusCursor> {
-        let mode = match cursor {
+    ) -> Result<Mode> {
+        Ok(match cursor {
             Some(cursor) => Mode::Indexed(Box::new(cursor)),
             None => Mode::Navigate(Box::new(
                 <Self as CursorScan<EntryStatusKeys>>::scan_cursor(self, fallback)?,
             )),
-        };
-        Ok(EntryStatusCursor { mode, first: true })
+        })
     }
 }
 
@@ -352,6 +428,7 @@ impl ReadSnapshot {
 pub(super) trait IndexSteps: Send {
     fn advance(&mut self) -> Result<CursorStep>;
     fn current(&self) -> Result<(BaseEntryId, &[u8])>;
+    fn target(&self) -> Result<Option<&EntryTarget>>;
 }
 
 impl<I: EntryIndex> IndexSteps for IndexedCursor<I> {
@@ -361,6 +438,51 @@ impl<I: EntryIndex> IndexSteps for IndexedCursor<I> {
 
     fn current(&self) -> Result<(BaseEntryId, &[u8])> {
         IndexedCursor::current(self)
+    }
+
+    fn target(&self) -> Result<Option<&EntryTarget>> {
+        IndexedCursor::target(self)
+    }
+}
+
+impl Mode {
+    /// Multi-gets so far, of a read that fetches statuses in windows: an ID
+    /// set's, or the stage tables'.
+    fn fetches(&self) -> u64 {
+        match self {
+            Mode::Keys(cursor) => cursor.fetches(),
+            Mode::Stages(cursor) => cursor.fetches(),
+            _ => 0,
+        }
+    }
+
+    /// The statuses the last of those multi-gets fetched, with their base IDs.
+    fn fetched(&self) -> Result<Vec<(BaseEntryId, &[u8])>> {
+        match self {
+            Mode::Keys(cursor) => cursor.fetched().collect(),
+            Mode::Stages(cursor) => cursor.fetched().collect(),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The current status, with its base entry ID.
+    fn current(&self) -> Result<(BaseEntryId, &[u8])> {
+        Ok(match self {
+            Mode::Scan(cursor) => {
+                let (mut key, value) = cursor.peek()?.ok_or(StorageError::DataIntegrityError)?;
+                let (id,) = EntryStatusKey::deserialize_from(&mut key)?.split();
+                (id, value)
+            }
+            Mode::Navigate(cursor) => {
+                let (key, value) = cursor.current()?;
+                let (id,) = key.decode_all()?.split();
+                (id, value)
+            }
+            Mode::Keys(cursor) => cursor.current()?,
+            Mode::Stages(cursor) => cursor.current()?,
+            Mode::Indexed(cursor) => cursor.current()?,
+            Mode::Empty => return Err(StorageError::DataIntegrityError),
+        })
     }
 }
 
@@ -382,6 +504,14 @@ impl EntryStatusCursor {
             Mode::Stages(cursor) => Some(cursor.counters()),
             _ => None,
         }
+    }
+
+    /// The target of the current entry, if the read resolves them
+    /// ([`ReadSnapshot::entry_status_cursor_with_targets`]).
+    pub fn target(&self) -> Option<&EntryTarget> {
+        self.targets
+            .as_ref()
+            .map(|targets| targets.resolver.current())
     }
 }
 
@@ -405,6 +535,9 @@ impl ReadCursor<EntryStatusRecords> for EntryStatusCursor {
             Mode::Indexed(cursor) => cursor.advance()?,
         };
         self.first = false;
+        if let Some(targets) = &mut self.targets {
+            targets.step(&self.mode, step)?;
+        }
         // Stage reads keep their counters after exhaustion.
         if step == CursorStep::Done && !matches!(self.mode, Mode::Stages(_)) {
             self.mode = Mode::Empty;
@@ -413,31 +546,63 @@ impl ReadCursor<EntryStatusRecords> for EntryStatusCursor {
     }
 
     fn current(&self) -> Result<(BaseEntryId, RawStatusHeaderRef<'_>)> {
-        let (id, mut value) = match &self.mode {
-            Mode::Scan(cursor) => {
-                let (mut key, value) = cursor.peek()?.ok_or(StorageError::DataIntegrityError)?;
-                let (id,) = EntryStatusKey::deserialize_from(&mut key)?.split();
-                (id, value)
-            }
-            Mode::Navigate(cursor) => {
-                let (key, value) = cursor.current()?;
-                let (id,) = key.decode_all()?.split();
-                (id, value)
-            }
-            Mode::Keys(cursor) => cursor.current()?,
-            Mode::Stages(cursor) => cursor.current()?,
-            Mode::Indexed(cursor) => cursor.current()?,
-            Mode::Empty => return Err(StorageError::DataIntegrityError),
-        };
+        let (id, mut value) = self.mode.current()?;
         let header = RawStatusHeaderRef::decode_stored(&mut value)?;
         Ok((id, header))
     }
 }
 
+/// Entry statuses, each with its target ([`EntryTargets`]): a read of
+/// [`EntryStatusRecords`] that shows the entries' service, handler or scope.
+pub enum EntryStatusTargetRecords {}
+
+impl Table for EntryStatusTargetRecords {
+    type Record<'a> = (BaseEntryId, RawStatusHeaderRef<'a>, &'a EntryTarget);
+    type Scan = EntryStatusScan;
+    const NATIVE_ORDERS: &'static [NativeOrder] = EntryStatusRecords::NATIVE_ORDERS;
+
+    fn order_key<R>(
+        (id, ..): &Self::Record<'_>,
+        function: OrderFunction,
+        with: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        id.order_key(function, with)
+    }
+}
+
+/// An [`EntryStatusCursor`] that resolves each entry's target.
+pub struct EntryStatusTargetCursor(EntryStatusCursor);
+
+impl CursorScan<EntryStatusTargetRecords> for ReadSnapshot {
+    type Cursor = EntryStatusTargetCursor;
+
+    /// As for [`EntryStatusRecords`].
+    fn scan_cursor(&self, request: Arc<EntryStatusScan>) -> Result<Self::Cursor> {
+        self.entry_status_cursor_with_targets(
+            Arc::unwrap_or_clone(request),
+            ENTRY_STATUS_MULTI_GET_BATCH_SIZE,
+        )
+        .map(EntryStatusTargetCursor)
+    }
+}
+
+impl ReadCursor<EntryStatusTargetRecords> for EntryStatusTargetCursor {
+    fn advance(&mut self) -> Result<CursorStep> {
+        ReadCursor::<EntryStatusRecords>::advance(&mut self.0)
+    }
+
+    fn current(&self) -> Result<(BaseEntryId, RawStatusHeaderRef<'_>, &EntryTarget)> {
+        let (id, header) = ReadCursor::<EntryStatusRecords>::current(&self.0)?;
+        let target = self.0.target().ok_or(StorageError::DataIntegrityError)?;
+        Ok((id, header, target))
+    }
+}
+
 /// An entry as an entry index's key holds it, for a query that needs no other
 /// column: its incarnation and the index's time and, in a status index, its
-/// stage and status. A read that scans instead has all of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// stage and status; and its target, which every key and value hold, if the
+/// read asks for it. A read that scans instead has all of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryKeyRow {
     pub id: CanonicalEntryId,
     /// The entry's stage and stored status, a status index's lane. `None`
@@ -445,29 +610,35 @@ pub struct EntryKeyRow {
     pub lane: Option<(Stage, Status)>,
     pub created_at: Option<UniqueTimestamp>,
     pub transitioned_at: Option<UniqueTimestamp>,
+    /// `None` unless the read asks for targets ([`EntryKeyScan`]).
+    pub target: Option<EntryTarget>,
 }
 
 /// A keys-only read of an entry index, in the order of the index's time
 /// ([`StatusCreatedRead`], [`StatusTransitionedRead`], [`CreatedRead`]), or the
 /// `fallback` iteration of entry statuses if the index can't stand in for it
 /// on the snapshot. `execution` is charged for the index read and learns which
-/// path it took.
+/// path it took. With `targets`, each row has its entry's target
+/// ([`EntryKeyRow::target`]).
 #[derive(Clone)]
 pub enum EntryKeyScan {
     StatusCreated {
         read: Arc<StatusCreatedRead>,
         fallback: Arc<KeySelection<EntryStatusKey>>,
         execution: Arc<EntryIndexExecution>,
+        targets: bool,
     },
     StatusTransitioned {
         read: Arc<StatusTransitionedRead>,
         fallback: Arc<KeySelection<EntryStatusKey>>,
         execution: Arc<EntryIndexExecution>,
+        targets: bool,
     },
     Created {
         read: Arc<CreatedRead>,
         fallback: Arc<KeySelection<EntryStatusKey>>,
         execution: Arc<EntryIndexExecution>,
+        targets: bool,
     },
 }
 
@@ -482,6 +653,8 @@ impl Table for EntryKeyRecords {
 /// A keys-only read's cursor: the index's keys, or the fallback's statuses.
 pub struct EntryKeyCursor {
     mode: KeyMode,
+    /// The entries' targets, if the read asks for them.
+    targets: Option<Box<EntryTargets>>,
 }
 
 enum KeyMode {
@@ -495,39 +668,40 @@ impl CursorScan<EntryKeyRecords> for ReadSnapshot {
 
     fn scan_cursor(&self, request: Arc<EntryKeyScan>) -> Result<Self::Cursor> {
         self.check_active()?;
-        let (cursor, fallback) = match Arc::unwrap_or_clone(request) {
+        let window = NonZeroUsize::MIN;
+        let (cursor, fallback, targets) = match Arc::unwrap_or_clone(request) {
             EntryKeyScan::StatusCreated {
                 read,
                 fallback,
                 execution,
+                targets,
             } => (
-                IndexedCursor::status_created(self, &read, &execution, NonZeroUsize::MIN, true)?
+                IndexedCursor::status_created(self, &read, &execution, window, true, targets)?
                     .map(|cursor| Box::new(cursor) as Box<dyn KeySteps>),
                 fallback,
+                targets,
             ),
             EntryKeyScan::StatusTransitioned {
                 read,
                 fallback,
                 execution,
+                targets,
             } => (
-                IndexedCursor::status_transitioned(
-                    self,
-                    &read,
-                    &execution,
-                    NonZeroUsize::MIN,
-                    true,
-                )?
-                .map(|cursor| Box::new(cursor) as Box<dyn KeySteps>),
+                IndexedCursor::status_transitioned(self, &read, &execution, window, true, targets)?
+                    .map(|cursor| Box::new(cursor) as Box<dyn KeySteps>),
                 fallback,
+                targets,
             ),
             EntryKeyScan::Created {
                 read,
                 fallback,
                 execution,
+                targets,
             } => (
-                IndexedCursor::created(self, &read, &execution, NonZeroUsize::MIN, true)?
+                IndexedCursor::created(self, &read, &execution, window, true, targets)?
                     .map(|cursor| Box::new(cursor) as Box<dyn KeySteps>),
                 fallback,
+                targets,
             ),
         };
         let mode = match cursor {
@@ -536,7 +710,10 @@ impl CursorScan<EntryKeyRecords> for ReadSnapshot {
                 <Self as CursorScan<EntryStatusKeys>>::scan_cursor(self, fallback)?,
             )),
         };
-        Ok(EntryKeyCursor { mode })
+        Ok(EntryKeyCursor {
+            mode,
+            targets: targets.then(|| Box::new(EntryTargets::new(self.clone()))),
+        })
     }
 }
 
@@ -550,25 +727,48 @@ impl ReadCursor<EntryKeyRecords> for EntryKeyCursor {
         if step == CursorStep::Done {
             self.mode = KeyMode::Empty;
         }
+        if step == CursorStep::Record
+            && let Some(targets) = &mut self.targets
+        {
+            match &self.mode {
+                KeyMode::Indexed(cursor) => {
+                    let target = cursor.target()?.ok_or(StorageError::DataIntegrityError)?;
+                    targets.resolve(TargetSource::Index(target))?;
+                }
+                KeyMode::Navigate(cursor) => {
+                    let (key, mut value) = cursor.current()?;
+                    let (id,) = key.decode_all()?.split();
+                    let header = RawStatusHeaderRef::decode_stored(&mut value)?;
+                    targets.resolve(TargetSource::Entry(EntryRef::of(&id, &header)))?;
+                }
+                KeyMode::Empty => return Err(StorageError::DataIntegrityError),
+            }
+        }
         Ok(step)
     }
 
     fn current(&self) -> Result<EntryKeyRow> {
-        match &self.mode {
-            KeyMode::Indexed(cursor) => cursor.current(),
+        let mut row = match &self.mode {
+            KeyMode::Indexed(cursor) => cursor.current()?,
             KeyMode::Navigate(cursor) => {
                 let (key, mut value) = cursor.current()?;
                 let (id,) = key.decode_all()?.split();
                 let header = RawStatusHeaderRef::decode_stored(&mut value)?;
-                Ok(EntryKeyRow {
+                EntryKeyRow {
                     id: id.canonicalize(header.seq),
                     lane: Some((header.stage, header.status)),
                     created_at: Some(header.stats.created_at),
                     transitioned_at: Some(header.stats.transitioned_at),
-                })
+                    target: None,
+                }
             }
-            KeyMode::Empty => Err(StorageError::DataIntegrityError),
-        }
+            KeyMode::Empty => return Err(StorageError::DataIntegrityError),
+        };
+        row.target = self
+            .targets
+            .as_ref()
+            .map(|targets| targets.current().clone());
+        Ok(row)
     }
 }
 

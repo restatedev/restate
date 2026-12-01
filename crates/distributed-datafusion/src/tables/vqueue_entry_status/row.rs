@@ -8,13 +8,18 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use datafusion::arrow::datatypes::Schema;
+
 use restate_clock::RoughTimestamp;
-use restate_partition_store::vqueue_table::EntryKeyRow;
+use restate_partition_store::vqueue_table::{EntryKeyRow, EntryTarget};
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{EntryMetadataRef, RawStatusHeaderRef, Stage, Status};
-use restate_storage_query_api::tables::vqueue_entry_status::VqueueEntryStatusRow;
+use restate_storage_query_api::tables::vqueue_entry_status::{
+    VqueueEntryStatusRow, VqueueEntryStatusRowWriter,
+};
 use restate_types::identifiers::BaseEntryId;
 use restate_types::vqueues::{EffectiveStatus, Seq, VQueueId, VQueueIdRef};
+use restate_util_string::ReString;
 
 use super::schema::SysVqueueEntryStatusBuilder;
 
@@ -35,8 +40,8 @@ pub(crate) struct EntryState<'a> {
 }
 
 /// The native row of an entry, for checking conditions on it, with the columns
-/// [`append_entry_row`] writes from the same parts, except the metadata, which
-/// is left empty: the row is for conditions on other columns.
+/// [`append_entry_row`] writes from the same parts, except the metadata and the
+/// target, which are left empty: the row is for conditions on other columns.
 pub(crate) fn covered_row(
     id: &BaseEntryId,
     place: &EntryPlace<'_>,
@@ -88,11 +93,43 @@ pub(crate) fn covered_row(
         total_blocked_on_lock: total.blocked_on_lock_ms as i64,
         total_blocked_on_deployment_concurrency: total.blocked_on_deployment_concurrency_ms as i64,
         canonical_id: id.canonicalize(place.seq),
+        target_service_name: ReString::default(),
+        target_handler_name: None,
+        scope: None,
     }
 }
 
-/// Appends the row of an entry as an entry index's key holds it: only the
-/// columns the key holds, written as [`append_entry_row`] writes them from an
+/// Whether a read with `projection` shows, or filters on, an entry's target,
+/// which it resolves for each entry
+/// ([`EntryTargets`](restate_partition_store::vqueue_table::EntryTargets)).
+/// Filters above a read keep their columns in its projection.
+pub(crate) fn reads_targets(projection: &Schema) -> bool {
+    ["target_service_name", "target_handler_name", "scope"]
+        .iter()
+        .any(|name| projection.column_with_name(name).is_some())
+}
+
+/// Writes `target`'s columns.
+fn append_target(row: &mut VqueueEntryStatusRowWriter<'_>, target: &EntryTarget) {
+    if row.is_target_service_name_defined()
+        && let Some(service) = &target.service
+    {
+        row.target_service_name(service);
+    }
+    if row.is_target_handler_name_defined()
+        && let Some(handler) = &target.handler
+    {
+        row.target_handler_name(handler);
+    }
+    if row.is_scope_defined()
+        && let Some(scope) = &target.scope
+    {
+        row.scope(scope);
+    }
+}
+
+/// Appends the row of an entry as an entry index's key and value hold it: only
+/// the columns they hold, written as [`append_entry_row`] writes them from an
 /// entry status. The caller projects no other column.
 #[inline]
 pub(crate) fn append_index_key_row(builder: &mut SysVqueueEntryStatusBuilder, key: &EntryKeyRow) {
@@ -137,13 +174,19 @@ pub(crate) fn append_index_key_row(builder: &mut SysVqueueEntryStatusBuilder, ke
     {
         row.transitioned_at(at.to_unix_millis().as_u64() as i64);
     }
+    if let Some(target) = &key.target {
+        append_target(&mut row, target);
+    }
 }
 
+/// Appends the row of entry `id` from its status `header`, with its `target`
+/// if the read resolves them.
 #[inline]
 pub(crate) fn append_vqueue_entry_status_row(
     builder: &mut SysVqueueEntryStatusBuilder,
     id: &BaseEntryId,
     header: &RawStatusHeaderRef<'_>,
+    target: Option<&EntryTarget>,
 ) {
     append_entry_row(
         builder,
@@ -160,19 +203,25 @@ pub(crate) fn append_vqueue_entry_status_row(
             metadata: &header.metadata,
             stats: &header.stats,
         }),
+        target,
     );
 }
 
 /// Appends an entry's row. Without `state`, only the columns of `place` and
-/// `id` are set: the caller projects no other column.
+/// `id` are set, and without `target`, none of the target's: the caller
+/// projects no other column.
 #[inline]
 pub(crate) fn append_entry_row(
     builder: &mut SysVqueueEntryStatusBuilder,
     id: &BaseEntryId,
     place: &EntryPlace<'_>,
     state: Option<&EntryState<'_>>,
+    target: Option<&EntryTarget>,
 ) {
     let mut row = builder.row();
+    if let Some(target) = target {
+        append_target(&mut row, target);
+    }
 
     if row.is_partition_key_defined() {
         row.partition_key(id.partition_key());

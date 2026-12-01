@@ -19,5 +19,8 @@ CREATE VIEW restate.public.sys_vqueues AS SELECT
     es.latest_attempt_at,
     es.first_runnable_at,
     es.deployment,
-    es.canonical_id
+    es.canonical_id,
+    es.target_service_name,
+    es.target_handler_name,
+    es.scope
 FROM restate.public.sys_vqueue_entry_status AS es
