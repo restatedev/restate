@@ -63,7 +63,8 @@ use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
 
 use crate::access::{
-    Access, IndexCandidate, IndexRead, PrimaryKeys, PrimaryRead, SortedColumn, select_access,
+    Access, IndexCandidate, IndexRead, PrimaryKeys, PrimaryRead, RuleBased, SortedColumn,
+    select_access_with,
 };
 use crate::order_key::order_key;
 use crate::placement::PartitionPlacement;
@@ -78,7 +79,7 @@ use crate::table_providers::{
 };
 use crate::{decode_schema, encode_schema};
 
-use super::demand::Demands;
+use super::demand::{Demands, JoinInputs};
 use super::emission;
 
 #[cfg(test)]
@@ -386,8 +387,10 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
             .data;
         // While the planner's bounded sorts still sit above their sources.
         let demands = Demands::of(&plan);
+        let join_inputs = JoinInputs::of(&plan);
         plan.transform_up(|plan| {
             let demand = demands.on(plan.as_ref());
+            let join_input = join_inputs.contains(plan.as_ref());
             let Some(scan) = plan.downcast_ref::<TableScanExec>() else {
                 return Ok(Transformed::no(plan));
             };
@@ -397,11 +400,13 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
             let SourceWork::TableScan(work) = &scan.0.descriptor.work else {
                 unreachable!("table scan planning")
             };
-            let access = select_access(
+            let access = select_access_with(
+                &RuleBased,
                 &planning.source,
                 scan.0.predicate.as_ref(),
                 demand,
                 &scan.0.schema,
+                join_input,
             )
             .map_err(external)?;
             Ok(Transformed::yes(plan_partition_access(
