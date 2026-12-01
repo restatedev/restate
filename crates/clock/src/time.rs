@@ -441,10 +441,15 @@ impl NanosSinceEpoch {
         }
     }
 
-    // a hint to the compiler that this is unlikely to be called in the hot path.
+    /// The current time to the microsecond, read from the system clock on every call.
+    ///
+    /// Unlike [`Self::now`], which can be up to ~1ms stale, this is exact enough to measure
+    /// sub-millisecond latencies. It costs a syscall/vDSO call, so use it only off the hot path,
+    /// for rare measurements such as probes; hot paths use [`Self::now`].
+    // `cold` also hints to the compiler that `now()` rarely falls back to it.
     #[cold]
     #[inline(never)]
-    fn from_system_now() -> Self {
+    pub fn from_system_now() -> Self {
         Self::new(WallClock::now_us() * 1_000)
     }
 

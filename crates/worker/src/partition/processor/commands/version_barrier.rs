@@ -206,6 +206,8 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                     // Only affects transitions applied after this point; entries keep what they
                     // recorded before.
                     PartitionFeatureChange::EnableVqLifecycleRefined => {}
+                    // Only accepts probes proposed after this point.
+                    PartitionFeatureChange::EnableProbe => {}
                     // Kills the invocations whose journal is stored in journal v1 and deletes the
                     // journal v1 table.
                     PartitionFeatureChange::RetireJournalV1 => {

@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use crate::identifiers::{
-    InvocationId, PartitionKey, PartitionProcessorRpcRequestId, WithPartitionKey,
+    InvocationId, PartitionId, PartitionKey, PartitionProcessorRpcRequestId, WithPartitionKey,
 };
 use crate::invocation::client::{
     AttachInvocationResponse, CancelInvocationResponse, GetInvocationOutputResponse,
@@ -36,8 +36,8 @@ use crate::net::partition_processor::{
     GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest, KillInvocationRpcRequest,
     PartitionProcessorRpcError, PartitionProcessorRpcRequestHeader,
     PartitionProcessorRpcRequestInner, PartitionProcessorRpcResponse, PauseInvocationRpcRequest,
-    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, RestartAsNewInvocationRpcRequest,
-    ResumeInvocationRpcRequest,
+    ProbeRpcRequest, ProbeRpcResponse, PurgeInvocationRpcRequest, PurgeJournalRpcRequest,
+    RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
 };
 
 use super::client::{PartitionProcessorRpc, WireResponseError};
@@ -253,6 +253,36 @@ impl PartitionProcessorRpc for GetInvocationOutput {
             }
             _ => return Err(WireResponseError::UnexpectedResponse),
         })
+    }
+}
+
+/// Probe the leader of a partition. Only sent as a dedicated message.
+///
+/// *Since v1.8.2*
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub partition_id: PartitionId,
+    /// Any key of the partition; routes the probe to its leader.
+    pub partition_key: PartitionKey,
+    pub payload_size: u32,
+}
+
+impl WithPartitionKey for Probe {
+    fn partition_key(&self) -> PartitionKey {
+        self.partition_key
+    }
+}
+
+impl PartitionProcessorRpc for Probe {
+    type Response = ProbeRpcResponse;
+    type Wire = ProbeRpcRequest;
+
+    fn into_wire(self, header: PartitionProcessorRpcRequestHeader) -> Self::Wire {
+        ProbeRpcRequest {
+            header,
+            partition_id: self.partition_id,
+            payload_size: self.payload_size,
+        }
     }
 }
 
