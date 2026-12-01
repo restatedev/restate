@@ -243,6 +243,7 @@ mod tests {
                 &EntryContext {
                     qid: &qid,
                     target: &target,
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Inbox,

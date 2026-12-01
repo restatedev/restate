@@ -160,16 +160,23 @@ impl WalkJob for IndexBackfill {
             .try_into()
             .map_err(|_| StorageError::DataIntegrityError)?;
         let state = EntryStateRef::from_header(header);
-        with_entry_target(db, entry, header.vqueue_id(), header.seq(), |target| {
-            let context = EntryContext {
-                qid: header.vqueue_id(),
-                target,
-            };
-            for (definition, id) in self.filled(filled_by) {
-                (definition.apply)(tx, *id, &context, None, Some(&state));
-            }
-            Ok(())
-        })
+        with_entry_target(
+            db,
+            entry,
+            header.vqueue_id(),
+            header.seq(),
+            |target, origin| {
+                let context = EntryContext {
+                    qid: header.vqueue_id(),
+                    target,
+                    origin,
+                };
+                for (definition, id) in self.filled(filled_by) {
+                    (definition.apply)(tx, *id, &context, None, Some(&state));
+                }
+                Ok(())
+            },
+        )
         .map_err(|err| StorageError::Generic(err.context(format!("entry {entry}"))))?;
         // Members are sorted by ID, so the tokens they add are too. The tokens of
         // indexes no longer Backfilling are dropped.

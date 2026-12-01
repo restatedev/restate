@@ -125,6 +125,7 @@ async fn invocation_view_combines_storage_and_live_admission_on_remote_leaders()
                     &EntryContext {
                         qid: &qid,
                         target: &target.entry_target_ref(),
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage,

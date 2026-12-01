@@ -8,21 +8,74 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use restate_types::LimitKey;
 use restate_types::identifiers::BaseEntryId;
+use restate_types::invocation::Source;
 use restate_types::vqueues::{EntryTargetRef, VQueueId};
+use restate_util_string::ReString;
 
 use super::stats::EntryStatistics;
 use super::{EntryKey, EntryMetadata, EntryStatusHeader, EntryValue, Stage, Status};
 use crate::migration_job::MigrationJobIds;
 
-/// Queue and target shared by both sides of an entry mutation.
+/// Queue, target and origin shared by both sides of an entry mutation.
 ///
-/// Neither may change during an update. The target is supplied by the caller;
-/// it is not part of the persisted entry status header.
+/// None may change during an update. The target and the origin are supplied
+/// by the caller; they are not part of the persisted entry status header.
+/// Every write passes the entry's own: a write that adds the entry to an index
+/// still being built records them there, an update's included.
 #[derive(Debug)]
 pub struct EntryContext<'a> {
     pub qid: &'a VQueueId,
     pub target: &'a EntryTargetRef<'a>,
+    pub origin: EntryOrigin<'a>,
+}
+
+/// How an entry's invocation was invoked, beyond its target: the service of
+/// the invocation that invoked it, and its limit key. Fixed when the entry is
+/// created, like its target.
+///
+/// For example, a call from `Edge/route` to `Utils/run` with limit key
+/// `tenant-a/eu` has the origin `{ invoked_by_service: "Edge", limit_key:
+/// tenant-a/eu }`; the same call from an ingress request `{ None, None }`. A
+/// state mutation has neither ([`EntryOrigin::default`]).
+#[derive(Debug, Clone, Copy)]
+pub struct EntryOrigin<'a> {
+    /// The service of the invocation that invoked this one, if a service did:
+    /// `invoked_by_service_name` in `sys_invocation_status`.
+    pub invoked_by_service: Option<&'a str>,
+    /// The invocation's limit key; [`LimitKey::None`] without one.
+    pub limit_key: &'a LimitKey<ReString>,
+}
+
+/// The limit key of an entry without one.
+static NO_LIMIT_KEY: LimitKey<ReString> = LimitKey::None;
+
+impl Default for EntryOrigin<'_> {
+    /// No caller service and no limit key: a state mutation's origin.
+    fn default() -> Self {
+        Self {
+            invoked_by_service: None,
+            limit_key: &NO_LIMIT_KEY,
+        }
+    }
+}
+
+impl<'a> EntryOrigin<'a> {
+    /// The origin of an invocation invoked by `source` with `limit_key`.
+    pub fn of(source: &'a Source, limit_key: &'a LimitKey<ReString>) -> Self {
+        Self {
+            invoked_by_service: match source {
+                Source::Service(_, caller) => Some(&caller.service_name()[..]),
+                Source::Ingress(_)
+                | Source::Subscription(_)
+                | Source::RestartAsNew(_)
+                | Source::Ingestion
+                | Source::Internal => None,
+            },
+            limit_key,
+        }
+    }
 }
 
 /// A complete logical entry status, borrowing its existing components.

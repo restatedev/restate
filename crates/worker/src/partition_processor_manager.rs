@@ -2732,8 +2732,8 @@ mod tests {
             let status = CompletedInvocation::mock_neo_with_vqueue(partition_key);
             let qid = status.vqueue_id.clone().unwrap();
             let target = status.invocation_target.clone();
-            tx.put_invocation_status(&id, &InvocationStatus::Completed(status))
-                .unwrap();
+            let status = InvocationStatus::Completed(status);
+            tx.put_invocation_status(&id, &status).unwrap();
             let key = EntryKey::new(false, RoughTimestamp::new(10), i, EntryId::from(id));
             let stats = EntryStatistics::new(
                 UniqueTimestamp::try_from_parts(100, 1).unwrap(),
@@ -2743,6 +2743,7 @@ mod tests {
                 &EntryContext {
                     qid: &qid,
                     target: &target.entry_target_ref(),
+                    origin: status.entry_origin(),
                 },
                 EntryStateRef {
                     stage: Stage::Finished,

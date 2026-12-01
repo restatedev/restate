@@ -50,8 +50,9 @@
 //! A keys-only read hands out the keys alone ([`EntryKeyRow`]), fetching no
 //! status, so its keys aren't checked against the statuses: a Complete index
 //! has exactly one key per entry it holds, maintained with the entry. A read
-//! that asks for the entries' targets keeps each key's service, and the handler
-//! and scope of its value, with its reference ([`EntryTarget`]).
+//! that asks for the entries' targets keeps what each key and value hold of
+//! its entry's, with its reference ([`IndexedTarget`]): the service, the
+//! handler and the scope, and through `entry_by_created/1` the origin too.
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -67,7 +68,6 @@ use restate_storage_query_api::tables::index::{
     EntryStatusByCreated as CreatedIndex, EntryStatusByStatusCreated as StatusCreatedIndex,
     EntryStatusByStatusTransitioned as StatusTransitionedIndex,
 };
-use restate_types::ServiceName;
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId};
 
 use crate::index::{PartitionKeyFilter, RegisteredIndex};
@@ -83,7 +83,7 @@ use crate::status_lanes::{Lanes, StatusLanes};
 use crate::table::PhysicalTable;
 use crate::{ReadSnapshot, Result};
 
-use super::entry_targets::EntryTarget;
+use super::entry_targets::{IndexedTarget, TargetFields};
 use super::read_cursor::EntryKeyRow;
 use super::{
     ENTRY_STATUS_MULTI_GET_BATCH_SIZE, EntryByCreated, EntryByCreatedKey, EntryByStatusCreated,
@@ -98,12 +98,12 @@ use super::{
 /// and services.
 pub(crate) trait EntryIndex: RegisteredIndex + PhysicalTable<Key: OrderedKeySchema> {
     /// What `key` says its entry's current status must still say, and the
-    /// target `key` and its `value` hold if the read asks for `targets`.
+    /// target `key` and its `value` hold if the read resolves `fields` of it.
     fn reference(
         key: KeyDecoder<'_, Self::Key>,
         value: &[u8],
-        targets: bool,
-    ) -> Result<(Reference, Option<EntryTarget>)>;
+        fields: TargetFields,
+    ) -> Result<(Reference, Option<IndexedTarget>)>;
 
     /// The time the index orders by, as the status records it.
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp;
@@ -113,15 +113,27 @@ impl EntryIndex for EntryByStatusCreated {
     fn reference(
         key: KeyDecoder<'_, EntryByStatusCreatedKey>,
         value: &[u8],
-        targets: bool,
-    ) -> Result<(Reference, Option<EntryTarget>)> {
+        fields: TargetFields,
+    ) -> Result<(Reference, Option<IndexedTarget>)> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
             lane: Some((key.stage, key.status)),
             at: key.created_at.0,
         };
-        Ok((reference, target(targets, key.target_service_name, value)?))
+        let target = fields
+            .any()
+            .then(|| {
+                IndexedTarget::status_created(
+                    key.target_service_name,
+                    value,
+                    key.canonical_id,
+                    key.created_at.0,
+                    fields,
+                )
+            })
+            .transpose()?;
+        Ok((reference, target))
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -133,15 +145,26 @@ impl EntryIndex for EntryByStatusTransitioned {
     fn reference(
         key: KeyDecoder<'_, EntryByStatusTransitionedKey>,
         value: &[u8],
-        targets: bool,
-    ) -> Result<(Reference, Option<EntryTarget>)> {
+        fields: TargetFields,
+    ) -> Result<(Reference, Option<IndexedTarget>)> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
             lane: Some((key.stage, key.status)),
             at: key.transitioned_at.0,
         };
-        Ok((reference, target(targets, key.target_service_name, value)?))
+        let target = fields
+            .any()
+            .then(|| {
+                IndexedTarget::status_transitioned(
+                    key.target_service_name,
+                    value,
+                    key.canonical_id,
+                    fields,
+                )
+            })
+            .transpose()?;
+        Ok((reference, target))
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -154,28 +177,24 @@ impl EntryIndex for EntryByCreated {
     fn reference(
         key: KeyDecoder<'_, EntryByCreatedKey>,
         value: &[u8],
-        targets: bool,
-    ) -> Result<(Reference, Option<EntryTarget>)> {
+        fields: TargetFields,
+    ) -> Result<(Reference, Option<IndexedTarget>)> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
             lane: None,
             at: key.created_at.0,
         };
-        Ok((reference, target(targets, key.target_service_name, value)?))
+        let target = fields
+            .any()
+            .then(|| IndexedTarget::created(key.target_service_name, value, fields))
+            .transpose()?;
+        Ok((reference, target))
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
         header.stats.created_at
     }
-}
-
-/// The target a key's `service` and `value` hold, if the read asks for
-/// `targets`.
-fn target(targets: bool, service: ServiceName, value: &[u8]) -> Result<Option<EntryTarget>> {
-    targets
-        .then(|| EntryTarget::indexed(service, value))
-        .transpose()
 }
 
 /// The same as the invocation entry-index read's: a few statuses of a few
@@ -394,7 +413,9 @@ pub(super) struct IndexedCursor<I: EntryIndex> {
     window: Vec<Reference>,
     /// The targets of the window's references, in order, if the read asks for
     /// them.
-    window_targets: Vec<EntryTarget>,
+    window_targets: Vec<IndexedTarget>,
+    /// Windows fetched so far.
+    fetches: u64,
     /// Next window position to check, once the window is fetched.
     next: Option<usize>,
     key_buf: Vec<u8>,
@@ -410,8 +431,8 @@ pub(super) struct IndexedCursor<I: EntryIndex> {
     ended: Option<Ended>,
     /// Whether the read hands out its keys alone, fetching no status.
     keys_only: bool,
-    /// Whether the read keeps each entry's target ([`Self::target`]).
-    targets: bool,
+    /// What the read keeps of each entry's target ([`Self::target`]).
+    fields: TargetFields,
     /// The partition keys whose index keys the read uses; others are skipped.
     partition_keys: PartitionKeyFilter,
     /// Last: the runs and the fetched window are dropped before the snapshot.
@@ -428,17 +449,17 @@ impl<I: EntryIndex> Drop for IndexedCursor<I> {
 
 impl IndexedCursor<EntryByStatusCreated> {
     /// A read of the statuses the lanes' keys name or, `keys_only`, of the keys
-    /// alone ([`KeySteps`]), each with its target if the read asks for
-    /// `targets`.
+    /// alone ([`KeySteps`]), each with what its key and value hold of `fields`
+    /// of its target.
     pub(super) fn status_created(
         snapshot: &ReadSnapshot,
         read: &StatusCreatedRead,
         execution: &EntryIndexExecution,
         window: NonZeroUsize,
         keys_only: bool,
-        targets: bool,
+        fields: TargetFields,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, targets)
+        Self::open(snapshot, read, execution, window, keys_only, fields)
     }
 }
 
@@ -450,9 +471,9 @@ impl IndexedCursor<EntryByStatusTransitioned> {
         execution: &EntryIndexExecution,
         window: NonZeroUsize,
         keys_only: bool,
-        targets: bool,
+        fields: TargetFields,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, targets)
+        Self::open(snapshot, read, execution, window, keys_only, fields)
     }
 }
 
@@ -464,9 +485,9 @@ impl IndexedCursor<EntryByCreated> {
         execution: &EntryIndexExecution,
         window: NonZeroUsize,
         keys_only: bool,
-        targets: bool,
+        fields: TargetFields,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, targets)
+        Self::open(snapshot, read, execution, window, keys_only, fields)
     }
 }
 
@@ -481,7 +502,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
         execution: &EntryIndexExecution,
         window: NonZeroUsize,
         keys_only: bool,
-        targets: bool,
+        fields: TargetFields,
     ) -> Result<Option<Self>> {
         let window_size = if keys_only {
             1
@@ -497,22 +518,16 @@ impl<I: EntryIndex> IndexedCursor<I> {
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened = match Self::try_open(
-            snapshot,
-            read,
-            memory,
-            window_size,
-            targets,
-            &mut discovered,
-        ) {
-            Ok(opened) => opened,
-            Err(error) => {
-                if discovered > 0 {
-                    fetched(0, discovered);
+        let opened =
+            match Self::try_open(snapshot, read, memory, window_size, fields, &mut discovered) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    if discovered > 0 {
+                        fetched(0, discovered);
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         let cursor = match opened {
             Ok((runs, held)) => Ok(Self {
                 runs: Some(runs),
@@ -520,6 +535,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 window_size,
                 window: Vec::with_capacity(window_size),
                 window_targets: Vec::new(),
+                fetches: 0,
                 next: None,
                 key_buf: Vec::with_capacity(window_size * KEY_LEN),
                 results: None,
@@ -531,7 +547,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 reported: 0,
                 ended: None,
                 keys_only,
-                targets,
+                fields,
                 partition_keys: read.partition_keys.clone(),
                 snapshot: Some(snapshot.clone()),
             }),
@@ -557,7 +573,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
         read: &IndexedRead<I::Key>,
         memory: SharedMemory,
         window_size: usize,
-        targets: bool,
+        fields: TargetFields,
         discovered: &mut u64,
     ) -> Result<std::result::Result<(Runs<I>, Held), (ScanReason, u64)>> {
         if let Some(reason) = unusable::<I>(snapshot)? {
@@ -567,8 +583,8 @@ impl<I: EntryIndex> IndexedCursor<I> {
             memory: memory.clone(),
             bytes: 0,
         };
-        let target_bytes = if targets {
-            std::mem::size_of::<EntryTarget>()
+        let target_bytes = if fields.any() {
+            std::mem::size_of::<IndexedTarget>()
         } else {
             0
         };
@@ -672,7 +688,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 CursorStep::Skipped => CursorStep::Skipped,
                 CursorStep::Record => {
                     let (key, value) = runs.current()?;
-                    let (reference, target) = I::reference(key, value, self.targets)?;
+                    let (reference, target) = I::reference(key, value, self.fields)?;
                     if !self.partition_keys.admits(reference.id.partition_key()) {
                         return Ok(CursorStep::Skipped);
                     }
@@ -709,7 +725,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
             CursorStep::Skipped => {}
             CursorStep::Record => {
                 let (key, value) = runs.current()?;
-                let (reference, target) = I::reference(key, value, self.targets)?;
+                let (reference, target) = I::reference(key, value, self.fields)?;
                 if self.partition_keys.admits(reference.id.partition_key()) {
                     self.window.push(reference);
                     self.window_targets.extend(target);
@@ -748,6 +764,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
         self.held.grow(bytes)?;
         self.results = Some(fetched);
         self.results_bytes = bytes;
+        self.fetches += 1;
         Ok(())
     }
 
@@ -796,9 +813,20 @@ impl<I: EntryIndex> IndexedCursor<I> {
 
     /// The target of the entry the step positioned on, as its key and value
     /// hold it, if the read asks for targets.
-    pub(super) fn target(&self) -> Result<Option<&EntryTarget>> {
+    pub(super) fn target(&self) -> Result<Option<&IndexedTarget>> {
         let slot = self.current.ok_or(StorageError::DataIntegrityError)?;
         Ok(self.window_targets.get(slot))
+    }
+
+    /// Windows of statuses fetched so far.
+    pub(super) fn fetches(&self) -> u64 {
+        self.fetches
+    }
+
+    /// The targets of the window fetched last, in order, if the read asks for
+    /// them.
+    pub(super) fn window_targets(&self) -> &[IndexedTarget] {
+        &self.window_targets
     }
 
     /// The entry status the step positioned on, with its base entry ID.
@@ -817,7 +845,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
 pub(super) trait KeySteps: Send {
     fn advance(&mut self) -> Result<CursorStep>;
     fn current(&self) -> Result<EntryKeyRow>;
-    fn target(&self) -> Result<Option<&EntryTarget>>;
+    fn target(&self) -> Result<Option<&IndexedTarget>>;
 }
 
 impl KeySteps for IndexedCursor<EntryByStatusCreated> {
@@ -836,7 +864,7 @@ impl KeySteps for IndexedCursor<EntryByStatusCreated> {
         })
     }
 
-    fn target(&self) -> Result<Option<&EntryTarget>> {
+    fn target(&self) -> Result<Option<&IndexedTarget>> {
         IndexedCursor::target(self)
     }
 }
@@ -857,7 +885,7 @@ impl KeySteps for IndexedCursor<EntryByStatusTransitioned> {
         })
     }
 
-    fn target(&self) -> Result<Option<&EntryTarget>> {
+    fn target(&self) -> Result<Option<&IndexedTarget>> {
         IndexedCursor::target(self)
     }
 }
@@ -878,7 +906,7 @@ impl KeySteps for IndexedCursor<EntryByCreated> {
         })
     }
 
-    fn target(&self) -> Result<Option<&EntryTarget>> {
+    fn target(&self) -> Result<Option<&IndexedTarget>> {
         IndexedCursor::target(self)
     }
 }
@@ -1230,6 +1258,7 @@ mod tests {
                         service: ["A", "B"][(n % 2) as usize],
                         handler: "h",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,
@@ -1457,6 +1486,7 @@ mod tests {
                     service: "A",
                     handler: "h",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Finished,
@@ -1556,6 +1586,7 @@ mod tests {
                     &EntryContext {
                         qid: &qid,
                         target: &target,
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage,
@@ -1751,6 +1782,7 @@ mod tests {
                     &EntryContext {
                         qid: &qid,
                         target: &context(&entry.0),
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage: entry.1,
@@ -1776,6 +1808,7 @@ mod tests {
                 &EntryContext {
                     qid: &qid,
                     target: &context(&entries[again].0),
+                    origin: Default::default(),
                 },
                 StoredEntryRef::from_header(&header),
                 EntryStateRef {
@@ -1818,7 +1851,7 @@ mod tests {
             ),
             fallback: scan_all(),
             execution,
-            targets: false,
+            targets: TargetFields::None,
         };
         let transitioned = |execution| EntryKeyScan::StatusTransitioned {
             read: Arc::new(
@@ -1826,7 +1859,7 @@ mod tests {
             ),
             fallback: scan_all(),
             execution,
-            targets: false,
+            targets: TargetFields::None,
         };
         // The rows read, up to `stop`, the path, what was reported and what
         // the read holds once dropped.
@@ -1931,7 +1964,7 @@ mod tests {
             read: Arc::new(CreatedRead::prepare(&Selection::All, ReadDirection::Forward).unwrap()),
             fallback: scan_all(),
             execution,
-            targets: false,
+            targets: TargetFields::None,
         };
         let (rows, path, (statuses, keys), held) = read(&tracked, &every, None);
         let expected: Vec<_> = entries

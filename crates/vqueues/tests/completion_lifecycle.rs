@@ -18,8 +18,8 @@ use restate_storage_api::lock_table::LoadLocks;
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::WaitStats;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryMetadata, EntryStatusHeader, ReadVQueueTable, ScanVQueueTable, Stage,
-    Status, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryMetadata, EntryOrigin, EntryStatusHeader, ReadVQueueTable, ScanVQueueTable,
+    Stage, Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_types::partition_table::Partition;
 use restate_types::sharding::{KeyRange, PartitionId};
@@ -100,7 +100,15 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
             })
             .await
             .unwrap()
-            .enqueue_new(at(0), &target, 7u64, None, entry_id, metadata.clone());
+            .enqueue_new(
+                at(0),
+                &target,
+                EntryOrigin::default(),
+                7u64,
+                None,
+                entry_id,
+                metadata.clone(),
+            );
             tx.put_vqueue_input_payload(queue_id, 7u64, &entry_id, metadata.clone());
         }
         if stage != Stage::Inbox {
@@ -109,15 +117,24 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
                 .await
                 .unwrap()
                 .unwrap()
-                .run_entry(at(2), &header, &target, waits, Status::Started);
+                .run_entry(
+                    at(2),
+                    &header,
+                    &target,
+                    EntryOrigin::default(),
+                    waits,
+                    Status::Started,
+                );
             let header = tx.get_vqueue_entry_status(&id).await.unwrap().unwrap();
             let mut queue = VQueue::<VQueueEvent, _>::get(&qid, &mut tx, &mut cache, None)
                 .await
                 .unwrap()
                 .unwrap();
             match stage {
-                Stage::Suspended => queue.suspend_entry(at(3), &header, &target),
-                Stage::Paused => queue.pause_entry(at(3), &header, &target),
+                Stage::Suspended => {
+                    queue.suspend_entry(at(3), &header, &target, EntryOrigin::default())
+                }
+                Stage::Paused => queue.pause_entry(at(3), &header, &target, EntryOrigin::default()),
                 _ => {}
             }
         }
@@ -143,7 +160,7 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
             .await
             .unwrap()
             .unwrap()
-            .update_entry_metadata(&header, &target, &new_metadata);
+            .update_entry_metadata(&header, &target, EntryOrigin::default(), &new_metadata);
         let header = tx.get_vqueue_entry_status(&id).await.unwrap().unwrap();
         assert_eq!(header.metadata().deployment.as_deref(), Some("dp_new"));
         let mut events = Vec::new();
@@ -153,12 +170,20 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
             .unwrap();
         let handle = queue.handle();
         if inline {
-            queue.run_then_finish(at(5), &header, &target, waits, Status::Succeeded);
+            queue.run_then_finish(
+                at(5),
+                &header,
+                &target,
+                EntryOrigin::default(),
+                waits,
+                Status::Succeeded,
+            );
         } else {
             queue.end(
                 at(5),
                 &header,
                 &target,
+                EntryOrigin::default(),
                 Status::Cancelled,
                 if retained {
                     Duration::from_secs(60)
@@ -252,6 +277,7 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
                 &EntryContext {
                     qid: &qid,
                     target: &target,
+                    origin: Default::default(),
                 },
                 StoredEntryRef::from_header(&finished),
             );

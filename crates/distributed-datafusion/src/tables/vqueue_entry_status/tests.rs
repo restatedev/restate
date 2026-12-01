@@ -95,6 +95,7 @@ async fn vqueue_entry_status_not_in_returns_non_excluded_rows() {
                     service: "test",
                     handler: "handler",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Running,
@@ -267,6 +268,7 @@ async fn get_vqueue_entry_status_header_fields() {
                 service: "test",
                 handler: "handler",
             },
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Running,
@@ -405,6 +407,7 @@ async fn vqueues_view_matches_v1_stage_reads() {
                         service: "svc",
                         handler: "run",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,
@@ -583,6 +586,7 @@ async fn vqueues_view_matches_v1_stage_reads() {
                     service: "svc",
                     handler: "run",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage,
@@ -749,6 +753,7 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
                         key: "k",
                         handler,
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,
@@ -1238,6 +1243,7 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
                     service: &name,
                     handler: "h",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Finished,
@@ -1348,6 +1354,7 @@ async fn active_entries_read_through_the_status_index_match_the_scan() {
                     key: "k",
                     handler,
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage,
@@ -1574,6 +1581,7 @@ async fn active_entries_read_through_the_status_index_match_the_scan() {
                     service: &name,
                     handler: "h",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Inbox,
@@ -1671,6 +1679,7 @@ async fn active_entries_read_only_the_lanes_their_alternatives_admit() {
                     service: "Utils",
                     handler: "run",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage,
@@ -1898,6 +1907,7 @@ async fn the_stage_index_covers_both_tables() {
             &EntryContext {
                 qid,
                 target: &target(kind),
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage,
@@ -1937,6 +1947,7 @@ async fn the_stage_index_covers_both_tables() {
         &EntryContext {
             qid: &a,
             target: &target(EntryKind::Invocation),
+            origin: Default::default(),
         },
         StoredEntryRef::from_header(&header),
         EntryStateRef {
@@ -2218,16 +2229,22 @@ async fn the_stage_index_covers_both_tables() {
     );
 }
 
-/// Each entry shows its target, its service, handler and scope, the same in
-/// both engines whichever way V2 reads it: the UI's page of a service's inbox
-/// through an entry index, from its keys alone or fetching statuses; queues
-/// through the stage tables; every entry by a scan; some by their IDs. A
-/// state mutation shows its virtual object and no handler.
+/// Each entry shows its target, its service, handler and scope, and how it was
+/// invoked, its service key, caller service and limit key, the same in both
+/// engines whichever way V2 reads it: through each entry index, from its keys
+/// alone or fetching statuses; queues through the stage tables; every entry
+/// by a scan; some by their IDs. The entries: invocations from outside and
+/// from the service `Edge`, of a service, a scoped service with limit keys, an
+/// object's exclusive and shared handlers and a workflow; and a state mutation,
+/// which shows its object and key, and no handler, caller or limit key. The
+/// shared handler's and the workflow's queues link no object, so their keys
+/// come from elsewhere than the queue.
 ///
 /// Partition 0 keeps the entry indexes and stores no invocation status, so
-/// the handler of an entry read without an index can only come from the
-/// creation index. Partition 1 keeps no index, so its index reads scan, and
-/// every handler comes from the invocation's status.
+/// what only the creation index holds of an entry read another way can only
+/// come from that index. Partition 1 keeps no index, so its index reads scan,
+/// every invocation's handler and origin come from its status, and the state
+/// mutation's key from the lock its queue links to.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_show_their_targets_in_both_engines() {
     use restate_limiter::LimitKey;
@@ -2235,8 +2252,10 @@ async fn entries_show_their_targets_in_both_engines() {
         InFlightInvocationMetadata, InvocationStatus, WriteInvocationStatusTable,
     };
     use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
-    use restate_types::identifiers::PartitionKey;
-    use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType};
+    use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionKey};
+    use restate_types::invocation::{
+        InvocationTarget, Source, VirtualObjectHandlerType, WorkflowHandlerType,
+    };
     use restate_types::vqueues::{EntryTargetExt, HandlerRef};
     use restate_types::{LockName, Scope, ServiceName};
 
@@ -2269,6 +2288,18 @@ async fn entries_show_their_targets_in_both_engines() {
             VQueueLink::Lock(LockName::parse("Counter/k").unwrap()),
             None,
         ),
+        // Shared handlers of every object, and every workflow, share their
+        // service's queue: it names no key.
+        (
+            "shared",
+            VQueueLink::Service(ServiceName::new("Counter")),
+            None,
+        ),
+        (
+            "signup",
+            VQueueLink::Service(ServiceName::new("Signup")),
+            None,
+        ),
     ];
     let utils = |handler| InvocationTarget::service("Utils", handler);
     let greeter = InvocationTarget::service("Greeter", "greet").with_scope(Some(tenant));
@@ -2278,21 +2309,98 @@ async fn entries_show_their_targets_in_both_engines() {
         "add",
         VirtualObjectHandlerType::Exclusive,
     );
-    // (queue, target, stage, status); `None`: a state mutation of `Counter/k`.
+    let shared =
+        InvocationTarget::virtual_object("Counter", "k2", "get", VirtualObjectHandlerType::Shared);
+    let signup = InvocationTarget::workflow("Signup", "w-1", "run", WorkflowHandlerType::Workflow);
+    let edge = Source::Service(
+        InvocationId::from_parts(1, InvocationUuid::from_u128(999)),
+        InvocationTarget::service("Edge", "route"),
+    );
+    let outside = Source::Ingress(Default::default());
+    let limit = |key: &str| key.parse::<LimitKey<_>>().unwrap();
+    // (queue, target, caller, limit key, stage, status); no target: a state
+    // mutation of `Counter/k`.
     let entries = [
-        ("utils", Some(utils("call")), Stage::Inbox, Status::New),
-        ("utils", Some(utils("run")), Stage::Inbox, Status::New),
-        ("utils", Some(utils("run")), Stage::Running, Status::Started),
         (
             "utils",
             Some(utils("call")),
+            &outside,
+            LimitKey::None,
+            Stage::Inbox,
+            Status::New,
+        ),
+        (
+            "utils",
+            Some(utils("run")),
+            &edge,
+            LimitKey::None,
+            Stage::Inbox,
+            Status::New,
+        ),
+        (
+            "utils",
+            Some(utils("run")),
+            &edge,
+            LimitKey::None,
+            Stage::Running,
+            Status::Started,
+        ),
+        (
+            "utils",
+            Some(utils("call")),
+            &outside,
+            LimitKey::None,
             Stage::Finished,
             Status::Succeeded,
         ),
-        ("greeter", Some(greeter.clone()), Stage::Inbox, Status::New),
-        ("greeter", Some(greeter), Stage::Finished, Status::Failed),
-        ("counter", Some(counter), Stage::Inbox, Status::New),
-        ("counter", None, Stage::Inbox, Status::New),
+        (
+            "greeter",
+            Some(greeter.clone()),
+            &outside,
+            limit("tenant-1/eu"),
+            Stage::Inbox,
+            Status::New,
+        ),
+        (
+            "greeter",
+            Some(greeter),
+            &edge,
+            limit("tenant-1"),
+            Stage::Finished,
+            Status::Failed,
+        ),
+        (
+            "counter",
+            Some(counter),
+            &edge,
+            LimitKey::None,
+            Stage::Inbox,
+            Status::New,
+        ),
+        (
+            "counter",
+            None,
+            &outside,
+            LimitKey::None,
+            Stage::Inbox,
+            Status::New,
+        ),
+        (
+            "shared",
+            Some(shared),
+            &outside,
+            LimitKey::None,
+            Stage::Inbox,
+            Status::New,
+        ),
+        (
+            "signup",
+            Some(signup),
+            &edge,
+            LimitKey::None,
+            Stage::Finished,
+            Status::Succeeded,
+        ),
     ];
     let mut ids = Vec::new();
     let mut greeters = Vec::new();
@@ -2318,7 +2426,7 @@ async fn entries_show_their_targets_in_both_engines() {
                 &VQueueMeta::new(at(BASE), scope.clone(), LimitKey::None, link.clone()),
             );
         }
-        for (n, (queue, target, stage, status)) in entries.iter().enumerate() {
+        for (n, (queue, target, caller, limit_key, stage, status)) in entries.iter().enumerate() {
             let n = n as u64;
             let kind = match target {
                 Some(_) => EntryKind::Invocation,
@@ -2327,11 +2435,21 @@ async fn entries_show_their_targets_in_both_engines() {
             let entry_id = EntryId::new(kind, [n as u8 + 1; 16]);
             let created = at(BASE + n);
             let key = EntryKey::new(false, created.to_unix_millis(), n + 1, entry_id);
+            let mut stats = EntryStatistics::new(created, key.run_at());
+            // Entered their stages in the reverse of their creation order.
+            stats.transitioned_at = at(BASE + 100 - n);
             let value = EntryValue {
                 status: *status,
                 metadata: EntryMetadata::default(),
-                stats: EntryStatistics::new(created, key.run_at()),
+                stats,
             };
+            // The status of an invocation, as the write path has it.
+            let invocation = target.as_ref().map(|target| InFlightInvocationMetadata {
+                invocation_target: target.clone(),
+                source: (*caller).clone(),
+                limit_key: limit_key.clone(),
+                ..InFlightInvocationMetadata::mock()
+            });
             let entry_target = match target {
                 Some(target) => target.entry_target_ref(),
                 None => EntryTargetRef::VirtualObject {
@@ -2346,19 +2464,20 @@ async fn entries_show_their_targets_in_both_engines() {
                 &EntryContext {
                     qid: &qid(queue),
                     target: &entry_target,
+                    origin: invocation
+                        .as_ref()
+                        .map(InFlightInvocationMetadata::entry_origin)
+                        .unwrap_or_default(),
                 },
                 EntryStateRef::from_value(*stage, &key, &value),
             );
             let id = entry_id.to_base_id(partition_key);
-            if let Some(target) = target
+            if let Some(invocation) = invocation
                 && index == 1
             {
                 tx.put_invocation_status(
                     &id.to_invocation_id().unwrap(),
-                    &InvocationStatus::Invoked(InFlightInvocationMetadata {
-                        invocation_target: target.clone(),
-                        ..InFlightInvocationMetadata::mock()
-                    }),
+                    &InvocationStatus::Invoked(invocation),
                 )
                 .unwrap();
             }
@@ -2377,23 +2496,25 @@ async fn entries_show_their_targets_in_both_engines() {
     // their targets are looked up at once.
     let batched = v2_session(&manager, partitions, 2).await;
 
-    // What each entry shows, in both engines, in each partition.
-    let shown = |service: &str, handler: &str, scope: &str| {
-        [service, handler, scope].map(str::to_owned).to_vec()
-    };
+    // What each entry shows, in both engines, in each partition: its service,
+    // handler, scope, service key, caller and limit key.
+    let shown = |fields: [&str; 6]| fields.map(str::to_owned).to_vec();
     let expected = [
-        shown("Utils", "call", ""),
-        shown("Utils", "run", ""),
-        shown("Utils", "run", ""),
-        shown("Utils", "call", ""),
-        shown("Greeter", "greet", "tenant-1"),
-        shown("Greeter", "greet", "tenant-1"),
-        shown("Counter", "add", ""),
-        shown("Counter", "", ""),
+        shown(["Utils", "call", "", "", "", ""]),
+        shown(["Utils", "run", "", "", "Edge", ""]),
+        shown(["Utils", "run", "", "", "Edge", ""]),
+        shown(["Utils", "call", "", "", "", ""]),
+        shown(["Greeter", "greet", "tenant-1", "", "", "tenant-1/eu"]),
+        shown(["Greeter", "greet", "tenant-1", "", "Edge", "tenant-1"]),
+        shown(["Counter", "add", "", "k", "Edge", ""]),
+        shown(["Counter", "", "", "k", "", ""]),
+        shown(["Counter", "get", "", "k2", "", ""]),
+        shown(["Signup", "run", "", "w-1", "Edge", ""]),
     ];
-    let targets = "target_service_name, target_handler_name, scope";
+    let targets = "target_service_name, target_handler_name, scope, \
+        target_service_key, invoked_by_service_name, limit_key";
     let every = format!("SELECT {targets} FROM sys_vqueues ORDER BY partition_key, created_at");
-    for session in [&old, &new] {
+    for session in [&old, &new, &batched] {
         assert_eq!(
             rows(session.as_ref(), &every).await,
             [expected.clone(), expected.clone()].concat()
@@ -2407,9 +2528,25 @@ async fn entries_show_their_targets_in_both_engines() {
              AND stage = 'inbox' ORDER BY created_at DESC NULLS LAST LIMIT 250"
         )
     };
+    let newest = |columns: &str| {
+        format!(
+            "SELECT {columns} FROM sys_vqueue_entry_status \
+             ORDER BY created_at DESC NULLS LAST LIMIT 100"
+        )
+    };
+    let finished = |columns: &str| {
+        format!(
+            "SELECT {columns} FROM sys_vqueue_entry_status WHERE stage = 'finished' \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 100"
+        )
+    };
     for (sql, access) in [
         // The UI's page, from the status index's keys alone, then fetching
-        // a column they don't hold.
+        // a column they don't hold: the origin, from the creation index.
+        (
+            page("entry_id, target_service_name, target_handler_name, scope"),
+            "index=entry_by_status_created/1",
+        ),
         (
             page(&format!("entry_id, {targets}")),
             "index=entry_by_status_created/1",
@@ -2417,6 +2554,37 @@ async fn entries_show_their_targets_in_both_engines() {
         (
             page(&format!("entry_id, num_attempts, {targets}")),
             "index=entry_by_status_created/1",
+        ),
+        // Every entry, newest first: the creation index's keys and values
+        // alone hold every field; then fetching a column they don't hold.
+        (
+            newest(&format!("entry_id, {targets}")),
+            "index=entry_by_created/1",
+        ),
+        (
+            newest(&format!("entry_id, num_attempts, {targets}")),
+            "index=entry_by_created/1",
+        ),
+        // The finished ones by when they finished: the transition index's
+        // values hold when each was created, its key in the creation index.
+        (
+            finished(&format!("entry_id, {targets}")),
+            "index=entry_by_status_transitioned/1",
+        ),
+        // Conditions on the origin alone, which only the creation index's
+        // values hold: read from its keys alone.
+        (
+            "SELECT entry_id FROM sys_vqueue_entry_status \
+             WHERE invoked_by_service_name = 'Edge' ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "index=entry_by_created/1",
+        ),
+        (
+            "SELECT entry_id FROM sys_vqueues \
+             WHERE target_service_key IN ('k2', 'w-1') OR limit_key = 'tenant-1/eu' \
+             ORDER BY created_at DESC LIMIT 100"
+                .to_owned(),
+            "index=entry_by_created/1",
         ),
         (
             format!(
@@ -2437,8 +2605,8 @@ async fn entries_show_their_targets_in_both_engines() {
         (
             format!(
                 "SELECT entry_id, {targets} FROM sys_vqueue_entry_status \
-                 WHERE entry_id IN ('{}', '{}', '{}') ORDER BY entry_id",
-                ids[0], ids[6], ids[15]
+                 WHERE entry_id IN ('{}', '{}', '{}', '{}', '{}', '{}') ORDER BY entry_id",
+                ids[6], ids[7], ids[8], ids[17], ids[18], ids[19]
             ),
             "MultiGetExec",
         ),
@@ -2453,17 +2621,47 @@ async fn entries_show_their_targets_in_both_engines() {
             .join("\n");
         assert!(plan.contains(access), "{sql}: {plan}");
     }
-    // The page reads the index in partition 0 and scans partition 1.
-    let analyzed = rows(
-        new.as_ref(),
-        &format!("EXPLAIN ANALYZE {}", page("entry_id")),
-    )
-    .await
-    .concat()
-    .join("\n");
-    assert!(
-        analyzed.contains("entry_index_reads=1")
-            && analyzed.contains("entry_index_scans_not_complete=1"),
-        "{analyzed}"
-    );
+    // Each origin shows once per partition where it was set, through every
+    // index: the caller, the limit keys, and the keys of the shared handler's
+    // and the workflow's objects, which their queues don't name.
+    for sql in [
+        newest(targets),
+        finished(targets),
+        page(targets),
+        every.clone(),
+    ] {
+        let read = rows(new.as_ref(), &sql).await;
+        let count =
+            |column: usize, value: &str| read.iter().filter(|row| row[column] == value).count();
+        assert_eq!(read, rows(old.as_ref(), &sql).await, "{sql}");
+        if sql == every {
+            assert_eq!(
+                [
+                    count(4, "Edge"),
+                    count(5, "tenant-1/eu"),
+                    count(3, "k2"),
+                    count(3, "w-1")
+                ],
+                [10, 2, 2, 2]
+            );
+        }
+    }
+    // The pages read the indexes in partition 0 and scan partition 1; the
+    // creation index's page fetches no status.
+    let analyzed = async |sql: String| {
+        rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n")
+    };
+    for sql in [page("entry_id"), newest(&format!("entry_id, {targets}"))] {
+        let analyzed = analyzed(sql).await;
+        assert!(
+            analyzed.contains("entry_index_reads=1")
+                && analyzed.contains("entry_index_scans_not_complete=1"),
+            "{analyzed}"
+        );
+    }
+    let analyzed = analyzed(newest(&format!("entry_id, {targets}"))).await;
+    assert!(analyzed.contains("entry_index_statuses=0"), "{analyzed}");
 }

@@ -157,6 +157,7 @@ where
                             &invocation_id,
                             run_at,
                             &metadata.invocation_target.entry_target_ref(),
+                            metadata.entry_origin(),
                             resolved,
                         )
                         .await?;

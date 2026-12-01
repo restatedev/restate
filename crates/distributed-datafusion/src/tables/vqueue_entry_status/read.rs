@@ -29,7 +29,7 @@ use restate_partition_store::keys::selection::KeySelection;
 use restate_partition_store::vqueue_table::{
     CreatedRead, EntryKeyRecords, EntryKeyScan, EntryStatusCursor, EntryStatusKey, EntryStatusKeys,
     EntryStatusScan, EntryTarget, StagePrefilter, StageReads, StageRowRecords, StageRowScan,
-    StageRowsCursor, StatusCreatedRead, StatusTransitionedRead,
+    StageRowsCursor, StatusCreatedRead, StatusTransitionedRead, TargetFields,
 };
 use restate_storage_api::vqueue_table::RawStatusHeaderRef;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
@@ -61,7 +61,7 @@ use crate::table_providers::{
 
 use super::row::{
     EntryPlace, EntryState, append_entry_row, append_index_key_row, append_vqueue_entry_status_row,
-    covered_row, reads_targets,
+    covered_row, target_fields,
 };
 use super::schema::{
     CreatedIndex, StageIndex, StatusCreatedIndex, StatusTransitionedIndex,
@@ -488,8 +488,8 @@ enum Keys {
 }
 
 impl Keys {
-    /// The read of the keys, with each entry's target if it reads `targets`.
-    fn scan(self, execution: Arc<EntryIndexExecution>, targets: bool) -> EntryKeyScan {
+    /// The read of the keys, with the `targets` fields of each entry's target.
+    fn scan(self, execution: Arc<EntryIndexExecution>, targets: TargetFields) -> EntryKeyScan {
         match self {
             Self::StatusCreated { read, fallback } => EntryKeyScan::StatusCreated {
                 read,
@@ -669,7 +669,7 @@ impl EntryStatusRead {
         let (store, executor) = (store.clone(), executor.clone());
         let projection = Arc::clone(&self.projection);
         // Only a read that shows or filters on a target resolves the entries'.
-        let targets = reads_targets(&projection);
+        let targets = target_fields(&projection);
         let access = self.access.clone();
         let limit = self.limit;
         let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&projection), 1);
@@ -936,7 +936,7 @@ pub(crate) struct CountedEntryStatusScan {
     /// The most statuses one multi-get fetches: the query's row batch size.
     window: NonZeroUsize,
     /// Whether the read resolves each entry's target.
-    targets: bool,
+    targets: TargetFields,
 }
 
 impl CursorScan<CountedEntryStatusRecords> for ReadSnapshot {
@@ -952,8 +952,8 @@ impl CursorScan<CountedEntryStatusRecords> for ReadSnapshot {
             window,
             targets,
         } = Arc::unwrap_or_clone(request);
-        let cursor = if targets {
-            self.entry_status_cursor_with_targets(scan, window)?
+        let cursor = if targets.any() {
+            self.entry_status_cursor_with_targets(scan, window, targets)?
         } else {
             self.entry_status_cursor_with_window(scan, window)?
         };

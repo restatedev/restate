@@ -248,6 +248,7 @@ async fn lock_names_find_their_partition() {
                             key,
                             handler: HandlerRef::UserHandler("add"),
                         },
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage: Stage::Inbox,

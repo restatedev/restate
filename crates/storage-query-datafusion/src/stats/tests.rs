@@ -352,6 +352,7 @@ async fn populate(store: &mut PartitionStore, second: bool) {
                 &EntryContext {
                     qid: &qid,
                     target: &target,
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use datafusion::catalog::TableProvider;
 
 use restate_partition_store::vqueue_table::{
-    EntryStatusRecords, EntryStatusScan, EntryStatusTargetRecords,
+    EntryStatusRecords, EntryStatusScan, EntryStatusTargetRecords, EntryStatusTargetScan,
 };
 use restate_partition_store::{PartitionStoreManager, QueryIoExecutor, ReadSnapshot};
 use restate_storage_api::scan::ScanOutcome;
@@ -88,14 +88,15 @@ impl ScanLocalPartition for VQueueEntryStatusScanner {
         filter: VQueueEntryIdFilter,
         rows: Rows<Self::Builder>,
     ) -> restate_storage_api::Result<ScanOutcome<Rows<Self::Builder>>> {
-        let request = Arc::new(EntryStatusScan::from(ScanEntryIdFilter::from(filter)));
-        // Only a scan that shows an entry's target resolves them.
-        if rows.builder().reads_targets() {
+        let scan = EntryStatusScan::from(ScanEntryIdFilter::from(filter));
+        // Only a scan that shows an entry's target resolves what it shows.
+        let fields = rows.builder().target_fields();
+        if fields.any() {
             rows.read::<EntryStatusTargetRecords>(
                 snapshot,
                 executor,
                 "df-vqueue-entry-status",
-                request,
+                Arc::new(EntryStatusTargetScan { scan, fields }),
                 |builder, (id, header, target)| {
                     append_vqueue_entry_status_row(builder, &id, &header, Some(target));
                     Ok(())
@@ -107,7 +108,7 @@ impl ScanLocalPartition for VQueueEntryStatusScanner {
                 snapshot,
                 executor,
                 "df-vqueue-entry-status",
-                request,
+                Arc::new(scan),
                 |builder, (id, header)| {
                     append_vqueue_entry_status_row(builder, &id, &header, None);
                     Ok(())

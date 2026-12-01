@@ -345,6 +345,7 @@ async fn cross_schema_fixture_with(
                     service: "join",
                     handler: "run",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Inbox,
@@ -1775,6 +1776,7 @@ async fn id_joins_merge_on_native_orders() {
                 &EntryContext {
                     qid: &qid,
                     target: &target,
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Inbox,

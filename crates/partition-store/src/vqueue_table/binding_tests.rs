@@ -120,6 +120,7 @@ fn bindings_pass_their_checks_and_wrong_ones_fail() {
         too_old,
         Err("entry_by_created/1 read from v1.8.1, before the definition's v1.8.2".to_owned())
     );
+    // A version this binary doesn't define.
     assert!(check_version("entry_by_created/2", &EntryByCreated::INTRODUCED).is_err());
 
     // Written by the hour, read by the minute.
@@ -252,6 +253,7 @@ fn check_reference<R: AssembledReference>() -> Result<(), String> {
         let context = EntryContext {
             qid: &sample.queue,
             target: &target,
+            origin: Default::default(),
         };
         let entry = EntryStateRef::from_value(Stage::Inbox, &sample.key, &value)
             .base_entry_id(&context)
