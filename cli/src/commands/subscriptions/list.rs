@@ -10,14 +10,13 @@
 
 use anyhow::Result;
 use cling::prelude::*;
-use comfy_table::{Cell, Table};
+use serde::Serialize;
 
-use restate_cli_util::c_println;
-use restate_cli_util::ui::console::StyledTable;
 use restate_cli_util::ui::watcher::Watch;
 
 use crate::cli_env::CliEnv;
 use crate::clients::{AdminClient, AdminClientInterface};
+use crate::ui::fmt::{Field, Formatter, IfEmpty, ListItem, OutputFormatter};
 
 #[derive(Run, Parser, Collect, Clone)]
 #[cling(run = "run_list")]
@@ -48,23 +47,59 @@ async fn list(env: &CliEnv, opts: &List) -> Result<()> {
         .await?
         .subscriptions;
 
-    if subs.is_empty() {
-        c_println!("No subscriptions registered.");
-        return Ok(());
-    }
-
     subs.sort_by_key(|a| a.id.to_string());
 
-    let mut table = Table::new_styled();
-    table.set_styled_header(vec!["ID", "SOURCE", "SINK", "OPTIONS"]);
-    for sub in subs {
-        table.add_row(vec![
-            Cell::new(sub.id.to_string()),
-            Cell::new(sub.source),
-            Cell::new(sub.sink),
-            Cell::new(sub.options.len()),
-        ]);
+    let items: Vec<SubscriptionListItem> = subs
+        .into_iter()
+        .map(|sub| SubscriptionListItem {
+            id: sub.id.to_string(),
+            source: sub.source,
+            sink: sub.sink,
+            options_count: sub.options.len(),
+        })
+        .collect();
+
+    let mut f = Formatter::new();
+    f.list(
+        "subscriptions",
+        &items,
+        IfEmpty::Say("No subscriptions registered."),
+    )?;
+    f.finish()
+}
+
+#[derive(Serialize)]
+struct SubscriptionListItem {
+    id: String,
+    source: String,
+    sink: String,
+    options_count: usize,
+}
+
+impl ListItem for SubscriptionListItem {
+    const HEADERS: &'static [&'static str] = &["id", "source", "sink", "options"];
+
+    fn columns(&self) -> Vec<Field> {
+        vec![
+            Field::new(self.id.as_str()),
+            Field::new(self.source.as_str()),
+            Field::new(self.sink.as_str()),
+            Field::new(self.options_count),
+        ]
     }
-    c_println!("{table}");
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_headers_are_json_keys() {
+        crate::ui::fmt::assert_headers_are_json_keys(&SubscriptionListItem {
+            id: "sub_1".to_owned(),
+            source: "kafka://my-cluster/orders".to_owned(),
+            sink: "service://Counter/count".to_owned(),
+            options_count: 3,
+        });
+    }
 }

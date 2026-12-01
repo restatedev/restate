@@ -10,17 +10,15 @@
 
 use anyhow::Result;
 use cling::prelude::*;
-use comfy_table::Table;
 
-use restate_cli_util::ui::console::StyledTable;
 use restate_cli_util::ui::watcher::Watch;
-use restate_cli_util::{c_println, c_title};
 
 use crate::cli_env::CliEnv;
 use crate::clients::{AdminClient, AdminClientInterface};
 use crate::ui::datetime::DateTimeExt;
+use crate::ui::fmt::{Field, Formatter, IfEmpty, OutputFormatter};
 
-use super::utils::{brokers_property, render_properties_table};
+use super::utils::brokers_property;
 
 #[derive(Run, Parser, Collect, Clone)]
 #[cling(run = "run_describe")]
@@ -45,33 +43,46 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
         .into_body()
         .await?;
 
-    let mut summary = Table::new_styled();
-    summary.add_kv_row("Name:", cluster.name.as_str());
-    summary.add_kv_row(
-        "Brokers:",
-        brokers_property(&cluster.properties).unwrap_or("-"),
+    let mut f = Formatter::new();
+    f.detail(
+        "cluster",
+        [
+            ("name", Field::new(cluster.name.clone())),
+            (
+                "brokers",
+                Field::new(brokers_property(&cluster.properties).unwrap_or("-")),
+            ),
+            ("properties_count", Field::new(cluster.properties.len())),
+            ("subscriptions_count", Field::new(cluster.subscriptions.len())),
+            (
+                "created_at",
+                Field::with_display(cluster.created_at.iso(), cluster.created_at.display()),
+            ),
+        ],
     );
-    summary.add_kv_row("Properties:", cluster.properties.len());
-    summary.add_kv_row("Subscriptions:", cluster.subscriptions.len());
-    summary.add_kv_row("Created at:", cluster.created_at.display());
 
-    c_title!("📜", "Kafka Cluster");
-    c_println!("{summary}");
-    c_println!();
-
-    c_title!("⚙️", "Properties");
-    c_println!("{}", render_properties_table(&cluster.properties));
+    let property_rows: Vec<Vec<Field>> = cluster
+        .properties
+        .iter()
+        .map(|(k, v)| vec![Field::new(k.clone()), Field::new(v.clone())])
+        .collect();
+    f.table("properties", &["key", "value"], &property_rows, IfEmpty::Nothing);
 
     if !cluster.subscriptions.is_empty() {
-        c_println!();
-        c_title!("📨", "Subscriptions");
-        let mut sub_table = Table::new_styled();
-        sub_table.set_styled_header(vec!["ID", "SOURCE", "SINK"]);
-        for sub in cluster.subscriptions {
-            sub_table.add_row(vec![sub.id.to_string(), sub.source, sub.sink]);
-        }
-        c_println!("{sub_table}");
+        let sub_rows = cluster.subscriptions.iter().map(|sub| {
+            vec![
+                Field::new(sub.id.to_string()),
+                Field::new(sub.source.clone()),
+                Field::new(sub.sink.clone()),
+            ]
+        });
+        f.table(
+            "subscriptions",
+            &["subscription_id", "source", "sink"],
+            sub_rows,
+            IfEmpty::Nothing,
+        );
     }
 
-    Ok(())
+    f.finish()
 }

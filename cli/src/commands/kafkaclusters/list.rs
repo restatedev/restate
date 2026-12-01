@@ -10,15 +10,14 @@
 
 use anyhow::Result;
 use cling::prelude::*;
-use comfy_table::{Cell, Table};
+use serde::Serialize;
 
-use restate_cli_util::c_println;
-use restate_cli_util::ui::console::StyledTable;
 use restate_cli_util::ui::watcher::Watch;
 
 use crate::cli_env::CliEnv;
 use crate::clients::{AdminClient, AdminClientInterface};
 use crate::ui::datetime::DateTimeExt;
+use crate::ui::fmt::{Field, Formatter, IfEmpty, ListItem, OutputFormatter};
 
 use super::utils::brokers_property;
 
@@ -43,26 +42,69 @@ async fn list(env: &CliEnv) -> Result<()> {
         .await?
         .clusters;
 
-    if clusters.is_empty() {
-        c_println!("No Kafka clusters registered.");
-        return Ok(());
-    }
-
     clusters.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
 
-    let mut table = Table::new_styled();
-    table.set_styled_header(vec!["NAME", "BROKERS", "PROPERTIES", "CREATED-AT"]);
-    for cluster in clusters {
-        let brokers = brokers_property(&cluster.properties)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        table.add_row(vec![
-            Cell::new(cluster.name.as_str()),
-            Cell::new(brokers),
-            Cell::new(cluster.properties.len()),
-            Cell::new(cluster.created_at.display()),
-        ]);
+    let items: Vec<ClusterListItem> = clusters
+        .into_iter()
+        .map(|cluster| ClusterListItem {
+            name: cluster.name,
+            brokers: brokers_property(&cluster.properties)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            properties_count: cluster.properties.len(),
+            created_at: cluster.created_at.iso(),
+            #[cfg(not(test))]
+            created_at_display: cluster.created_at.display(),
+        })
+        .collect();
+
+    let mut f = Formatter::new();
+    f.list(
+        "kafka_clusters",
+        &items,
+        IfEmpty::Say("No Kafka clusters registered."),
+    )?;
+    f.finish()
+}
+
+#[derive(Serialize)]
+struct ClusterListItem {
+    name: String,
+    brokers: String,
+    properties_count: usize,
+    created_at: String,
+    #[serde(skip)]
+    #[cfg(not(test))]
+    created_at_display: String,
+}
+
+impl ListItem for ClusterListItem {
+    const HEADERS: &'static [&'static str] = &["name", "brokers", "properties", "created_at"];
+
+    fn columns(&self) -> Vec<Field> {
+        vec![
+            Field::new(self.name.as_str()),
+            Field::new(self.brokers.as_str()),
+            Field::new(self.properties_count),
+            #[cfg(not(test))]
+            Field::with_display(self.created_at.clone(), self.created_at_display.clone()),
+            #[cfg(test)]
+            Field::new(self.created_at.as_str()),
+        ]
     }
-    c_println!("{table}");
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_headers_are_json_keys() {
+        crate::ui::fmt::assert_headers_are_json_keys(&ClusterListItem {
+            name: "my-cluster".to_owned(),
+            brokers: "localhost:9092".to_owned(),
+            properties_count: 2,
+            created_at: "2025-01-01T00:00:00Z".to_owned(),
+        });
+    }
 }
