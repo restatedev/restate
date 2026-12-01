@@ -147,6 +147,10 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
     f.title("🔧", "Restate CLI Build Information");
     f.detail("build", &build);
 
+    // Refresh Cloud credentials (via `AdminClient::new`) before displaying Cloud status so
+    // `logged_in` reflects the updated expiry.
+    let admin_client_result = crate::clients::AdminClient::new(&env).await;
+
     // Cloud.
     match env.config.environment_type {
         EnvironmentType::Default => {}
@@ -176,8 +180,20 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
                 info.and_then(|info| info.environment_name.as_deref()),
             );
 
-            let (logged_in, logged_in_status) = match env.cloud_credentials() {
-                Ok((_, credentials)) => match credentials.expiry() {
+            let in_memory_creds = env.cloud_credentials();
+            let disk_creds = user_id.and_then(|id| {
+                crate::commands::cloud::refresh::read_user_credentials(&env.config_file, id)
+                    .ok()
+                    .flatten()
+            });
+            let creds_ref = match (&disk_creds, &in_memory_creds) {
+                (Some(creds), _) => Some(creds),
+                (None, Ok((_, creds))) => Some(*creds),
+                (None, Err(_)) => None,
+            };
+
+            let (logged_in, logged_in_status) = match creds_ref {
+                Some(credentials) => match credentials.expiry() {
                     Ok(expiry) => {
                         let delta = expiry.signed_duration_since(chrono::Utc::now());
                         if delta > chrono::TimeDelta::zero() {
@@ -186,17 +202,21 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
                                 chrono_humanize::Tense::Present,
                             );
                             (true, format!("expires in {left}"))
+                        } else if env.config.bearer_token.is_some()
+                            && credentials.has_refresh_token()
+                        {
+                            (true, "session active (refreshes automatically)".to_string())
                         } else {
                             (false, "token expired".to_string())
                         }
                     }
                     Err(_) => (false, "invalid token".to_string()),
                 },
-                Err(_) if info.is_some_and(|info| info.user_id.is_none()) => (
+                None if info.is_some_and(|info| info.user_id.is_none()) => (
                     false,
                     "written by an older CLI; run `restate cloud login`".to_string(),
                 ),
-                Err(_) => (false, "no token".to_string()),
+                None => (false, "no token".to_string()),
             };
             f.title("☁️", "Cloud");
             f.detail(
@@ -222,7 +242,7 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
     // status messages (errors on stderr), which the formatter has no block for.
     let mut health = Vec::new();
     let mut health_exit_code = None;
-    let (headline, details) = match crate::clients::AdminClient::new(&env).await {
+    let (headline, details) = match admin_client_result {
         Ok(client) => {
             let base_url = client.base_url.to_string();
             health.push(("base_url", Field::new(base_url.as_str())));
