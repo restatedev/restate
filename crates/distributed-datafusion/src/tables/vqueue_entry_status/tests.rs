@@ -1508,15 +1508,13 @@ async fn active_entries_read_through_the_status_index_match_the_scan() {
         let explained = plan(sql, false).await;
         assert!(!explained.contains(INDEX), "{sql}: {explained}");
     }
-    // A few queues read the stage tables first, and the status index's lanes,
-    // in the same order, where a partition can't; without the order, a few
-    // active stages read the lanes.
+    // A few queues read the stage tables, and where a partition can't, the
+    // queue's entries alone: the queue pins their partition key (G0). Without
+    // the order, a few active stages read the lanes.
     let sql = format!("{select} WHERE vqueue_id = '{queue}' AND stage = 'inbox' {newest} LIMIT 5");
     let explained = plan(&sql, false).await;
     assert!(
-        explained.contains(&format!(
-            "index={STAGES}, alternatives=[{INDEX}, entry_by_created/1]"
-        )),
+        explained.contains(&format!("index={STAGES}")) && !explained.contains("alternatives="),
         "{sql}: {explained}"
     );
     let all = scanned(&sql.replace(" LIMIT", " LIMIT 1000000 --")).await;

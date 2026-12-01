@@ -25,6 +25,10 @@ crate::tables::table_adapter!(pub(crate) SysVqueueEntryStatusTable, SysVqueueEnt
 
 impl crate::sharding::PartitionSource for SysVqueueEntryStatusTable {
     const PRIMARY_ACCESS: Option<crate::access::SelectPrimary> = Some(super::read::select_primary);
+    /// An entry's status key starts with its partition key, so one scope's or
+    /// one unscoped object's entries are read alone.
+    const PINNED_KEYS: Option<crate::access::PinnedKeys> =
+        Some(crate::access::pins_partition_keys::<VqueueEntryStatus>);
     // In this order (see `crate::access`): a few queues read the stage tables;
     // entries of some stages and statuses, active ones newest created first and
     // finished ones newest finished first included, read a status index, in its

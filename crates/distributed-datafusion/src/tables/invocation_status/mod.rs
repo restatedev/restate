@@ -70,6 +70,10 @@ impl PartitionSource for SysInvocationStatusTable {
         <InvocationStatusRecords as restate_storage_query_api::Table>::NATIVE_ORDERS;
     const ID_COLUMN: Option<InvocationStatusColumn> = Some(InvocationStatusColumn::Id);
     const PRIMARY_ACCESS: Option<crate::access::SelectPrimary> = Some(select_primary);
+    /// A status's key starts with its invocation's partition key, so one scope's
+    /// or one unscoped object's statuses are read alone.
+    const PINNED_KEYS: Option<crate::access::PinnedKeys> =
+        Some(crate::access::pins_partition_keys::<InvocationStatus>);
     // In this order (see `crate::access`): a query whose stages or statuses
     // narrow the status indexes' lanes reads one of them, the one whose order
     // it asks for, creation or transition time; any other, the creation index,

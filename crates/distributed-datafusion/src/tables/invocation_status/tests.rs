@@ -2216,17 +2216,32 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
             // its first rows.
             assert_eq!(metric(source, "read_rows"), Some(61 + 30), "{source}");
         }
-        // The object's page reads Counter's run from its keys alone: each
-        // key's value holds its object's key, so it fetches no status, and
-        // the condition keeps the object's 3 of the run's 43.
+        // The object's page pins its partition key, so it reads the object's
+        // statuses alone (G0). With key-pinned scans switched off, it reads
+        // Counter's run from its keys alone instead: each key's value holds
+        // its object's key, so it fetches no status, and the condition keeps
+        // the object's 3 of the run's 43. Both return the same rows.
         let object = "SELECT id FROM sys_invocation_status \
             WHERE target_service_name = 'Counter' AND target_service_key = 'k' \
             AND scope IS NULL ORDER BY created_at DESC NULLS LAST LIMIT 51";
-        assert_eq!(rows(session.as_ref(), object).await.len(), 3);
-        let plan = rows(session.as_ref(), &format!("EXPLAIN ANALYZE {object}"))
-            .await
-            .concat()
-            .join("\n");
+        let analyzed = async || {
+            rows(session.as_ref(), &format!("EXPLAIN ANALYZE {object}"))
+                .await
+                .concat()
+                .join("\n")
+        };
+        let pinned = rows(session.as_ref(), object).await;
+        assert_eq!(pinned.len(), 3);
+        let plan = analyzed().await;
+        assert!(
+            plan.contains("TableScanExec") && !plan.contains("IndexScanExec"),
+            "{plan}"
+        );
+        let mut config = Configuration::pinned().as_ref().clone();
+        config.admin.query_engine.disable_key_pinned_scans = true;
+        Configuration::set(config.clone());
+        assert_eq!(rows(session.as_ref(), object).await, pinned);
+        let plan = analyzed().await;
         let source = plan
             .lines()
             .find(|line| line.contains("IndexScanExec"))
@@ -2237,6 +2252,8 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
             metric(source, "entry_index_keys_examined") >= Some(43),
             "{source}"
         );
+        config.admin.query_engine.disable_key_pinned_scans = false;
+        Configuration::set(config);
     }
 }
 
