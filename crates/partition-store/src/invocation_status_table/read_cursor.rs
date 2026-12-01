@@ -218,10 +218,24 @@ pub struct InvocationKeyRow<'a> {
     pub target_service_name: &'a str,
     pub target_handler_name: &'a str,
     pub scope: Option<&'a str>,
+    /// How it was invoked, which only `entry_by_created/1`'s value holds:
+    /// `None` through the status indexes.
+    pub origin: Option<InvocationOrigin<'a>>,
     /// Its entry's stage and stored status, a status lane's, and through
     /// `entry_by_status_transitioned/1` when it entered its stage. `None`
     /// through `entry_by_created/1`, whose keys don't hold them.
     pub entry: Option<InvocationEntry>,
+}
+
+/// How an invocation was invoked, as its columns of the same names show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvocationOrigin<'a> {
+    /// The virtual object's key or the workflow's ID; none for a service.
+    pub target_service_key: Option<&'a str>,
+    /// The service of the invocation that invoked it, if a service did.
+    pub invoked_by_service_name: Option<&'a str>,
+    /// Its limit key; none without one.
+    pub limit_key: Option<&'a str>,
 }
 
 /// A keys-only read of an entry index: the invocations `index` finds, each as
@@ -900,6 +914,7 @@ mod tests {
                     &EntryContext {
                         qid: &qid,
                         target: &service.entry_target_ref(),
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage,
@@ -942,6 +957,7 @@ mod tests {
                 &EntryContext {
                     qid: &qid,
                     target: &target,
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Inbox,

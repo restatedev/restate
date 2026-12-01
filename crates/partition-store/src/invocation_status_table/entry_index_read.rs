@@ -79,13 +79,15 @@
 //!
 //! A **keys-only** read ([`EntryIndexCursor::open_keys`]) hands out each
 //! invocation as its key holds it ([`InvocationKeyRow`]): its ID, service,
-//! handler, scope and creation time, and in a status lane its entry's stage and
-//! stored status; through `entry_by_status_transitioned/1`, when its entry
-//! entered its stage instead of when it was created. It fetches no status, so
-//! it doesn't check the entry against one either. That relies on the invariant
-//! the check guards: an invocation and its entry are created and deleted by the
-//! same command, with the same creation time, record and target, and a
-//! Complete index has exactly one key per entry, maintained with it. A
+//! handler, scope and creation time; through `entry_by_created/1`, how it was
+//! invoked, its object's key or workflow's ID, its caller's service and its
+//! limit key; in a status lane its entry's stage and stored status; through
+//! `entry_by_status_transitioned/1`, when its entry entered its stage instead
+//! of when it was created. It fetches no status, so it doesn't check the entry
+//! against one either. That relies on the invariant the check guards: an
+//! invocation and its entry are created and deleted by the same command, with
+//! the same creation time, record, target and origin, and a Complete index has
+//! exactly one key per entry, maintained with it. A
 //! keys-only read, like any other, reads only a Complete index of a fully
 //! migrated partition.
 
@@ -121,12 +123,13 @@ use crate::partition_db::PhysicalPartition;
 use crate::registry::IndexKind;
 use crate::status_lanes::{Lanes, StatusLanes};
 use crate::vqueue_table::{
-    EntryByCreated, EntryByCreatedKey, EntryByStatusCreated, EntryByStatusCreatedKey,
-    EntryByStatusTransitioned, EntryByStatusTransitionedKey, EntryStatusKey, EntryTargetValueRef,
+    EntryByCreated, EntryByCreatedKey, EntryByCreatedValueRef, EntryByStatusCreated,
+    EntryByStatusCreatedKey, EntryByStatusTransitioned, EntryByStatusTransitionedKey,
+    EntryByStatusTransitionedValueRef, EntryStatusKey, EntryTargetValueRef,
 };
 use crate::{ReadSnapshot, Result};
 
-use super::read_cursor::{InvocationEntry, InvocationKeyRow, decode_entry};
+use super::read_cursor::{InvocationEntry, InvocationKeyRow, InvocationOrigin, decode_entry};
 use super::{
     INVOCATION_STATUS_MULTI_GET_BATCH_SIZE, InvocationStatusKey, create_invocation_status_key,
 };
@@ -434,14 +437,15 @@ impl EntryConditions {
 
     /// Whether the entry of invocation `id`, whose key holds `value`, meets every
     /// condition. An invocation's entry always holds its handler.
-    fn admit(&self, id: &InvocationId, value: &[u8]) -> Result<bool> {
+    fn admit(&self, id: &InvocationId, value: KeyValue<'_>) -> Result<bool> {
         if !self.partition_keys.admits(id.partition_key()) {
             return Ok(false);
         }
         if self.handlers.is_empty() {
             return Ok(true);
         }
-        let handler = EntryTargetValueRef::decode(value)?
+        let handler = value
+            .decode()?
             .handler
             .ok_or(StorageError::DataIntegrityError)?;
         Ok(self.handlers.iter().all(|predicate| match predicate {
@@ -485,15 +489,67 @@ impl EntryConditions {
 
 /// What one key of an entry index holds of its entry: its canonical ID, when
 /// it was created (but in `entry_by_status_transitioned/1`), its service, the
-/// key's value (its handler and scope) and, for a status lane, its stage and
-/// stored status, which the lane's keys lead with, and in
-/// `entry_by_status_transitioned/1` when it entered its stage.
+/// key's value (its handler and scope, and more in some indexes) and, for a
+/// status lane, its stage and stored status, which the lane's keys lead with,
+/// and in `entry_by_status_transitioned/1` when it entered its stage.
 struct IndexKey<'a> {
     canonical_id: CanonicalEntryId,
     created_at: Option<MillisSinceEpoch>,
     service: ServiceName,
-    value: &'a [u8],
+    value: KeyValue<'a>,
     entry: Option<InvocationEntry>,
+}
+
+/// A key's stored value, of the index that stores it: each index stores its
+/// own value type.
+#[derive(Clone, Copy)]
+enum KeyValue<'a> {
+    Created(&'a [u8]),
+    Status(&'a [u8]),
+    Transitioned(&'a [u8]),
+}
+
+/// What a key's value holds of its invocation's target: the handler and the
+/// scope, and its origin, which only `entry_by_created/1`'s value holds.
+struct ValueTarget<'a> {
+    handler: Option<&'a str>,
+    scope: Option<&'a str>,
+    origin: Option<InvocationOrigin<'a>>,
+}
+
+impl<'a> KeyValue<'a> {
+    fn decode(self) -> Result<ValueTarget<'a>> {
+        Ok(match self {
+            Self::Created(value) => {
+                let value = EntryByCreatedValueRef::decode(value)?;
+                ValueTarget {
+                    handler: value.handler,
+                    scope: value.scope,
+                    origin: Some(InvocationOrigin {
+                        target_service_key: value.service_key,
+                        invoked_by_service_name: value.invoked_by_service,
+                        limit_key: value.limit_key,
+                    }),
+                }
+            }
+            Self::Status(value) => {
+                let value = EntryTargetValueRef::decode(value)?;
+                ValueTarget {
+                    handler: value.handler,
+                    scope: value.scope,
+                    origin: None,
+                }
+            }
+            Self::Transitioned(value) => {
+                let value = EntryByStatusTransitionedValueRef::decode(value)?;
+                ValueTarget {
+                    handler: value.handler,
+                    scope: value.scope,
+                    origin: None,
+                }
+            }
+        })
+    }
 }
 
 /// What a keys-only read keeps of the key it is on, besides the key's value,
@@ -544,7 +600,7 @@ impl Source {
                     canonical_id: key.canonical_id,
                     created_at: Some(key.created_at.0.to_unix_millis()),
                     service: key.target_service_name,
-                    value,
+                    value: KeyValue::Created(value),
                     entry: None,
                 }
             }
@@ -555,7 +611,7 @@ impl Source {
                     canonical_id: key.canonical_id,
                     created_at: Some(key.created_at.0.to_unix_millis()),
                     service: key.target_service_name,
-                    value,
+                    value: KeyValue::Status(value),
                     entry: Some(InvocationEntry {
                         stage: key.stage,
                         status: key.status,
@@ -570,7 +626,7 @@ impl Source {
                     canonical_id: key.canonical_id,
                     created_at: None,
                     service: key.target_service_name,
-                    value,
+                    value: KeyValue::Transitioned(value),
                     entry: Some(InvocationEntry {
                         stage: key.stage,
                         status: key.status,
@@ -582,11 +638,11 @@ impl Source {
     }
 
     /// The value of the key the last step produced.
-    fn value(&self) -> Result<&[u8]> {
+    fn value(&self) -> Result<KeyValue<'_>> {
         Ok(match self {
-            Self::Created(runs) => runs.current()?.1,
-            Self::Lanes(lanes) => lanes.current()?.1,
-            Self::Transitioned(lanes) => lanes.current()?.1,
+            Self::Created(runs) => KeyValue::Created(runs.current()?.1),
+            Self::Lanes(lanes) => KeyValue::Status(lanes.current()?.1),
+            Self::Transitioned(lanes) => KeyValue::Transitioned(lanes.current()?.1),
         })
     }
 
@@ -1160,13 +1216,14 @@ impl EntryIndexCursor {
         let (Some(key), Some(source)) = (&self.key, &self.source) else {
             return Err(StorageError::DataIntegrityError);
         };
-        let value = EntryTargetValueRef::decode(source.value()?)?;
+        let value = source.value()?.decode()?;
         Ok(InvocationKeyRow {
             id: key.id,
             created_at: key.created_at,
             target_service_name: key.service.as_str(),
             target_handler_name: value.handler.ok_or(StorageError::DataIntegrityError)?,
             scope: value.scope,
+            origin: value.origin,
             entry: key.entry,
         })
     }
@@ -1339,6 +1396,7 @@ mod tests {
                 &EntryContext {
                     qid: &VQueueId::custom(id.partition_key(), "q"),
                     target: &target.entry_target_ref(),
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Finished,
@@ -1590,6 +1648,7 @@ mod tests {
                 &EntryContext {
                     qid: &VQueueId::custom(id.partition_key(), "q"),
                     target: &big.entry_target_ref(),
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Finished,
@@ -1715,6 +1774,7 @@ mod tests {
                 &EntryContext {
                     qid: &VQueueId::custom(id.partition_key(), "q"),
                     target: &target.entry_target_ref(),
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,

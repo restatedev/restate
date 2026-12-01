@@ -114,7 +114,12 @@ where
         )
         .await?
         .expect("pausing in a non-existent vqueue")
-        .pause_entry(at, &header, &metadata.invocation_target.entry_target_ref());
+        .pause_entry(
+            at,
+            &header,
+            &metadata.invocation_target.entry_target_ref(),
+            metadata.entry_origin(),
+        );
 
         // Backfill for invocations created before creation_seq was introduced
         metadata.creation_seq.get_or_insert_with(|| header.seq());

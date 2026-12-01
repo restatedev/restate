@@ -290,6 +290,7 @@ async fn restored_snapshots_keep_complete_registered_instances() {
         &EntryContext {
             qid: &VQueueId::custom(last_id.partition_key(), "backfill"),
             target: &last_status.invocation_target().unwrap().entry_target_ref(),
+            origin: Default::default(),
         },
         StoredEntryRef::from_header(&header),
     );

@@ -48,6 +48,7 @@ async fn offline_storage_and_optional_service_metadata_are_independent() {
                 service: "test",
                 handler: "handler",
             },
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Running,

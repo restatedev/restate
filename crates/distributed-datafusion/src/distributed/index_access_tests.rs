@@ -85,6 +85,7 @@ async fn stage_index_access_matches_scans_across_windows_and_owners() {
                         service: "svc",
                         handler: "run",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,
@@ -427,6 +428,7 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
                     &EntryContext {
                         qid: &qid,
                         target: &target.entry_target_ref(),
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage,

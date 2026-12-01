@@ -33,18 +33,22 @@ use restate_storage_api::vqueue_table::{
 };
 use restate_storage_query_api::QuerySession;
 use restate_storage_query_api::tables::invocation_status::InvocationStatus as InvocationStatusSchema;
+use restate_types::LimitKey;
 use restate_types::blob::BlobId;
 use restate_types::config::Configuration;
 use restate_types::errors::{KILLED_INVOCATION_ERROR, codes};
 use restate_types::identifiers::{
     InvocationId, InvocationUuid, PartitionId, ServiceId, WithPartitionKey,
 };
-use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType, WorkflowHandlerType};
+use restate_types::invocation::{
+    InvocationTarget, Source, VirtualObjectHandlerType, WorkflowHandlerType,
+};
 use restate_types::partition_table::Partition;
 use restate_types::partitions::features::PersistedFeatures;
 use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{EntryId, EntryTargetExt, EntryTargetRef, HandlerRef, Seq, VQueueId};
+use restate_util_string::ReString;
 use restate_worker_api::CapturedPartitionRead;
 
 use crate::access::PrimaryRead;
@@ -310,6 +314,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
                 key: "o",
                 handler: HandlerRef::StateMutation,
             },
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Inbox,
@@ -361,6 +366,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
                 &EntryContext {
                     qid: &qid,
                     target: &target.entry_target_ref(),
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,
@@ -1105,6 +1111,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             &EntryContext {
                 qid: &VQueueId::custom(id.partition_key(), "q"),
                 target: &counter(format!("s{n}")).entry_target_ref(),
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Inbox,
@@ -1185,6 +1192,7 @@ async fn invocations_read_through_the_entry_index_match_v1() {
             &EntryContext {
                 qid: &qid,
                 target: &targets[0].entry_target_ref(),
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Finished,
@@ -1231,7 +1239,9 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
     let mut tx = store.transaction();
     // Succeeded, killed, running and new invocations of a service, its scoped
     // handler and an object's, created 10 ms apart. One status predates
-    // `creation_seq`.
+    // `creation_seq`. Every fifth was called by the service `Edge`, the others
+    // from outside; the scoped ones have a limit key of one or two levels
+    // ([`origin`]).
     for n in 0..40u64 {
         let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
         let target = match n % 3 {
@@ -1252,6 +1262,7 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             0 | 1 => {
                 let mut completed = CompletedInvocation::mock_neo();
                 completed.invocation_target = target.clone();
+                (completed.source, completed.limit_key) = origin(n);
                 // A finished entry enters Finished when its invocation completes.
                 completed.timestamps = StatusTimestamps::new(
                     created,
@@ -1277,6 +1288,7 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             2 => {
                 let mut invoked = InFlightInvocationMetadata::mock();
                 invoked.invocation_target = target.clone();
+                (invoked.source, invoked.limit_key) = origin(n);
                 invoked.timestamps = StatusTimestamps::init(created);
                 invoked.creation_seq = creation_seq;
                 (
@@ -1288,6 +1300,7 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             _ => {
                 let mut metadata = PreFlightInvocationMetadata::mock();
                 metadata.invocation_target = target.clone();
+                (metadata.source, metadata.limit_key) = origin(n);
                 metadata.timestamps = StatusTimestamps::init(created);
                 metadata.creation_seq = creation_seq;
                 (
@@ -1309,6 +1322,7 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             &EntryContext {
                 qid: &VQueueId::custom(id.partition_key(), "q"),
                 target: &target.entry_target_ref(),
+                origin: status.entry_origin(),
             },
             EntryStateRef {
                 stage,
@@ -1336,6 +1350,7 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
                 key: "k2",
                 handler: HandlerRef::StateMutation,
             },
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Inbox,
@@ -1357,7 +1372,8 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
     let by_created = |order: &str| {
         format!(
             "SELECT id, partition_key, target_service_name, target_handler_name, scope, \
-             created_at FROM sys_invocation_status ORDER BY created_at {order} NULLS LAST LIMIT 100"
+             target_service_key, invoked_by_service_name, limit_key, created_at \
+             FROM sys_invocation_status ORDER BY created_at {order} NULLS LAST LIMIT 100"
         )
     };
     let by_status = |order: &str| {
@@ -1408,6 +1424,14 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
                 since(0)
             ),
             "entry_by_status_created/1",
+        ),
+        // A caller's newest invocations: a condition on a column only the
+        // creation index's values hold, which the read checks on each key.
+        (
+            "SELECT id FROM sys_invocation_status WHERE invoked_by_service_name = 'Edge' \
+             ORDER BY created_at DESC LIMIT 500"
+                .to_owned(),
+            "entry_by_created/1",
         ),
     ];
     let source = async |sql: &str| {
@@ -1512,6 +1536,38 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             "{read}"
         );
     }
+    // The origins the creation index holds are each invocation's, as its status
+    // shows them, and as its entry shows them; through the keys, an object's
+    // key and a caller show, and no limit key is shown where none was set.
+    let origins = "target_service_key, invoked_by_service_name, limit_key";
+    let invocations = format!("SELECT id, {origins} FROM sys_invocation_status ORDER BY id");
+    let entries = format!(
+        "SELECT entry_id, {origins} FROM sys_vqueue_entry_status \
+         WHERE entry_kind = 'invocation' ORDER BY entry_id"
+    );
+    let expected = rows(old.as_ref(), &invocations).await;
+    assert_eq!(expected.len(), 40);
+    for (session, sql) in [(&old, &entries), (&new, &entries), (&new, &invocations)] {
+        assert_eq!(rows(session.as_ref(), sql).await, expected, "{sql}");
+    }
+    let shown =
+        |column: usize, value: &str| expected.iter().filter(|row| row[column] == value).count();
+    assert_eq!(
+        [
+            shown(2, "Edge"),
+            shown(3, "tenant/eu"),
+            shown(3, "tenant"),
+            shown(3, "")
+        ],
+        [8, 6, 7, 27]
+    );
+    let callers = rows(
+        old.as_ref(),
+        "SELECT id FROM sys_invocation_status WHERE invoked_by_service_name = 'Edge' \
+         ORDER BY created_at DESC LIMIT 500",
+    )
+    .await;
+    assert_eq!(callers.len(), 8);
     // Every invocation once, newest first, and the state mutation's key read
     // but never a row.
     let read = source(&by_created("DESC")).await;
@@ -1520,6 +1576,27 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
         metric(&read, "entry_index_keys_examined") >= Some(41),
         "{read}"
     );
+}
+
+/// The source and limit key of the `n`th invocation of
+/// `covered_queries_read_the_entry_indexes_keys_alone`: every fifth called by
+/// the service `Edge`, the others from outside; the scoped ones (`n % 3 == 1`)
+/// with a limit key of two levels if even, of one if odd.
+fn origin(n: u64) -> (Source, LimitKey<ReString>) {
+    let source = if n.is_multiple_of(5) {
+        Source::Service(
+            InvocationId::from_parts(1, InvocationUuid::from_u128(999)),
+            InvocationTarget::service("Edge", "route"),
+        )
+    } else {
+        Source::Ingress(Default::default())
+    };
+    let limit_key = match (n % 3, n % 2) {
+        (1, 0) => "tenant/eu".parse().unwrap(),
+        (1, _) => "tenant".parse().unwrap(),
+        _ => Default::default(),
+    };
+    (source, limit_key)
 }
 
 /// How long after it was created an invocation's entry entered its stage, in
@@ -1706,6 +1783,7 @@ async fn status_follows_the_entry() {
                     &EntryContext {
                         qid: &qid,
                         target: &target.entry_target_ref(),
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage,
@@ -1939,6 +2017,7 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
                 &EntryContext {
                     qid: &VQueueId::custom(id.partition_key(), "q"),
                     target: &target.entry_target_ref(),
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Finished,
@@ -2028,8 +2107,9 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
             // its first rows.
             assert_eq!(metric(source, "read_rows"), Some(61 + 30), "{source}");
         }
-        // The object's page reads Counter's run, and fetches only the statuses
-        // under the object's partition key: its 3, not the other 40.
+        // The object's page reads Counter's run from its keys alone: each
+        // key's value holds its object's key, so it fetches no status, and
+        // the condition keeps the object's 3 of the run's 43.
         let object = "SELECT id FROM sys_invocation_status \
             WHERE target_service_name = 'Counter' AND target_service_key = 'k' \
             AND scope IS NULL ORDER BY created_at DESC NULLS LAST LIMIT 51";
@@ -2043,7 +2123,7 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
             .find(|line| line.contains("IndexScanExec"))
             .unwrap();
         assert!(source.contains("entry_index_reads=1"), "{source}");
-        assert_eq!(metric(source, "entry_index_statuses"), Some(3), "{source}");
+        assert_eq!(metric(source, "entry_index_statuses"), Some(0), "{source}");
         assert!(
             metric(source, "entry_index_keys_examined") >= Some(43),
             "{source}"

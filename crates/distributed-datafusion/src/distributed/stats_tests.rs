@@ -98,6 +98,7 @@ async fn set_entry(store: &mut PartitionStore, exists: bool) {
             key: "object",
             handler: HandlerRef::UserHandler("run"),
         },
+        origin: Default::default(),
     };
     let key = EntryKey::new(false, now, 1, EntryId::new(EntryKind::Invocation, [1; 16]));
     let mut tx = store.transaction();
@@ -461,6 +462,7 @@ async fn schema_statistics_preserve_sql_pruning_and_owner_execution() {
                         key: object_key,
                         handler,
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage,

@@ -21,18 +21,19 @@ use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryValue, ReadVQueueTable, Stage,
-    Status, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryValue, ReadVQueueTable,
+    Stage, Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId};
 use restate_types::{LockName, Scope, ServiceName};
-use restate_util_string::ReString;
+use restate_util_string::{ReString, RestrictedValue};
 
 use crate::PartitionStore;
 
 /// One change, in the order [`Change::ALL`] applies them to an invocation of the
-/// scoped service `Utils`, in the queue `7/q`, and to a state mutation of the
-/// virtual object `Counter/k`, in the queue `7/counter`.
+/// scoped service `Utils`, called by the service `Edge` with the limit key
+/// `tenant/eu`, in the queue `7/q`, and to a state mutation of the virtual
+/// object `Counter/k`, in the queue `7/counter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     /// Both enter the inbox, new.
@@ -104,10 +105,22 @@ impl Change {
             }
         };
         let none = EntryMetadata::default();
-        let context = |target| EntryContext { qid: &qid, target };
+        let limit_key = LimitKey::L2(
+            RestrictedValue::new(ReString::from_static("tenant")).unwrap(),
+            RestrictedValue::new(ReString::from_static("eu")).unwrap(),
+        );
+        let context = |target| EntryContext {
+            qid: &qid,
+            target,
+            origin: EntryOrigin {
+                invoked_by_service: Some("Edge"),
+                limit_key: &limit_key,
+            },
+        };
         let object_context = |target| EntryContext {
             qid: &object,
             target,
+            origin: Default::default(),
         };
 
         let mut tx = store.transaction();

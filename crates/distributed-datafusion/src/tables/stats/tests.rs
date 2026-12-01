@@ -189,6 +189,7 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
                             HandlerRef::StateMutation
                         },
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: if invocation {
@@ -377,6 +378,7 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
                 key: "a",
                 handler: HandlerRef::UserHandler("increment"),
             },
+            origin: Default::default(),
         },
         StoredEntryRef::from_header(&header),
         EntryStateRef {
@@ -418,6 +420,7 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
                 key: if pk == 5337 { "b" } else { "a" },
                 handler: HandlerRef::UserHandler("increment"),
             },
+            origin: Default::default(),
         };
         if store_index == 0 {
             tx.update_vqueue_entry_status(
@@ -460,6 +463,7 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
     let context = EntryContext {
         qid: &qid,
         target: &target,
+        origin: Default::default(),
     };
     let key = EntryKey::new(false, now, 2, EntryId::new(EntryKind::Invocation, [2; 16]));
     let metadata = EntryMetadata {

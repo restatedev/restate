@@ -735,6 +735,7 @@ mod tests {
                         service: "svc",
                         handler: "run",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Inbox,

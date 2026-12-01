@@ -1702,6 +1702,7 @@ mod backfill_tests {
             &EntryContext {
                 qid: header.vqueue_id(),
                 target: &TARGET,
+                origin: Default::default(),
             },
             StoredEntryRef::from_header(&header),
             EntryStateRef::from_header(&header),
@@ -1716,6 +1717,7 @@ mod backfill_tests {
             &EntryContext {
                 qid: header.vqueue_id(),
                 target: &TARGET,
+                origin: Default::default(),
             },
             StoredEntryRef::from_header(&header),
         );
@@ -3154,16 +3156,23 @@ mod backfill_tests {
         id: BaseEntryId,
     ) {
         let header = tx.get_vqueue_entry_status(&id).await.unwrap().unwrap();
-        with_entry_target(db, &id, header.vqueue_id(), header.seq(), |target| {
-            tx.delete_vqueue_entry_status(
-                &EntryContext {
-                    qid: header.vqueue_id(),
-                    target,
-                },
-                StoredEntryRef::from_header(&header),
-            );
-            Ok(())
-        })
+        with_entry_target(
+            db,
+            &id,
+            header.vqueue_id(),
+            header.seq(),
+            |target, origin| {
+                tx.delete_vqueue_entry_status(
+                    &EntryContext {
+                        qid: header.vqueue_id(),
+                        target,
+                        origin,
+                    },
+                    StoredEntryRef::from_header(&header),
+                );
+                Ok(())
+            },
+        )
         .unwrap();
         tx.commit().await.unwrap();
     }
@@ -3175,17 +3184,24 @@ mod backfill_tests {
         id: BaseEntryId,
     ) {
         let header = tx.get_vqueue_entry_status(&id).await.unwrap().unwrap();
-        with_entry_target(db, &id, header.vqueue_id(), header.seq(), |target| {
-            tx.update_vqueue_entry_status(
-                &EntryContext {
-                    qid: header.vqueue_id(),
-                    target,
-                },
-                StoredEntryRef::from_header(&header),
-                EntryStateRef::from_header(&header),
-            );
-            Ok(())
-        })
+        with_entry_target(
+            db,
+            &id,
+            header.vqueue_id(),
+            header.seq(),
+            |target, origin| {
+                tx.update_vqueue_entry_status(
+                    &EntryContext {
+                        qid: header.vqueue_id(),
+                        target,
+                        origin,
+                    },
+                    StoredEntryRef::from_header(&header),
+                    EntryStateRef::from_header(&header),
+                );
+                Ok(())
+            },
+        )
         .unwrap();
         tx.commit().await.unwrap();
     }

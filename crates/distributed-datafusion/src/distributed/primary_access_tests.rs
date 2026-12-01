@@ -85,6 +85,7 @@ async fn primary_access_rewrite_preserves_keys_residuals_and_owner_coverage() {
                         service: "test",
                         handler: "handler",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Running,

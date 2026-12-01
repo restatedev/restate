@@ -46,15 +46,19 @@
 //! `ViewBinding`); nothing here claims an order a read delivers.
 //!
 //! For example, `entry_by_created/1` stores `created_hour ↓ │ target_service_name
-//! │ created_at ↓ │ canonical_id`, with a handler and a scope in each value.
-//! `sys_vqueue_entry_status` reads it as
+//! │ created_at ↓ │ canonical_id`, with a handler, a scope, a service key, a
+//! caller service and a limit key in each value. `sys_vqueue_entry_status`
+//! reads it as
 //!
 //! ```text
 //! created_hour         bucket of created_at
 //! target_service_name  target_service_name, asc
 //! created_at           created_at, desc
 //! canonical_id         the reference: gives partition_key, entry_id, …
-//! value                handler: target_handler_name; scope: scope
+//! value                handler: target_handler_name; scope: scope;
+//!                      service_key: target_service_key;
+//!                      invoked_by_service: invoked_by_service_name;
+//!                      limit_key: limit_key
 //! ```
 //!
 //! The index form of [`define_schema!`](crate::define_schema) declares all of
@@ -143,7 +147,13 @@ pub type PrimaryColumnOf<V> = <<V as IndexSchema>::Primary as SelectionSchema>::
 ///     created_at          => desc,
 ///     canonical_id        => ref gives { partition_key, entry_id, canonical_id, … },
 /// }
-/// stored { handler => target_handler_name, scope => scope }
+/// stored {
+///     handler            => target_handler_name,
+///     scope              => scope,
+///     service_key        => target_service_key,
+///     invoked_by_service => invoked_by_service_name,
+///     limit_key          => limit_key,
+/// }
 /// ```
 ///
 /// which generates
@@ -159,6 +169,9 @@ pub type PrimaryColumnOf<V> = <<V as IndexSchema>::Primary as SelectionSchema>::
 ///     const STORED: &'static [Stored<VqueueEntryStatusColumn>] = &[
 ///         Stored::new("handler", &[TargetHandlerName]),
 ///         Stored::new("scope", &[Scope]),
+///         Stored::new("service_key", &[TargetServiceKey]),
+///         Stored::new("invoked_by_service", &[InvokedByServiceName]),
+///         Stored::new("limit_key", &[LimitKey]),
 ///     ];
 ///     const REFERENCE: Reference<VqueueEntryStatusColumn> =
 ///         Reference::new(CanonicalId, "canonical_id");

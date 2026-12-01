@@ -34,6 +34,7 @@ use restate_util_string::{ReString, StringLike};
 use crate::Result;
 use crate::protobuf_types::PartitionStoreProtobufValue;
 use crate::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
+use crate::vqueue_table::EntryOrigin;
 
 /// Holds timestamps of the [`InvocationStatus`].
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +195,22 @@ impl InvocationStatus {
             | InvocationStatus::Paused(metadata) => Some(&metadata.source),
             InvocationStatus::Completed(completed) => Some(&completed.source),
             _ => None,
+        }
+    }
+
+    /// The origin of the invocation's vqueue entry: its caller's service and
+    /// its limit key. None for [`InvocationStatus::Free`].
+    pub fn entry_origin(&self) -> EntryOrigin<'_> {
+        match self {
+            InvocationStatus::Scheduled(ScheduledInvocation { metadata })
+            | InvocationStatus::Inboxed(InboxedInvocation { metadata, .. }) => {
+                metadata.entry_origin()
+            }
+            InvocationStatus::Invoked(metadata)
+            | InvocationStatus::Suspended { metadata, .. }
+            | InvocationStatus::Paused(metadata) => metadata.entry_origin(),
+            InvocationStatus::Completed(completed) => completed.entry_origin(),
+            InvocationStatus::Free => EntryOrigin::default(),
         }
     }
 
@@ -585,6 +602,12 @@ impl ScheduledInvocation {
 }
 
 impl PreFlightInvocationMetadata {
+    /// The origin of the invocation's vqueue entry: its caller's service and
+    /// its limit key.
+    pub fn entry_origin(&self) -> EntryOrigin<'_> {
+        EntryOrigin::of(&self.source, &self.limit_key)
+    }
+
     pub fn from_service_invocation(
         created_at: MillisSinceEpoch,
         service_invocation: ServiceInvocation,
@@ -698,6 +721,12 @@ pub struct InFlightInvocationMetadata {
 }
 
 impl InFlightInvocationMetadata {
+    /// The origin of the invocation's vqueue entry: its caller's service and
+    /// its limit key.
+    pub fn entry_origin(&self) -> EntryOrigin<'_> {
+        EntryOrigin::of(&self.source, &self.limit_key)
+    }
+
     pub fn from_pre_flight_invocation_metadata(
         mut pre_flight_invocation_metadata: PreFlightInvocationMetadata,
         timestamp: MillisSinceEpoch,
@@ -946,6 +975,12 @@ pub enum JournalRetentionPolicy {
 }
 
 impl CompletedInvocation {
+    /// The origin of the invocation's vqueue entry: its caller's service and
+    /// its limit key.
+    pub fn entry_origin(&self) -> EntryOrigin<'_> {
+        EntryOrigin::of(&self.source, &self.limit_key)
+    }
+
     pub fn from_pre_flight_invocation_metadata(
         mut metadata: PreFlightInvocationMetadata,
         journal_retention_policy: JournalRetentionPolicy,

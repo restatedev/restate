@@ -11,7 +11,7 @@
 use datafusion::arrow::datatypes::Schema;
 
 use restate_clock::RoughTimestamp;
-use restate_partition_store::vqueue_table::{EntryKeyRow, EntryTarget};
+use restate_partition_store::vqueue_table::{EntryKeyRow, EntryTarget, TargetFields};
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{EntryMetadataRef, RawStatusHeaderRef, Stage, Status};
 use restate_storage_query_api::tables::vqueue_entry_status::{
@@ -96,17 +96,23 @@ pub(crate) fn covered_row(
         target_service_name: ReString::default(),
         target_handler_name: None,
         scope: None,
+        target_service_key: None,
+        invoked_by_service_name: None,
+        limit_key: None,
     }
 }
 
-/// Whether a read with `projection` shows, or filters on, an entry's target,
+/// What a read with `projection` shows, or filters on, of an entry's target,
 /// which it resolves for each entry
 /// ([`EntryTargets`](restate_partition_store::vqueue_table::EntryTargets)).
 /// Filters above a read keep their columns in its projection.
-pub(crate) fn reads_targets(projection: &Schema) -> bool {
-    ["target_service_name", "target_handler_name", "scope"]
-        .iter()
-        .any(|name| projection.column_with_name(name).is_some())
+pub(crate) fn target_fields(projection: &Schema) -> TargetFields {
+    TargetFields::of(
+        projection
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str()),
+    )
 }
 
 /// Writes `target`'s columns.
@@ -125,6 +131,21 @@ fn append_target(row: &mut VqueueEntryStatusRowWriter<'_>, target: &EntryTarget)
         && let Some(scope) = &target.scope
     {
         row.scope(scope);
+    }
+    if row.is_target_service_key_defined()
+        && let Some(key) = &target.service_key
+    {
+        row.target_service_key(key);
+    }
+    if row.is_invoked_by_service_name_defined()
+        && let Some(caller) = &target.invoked_by_service
+    {
+        row.invoked_by_service_name(caller);
+    }
+    if row.is_limit_key_defined()
+        && let Some(limit_key) = &target.limit_key
+    {
+        row.limit_key(limit_key);
     }
 }
 

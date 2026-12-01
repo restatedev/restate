@@ -501,6 +501,7 @@ impl<N: NetworkSender> Fixture<N> {
                             service: "test",
                             handler: "handler",
                         },
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage: Stage::Running,

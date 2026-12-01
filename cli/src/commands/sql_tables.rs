@@ -172,6 +172,9 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "target_service_name", ty: "Utf8", description: "The service the entry targets: the invoked service for an invocation, the virtual object whose state a state mutation changes. As `target_service_name` in `sys_invocation_status`. Since v1.8.2." },
         SqlColumnDoc { name: "target_handler_name", ty: "Utf8", description: "The handler the entry invokes, for an invocation; NULL for a state mutation, which invokes none. Since v1.8.2." },
         SqlColumnDoc { name: "scope", ty: "Utf8", description: "The scope of the entry's target: an invocation's scope, or the scope of the virtual object a state mutation changes; NULL when unscoped. Since v1.8.2." },
+        SqlColumnDoc { name: "target_service_key", ty: "Utf8", description: "The key of the virtual object or the workflow ID. Null for regular services. A state mutation shows the key of the virtual object whose state it changes. As `target_service_key` in `sys_invocation_status`. Since v1.8.2." },
+        SqlColumnDoc { name: "invoked_by_service_name", ty: "Utf8", description: "The name of the caller service, if a service invoked the entry's invocation; NULL otherwise, and for a state mutation. As `invoked_by_service_name` in `sys_invocation_status`. Since v1.8.2." },
+        SqlColumnDoc { name: "limit_key", ty: "Utf8", description: "The limit key that was used for the entry's invocation. NULL if no limit key was set, and for a state mutation. As `limit_key` in `sys_invocation_status`. Since v1.8.2." },
     ] },
     SqlTableDoc { name: "sys_vqueue_meta", description: "Metadata and statistics of each vqueue. Number of entries per stage, latest activity timestamps, and moving averages of wait, run and blocking times.", columns: &[
         SqlColumnDoc { name: "partition_key", ty: "UInt64", description: "Internal column that is used for partitioning. Can be ignored." },
@@ -227,6 +230,9 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "target_service_name", ty: "Utf8", description: "The service the entry targets: the invoked service for an invocation, the virtual object whose state a state mutation changes. As `target_service_name` in `sys_invocation_status`. Since v1.8.2." },
         SqlColumnDoc { name: "target_handler_name", ty: "Utf8", description: "The handler the entry invokes, for an invocation; NULL for a state mutation, which invokes none. Since v1.8.2." },
         SqlColumnDoc { name: "scope", ty: "Utf8", description: "The scope of the entry's target: an invocation's scope, or the scope of the virtual object a state mutation changes; NULL when unscoped. Since v1.8.2." },
+        SqlColumnDoc { name: "target_service_key", ty: "Utf8", description: "The key of the virtual object or the workflow ID. Null for regular services. A state mutation shows the key of the virtual object whose state it changes. As `target_service_key` in `sys_invocation_status`. Since v1.8.2." },
+        SqlColumnDoc { name: "invoked_by_service_name", ty: "Utf8", description: "The name of the caller service, if a service invoked the entry's invocation; NULL otherwise, and for a state mutation. As `invoked_by_service_name` in `sys_invocation_status`. Since v1.8.2." },
+        SqlColumnDoc { name: "limit_key", ty: "Utf8", description: "The limit key that was used for the entry's invocation. NULL if no limit key was set, and for a state mutation. As `limit_key` in `sys_invocation_status`. Since v1.8.2." },
     ] },
     SqlTableDoc { name: "sys_invocation", description: "All invocations, whatever their status. One row per invocation, with its target and caller, lifecycle timestamps, and the retry and failure details of the current attempt.", columns: &[
         SqlColumnDoc { name: "id", ty: "Utf8", description: "[Invocation ID](/services/invocation/managing-invocations#invocation-id)." },

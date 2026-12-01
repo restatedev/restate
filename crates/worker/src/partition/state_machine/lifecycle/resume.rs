@@ -47,6 +47,7 @@ where
                 .vqueue_move_invocation_to_inbox_stage(
                     &self.invocation_id,
                     &metadata.invocation_target.entry_target_ref(),
+                    metadata.entry_origin(),
                 )
                 .await?;
             // Backfill for invocations created before creation_seq was introduced

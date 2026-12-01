@@ -275,6 +275,7 @@ async fn vqueue_entry_id_point_query_and_not_in_fallback() {
                         service: "test",
                         handler: "handler",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef::from_value(stage, &key, &value),
             );

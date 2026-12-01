@@ -104,6 +104,7 @@ async fn key_ordered_reads_come_out_in_their_declared_orders() {
                     service: "svc",
                     handler: "run",
                 },
+                origin: Default::default(),
             },
             EntryStateRef {
                 stage: Stage::Inbox,
