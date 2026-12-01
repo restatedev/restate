@@ -122,9 +122,7 @@ pub enum EffectKind {
     // * `Yield` with `YieldReason::TransientError` for a failed attempt that is retried,
     //   `Paused` for one that pauses the invocation, `Failed` for one that fails it.
     // * `Yield` with `YieldReason::ExplicitRecoveryRestart` for an attempt that was shut down
-    //   and must run again. The invoker bounds the restarts of attempts that applied no action:
-    //   it reads how many came in a row when the attempt starts, and reports one too many as a
-    //   failure.
+    //   and must run again. Not a failure: it does not count for the retry policy.
     //
     // Who generates the journal events of the family:
     // * The partition processor: the start and the end of an attempt, the event of an action it

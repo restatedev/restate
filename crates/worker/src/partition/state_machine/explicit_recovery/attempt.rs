@@ -16,8 +16,8 @@ use tracing::{debug, warn};
 
 use restate_clock::{RoughTimestamp, UniqueTimestamp};
 use restate_storage_api::invocation_status_table::{InFlightInvocationMetadata, InvocationStatus};
+use restate_storage_api::vqueue_table::EntryStatusHeader;
 use restate_storage_api::vqueue_table::scheduler::YieldReason;
-use restate_storage_api::vqueue_table::{EntryMetadata, EntryStatusHeader};
 use restate_types::errors::InvocationError;
 use restate_types::identifiers::{BaseEntryId, DeploymentId, InvocationId};
 use restate_types::invocation::ResponseResult;
@@ -180,10 +180,6 @@ where
                 // fail.
                 _ => (AttemptOutcome::Restarted, AttemptCause::Restart),
             };
-            if let YieldReason::ExplicitRecoveryRestart { idle: true } = reason {
-                let er = er_of(&mut metadata);
-                er.idle_restart_streak = er.idle_restart_streak.saturating_add(1);
-            }
             yield_attempt(
                 ctx,
                 invocation_id,
@@ -267,19 +263,14 @@ where
             restate.invocation.id = %invocation_id,
             "Restarting instead of suspending: the attempt received {received_notifications} notifications, {forwarded} were forwarded"
         );
-        // Idle like a restart the invoker asks for: the invoker bounds the streak.
-        let idle = !er.action_applied;
-        if idle {
-            er.idle_restart_streak = er.idle_restart_streak.saturating_add(1);
-        }
-        // A restart is not a failure: the yield resets the retry counters (D46).
+        // A restart is not a failure: the retry counters stay as they are.
         return yield_attempt(
             ctx,
             invocation_id,
             metadata,
             AttemptOutcome::Restarted,
             AttemptCause::Restart,
-            YieldReason::ExplicitRecoveryRestart { idle },
+            YieldReason::ExplicitRecoveryRestart,
             None,
             None,
         )
@@ -309,31 +300,7 @@ where
         .expect("suspending in a non-existent vqueue")
         .suspend_entry(now, &header, &target);
 
-        // A suspend is not a failure: the retry counters start over (D46). Read the stored row
-        // again: the suspend changed it in this transaction.
-        let header = ctx
-            .storage
-            .get_vqueue_entry_status(&entry_id)
-            .await?
-            .expect("suspended entry exists");
-        if header.metadata().retry_attempts != 0
-            || header.metadata().retry_count_since_last_stored_command != 0
-        {
-            let entry_metadata = EntryMetadata {
-                retry_attempts: 0,
-                retry_count_since_last_stored_command: 0,
-                ..header.metadata().clone()
-            };
-            VQueue::get(
-                header.vqueue_id(),
-                ctx.storage,
-                ctx.processor.vqueues_mut(),
-                ctx.leader.is_some().then_some(ctx.action_collector),
-            )
-            .await?
-            .expect("suspending in a non-existent vqueue")
-            .update_entry_metadata(&header, &target, &entry_metadata);
-        }
+        // A suspend is not a failure, and it does not reset the retry counters either.
         metadata.creation_seq.get_or_insert_with(|| header.seq());
     }
 

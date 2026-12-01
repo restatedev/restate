@@ -489,8 +489,6 @@ pub mod v1 {
                     er_next_result_id,
                     er_cancelled,
                     er_forwarded_notifications,
-                    er_idle_restart_streak,
-                    er_action_applied,
                     er_attempt_cause,
                     er_attempt_ended,
                     er_run_at,
@@ -542,8 +540,6 @@ pub mod v1 {
                         )?,
                         cancelled: er_cancelled,
                         forwarded_notifications: er_forwarded_notifications,
-                        idle_restart_streak: er_idle_restart_streak,
-                        action_applied: er_action_applied,
                         cause,
                         attempt_ended: er_attempt_ended,
                         run_at: er_run_at.map(MillisSinceEpoch::new),
@@ -935,8 +931,6 @@ pub mod v1 {
                     next_result_id,
                     cancelled,
                     forwarded_notifications,
-                    idle_restart_streak,
-                    action_applied,
                     cause,
                     attempt_ended,
                     run_at,
@@ -952,8 +946,6 @@ pub mod v1 {
                 self.er_next_result_id = next_result_id.get();
                 self.er_cancelled = cancelled;
                 self.er_forwarded_notifications = forwarded_notifications;
-                self.er_idle_restart_streak = idle_restart_streak;
-                self.er_action_applied = action_applied;
                 self.er_attempt_cause = cause.map(Into::into);
                 self.er_attempt_ended = attempt_ended;
                 self.er_run_at = run_at.map(|t| t.as_u64());
@@ -5586,8 +5578,6 @@ mod tests {
             next_result_id: NonZeroU32::new(300).unwrap(),
             cancelled: true,
             forwarded_notifications: 2,
-            idle_restart_streak: 1,
-            action_applied: true,
             cause: Some(restate_types::journal_events::AttemptCause::WakeUp {
                 woken_by: restate_types::journal_events::WokenBy::Signal {
                     signal_name: "approved".to_owned(),
