@@ -78,7 +78,7 @@ use crate::net::{
     define_rpc, define_service,
 };
 use crate::partition_processor::client::WireResponseError;
-use crate::time::MillisSinceEpoch;
+use crate::time::{MillisSinceEpoch, NanosSinceEpoch};
 
 mod dto;
 
@@ -1197,6 +1197,10 @@ pub struct ProbeRpcRequest {
     pub partition_id: PartitionId,
     #[bilrost(tag(3))]
     pub payload_size: u32,
+    /// When the source node sent the probe, to the microsecond by its clock. More exact than
+    /// the header's `sent_at`, which has a resolution of 1ms.
+    #[bilrost(tag(4))]
+    pub sent_at: NanosSinceEpoch,
 }
 bilrost_wire_codec!(ProbeRpcRequest);
 
@@ -1223,29 +1227,26 @@ pub struct ProbeResult {
     /// The LSN of the probe command.
     #[bilrost(tag(3))]
     pub lsn: Lsn,
-    /// From the source node sending the RPC to the leader receiving it. Measured across two
-    /// clocks, so it includes their skew.
+    /// From the source node sending the RPC to the leader's node receiving it. Measured across
+    /// two clocks, so it includes their skew; it reads 0 if the leader's clock is behind.
     #[bilrost(tag(4))]
-    pub rpc_transit_us: Option<u64>,
+    pub rpc_transit_us: u64,
     /// From the leader's node receiving the RPC to its processor taking it off its queue: waiting
     /// for memory to admit the RPC, then for the processor's loop to dequeue it.
     #[bilrost(tag(5))]
     pub rpc_dequeue_us: u64,
-    /// From the processor handling the RPC to the probe record being created.
+    /// From the leader proposing the probe to applying it: handing it to the self-proposer,
+    /// writing it to the log and reading it back.
     #[bilrost(tag(6))]
-    pub propose_us: u64,
-    /// From the probe record being created to it being applied: appending it to and reading it
-    /// back from the log. The record's creation time has a resolution of about 1ms.
-    #[bilrost(tag(7))]
     pub write_to_read_us: u64,
     /// From the probe command being applied to the reply. Writing its payload only buffers it in
     /// the transaction, so this is mostly committing the transaction, which also applies the
     /// records after the probe in the same batch and holds their writes, and handing over the
     /// reply.
-    #[bilrost(tag(8))]
+    #[bilrost(tag(7))]
     pub commit_us: u64,
     /// From the leader receiving the RPC to the reply.
-    #[bilrost(tag(9))]
+    #[bilrost(tag(8))]
     pub total_us: u64,
 }
 

@@ -26,13 +26,12 @@ The response names the leader that answered (`leader`, `leaderEpoch`), the log p
 
 - `ingress.totalUs`: the whole probe, as the ingress measures it, retries included.
 - `processor.rpcTransitUs`: from the ingress sending the probe to the leader receiving it. It is
-  measured across two clocks, so it includes their skew.
+  measured across two clocks, so it includes their skew, and reads 0 if the leader's clock is
+  behind.
 - `processor.rpcDequeueUs`: from the leader receiving the probe to its partition processor taking
   it off its queue. This includes waiting while the leader is short on memory for incoming requests.
-- `processor.proposeUs`: from the partition processor handling the probe to the probe being
-  written to the log.
-- `processor.writeToReadUs`: from the probe being written to the log to it being applied. This
-  covers appending it to the log and reading it back. It has a resolution of about 1ms.
+- `processor.writeToReadUs`: from the partition processor proposing the probe to applying it:
+  writing it to the log and reading it back.
 - `processor.commitUs`: from the probe being applied to the reply. This is mostly committing its
   payload to the partition store, together with any other work in the same batch.
 - `processor.totalUs`: from the leader receiving the probe to its reply.
