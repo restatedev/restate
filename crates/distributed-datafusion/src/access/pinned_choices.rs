@@ -314,6 +314,14 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_created/1 (created_at ASC NULLS FIRST); bound 5"),
         ("SELECT id ORDER BY created_at ASC NULLS LAST LIMIT 5",
             "entry_by_created/1 (created_at ASC NULLS LAST); bound 5"),
+        // One scope's, or one unscoped object's, invocations: their partition
+        // key is pinned, and their statuses are read alone (G0).
+        ("SELECT id WHERE scope = 'tenant' ORDER BY created_at DESC NULLS LAST LIMIT 5",
+            "scan"),
+        ("SELECT id WHERE scope IS NULL AND target_service_key = 'k' ORDER BY created_at DESC NULLS LAST LIMIT 5",
+            "scan"),
+        ("SELECT id WHERE scope = 'tenant' AND effective_status = 'failed' ORDER BY created_at DESC NULLS LAST LIMIT 5",
+            "scan"),
         // A status narrows the status index's lanes: it comes first, the
         // creation index after it, in the same order.
         ("SELECT id WHERE effective_status = 'failed' ORDER BY created_at DESC NULLS LAST LIMIT 5",
@@ -438,13 +446,18 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_status_transitioned/1 (transitioned_at ASC NULLS FIRST); bound 5"),
         ("SELECT entry_id, deployment WHERE stage = 'finished' ORDER BY transitioned_at ASC NULLS LAST LIMIT 5",
             "entry_by_status_transitioned/1 (transitioned_at ASC NULLS LAST); bound 5"),
-        // A queue's page by creation time: the stage tables come first, in no
-        // order, so every later candidate chosen for its order ships none
-        // either, and there is no bound: the plan sorts above the source.
+        // A queue's page by creation time: the stage tables, at the queue's
+        // points, in no order, and no bound: the plan sorts above the source.
+        // The queue pins its partition key, so a partition that can't read
+        // the stage tables reads that key's entries alone, not another index
+        // (G0).
         ("SELECT entry_id, status, created_at WHERE vqueue_id = '{queue}' AND stage = 'inbox' ORDER BY created_at DESC NULLS LAST LIMIT 5",
-            "vqueue_stages, entry_by_status_created/1, entry_by_created/1"),
+            "vqueue_stages"),
         ("SELECT entry_id, status, created_at WHERE vqueue_id = '{queue}' ORDER BY created_at DESC NULLS LAST LIMIT 5",
-            "vqueue_stages, entry_by_created/1"),
+            "vqueue_stages"),
+        // One scope's entries: their partition key is pinned (G0).
+        ("SELECT entry_id, deployment WHERE scope = 'tenant' ORDER BY created_at DESC NULLS LAST LIMIT 5",
+            "scan"),
         // Alternatives of a stage and a time: the status index reads both
         // stages from the earlier time, wider than the condition, which each
         // row is checked against.

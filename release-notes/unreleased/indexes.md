@@ -41,6 +41,10 @@ On the nodes that run queries, the same option makes queries use them:
   difference between your nodes. On
   `sys_vqueue_entry_status` and `sys_vqueues`, a query for the newest or oldest entries under a
   `LIMIT`, of every stage or of some, reads an entry index too. Other queries read as before.
+- A query on those tables whose conditions name one scope (`scope = 'tenant-1'`), or one virtual
+  object without a scope (`scope IS NULL AND target_service_key = 'alice'`), reads that scope's or
+  object's rows directly instead of an index: they are stored together, so this is usually much
+  faster than walking an index of the whole partition, even for a page of the newest rows.
 - Both query engines show the statistics tables `sys_service_stats`, `sys_deployment_stats` and
   `sys_virtual_object_stats`.
 
@@ -81,6 +85,10 @@ serving while they are built.
   Queries then read as before, while the indexes and counts stay built and up to date, so
   removing the setting uses them again right away. The statistics tables stay available. The
   next query sees the change, also in an existing session.
+- **If one scope or virtual object holds so many rows** that reading all of them is slower than an
+  index's page, set `disable-key-pinned-scans = true` under `[admin.query-engine]` on the nodes
+  that run queries. Queries that name one scope or object then read the indexes as other queries
+  do. The next query sees the change.
 - **Turning the option on raises the partition's minimum Restate version to v1.8.2, for good:** a
   node that has run with it cannot be rolled back to an older version, also after the option is
   turned off.
