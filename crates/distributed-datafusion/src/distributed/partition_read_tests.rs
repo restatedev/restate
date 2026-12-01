@@ -32,6 +32,7 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_query_api::{QueryMetadata, QueryOptions, SessionOptions};
 use restate_types::errors::GenericError;
+use restate_types::net::distributed_query::PartitionReadError;
 use restate_types::partition_table::{Partition, PartitionTable};
 use restate_types::{Version, identifiers::PartitionId};
 use restate_util_string::ReString;
@@ -636,6 +637,7 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
             .await
             .unwrap();
     }
+    let partitions: Vec<_> = admitted.iter().map(|read| read.partition).collect();
     for read in &admitted {
         read.cancel.cancel();
     }
@@ -651,8 +653,18 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
     .await
     .unwrap()
     .unwrap_err();
+    // A read whose snapshot is cancelled while it streams ends as cancelled.
+    // One cancelled while it still captures the invoker's rows, which a read
+    // does right after its admission, ends as its partition stopping, an
+    // admission failure: it has emitted nothing. Which of the two reads ends the
+    // query first is a race; either way the query ends, and says why.
+    let stopping = partitions.iter().copied().find(|partition| {
+        error
+            .to_string()
+            .contains(&PartitionReadError::Stopping(*partition).to_string())
+    });
     assert!(
-        error.to_string().contains("cancelled"),
+        error.to_string().contains("cancelled") || stopping.is_some(),
         "cancellation_is_terminal: {error}"
     );
     bounded("the idle consumer");
@@ -673,11 +685,18 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
     .unwrap()
     .into_result()
     .unwrap_err();
-    assert_eq!(
-        failure.kind,
-        restate_types::net::distributed_query::QueryFailureKind::CANCELLED,
-        "cancellation_is_reported_as_such: {failure}"
-    );
+    match stopping {
+        Some(partition) => assert_eq!(
+            failure.partition_read_error().unwrap(),
+            Some(PartitionReadError::Stopping(partition)),
+            "cancellation_before_capture_is_reported_as_stopping: {failure}"
+        ),
+        None => assert_eq!(
+            failure.kind,
+            restate_types::net::distributed_query::QueryFailureKind::CANCELLED,
+            "cancellation_is_reported_as_such: {failure}"
+        ),
+    }
     // Final accounting, once nothing more is admitted: a barrier, then the
     // dispatcher stops and is awaited, every snapshot it took since the last
     // check closes, and the per-execution bound held to the end.

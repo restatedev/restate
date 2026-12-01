@@ -30,6 +30,11 @@
 use codederror::Code;
 use std::fmt;
 
+/// The macros' own `tracing`, so a crate that uses them needs no dependency
+/// on it.
+#[doc(hidden)]
+pub use tracing;
+
 /// Check module documentation for more details.
 #[macro_export]
 macro_rules! info_it {
@@ -41,7 +46,7 @@ macro_rules! info_it {
             let err = &$err;
             let code = $crate::fmt::RestateCode::from_code(err.code());
 
-            tracing::info!(error = %err, restate.error.code = ?code);
+            $crate::fmt::tracing::info!(error = %err, restate.error.code = ?code);
         }
     };
     ($err:expr, $($field:tt)*) => {
@@ -52,7 +57,7 @@ macro_rules! info_it {
             let err = &$err;
             let code = $crate::fmt::RestateCode::from_code(err.code());
 
-            tracing::info!(error = %err, restate.error.code = ?code, $($field)*);
+            $crate::fmt::tracing::info!(error = %err, restate.error.code = ?code, $($field)*);
         }
     };
 }
@@ -68,7 +73,7 @@ macro_rules! warn_it {
             let err = &$err;
             let code = $crate::fmt::RestateCode::from_code(err.code());
 
-            tracing::warn!(error = %err, restate.error.code = ?code);
+            $crate::fmt::tracing::warn!(error = %err, restate.error.code = ?code);
         }
     };
     ($err:expr, $($field:tt)*) => {
@@ -79,7 +84,7 @@ macro_rules! warn_it {
             let err = &$err;
             let code = $crate::fmt::RestateCode::from_code(err.code());
 
-            tracing::warn!(error = %err, restate.error.code = ?code, $($field)*);
+            $crate::fmt::tracing::warn!(error = %err, restate.error.code = ?code, $($field)*);
         }
     };
 }
@@ -95,7 +100,7 @@ macro_rules! error_it {
             let err = &$err;
             let code = $crate::fmt::RestateCode::from_code(err.code());
 
-            tracing::error!(error = %err, restate.error.code = ?code);
+            $crate::fmt::tracing::error!(error = %err, restate.error.code = ?code);
         }
     };
     ($err:expr, $($field:tt)*) => {
@@ -106,7 +111,7 @@ macro_rules! error_it {
             let err = &$err;
             let code = $crate::fmt::RestateCode::from_code(err.code());
 
-            tracing::error!(error = %err, restate.error.code = ?code, $($field)*);
+            $crate::fmt::tracing::error!(error = %err, restate.error.code = ?code, $($field)*);
         }
     };
 }
