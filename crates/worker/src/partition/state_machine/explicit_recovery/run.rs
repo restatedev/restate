@@ -14,8 +14,8 @@ use tracing::{debug, warn};
 
 use restate_clock::UniqueTimestamp;
 use restate_storage_api::invocation_status_table::{
-    InFlightInvocationMetadata, InboxedInvocation, InvocationStatus, ReadInvocationStatusTable,
-    ScheduledInvocation, WriteInvocationStatusTable,
+    ExplicitRecoveryAttemptStatus, InFlightInvocationMetadata, InboxedInvocation, InvocationStatus,
+    ReadInvocationStatusTable, ScheduledInvocation, WriteInvocationStatusTable,
 };
 use restate_storage_api::journal_events::WriteJournalEventsTable;
 use restate_storage_api::journal_table;
@@ -32,7 +32,7 @@ use restate_util_string::ReString;
 use restate_vqueues::VQueue;
 use restate_worker_api::processor::{FsmAccess, PartitionFeatures};
 
-use super::{close_attempt, er_of};
+use super::close_attempt;
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
 
@@ -136,8 +136,11 @@ where
         let vq_handle = vqueue.handle();
 
         // An attempt whose end was never recorded was lost: a failover, a crash.
-        let previous = er_of(&mut metadata);
-        if previous.attempt > 0 && !previous.attempt_ended {
+        if metadata
+            .explicit_recovery_mut()?
+            .attempt_status
+            .is_running()
+        {
             close_attempt(
                 ctx,
                 &invocation_id,
@@ -148,13 +151,20 @@ where
         }
 
         // A new attempt: what was counted for the previous one is discarded (D34, F14).
-        let er = er_of(&mut metadata);
-        er.attempt_ended = false;
-        er.run_at = Some(ctx.record_created_at);
-        er.attempt += 1;
-        er.forwarded_notifications = 0;
-        er.awaited_recorded_results.clear();
-        let attempt = er.attempt;
+        let explicit_recovery_status = metadata.explicit_recovery_mut()?;
+        let cause = match &explicit_recovery_status.attempt_status {
+            // No cause noted: a wake-up from outside this module.
+            ExplicitRecoveryAttemptStatus::NotRunning { next_cause } => {
+                next_cause.clone().unwrap_or(AttemptCause::Resume)
+            }
+            // Closed just above.
+            ExplicitRecoveryAttemptStatus::Running { .. } => AttemptCause::Restart,
+        };
+        explicit_recovery_status.attempt_status = ExplicitRecoveryAttemptStatus::Running { cause };
+        explicit_recovery_status.attempt += 1;
+        explicit_recovery_status.forwarded_notifications = 0;
+        explicit_recovery_status.awaited_recorded_results.clear();
+        let attempt = explicit_recovery_status.attempt;
         metadata.timestamps.update(ctx.record_created_at);
         // Only the leader logs: followers, and a replay after a restart, apply the same Run.
         if ctx.is_leader() {

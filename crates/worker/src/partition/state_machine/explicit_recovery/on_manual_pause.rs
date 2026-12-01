@@ -13,7 +13,8 @@
 use tracing::warn;
 
 use restate_storage_api::invocation_status_table::{
-    InvocationStatus, ReadInvocationStatusTable, WriteInvocationStatusTable,
+    ExplicitRecoveryAttemptStatus, InvocationStatus, ReadInvocationStatusTable,
+    WriteInvocationStatusTable,
 };
 use restate_storage_api::journal_events::WriteJournalEventsTable;
 use restate_storage_api::lock_table::WriteLockTable;
@@ -25,7 +26,7 @@ use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_events::{AttemptCause, AttemptOutcome, Event, PausedEvent};
 use restate_types::vqueues::EntryTargetExt;
 
-use super::{close_attempt, er_of};
+use super::close_attempt;
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::lifecycle::pause_invocation;
 use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
@@ -60,7 +61,9 @@ where
                 if metadata
                     .explicit_recovery
                     .as_ref()
-                    .is_some_and(|er| !er.attempt_ended)
+                    .is_some_and(|explicit_recovery_status| {
+                        explicit_recovery_status.attempt_status.is_running()
+                    })
                 {
                     close_attempt(
                         ctx,
@@ -136,7 +139,10 @@ where
             }
             InvocationStatus::Suspended { mut metadata, .. }
             | InvocationStatus::Paused(mut metadata) => {
-                er_of(&mut metadata).cause = Some(AttemptCause::Resume);
+                metadata.explicit_recovery_mut()?.attempt_status =
+                    ExplicitRecoveryAttemptStatus::NotRunning {
+                        next_cause: Some(AttemptCause::Resume),
+                    };
                 ctx.do_resume_service(invocation_id, metadata).await?;
                 ResumeInvocationResponse::Ok
             }
