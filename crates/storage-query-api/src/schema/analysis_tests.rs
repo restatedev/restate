@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use datafusion::arrow::array::{BooleanArray, LargeStringArray, UInt64Array};
+use datafusion::arrow::array::{BooleanArray, LargeStringArray, StringArray, UInt64Array};
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -71,10 +71,10 @@ fn simplified_native_ids_preserve_sql_truth_and_partition_targets() {
     let batch = RecordBatch::try_new(
         Arc::new(schema.project(&projection).unwrap()),
         vec![
-            Arc::new(LargeStringArray::from_iter_values(
+            Arc::new(StringArray::from_iter_values(
                 queues.iter().map(ToString::to_string),
             )),
-            Arc::new(LargeStringArray::from_iter([
+            Arc::new(StringArray::from_iter([
                 Some(invocation.to_string()),
                 Some(mutation.to_string()),
                 None,
@@ -540,17 +540,7 @@ fn physical(
 ) -> std::sync::Arc<dyn datafusion::physical_plan::PhysicalExpr> {
     let schema = DFSchema::try_from(arrow.as_ref().clone()).unwrap();
     let context = SessionContext::new();
-    let expr = context
-        .parse_sql_expr(sql, &schema)
-        .unwrap()
-        .transform(|expr| match expr {
-            Expr::Literal(ScalarValue::Utf8(value), metadata) => Ok(Transformed::yes(
-                Expr::Literal(ScalarValue::LargeUtf8(value), metadata),
-            )),
-            expr => Ok(Transformed::no(expr)),
-        })
-        .unwrap()
-        .data;
+    let expr = context.parse_sql_expr(sql, &schema).unwrap();
     context.create_physical_expr(expr, &schema).unwrap()
 }
 

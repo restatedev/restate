@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int64Array, LargeBinaryArray, LargeStringArray,
+    Array, ArrayRef, BooleanArray, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
     TimestampMillisecondArray, UInt64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -441,6 +441,7 @@ enum Cell {
     Int64(i64),
     UInt64(u64),
     TimestampMillisecond(i64),
+    Utf8(String),
     LargeUtf8(String),
     LargeBinary(Vec<u8>),
 }
@@ -494,6 +495,7 @@ fn validate_supported_schema(schema: &Schema) -> Result<(), String> {
             field.data_type(),
             DataType::Int64
                 | DataType::UInt64
+                | DataType::Utf8
                 | DataType::LargeUtf8
                 | DataType::LargeBinary
                 | DataType::Timestamp(TimeUnit::Millisecond, _)
@@ -549,6 +551,14 @@ fn append_batch(rows: &mut Vec<Row>, batch: &RecordBatch) -> Result<(), String> 
                         .downcast_ref::<TimestampMillisecondArray>()
                         .unwrap()
                         .value(row_index),
+                ),
+                DataType::Utf8 => Cell::Utf8(
+                    array
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(row_index)
+                        .to_owned(),
                 ),
                 DataType::LargeUtf8 => Cell::LargeUtf8(
                     array
@@ -671,7 +681,7 @@ fn state_batch(records: &[StateRecord]) -> RecordBatch {
             .iter()
             .map(|record| record.service_id.partition_key()),
     );
-    let scope = LargeStringArray::from_iter(
+    let scope = StringArray::from_iter(
         records
             .iter()
             .map(|record| record.service_id.scope.as_ref().map(|scope| scope.as_str())),

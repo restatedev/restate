@@ -116,8 +116,8 @@
 ///         },
 ///         columns {
 ///             partition_key: PartitionKey => DataType::UInt64,
-///             id: InvocationId => DataType::LargeUtf8,
-///             scope: Option<ReString> => DataType::LargeUtf8,
+///             id: InvocationId => DataType::Utf8,
+///             scope: Option<ReString> => DataType::Utf8,
 ///             target_service_key: Option<ReString> => DataType::LargeUtf8,
 ///         }
 ///     }
@@ -1118,7 +1118,7 @@ macro_rules! define_schema {
 
             pub fn new(schema: $crate::schema::__private::datafusion::arrow::datatypes::SchemaRef) -> Self {
                 Self {
-                    $($column: schema.column_with_name(stringify!($column)).map(|_| $crate::define_schema!(@new $arrow $(:: $variant)?)),)+
+                    $($column: schema.column_with_name(stringify!($column)).map(|(_, field)| $crate::define_schema!(@new field, $arrow $(:: $variant)?)),)+
                     schema,
                     num_rows: 0,
                 }
@@ -1251,7 +1251,7 @@ macro_rules! define_schema {
     (@type_name LargeUtf8List) => { "Utf8 List" };
     (@type_name $arrow:ident) => { stringify!($arrow) };
 
-    (@builder $namespace:ident :: Utf8) => { $crate::schema::__private::datafusion::arrow::array::StringBuilder };
+    (@builder $namespace:ident :: Utf8) => { $crate::schema::rows::ProjectedStringBuilder };
     (@builder $namespace:ident :: LargeUtf8) => { $crate::schema::__private::datafusion::arrow::array::LargeStringBuilder };
     (@builder $namespace:ident :: Binary) => { $crate::schema::__private::datafusion::arrow::array::BinaryBuilder };
     (@builder $namespace:ident :: LargeBinary) => { $crate::schema::__private::datafusion::arrow::array::LargeBinaryBuilder };
@@ -1263,15 +1263,22 @@ macro_rules! define_schema {
     (@builder TimestampMillisecond) => { $crate::schema::__private::datafusion::arrow::array::TimestampMillisecondBuilder };
     (@builder $namespace:ident :: Duration) => { $crate::schema::__private::datafusion::arrow::array::DurationMillisecondBuilder };
     (@builder UInt32List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::define_schema!(@builder DataType::UInt32)> };
-    (@builder Utf8List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::define_schema!(@builder DataType::Utf8)> };
+    (@builder Utf8List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::schema::__private::datafusion::arrow::array::StringBuilder> };
     (@builder LargeUtf8List) => { $crate::schema::__private::datafusion::arrow::array::ListBuilder<$crate::define_schema!(@builder DataType::LargeUtf8)> };
 
-    (@new TimestampMillisecond) => {
-        $crate::schema::__private::datafusion::arrow::array::TimestampMillisecondBuilder::new().with_timezone("+00:00")
+    (@new $field:ident, $namespace:ident :: Utf8) => {
+        $crate::schema::rows::ProjectedStringBuilder::new($field.data_type())
     };
-    (@new $arrow:ident $(:: $variant:ident)?) => { <$crate::define_schema!(@builder $arrow $(:: $variant)?)>::default() };
+    (@new $field:ident, TimestampMillisecond) => {{
+        let _ = $field;
+        $crate::schema::__private::datafusion::arrow::array::TimestampMillisecondBuilder::new().with_timezone("+00:00")
+    }};
+    (@new $field:ident, $arrow:ident $(:: $variant:ident)?) => {{
+        let _ = $field;
+        <$crate::define_schema!(@builder $arrow $(:: $variant)?)>::default()
+    }};
 
-    (@append $namespace:ident :: Utf8 $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@string $builder $row $column) };
+    (@append $namespace:ident :: Utf8 $builder:ident $row:ident $column:ident) => { $builder.append_native(&$row.$column) };
     (@append $namespace:ident :: LargeUtf8 $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@string $builder $row $column) };
     (@append $namespace:ident :: Binary $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@binary $builder $row $column) };
     (@append $namespace:ident :: LargeBinary $builder:ident $row:ident $column:ident) => { $crate::define_schema!(@binary $builder $row $column) };

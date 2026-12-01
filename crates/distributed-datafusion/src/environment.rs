@@ -79,10 +79,10 @@ impl QueryClock {
 ///
 /// The caps bound the list, a copy of the build side's keys that lives while the
 /// join runs and travels with each task the filter is relayed to. 10,000
-/// invocation IDs, 38-character `LargeUtf8` values of 46 bytes each with their
-/// offsets, take about 449 KiB. A build side past either cap uses the hash table,
-/// as before. Workers' tasks take both values from the coordinator (`TASK_OPTIONS`
-/// in `distributed/transport.rs`), and configured `datafusion-options` override
+/// invocation IDs take about 410 KiB: 38 characters each, plus a 4-byte `Utf8`
+/// offset. A build side past either cap uses the hash table, as before. Workers'
+/// tasks take both values from the coordinator (`TASK_OPTIONS` in
+/// `distributed/transport.rs`), and configured `datafusion-options` override
 /// them.
 pub(crate) const JOIN_KEY_LIST_MAX_VALUES: usize = 10_000;
 /// See [`JOIN_KEY_LIST_MAX_VALUES`].

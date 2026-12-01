@@ -39,7 +39,7 @@ define_schema! {
             /// the same scope, share a partition key.
             partition_key: PartitionKey => DataType::UInt64,
             /// The scope of the service, if scoped. NULL for unscoped services.
-            scope: Option<ReString> => DataType::LargeUtf8,
+            scope: Option<ReString> => DataType::Utf8,
             /// The name of the service.
             service_name: ReString => DataType::LargeUtf8,
             /// The key of the virtual object or the workflow ID. NULL for regular services.

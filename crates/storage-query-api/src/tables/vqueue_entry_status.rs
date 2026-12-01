@@ -51,17 +51,16 @@ define_schema! {
             /// Resource identifier of the entry: an invocation ID or a state mutation
             /// ID, without its sequence number. Use `canonical_id` to distinguish
             /// incarnations of the same resource.
-            ///
-            /// Due to quirks in DataFusion, this should remain `LargeUtf8` to match
-            /// `id` in `sys_invocation_status` for dynamic filter pushdown.
-            entry_id: BaseEntryId => DataType::LargeUtf8,
+            // The same Arrow type as `sys_invocation_status.id`, so a join of the
+            // two can narrow one side's scan to the other's keys.
+            entry_id: BaseEntryId => DataType::Utf8,
             /// The VQueue Identifier (vq_...).
-            vqueue_id: VQueueId => DataType::LargeUtf8,
+            vqueue_id: VQueueId => DataType::Utf8,
             /// The stage this entry currently belongs to. Choices are 'inbox', 'running', 'paused',
             /// 'suspended', and 'finished'; NULL for a stage this version doesn't know.
             #[values(Stage::VALUES)]
             #[starts_with]
-            stage: Stage => DataType::LargeUtf8,
+            stage: Stage => DataType::Utf8,
             /// What the entry is doing now, its effective status, which also tells
             /// its stage. In the inbox: `new`, `scheduled`, `backing-off`, `ready`
             /// or `yielded`; then `running`, `suspended` or `paused`; once
@@ -73,7 +72,7 @@ define_schema! {
             /// Until v1.8.2, this showed the stored status, which can be
             /// `started` and doesn't tell the stage.
             #[values(EffectiveStatus::VALUES)]
-            status: EffectiveStatus => DataType::LargeUtf8,
+            status: EffectiveStatus => DataType::Utf8,
             /// Whether this entry currently holds a lock.
             has_lock: bool => DataType::Boolean,
             /// The next timestamp at which this entry is scheduled for the next transition.
@@ -83,7 +82,7 @@ define_schema! {
             /// Entry kind (`invocation` or `state-mutation`); NULL for a kind this version
             /// doesn't know.
             #[values(EntryKind::VALUES)]
-            entry_kind: EntryKind => DataType::LargeUtf8,
+            entry_kind: EntryKind => DataType::Utf8,
             /// Creation timestamp of the entry.
             created_at: MillisSinceEpoch => TimestampMillisecond,
             /// Timestamp of the latest stage transition.
@@ -105,7 +104,7 @@ define_schema! {
             /// The realistic earliest time at which this entry can run its first attempt.
             first_runnable_at: MillisSinceEpoch => TimestampMillisecond,
             /// If set, the entry's pinned deployment identifier.
-            deployment: Option<ReString> => DataType::LargeUtf8,
+            deployment: Option<ReString> => DataType::Utf8,
             /// If set, the amount of memory in bytes the invocation seems to require on the invoker side.
             needed_memory: Option<u64> => DataType::UInt64,
             /// Number of retry attempts recorded in the entry metadata.
@@ -142,7 +141,7 @@ define_schema! {
             total_blocked_on_deployment_concurrency: i64 => DataType::Duration,
             /// Canonical identifier of the entry: its resource ID followed by `_` and
             /// its sequence number.
-            canonical_id: CanonicalEntryId => DataType::LargeUtf8,
+            canonical_id: CanonicalEntryId => DataType::Utf8,
             /// The service the entry targets: the invoked service for an invocation,
             /// the virtual object whose state a state mutation changes. As
             /// `target_service_name` in `sys_invocation_status`. Since v1.8.2.
@@ -153,7 +152,7 @@ define_schema! {
             /// The scope of the entry's target: an invocation's scope, or the scope of
             /// the virtual object a state mutation changes; NULL when unscoped. Since
             /// v1.8.2.
-            scope: Option<ReString> => DataType::LargeUtf8,
+            scope: Option<ReString> => DataType::Utf8,
             /// The key of the virtual object or the workflow ID. Null for regular
             /// services. A state mutation shows the key of the virtual object whose
             /// state it changes. As `target_service_key` in `sys_invocation_status`.
@@ -166,7 +165,7 @@ define_schema! {
             /// The limit key that was used for the entry's invocation. NULL if no
             /// limit key was set, and for a state mutation. As `limit_key` in
             /// `sys_invocation_status`. Since v1.8.2.
-            limit_key: Option<ReString> => DataType::LargeUtf8,
+            limit_key: Option<ReString> => DataType::Utf8,
         }
     }
 }

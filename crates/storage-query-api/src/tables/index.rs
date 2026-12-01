@@ -35,9 +35,9 @@ crate::define_schema! {
         row: for<'a> EntryByQueueView<'a>, append: append_entry_by_queue,
         columns {
             /// The stage holding the entry.
-            stage => DataType::LargeUtf8,
+            stage => DataType::Utf8,
             /// The entry's queue.
-            vqueue_id => DataType::LargeUtf8,
+            vqueue_id => DataType::Utf8,
             /// Whether the entry holds its lock. Lock holders sort first in a queue.
             has_lock => DataType::Boolean,
             /// The entry's next run time, at second precision.
@@ -45,9 +45,9 @@ crate::define_schema! {
             /// Sequence number in the queue ordering key.
             sequence_number => DataType::UInt64,
             /// The complete indexed entry incarnation.
-            canonical_id => DataType::LargeUtf8,
+            canonical_id => DataType::Utf8,
             /// Resource ID without its sequence suffix.
-            entry_id => DataType::LargeUtf8,
+            entry_id => DataType::Utf8,
             /// Partition key of the entry's queue.
             partition_key => DataType::UInt64,
         }
@@ -142,7 +142,7 @@ crate::define_schema! {
             /// timestamp; this column compares at millisecond precision.
             created_at => TimestampMillisecond,
             /// The complete indexed entry incarnation.
-            canonical_id: CanonicalEntryId => DataType::LargeUtf8,
+            canonical_id: CanonicalEntryId => DataType::Utf8,
         }
         key {
             created_hour        => bucket(created_at),
@@ -186,15 +186,15 @@ crate::define_schema! {
         primary: invocation_status::InvocationStatus,
         columns {
             /// The stage of the invocation's entry.
-            stage => DataType::LargeUtf8,
+            stage => DataType::Utf8,
             /// What the invocation is doing now, its entry's effective status.
-            effective_status => DataType::LargeUtf8,
+            effective_status => DataType::Utf8,
             /// Whether the invocation has finished.
             completed => DataType::Boolean,
             /// The invocation's status.
-            status => DataType::LargeUtf8,
+            status => DataType::Utf8,
             /// Whether a completed invocation succeeded or failed.
-            completion_result => DataType::LargeUtf8,
+            completion_result => DataType::Utf8,
             /// The invoked service.
             target_service_name => DataType::LargeUtf8,
             /// The invoked handler, held in each key's value.
@@ -203,7 +203,7 @@ crate::define_schema! {
             /// timestamp; this column compares at millisecond precision.
             created_at => TimestampMillisecond,
             /// The complete indexed entry incarnation.
-            canonical_id: CanonicalEntryId => DataType::LargeUtf8,
+            canonical_id: CanonicalEntryId => DataType::Utf8,
         }
         key {
             stage, status => lanes {
@@ -240,15 +240,15 @@ crate::define_schema! {
         primary: invocation_status::InvocationStatus,
         columns {
             /// The stage of the invocation's entry.
-            stage => DataType::LargeUtf8,
+            stage => DataType::Utf8,
             /// What the invocation is doing now, its entry's effective status.
-            effective_status => DataType::LargeUtf8,
+            effective_status => DataType::Utf8,
             /// Whether the invocation has finished.
             completed => DataType::Boolean,
             /// The invocation's status.
-            status => DataType::LargeUtf8,
+            status => DataType::Utf8,
             /// Whether a completed invocation succeeded or failed.
-            completion_result => DataType::LargeUtf8,
+            completion_result => DataType::Utf8,
             /// The invoked service.
             target_service_name => DataType::LargeUtf8,
             /// The invoked handler, held in each key's value.
@@ -258,7 +258,7 @@ crate::define_schema! {
             /// precision.
             transitioned_at => TimestampMillisecond,
             /// The complete indexed entry incarnation.
-            canonical_id: CanonicalEntryId => DataType::LargeUtf8,
+            canonical_id: CanonicalEntryId => DataType::Utf8,
         }
         key {
             stage, status => lanes {
@@ -297,7 +297,7 @@ crate::define_schema! {
             /// this column compares at millisecond precision.
             created_at => TimestampMillisecond,
             /// The complete indexed entry incarnation.
-            canonical_id => DataType::LargeUtf8,
+            canonical_id => DataType::Utf8,
         }
         key {
             created_hour        => bucket(created_at),
@@ -329,16 +329,16 @@ crate::define_schema! {
         primary: vqueue_entry_status::VqueueEntryStatus,
         columns {
             /// The entry's stored stage.
-            stage => DataType::LargeUtf8,
+            stage => DataType::Utf8,
             /// The entry's stored status.
-            status => DataType::LargeUtf8,
+            status => DataType::Utf8,
             /// The service the entry targets.
             target_service_name => DataType::LargeUtf8,
             /// When the entry was created. The index keeps its full timestamp;
             /// this column compares at millisecond precision.
             created_at => TimestampMillisecond,
             /// The complete indexed entry incarnation.
-            canonical_id => DataType::LargeUtf8,
+            canonical_id => DataType::Utf8,
         }
         key {
             stage, status => lanes {
@@ -369,16 +369,16 @@ crate::define_schema! {
         primary: vqueue_entry_status::VqueueEntryStatus,
         columns {
             /// The entry's stored stage.
-            stage => DataType::LargeUtf8,
+            stage => DataType::Utf8,
             /// The entry's stored status.
-            status => DataType::LargeUtf8,
+            status => DataType::Utf8,
             /// The service the entry targets.
             target_service_name => DataType::LargeUtf8,
             /// When the entry entered its stage. The index keeps its full
             /// timestamp; this column compares at millisecond precision.
             transitioned_at => TimestampMillisecond,
             /// The complete indexed entry incarnation.
-            canonical_id => DataType::LargeUtf8,
+            canonical_id => DataType::Utf8,
         }
         key {
             stage, status => lanes {
@@ -404,10 +404,43 @@ mod tests {
     use restate_util_string::ReString;
 
     use super::*;
-    use crate::SelectionSchema;
     use crate::schema::index::lane::Lane;
     use crate::schema::index::{IndexView, LaneView, Shown};
     use crate::selection::{Selection, ValuePredicate};
+    use crate::{LogicalSchema, SelectionSchema};
+
+    /// Every column of an index view has the Arrow type of the main-table column
+    /// of the same name. A read checks its filter on index rows before it emits
+    /// them only where both sides of a comparison have the same type, so a
+    /// mismatch would silently skip that check.
+    #[test]
+    fn views_preserve_primary_column_arrow_types() {
+        fn check<V: IndexView>() {
+            for &column in V::COLUMNS {
+                let name = V::tag(column);
+                let primary = V::Primary::column_from_tag(name).unwrap();
+                assert_eq!(
+                    V::arrow_type(column),
+                    V::Primary::arrow_type(primary),
+                    "{} over {}: {name}",
+                    V::NAME,
+                    V::Primary::NAME,
+                );
+            }
+        }
+
+        for check in [
+            check::<EntryByQueue>,
+            check::<EntryByCreated>,
+            check::<EntryByStatusCreated>,
+            check::<EntryByStatusTransitioned>,
+            check::<EntryStatusByCreated>,
+            check::<EntryStatusByStatusCreated>,
+            check::<EntryStatusByStatusTransitioned>,
+        ] {
+            check();
+        }
+    }
 
     /// The lanes, of every stored stage and status, a query on view `V` reads.
     fn read<V: LaneView>(selection: Selection<V>) -> Vec<Lane> {

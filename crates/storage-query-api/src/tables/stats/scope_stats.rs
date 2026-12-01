@@ -27,28 +27,28 @@ define_schema! {
         columns {
             /// The scope of the entries.
             #[starts_with]
-            scope: ReString => DataType::LargeUtf8,
+            scope: ReString => DataType::Utf8,
             /// The level-1 component of the entries' limit key, or NULL without a limit key.
             #[starts_with]
-            l1: Option<ReString> => DataType::LargeUtf8,
+            l1: Option<ReString> => DataType::Utf8,
             /// The level-2 component of the entries' limit key, or NULL without one.
             #[starts_with]
-            l2: Option<ReString> => DataType::LargeUtf8,
+            l2: Option<ReString> => DataType::Utf8,
             /// The service name.
             #[starts_with]
             service_name: ReString => DataType::LargeUtf8,
             /// The kind of the entry or operation.
             #[values([EntryKind::Invocation, EntryKind::StateMutation])]
-            kind: EntryKind => DataType::LargeUtf8,
+            kind: EntryKind => DataType::Utf8,
             /// VQueue stage: inbox, running, suspended, paused, or finished; NULL for a stage this
             /// version doesn't know.
             #[values(Stage::VALUES)]
-            stage: Stage => DataType::LargeUtf8,
+            stage: Stage => DataType::Utf8,
             /// The entries' effective status, as in `sys_vqueue_entry_status`:
             /// what they are doing now, which also tells their stage. NULL if this
             /// version can't tell it from their stored stage and status.
             #[values(EffectiveStatus::VALUES)]
-            status: EffectiveStatus => DataType::LargeUtf8,
+            status: EffectiveStatus => DataType::Utf8,
             /// Number of entries. Partition-local contributions are summed by the public SQL view.
             num_entries: u64 => DataType::UInt64,
         }

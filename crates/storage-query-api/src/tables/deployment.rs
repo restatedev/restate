@@ -24,9 +24,9 @@ define_schema! {
         sharding: ShardingScheme::Unsharded(None),
         columns {
             /// The ID of the service deployment.
-            id: ReString => DataType::LargeUtf8,
+            id: ReString => DataType::Utf8,
             /// The type of the endpoint. Either `http` or `lambda`.
-            ty: ReString => DataType::LargeUtf8,
+            ty: ReString => DataType::Utf8,
             /// The address of the endpoint. Either HTTP URL or Lambda ARN.
             endpoint: ReString => DataType::LargeUtf8,
             /// Timestamp indicating the deployment registration time.

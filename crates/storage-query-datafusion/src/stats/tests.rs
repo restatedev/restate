@@ -406,10 +406,10 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
     complete(&mut fixture.stores[1]).await;
     populate(&mut fixture.stores[1], true).await;
     for (table, schema) in TABLES.into_iter().zip([
-        ServiceStats::arrow_schema(),
-        DeploymentStats::arrow_schema(),
-        VirtualObjectStats::arrow_schema(),
-        ScopeStats::arrow_schema(),
+        super::legacy_schema::<ServiceStats>(),
+        super::legacy_schema::<DeploymentStats>(),
+        super::legacy_schema::<VirtualObjectStats>(),
+        super::legacy_schema::<ScopeStats>(),
     ]) {
         let result = session
             .execute(&format!("SELECT * FROM {table}"), QueryOptions {})
@@ -420,6 +420,12 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
             schema,
             "{table}: column order, types and nullability"
         );
+        for field in result.stream.schema().fields() {
+            assert!(
+                matches!(field.data_type(), DataType::LargeUtf8 | DataType::UInt64),
+                "V1 statistics retain large strings: {field:?}"
+            );
+        }
         result.stream.try_collect::<Vec<_>>().await.unwrap();
     }
     use Some as s;
@@ -522,7 +528,7 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
         fixture.manager.clone(),
         fixture.env.io_executor().clone(),
     );
-    let schema = ServiceStats::arrow_schema();
+    let schema = super::legacy_schema::<ServiceStats>();
     let text = |value: &str| {
         datafusion::logical_expr::lit(datafusion::scalar::ScalarValue::LargeUtf8(Some(
             value.to_owned(),

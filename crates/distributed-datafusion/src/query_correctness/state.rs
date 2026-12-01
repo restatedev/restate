@@ -17,7 +17,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 pub(super) fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("partition_key", DataType::UInt64, true),
-        Field::new("scope", DataType::LargeUtf8, true),
+        Field::new("scope", DataType::Utf8, true),
         Field::new("service_name", DataType::LargeUtf8, true),
         Field::new("service_key", DataType::LargeUtf8, true),
         Field::new("key", DataType::LargeUtf8, true),

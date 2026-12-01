@@ -30,18 +30,18 @@ define_schema! {
             /// Internal column that is used for partitioning the services invocations. Can be ignored.
             partition_key: PartitionKey => DataType::UInt64,
             /// [Invocation ID](/services/invocation/managing-invocations#invocation-id).
-            id: InvocationId => DataType::LargeUtf8,
+            id: InvocationId => DataType::Utf8,
             /// The index of this journal entry.
             index: u32 => DataType::UInt32,
             /// The entry type. You can check all the available entry types in [`entries.rs`](https://github.com/restatedev/restate/blob/main/crates/types/src/journal/entries.rs).
-            entry_type: ReString => DataType::LargeUtf8,
+            entry_type: ReString => DataType::Utf8,
             /// The name of the entry supplied by the user, if any.
             name: Option<ReString> => DataType::LargeUtf8,
             /// Indicates whether this journal entry has been completed; this is only valid for some entry
             /// types.
             completed: Option<bool> => DataType::Boolean,
             /// If this entry represents an outbound invocation, indicates the ID of that invocation.
-            invoked_id: Option<ReString> => DataType::LargeUtf8,
+            invoked_id: Option<ReString> => DataType::Utf8,
             /// If this entry represents an outbound invocation, indicates the invocation Target. Format
             /// for plain services: `ServiceName/HandlerName`, e.g. `Greeter/greet`. Format for
             /// virtual objects/workflows: `VirtualObjectName/Key/HandlerName`, e.g.

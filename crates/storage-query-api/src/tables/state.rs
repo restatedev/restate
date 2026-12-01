@@ -34,7 +34,7 @@ define_schema! {
             /// The scope of the Virtual Object instance, if scoped. NULL for unscoped entries.
             /// Since v1.7.0
             #[starts_with]
-            scope: Option<ReString> => DataType::LargeUtf8,
+            scope: Option<ReString> => DataType::Utf8,
             /// The name of the invoked service.
             #[starts_with]
             service_name: ReString => DataType::LargeUtf8,

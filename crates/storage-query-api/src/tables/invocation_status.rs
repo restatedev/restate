@@ -39,15 +39,15 @@ define_schema! {
             /// Internal column that is used for partitioning the services invocations. Can be ignored.
             partition_key: PartitionKey => DataType::UInt64,
             /// [Invocation ID](/services/invocation/managing-invocations#invocation-id).
-            id: InvocationId => DataType::LargeUtf8,
+            id: InvocationId => DataType::Utf8,
             /// Canonical invocation ID: the invocation ID followed by the sequence number of the
             /// record that created the invocation, e.g. `inv_..._42`. NULL if the sequence number
             /// is unknown.
             /// Since v1.8.1.
-            canonical_id: Option<ReString> => DataType::LargeUtf8,
+            canonical_id: Option<ReString> => DataType::Utf8,
             /// The VQueue assigned to the the invocation. NULL if invocation was not migrated to vqueues.
             /// Since v1.7.0.
-            vqueue_id: Option<ReString> => DataType::LargeUtf8,
+            vqueue_id: Option<ReString> => DataType::Utf8,
             /// Either `inboxed` or `scheduled` or `invoked` or `suspended` or `paused` or `completed`.
             /// Since v1.8.2, it follows the invocation's `effective_status`: `new` is `inboxed`;
             /// `ready`, `yielded`, `backing-off` and `running` are `invoked`; a finished outcome is
@@ -58,7 +58,7 @@ define_schema! {
                 ["inboxed", "scheduled", "invoked", "suspended", "paused", "completed"]
                     .map(ReString::from_static)
             )]
-            status: ReString => DataType::LargeUtf8,
+            status: ReString => DataType::Utf8,
             /// If `status = 'completed'`, this contains either `success` or `failure`.
             /// Since v1.8.2, it follows the invocation's `effective_status`: `success` for
             /// `succeeded`, `failure` for `failed`, `killed` and `cancelled`, NULL otherwise. An
@@ -70,7 +70,7 @@ define_schema! {
                 Some(ReString::from_static("success")),
                 Some(ReString::from_static("failure")),
             ])]
-            completion_result: Option<ReString> => DataType::LargeUtf8,
+            completion_result: Option<ReString> => DataType::Utf8,
             /// If `status = 'completed' AND completion_result = 'failure'`, this contains the error cause
             completion_failure: Option<ReString> => DataType::LargeUtf8,
             /// If `status = 'completed' AND completion_result = 'failure'`, this contains the error code
@@ -86,13 +86,13 @@ define_schema! {
             /// The invoked handler.
             target_handler_name: ReString => DataType::LargeUtf8,
             /// The service type. Either `service` or `virtual_object` or `workflow`.
-            target_service_ty: ReString => DataType::LargeUtf8,
+            target_service_ty: ReString => DataType::Utf8,
             /// The scope of the invocation for vqueue partitioning, if scoped. NULL for unscoped invocations.
             /// Since v1.7.0.
-            scope: Option<ReString> => DataType::LargeUtf8,
+            scope: Option<ReString> => DataType::Utf8,
             /// The limit key that was used for the invocation. NULL if no limit key was set.
             /// Since v1.7.0.
-            limit_key: Option<ReString> => DataType::LargeUtf8,
+            limit_key: Option<ReString> => DataType::Utf8,
             /// Idempotency key, if any.
             idempotency_key: Option<ReString> => DataType::LargeUtf8,
             /// Either:
@@ -101,27 +101,27 @@ define_schema! {
             /// * `subscription` if the invocation was created by a subscription (e.g. Kafka).
             /// * `restart_as_new` if the invocation was created by restarting an old invocation as new.
             /// * `ingress_ingestion` if the invocation was created by the ingestion API.
-            invoked_by: ReString => DataType::LargeUtf8,
+            invoked_by: ReString => DataType::Utf8,
             /// The caller [Invocation ID](/services/invocation/managing-invocations#invocation-id) if `invoked_by = 'service'`.
-            invoked_by_id: Option<ReString> => DataType::LargeUtf8,
+            invoked_by_id: Option<ReString> => DataType::Utf8,
             /// The subscription id if `invoked_by = 'subscription'`.
-            invoked_by_subscription_id: Option<ReString> => DataType::LargeUtf8,
+            invoked_by_subscription_id: Option<ReString> => DataType::Utf8,
             /// The name of caller service if `invoked_by = 'service'`.
             invoked_by_service_name: Option<ReString> => DataType::LargeUtf8,
             /// The caller invocation target if `invoked_by = 'service'`.
             invoked_by_target: Option<ReString> => DataType::LargeUtf8,
             /// The original invocation id if `invoked_by = 'restart_as_new'`.
-            restarted_from: Option<ReString> => DataType::LargeUtf8,
+            restarted_from: Option<ReString> => DataType::Utf8,
             /// The ID of the service deployment that started processing this invocation, and will continue
             /// to do so (e.g. for retries). This gets set after the first journal entry has been stored for
             /// this invocation.
-            pinned_deployment_id: Option<ReString> => DataType::LargeUtf8,
+            pinned_deployment_id: Option<ReString> => DataType::Utf8,
             /// The negotiated protocol version used for this invocation.
             /// This gets set after the first journal entry has been stored for this invocation.
             pinned_service_protocol_version: Option<u32> => DataType::UInt32,
             /// The ID of the trace that is assigned to this invocation. Only relevant when tracing is
             /// enabled.
-            trace_id: Option<ReString> => DataType::LargeUtf8,
+            trace_id: Option<ReString> => DataType::Utf8,
             /// The number of journal entries durably logged for this invocation.
             journal_size: Option<u32> => DataType::UInt32,
             /// The number of commands generated by this invocation, stored in the journal.
@@ -130,7 +130,7 @@ define_schema! {
             /// Timestamp indicating the start of this invocation.
             created_at: MillisSinceEpoch => TimestampMillisecond,
             /// restate-server version in use when this invocation was created.
-            created_using_restate_version: ReString => DataType::LargeUtf8,
+            created_using_restate_version: ReString => DataType::Utf8,
             /// Timestamp indicating the last invocation status transition. For example, last time the
             /// status changed from `invoked` to `suspended`.
             modified_at: MillisSinceEpoch => TimestampMillisecond,
@@ -161,7 +161,7 @@ define_schema! {
             /// or for an invocation without an entry.
             /// Since v1.8.2.
             #[values(Stage::VALUES)]
-            stage: Stage => DataType::LargeUtf8,
+            stage: Stage => DataType::Utf8,
             /// What the invocation is doing now, the effective status of its vqueue entry, which
             /// also tells its stage. In the inbox: `new`, `scheduled`, `backing-off`, `ready` or
             /// `yielded`; then `running`, `suspended` or `paused`; once finished, its outcome:
@@ -170,7 +170,7 @@ define_schema! {
             /// without an entry; no status name selects such an invocation.
             /// Since v1.8.2.
             #[values(EffectiveStatus::VALUES)]
-            effective_status: EffectiveStatus => DataType::LargeUtf8,
+            effective_status: EffectiveStatus => DataType::Utf8,
             /// Whether the invocation has finished: `status = 'completed'`, which follows its
             /// effective status, or for an invocation without one, its stored status.
             /// Since v1.8.2.

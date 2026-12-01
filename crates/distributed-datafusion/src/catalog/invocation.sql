@@ -55,7 +55,7 @@ CREATE VIEW restate.public.sys_invocation AS SELECT
         WHEN ss.status = 'inboxed' THEN 'pending'
         WHEN ss.status = 'invoked' THEN 'ready'
         ELSE ss.status
-    END, 'LargeUtf8') AS status,
+    END, 'Utf8') AS status,
     ss.completion_result,
     ss.completion_failure,
     ss.stage,

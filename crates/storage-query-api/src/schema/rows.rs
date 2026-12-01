@@ -10,9 +10,12 @@
 
 //! Support for generated rows and their Arrow representations.
 
+use std::any::Any;
+use std::fmt;
+
 use datafusion::arrow::array::{
-    ArrayBuilder, ArrayRef, BooleanBuilder, GenericByteBuilder, GenericStringBuilder, ListBuilder,
-    OffsetSizeTrait, PrimitiveBuilder,
+    ArrayBuilder, ArrayRef, BooleanBuilder, GenericByteBuilder, GenericStringBuilder,
+    LargeStringBuilder, ListBuilder, OffsetSizeTrait, PrimitiveBuilder, StringBuilder,
 };
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, ByteArrayType, DataType};
 
@@ -28,6 +31,112 @@ pub struct TableColumn {
     pub name: &'static str,
     pub column_type: &'static str,
     pub description: &'static str,
+}
+
+/// Builds a string column of the type the reader asks for, `Utf8` or
+/// `LargeUtf8`. V2 declares bounded metadata as `Utf8`, but V1's statistics
+/// tables read those same columns as `LargeUtf8`. The builder is chosen
+/// once per batch and writes the requested type directly, so no finished batch
+/// needs a cast.
+#[doc(hidden)]
+pub enum ProjectedStringBuilder {
+    Utf8(StringBuilder),
+    LargeUtf8(LargeStringBuilder),
+}
+
+impl ProjectedStringBuilder {
+    pub fn new(data_type: &DataType) -> Self {
+        match data_type {
+            DataType::LargeUtf8 => Self::LargeUtf8(LargeStringBuilder::new()),
+            // `Utf8`, and any other type a remote reader's projection names: the
+            // batch then fails to build with a type error instead of a panic.
+            _ => Self::Utf8(StringBuilder::new()),
+        }
+    }
+
+    pub fn append_native(&mut self, value: &impl ArrowStringValue) {
+        match self {
+            Self::Utf8(builder) => value.append_to(builder),
+            Self::LargeUtf8(builder) => value.append_to(builder),
+        }
+    }
+
+    pub fn append_value(&mut self, value: impl AsRef<str>) {
+        match self {
+            Self::Utf8(builder) => builder.append_value(value),
+            Self::LargeUtf8(builder) => builder.append_value(value),
+        }
+    }
+
+    pub fn append_null(&mut self) {
+        match self {
+            Self::Utf8(builder) => builder.append_null(),
+            Self::LargeUtf8(builder) => builder.append_null(),
+        }
+    }
+}
+
+impl fmt::Write for ProjectedStringBuilder {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        match self {
+            Self::Utf8(builder) => builder.write_str(value),
+            Self::LargeUtf8(builder) => builder.write_str(value),
+        }
+    }
+}
+
+impl ArrayBuilder for ProjectedStringBuilder {
+    fn len(&self) -> usize {
+        match self {
+            Self::Utf8(builder) => builder.len(),
+            Self::LargeUtf8(builder) => builder.len(),
+        }
+    }
+
+    fn finish(&mut self) -> ArrayRef {
+        match self {
+            Self::Utf8(builder) => ArrayBuilder::finish(builder),
+            Self::LargeUtf8(builder) => ArrayBuilder::finish(builder),
+        }
+    }
+
+    fn finish_cloned(&self) -> ArrayRef {
+        match self {
+            Self::Utf8(builder) => ArrayBuilder::finish_cloned(builder),
+            Self::LargeUtf8(builder) => ArrayBuilder::finish_cloned(builder),
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn into_box_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl BuilderCapacity for ProjectedStringBuilder {
+    type Capacity = (usize, usize);
+
+    fn capacity_for_next_batch(&self) -> Self::Capacity {
+        match self {
+            Self::Utf8(builder) => builder.capacity_for_next_batch(),
+            Self::LargeUtf8(builder) => builder.capacity_for_next_batch(),
+        }
+    }
+
+    fn with_capacity((rows, bytes): Self::Capacity, data_type: &DataType) -> Self {
+        match data_type {
+            DataType::LargeUtf8 => Self::LargeUtf8(LargeStringBuilder::with_capacity(rows, bytes)),
+            // As in `new`: any other type builds `Utf8` and fails the batch.
+            _ => Self::Utf8(StringBuilder::with_capacity(rows, bytes)),
+        }
+    }
 }
 
 #[doc(hidden)]

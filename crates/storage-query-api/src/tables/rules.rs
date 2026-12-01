@@ -24,7 +24,7 @@ define_schema! {
         sharding: ShardingScheme::Unsharded(None),
         columns {
             /// Rule pattern in canonical display form (e.g. `scope/*/tenant`).
-            pattern: ReString => DataType::LargeUtf8,
+            pattern: ReString => DataType::Utf8,
             /// Concurrency limit imposed by this rule. Null means the
             /// rule does not constrain concurrency.
             concurrency: Option<u32> => DataType::UInt32,

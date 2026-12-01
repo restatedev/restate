@@ -26,7 +26,7 @@ define_schema! {
             /// Internal column that is used for partitioning the services invocations. Can be ignored.
             partition_key: PartitionKey => DataType::UInt64,
             /// [Invocation ID](/services/invocation/managing-invocations#invocation-id).
-            id: InvocationId => DataType::LargeUtf8,
+            id: InvocationId => DataType::Utf8,
             /// If true, the invocation is currently in-flight
             in_flight: bool => DataType::Boolean,
             /// The number of invocation attempts since the current leader started executing it. Increments
@@ -37,7 +37,7 @@ define_schema! {
             last_start_at: MillisSinceEpoch => TimestampMillisecond,
             /// The ID of the service deployment that executed the most recent attempt of this invocation;
             /// this is set before a journal entry is stored, but can change later.
-            last_attempt_deployment_id: Option<ReString> => DataType::LargeUtf8,
+            last_attempt_deployment_id: Option<ReString> => DataType::Utf8,
             /// Server/SDK version, e.g. `restate-sdk-java/1.0.1`
             last_attempt_server: Option<ReString> => DataType::LargeUtf8,
             /// Timestamp indicating the start of the next attempt of this invocation.
@@ -45,7 +45,7 @@ define_schema! {
             /// An error message describing the most recent failed attempt of this invocation, if any.
             last_failure: Option<ReString> => DataType::LargeUtf8,
             /// The error code of the most recent failed attempt of this invocation, if any.
-            last_failure_error_code: Option<ReString> => DataType::LargeUtf8,
+            last_failure_error_code: Option<ReString> => DataType::Utf8,
             /// The index of the command in the journal that caused the failure, if any. It may be out-of-bound
             /// of the currently stored commands in `sys_journal`.
             last_failure_related_command_index: Option<u64> => DataType::UInt64,
@@ -53,7 +53,7 @@ define_schema! {
             last_failure_related_command_name: Option<ReString> => DataType::LargeUtf8,
             /// The type of the command that caused the failure, if any. You can check all the
             /// available command types in [`entries.rs`](https://github.com/restatedev/restate/blob/main/crates/types/src/journal_v2/command.rs).
-            last_failure_related_command_type: Option<ReString> => DataType::LargeUtf8,
+            last_failure_related_command_type: Option<ReString> => DataType::Utf8,
             /// The index of the journal entry that caused the failure, if any. It may be out-of-bound
             /// of the currently stored entries in `sys_journal`.
             /// DEPRECATED: you should not use this field anymore, but last_failure_related_command_index instead.
@@ -64,7 +64,7 @@ define_schema! {
             /// The type of the journal entry that caused the failure, if any. You can check all the
             /// available entry types in [`entries.rs`](https://github.com/restatedev/restate/blob/main/crates/types/src/journal/entries.rs).
             /// DEPRECATED: you should not use this field anymore, but last_failure_related_command_type instead.
-            last_failure_related_entry_type: Option<ReString> => DataType::LargeUtf8,
+            last_failure_related_entry_type: Option<ReString> => DataType::Utf8,
             /// Last known future the SDK was awaiting on, if `in_flight = true`.
             last_awaiting_on_future_json: Option<ReString> => DataType::LargeUtf8,
         }
