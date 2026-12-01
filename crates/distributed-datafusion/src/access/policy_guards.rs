@@ -125,7 +125,14 @@ async fn any_policy_ships_only_correct_reads() {
     };
     let page = newest(vec![Arc::clone(&running)]);
     let plan = |policy: &dyn AccessPolicy, source: &PartitionSourceDescriptor, demand: &Demand| {
-        match select_access_with(policy, source, Some(&running), Some(demand), &projection) {
+        match select_access_with(
+            policy,
+            source,
+            Some(&running),
+            Some(demand),
+            &projection,
+            false,
+        ) {
             Ok(Access::Index { candidates, bound }) => (candidates, bound),
             other => panic!("{other:?}"),
         }
@@ -222,7 +229,8 @@ async fn any_policy_ships_only_correct_reads() {
             &ordered_first,
             Some(&running),
             Some(&page),
-            &projection
+            &projection,
+            false,
         ),
         Ok(Access::Scan)
     ));

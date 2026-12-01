@@ -50,7 +50,7 @@
 //!     S                             ┘
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::Result;
@@ -60,6 +60,9 @@ use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr, split_conjunctio
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
+};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -97,6 +100,39 @@ impl Demands {
     /// The demand on `scan`, a table scan of the plan, if any.
     pub(crate) fn on(&self, scan: &dyn ExecutionPlan) -> Option<&Demand> {
         self.0.get(&address(scan)).map(|(_, demand)| demand)
+    }
+}
+
+/// The table scans of a plan that feed a JOIN, at any depth below it. A JOIN
+/// may merge on a scan's key order, or turn the other side's keys into lookups
+/// on it, so access selection keeps such a scan rather than walk an index
+/// instead (rule G6).
+pub(crate) struct JoinInputs(HashSet<*const ()>);
+
+impl JoinInputs {
+    pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>) -> Self {
+        fn visit(plan: &Arc<dyn ExecutionPlan>, under_join: bool, found: &mut HashSet<*const ()>) {
+            let under_join = under_join
+                || plan.downcast_ref::<HashJoinExec>().is_some()
+                || plan.downcast_ref::<SortMergeJoinExec>().is_some()
+                || plan.downcast_ref::<NestedLoopJoinExec>().is_some()
+                || plan.downcast_ref::<CrossJoinExec>().is_some()
+                || plan.downcast_ref::<SymmetricHashJoinExec>().is_some();
+            if under_join && plan.downcast_ref::<TableScanExec>().is_some() {
+                found.insert(address(plan.as_ref()));
+            }
+            for child in plan.children() {
+                visit(child, under_join, found);
+            }
+        }
+        let mut found = HashSet::new();
+        visit(plan, false, &mut found);
+        Self(found)
+    }
+
+    /// Whether `scan`, a table scan of the plan, feeds a JOIN.
+    pub(crate) fn contains(&self, scan: &dyn ExecutionPlan) -> bool {
+        self.0.contains(&address(scan))
     }
 }
 

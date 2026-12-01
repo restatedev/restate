@@ -2594,6 +2594,30 @@ async fn entries_show_their_targets_in_both_engines() {
             ),
             "index=vqueue_stages",
         ),
+        // Counts over every entry by what the indexes' keys and values hold:
+        // the first such index, walked instead of a scan with a lookup per row
+        // (G6); the partition without indexes scans.
+        (
+            "SELECT target_service_name, target_handler_name, scope, count(*) \
+             FROM sys_vqueue_entry_status GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+                .to_owned(),
+            "index=entry_by_status_created/1",
+        ),
+        (
+            "SELECT target_service_key, invoked_by_service_name, limit_key, count(*) \
+             FROM sys_vqueue_entry_status GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
+                .to_owned(),
+            "index=entry_by_created/1",
+        ),
+        // A JOIN's input keeps its scan, which it may merge on or read by the
+        // other side's keys, though an index holds every column it reads.
+        (
+            "SELECT e.entry_id, e.target_service_name, s.status \
+             FROM sys_vqueue_entry_status e JOIN sys_invocation_status s ON s.id = e.entry_id \
+             ORDER BY e.entry_id"
+                .to_owned(),
+            "TableScanExec: table=sys_vqueue_entry_status",
+        ),
         (
             "SELECT * FROM sys_vqueues ORDER BY canonical_id".to_owned(),
             "TableScanExec",
@@ -2621,6 +2645,74 @@ async fn entries_show_their_targets_in_both_engines() {
             .join("\n");
         assert!(plan.contains(access), "{sql}: {plan}");
     }
+    // Conditions on what each index's values hold, checked on its keys and
+    // values alone: V1's rows, from the expected index, fetching no status.
+    for (sql, index) in [
+        // The status index's values, under the lanes: handler and scope.
+        (
+            "SELECT entry_id FROM sys_vqueues WHERE stage = 'inbox' \
+             AND target_handler_name IN ('call', 'run') ORDER BY created_at DESC LIMIT 250",
+            "index=entry_by_status_created/1",
+        ),
+        (
+            "SELECT entry_id FROM sys_vqueue_entry_status WHERE stage = 'finished' \
+             AND target_handler_name IS NOT NULL ORDER BY transitioned_at DESC LIMIT 100",
+            "index=entry_by_status_transitioned/1",
+        ),
+        // The creation index's values: scope, handler, caller, NULLs included.
+        // Scopes are tested by their presence: an equality on `scope`, a
+        // sharding column, keeps the partition it derives, which these queues
+        // don't come from.
+        (
+            "SELECT entry_id FROM sys_vqueue_entry_status WHERE scope IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 100",
+            "index=entry_by_created/1",
+        ),
+        (
+            "SELECT entry_id FROM sys_vqueue_entry_status WHERE target_handler_name IS NULL \
+             ORDER BY created_at DESC LIMIT 100",
+            "index=entry_by_created/1",
+        ),
+        (
+            "SELECT entry_id FROM sys_vqueues WHERE invoked_by_service_name IS NULL \
+             ORDER BY created_at DESC LIMIT 100",
+            "index=entry_by_created/1",
+        ),
+        // No LIMIT: the first index that holds the condition, instead of a
+        // scan (G6).
+        (
+            "SELECT count(*) FROM sys_vqueue_entry_status WHERE scope IS NOT NULL",
+            "index=entry_by_status_created/1",
+        ),
+        (
+            "SELECT count(*) FROM sys_vqueue_entry_status WHERE limit_key IS NOT NULL",
+            "index=entry_by_created/1",
+        ),
+    ] {
+        let read = rows(old.as_ref(), sql).await;
+        assert!(!read.is_empty(), "{sql}");
+        assert_eq!(rows(new.as_ref(), sql).await, read, "{sql}");
+        assert_eq!(rows(batched.as_ref(), sql).await, read, "{sql}");
+        let analyzed = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        let source = analyzed
+            .lines()
+            .find(|line| line.contains("IndexScanExec"))
+            .unwrap_or_else(|| panic!("an index read: {sql}\n{analyzed}"));
+        assert!(source.contains(index), "{sql}: {source}");
+        assert!(source.contains("entry_index_statuses=0"), "{sql}: {source}");
+    }
+    // A condition on a value the chosen index doesn't hold, the caller under
+    // the status index: each one is resolved to check it, with V1's rows.
+    let mixed = "SELECT entry_id FROM sys_vqueues WHERE target_service_name = 'Utils' \
+        AND stage = 'inbox' AND invoked_by_service_name = 'Edge' \
+        ORDER BY created_at DESC LIMIT 250";
+    let read = rows(old.as_ref(), mixed).await;
+    assert!(!read.is_empty(), "{mixed}");
+    assert_eq!(rows(new.as_ref(), mixed).await, read, "{mixed}");
+
     // Each origin shows once per partition where it was set, through every
     // index: the caller, the limit keys, and the keys of the shared handler's
     // and the workflow's objects, which their queues don't name.
