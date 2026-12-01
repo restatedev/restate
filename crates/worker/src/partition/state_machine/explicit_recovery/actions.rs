@@ -64,10 +64,7 @@ where
     apply_action(ctx, &invocation_id, &metadata, action).await?;
 
     let er = er_of(&mut metadata);
-    // D63: an applied action ends the streak of idle restarts.
-    let mut changed = !er.action_applied || er.idle_restart_streak != 0 || !awaited.is_empty();
-    er.action_applied = true;
-    er.idle_restart_streak = 0;
+    let mut changed = !awaited.is_empty();
     er.awaited_recorded_results.append(&mut awaited);
     if let Some(highest) = highest_result_id
         && highest >= er.next_result_id

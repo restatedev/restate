@@ -306,10 +306,7 @@ message InvocationStatusV2 {
   bool er_cancelled = 43;
   // Explicit recovery only. Notifications forwarded to the invoker in the current attempt (D34).
   uint32 er_forwarded_notifications = 44;
-  // Explicit recovery only. Idle restarts in a row (D63).
-  uint32 er_idle_restart_streak = 45;
-  // Explicit recovery only. An action of the current attempt was applied (D63).
-  bool er_action_applied = 46;
+  reserved 45, 46;
   // Explicit recovery only. Why an attempt starts.
   message ErAttemptCause {
     message Empty {}
