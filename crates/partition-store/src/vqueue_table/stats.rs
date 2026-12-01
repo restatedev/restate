@@ -243,6 +243,7 @@ mod tests {
         let context = EntryContext {
             qid: &qid,
             target: &target,
+            origin: Default::default(),
         };
         let key = EntryKey::new(
             false,

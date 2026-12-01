@@ -85,6 +85,7 @@ async fn offline_query_access_preserves_persisted_rows_without_live_state() {
                 service: "test",
                 handler: "handler",
             },
+            origin: Default::default(),
         },
         EntryStateRef {
             stage: Stage::Running,

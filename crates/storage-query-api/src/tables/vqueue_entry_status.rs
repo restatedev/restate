@@ -16,6 +16,7 @@ use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{EffectiveStatus, EntryKind, VQueueId};
 use restate_util_string::ReString;
 
+use crate::selection::domain::Domain;
 use crate::{ShardingScheme, define_schema};
 
 define_schema! {
@@ -32,6 +33,16 @@ define_schema! {
             canonical_id: CanonicalEntryId,
             // A scoped entry's partition key is its scope's hash.
             scope: Scope,
+        },
+        // An unscoped entry with a key, a keyed invocation's or a state mutation's,
+        // is keyed by that key. That rule is conditional on a NULL scope, so it
+        // prunes shards but is not a sharding column.
+        shard_keys: |domains: VqueueEntryStatusDomains| {
+            super::state::partition_keys(
+                Domain::all(),
+                domains.scope,
+                domains.target_service_key.try_map_values(Clone::clone),
+            )
         },
         primary_key: entry_id,
         columns {
@@ -143,6 +154,19 @@ define_schema! {
             /// the virtual object a state mutation changes; NULL when unscoped. Since
             /// v1.8.2.
             scope: Option<ReString> => DataType::LargeUtf8,
+            /// The key of the virtual object or the workflow ID. Null for regular
+            /// services. A state mutation shows the key of the virtual object whose
+            /// state it changes. As `target_service_key` in `sys_invocation_status`.
+            /// Since v1.8.2.
+            target_service_key: Option<ReString> => DataType::LargeUtf8,
+            /// The name of the caller service, if a service invoked the entry's
+            /// invocation; NULL otherwise, and for a state mutation. As
+            /// `invoked_by_service_name` in `sys_invocation_status`. Since v1.8.2.
+            invoked_by_service_name: Option<ReString> => DataType::LargeUtf8,
+            /// The limit key that was used for the entry's invocation. NULL if no
+            /// limit key was set, and for a state mutation. As `limit_key` in
+            /// `sys_invocation_status`. Since v1.8.2.
+            limit_key: Option<ReString> => DataType::LargeUtf8,
         }
     }
 }
@@ -187,7 +211,13 @@ mod tests {
         let hash = HashPartitioner::compute_partition_key;
         for (conditions, expected) in [
             (&[("scope", Some("tenant"))][..], Some(vec![hash("tenant")])),
-            // An unscoped entry is anywhere.
+            (
+                &[("scope", None), ("target_service_key", Some("alice"))],
+                Some(vec![hash("alice")]),
+            ),
+            // A scoped entry of that key is in its scope's partition, any of them.
+            (&[("target_service_key", Some("alice"))], None),
+            // An unscoped entry without a key is anywhere.
             (&[("scope", None)], None),
         ] {
             assert_eq!(

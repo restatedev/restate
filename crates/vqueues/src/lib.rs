@@ -39,8 +39,9 @@ use restate_storage_api::lock_table::{LockState, WriteLockTable};
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::{EntryStatistics, WaitStats};
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryStatusHeader, EntryValue,
-    ReadVQueueTable, Stage, Status, StoredEntryRef, VQueueDisposition, WriteVQueueTable, metadata,
+    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryStatusHeader,
+    EntryValue, ReadVQueueTable, Stage, Status, StoredEntryRef, VQueueDisposition,
+    WriteVQueueTable, metadata,
 };
 use restate_storage_api::{StorageError, lock_table};
 use restate_types::ServiceName;
@@ -275,10 +276,14 @@ where
     /// Enqueues a new item into the vqueue.
     ///
     /// -> Inbox
+    // TODO(entry-origin): group `target` and `origin`, which every write of an
+    // entry passes together, into one argument of every method here.
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_new(
         &mut self,
         created_at: UniqueTimestamp,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         seq: impl Into<Seq>,
         run_at: Option<MillisSinceEpoch>,
         entry_id: impl Into<EntryId>,
@@ -339,6 +344,7 @@ where
             &EntryContext {
                 qid: meta.vqueue_id(),
                 target,
+                origin,
             },
             EntryStateRef::from_value(Stage::Inbox, &key, &value),
         );
@@ -372,6 +378,7 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         wait_stats: WaitStats,
         new_status: Status,
     ) -> EntryKey {
@@ -444,6 +451,7 @@ where
             &EntryContext {
                 qid: vqueue_id,
                 target,
+                origin,
             },
             StoredEntryRef::from_header(header),
             EntryStateRef::from_value(Stage::Running, &modified_key, &value),
@@ -474,6 +482,7 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         run_at: Option<RoughTimestamp>,
         updated_metadata: Option<EntryMetadata>,
     ) {
@@ -519,6 +528,7 @@ where
             &EntryContext {
                 qid: vqueue_id,
                 target,
+                origin,
             },
             StoredEntryRef::from_header(header),
             EntryStateRef {
@@ -580,6 +590,7 @@ where
         &mut self,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         run_at: RoughTimestamp,
         pinned_deployment: Option<DeploymentId>,
     ) {
@@ -628,6 +639,7 @@ where
             &EntryContext {
                 qid: vqueue_id,
                 target,
+                origin,
             },
             StoredEntryRef::from_header(header),
             EntryStateRef {
@@ -687,10 +699,11 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
     )
     // add new state
     {
-        self.park_entry(at, header, target, Stage::Paused)
+        self.park_entry(at, header, target, origin, Stage::Paused)
     }
 
     /// Suspend an entry
@@ -699,8 +712,9 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
     ) {
-        self.park_entry(at, header, target, Stage::Suspended)
+        self.park_entry(at, header, target, origin, Stage::Suspended)
     }
 
     /// Private helper for park/suspend
@@ -712,6 +726,7 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         next_stage: Stage,
     ) {
         let vqueue_id = header.vqueue_id();
@@ -761,6 +776,7 @@ where
             &EntryContext {
                 qid: vqueue_id,
                 target,
+                origin,
             },
             StoredEntryRef::from_header(header),
             EntryStateRef::from_value(next_stage, header.entry_key(), &value),
@@ -784,6 +800,7 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         run_at: Option<RoughTimestamp>,
         reason: YieldReason,
     ) {
@@ -861,6 +878,7 @@ where
             &EntryContext {
                 qid: vqueue_id,
                 target,
+                origin,
             },
             StoredEntryRef::from_header(header),
             EntryStateRef {
@@ -909,6 +927,7 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         new_status: Status,
         delete_after: Duration,
     ) {
@@ -950,6 +969,7 @@ where
         let context = EntryContext {
             qid: vqueue_id,
             target,
+            origin,
         };
         // Without retention, the Finished row would be written and deleted in this same
         // batch; the entry is removed directly from its stored state below instead.
@@ -1068,6 +1088,7 @@ where
         at: UniqueTimestamp,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         wait_stats: WaitStats,
         status: Status,
     ) {
@@ -1136,6 +1157,7 @@ where
         let context = EntryContext {
             qid: vqueue_id,
             target,
+            origin,
         };
         self.remove_entry(at, &context, StoredEntryRef::from_header(header));
     }
@@ -1187,6 +1209,7 @@ where
         &mut self,
         header: &impl EntryStatusHeader,
         target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         metadata: &EntryMetadata,
     ) {
         debug!(
@@ -1199,6 +1222,7 @@ where
             &EntryContext {
                 qid: header.vqueue_id(),
                 target,
+                origin,
             },
             StoredEntryRef::from_header(header),
             EntryStateRef {
@@ -1376,6 +1400,7 @@ where
             &EntryContext {
                 qid: meta.vqueue_id(),
                 target: &invoked.invocation_target.entry_target_ref(),
+                origin: invoked.entry_origin(),
             },
             EntryStateRef::from_value(stage, &key, &value),
         );
@@ -1491,6 +1516,7 @@ where
             &EntryContext {
                 qid: meta.vqueue_id(),
                 target: &completed.invocation_target.entry_target_ref(),
+                origin: completed.entry_origin(),
             },
             EntryStateRef::from_value(stage, &key, &value),
         );
@@ -1605,6 +1631,7 @@ where
             &EntryContext {
                 qid: meta.vqueue_id(),
                 target: &parked.invocation_target.entry_target_ref(),
+                origin: parked.entry_origin(),
             },
             EntryStateRef::from_value(stage, &key, &value),
         );

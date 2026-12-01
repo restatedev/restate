@@ -57,7 +57,9 @@ use crate::scan::{PhysicalScan, TableScan};
 use crate::table::{MultiGetCursor, MultiGetTable, PhysicalTable, TableCursor};
 use crate::{ReadSnapshot, Result};
 
-use super::entry_targets::{EntryRef, EntryTarget, EntryTargets, TargetSource};
+use super::entry_targets::{
+    EntryRef, EntryTarget, EntryTargets, IndexedTarget, TargetFields, TargetSource,
+};
 use super::indexed_read::{
     CreatedRead, EntryIndex, IndexedCursor, KeySteps, StatusCreatedRead, StatusTransitionedRead,
 };
@@ -244,9 +246,9 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(snapshot: &ReadSnapshot) -> Box<Self> {
+    fn new(snapshot: &ReadSnapshot, fields: TargetFields) -> Box<Self> {
         Box::new(Self {
-            resolver: EntryTargets::new(snapshot.clone()),
+            resolver: EntryTargets::new(snapshot.clone(), fields),
             fetches: 0,
         })
     }
@@ -257,15 +259,19 @@ impl Targets {
         let fetches = mode.fetches();
         if fetches != self.fetches {
             self.fetches = fetches;
-            let window = mode.fetched()?;
-            let mut entries = Vec::with_capacity(window.len());
-            for (id, mut value) in window {
-                entries.push(EntryRef::of(
-                    &id,
-                    &RawStatusHeaderRef::decode_stored(&mut value)?,
-                ));
+            if let Mode::Indexed(cursor) = mode {
+                self.resolver.prefetch_indexed(cursor.window_targets())?;
+            } else {
+                let window = mode.fetched()?;
+                let mut entries = Vec::with_capacity(window.len());
+                for (id, mut value) in window {
+                    entries.push(EntryRef::of(
+                        &id,
+                        &RawStatusHeaderRef::decode_stored(&mut value)?,
+                    ));
+                }
+                self.resolver.prefetch(&entries)?;
             }
-            self.resolver.prefetch(&entries)?;
         }
         if step != CursorStep::Record {
             return Ok(());
@@ -301,14 +307,15 @@ impl ReadSnapshot {
         self.entry_status_cursor_with_window(scan, ENTRY_STATUS_MULTI_GET_BATCH_SIZE)
     }
 
-    /// [`Self::entry_status_cursor_with_window`], also resolving each entry's
-    /// target ([`EntryStatusCursor::target`]).
+    /// [`Self::entry_status_cursor_with_window`], also resolving `fields` of
+    /// each entry's target ([`EntryStatusCursor::target`]).
     pub fn entry_status_cursor_with_targets(
         &self,
         scan: impl Into<EntryStatusScan>,
         window: NonZeroUsize,
+        fields: TargetFields,
     ) -> Result<EntryStatusCursor> {
-        self.open_entry_status_cursor(scan.into(), window, true)
+        self.open_entry_status_cursor(scan.into(), window, fields)
     }
 
     /// [`Self::entry_status_cursor`], fetching at most `window` statuses per
@@ -323,21 +330,21 @@ impl ReadSnapshot {
         scan: impl Into<EntryStatusScan>,
         window: NonZeroUsize,
     ) -> Result<EntryStatusCursor> {
-        self.open_entry_status_cursor(scan.into(), window, false)
+        self.open_entry_status_cursor(scan.into(), window, TargetFields::None)
     }
 
     fn open_entry_status_cursor(
         &self,
         scan: EntryStatusScan,
         window: NonZeroUsize,
-        targets: bool,
+        fields: TargetFields,
     ) -> Result<EntryStatusCursor> {
         self.check_active()?;
         let window = window.min(ENTRY_STATUS_MULTI_GET_BATCH_SIZE);
         let cursor = |mode| EntryStatusCursor {
             mode,
             first: true,
-            targets: targets.then(|| Targets::new(self)),
+            targets: fields.any().then(|| Targets::new(self, fields)),
         };
         let filter = match scan {
             EntryStatusScan::Filter(filter) => filter,
@@ -358,7 +365,7 @@ impl ReadSnapshot {
                 execution,
             } => {
                 let indexed =
-                    IndexedCursor::status_created(self, &read, &execution, window, false, targets)?;
+                    IndexedCursor::status_created(self, &read, &execution, window, false, fields)?;
                 return Ok(cursor(self.indexed_or(indexed, fallback)?));
             }
             EntryStatusScan::StatusTransitioned {
@@ -367,7 +374,7 @@ impl ReadSnapshot {
                 execution,
             } => {
                 let indexed = IndexedCursor::status_transitioned(
-                    self, &read, &execution, window, false, targets,
+                    self, &read, &execution, window, false, fields,
                 )?;
                 return Ok(cursor(self.indexed_or(indexed, fallback)?));
             }
@@ -377,7 +384,7 @@ impl ReadSnapshot {
                 execution,
             } => {
                 let indexed =
-                    IndexedCursor::created(self, &read, &execution, window, false, targets)?;
+                    IndexedCursor::created(self, &read, &execution, window, false, fields)?;
                 return Ok(cursor(self.indexed_or(indexed, fallback)?));
             }
         };
@@ -428,7 +435,11 @@ impl ReadSnapshot {
 pub(super) trait IndexSteps: Send {
     fn advance(&mut self) -> Result<CursorStep>;
     fn current(&self) -> Result<(BaseEntryId, &[u8])>;
-    fn target(&self) -> Result<Option<&EntryTarget>>;
+    fn target(&self) -> Result<Option<&IndexedTarget>>;
+    /// Windows of statuses fetched so far.
+    fn fetches(&self) -> u64;
+    /// The targets of the window fetched last.
+    fn window_targets(&self) -> &[IndexedTarget];
 }
 
 impl<I: EntryIndex> IndexSteps for IndexedCursor<I> {
@@ -440,18 +451,27 @@ impl<I: EntryIndex> IndexSteps for IndexedCursor<I> {
         IndexedCursor::current(self)
     }
 
-    fn target(&self) -> Result<Option<&EntryTarget>> {
+    fn target(&self) -> Result<Option<&IndexedTarget>> {
         IndexedCursor::target(self)
+    }
+
+    fn fetches(&self) -> u64 {
+        IndexedCursor::fetches(self)
+    }
+
+    fn window_targets(&self) -> &[IndexedTarget] {
+        IndexedCursor::window_targets(self)
     }
 }
 
 impl Mode {
     /// Multi-gets so far, of a read that fetches statuses in windows: an ID
-    /// set's, or the stage tables'.
+    /// set's, the stage tables' or an entry index's.
     fn fetches(&self) -> u64 {
         match self {
             Mode::Keys(cursor) => cursor.fetches(),
             Mode::Stages(cursor) => cursor.fetches(),
+            Mode::Indexed(cursor) => cursor.fetches(),
             _ => 0,
         }
     }
@@ -553,12 +573,20 @@ impl ReadCursor<EntryStatusRecords> for EntryStatusCursor {
 }
 
 /// Entry statuses, each with its target ([`EntryTargets`]): a read of
-/// [`EntryStatusRecords`] that shows the entries' service, handler or scope.
+/// [`EntryStatusRecords`] that shows the entries' targets or origins.
 pub enum EntryStatusTargetRecords {}
+
+/// A read of [`EntryStatusTargetRecords`]: `scan`, resolving `fields` of each
+/// entry's target.
+#[derive(Clone)]
+pub struct EntryStatusTargetScan {
+    pub scan: EntryStatusScan,
+    pub fields: TargetFields,
+}
 
 impl Table for EntryStatusTargetRecords {
     type Record<'a> = (BaseEntryId, RawStatusHeaderRef<'a>, &'a EntryTarget);
-    type Scan = EntryStatusScan;
+    type Scan = EntryStatusTargetScan;
     const NATIVE_ORDERS: &'static [NativeOrder] = EntryStatusRecords::NATIVE_ORDERS;
 
     fn order_key<R>(
@@ -577,12 +605,10 @@ impl CursorScan<EntryStatusTargetRecords> for ReadSnapshot {
     type Cursor = EntryStatusTargetCursor;
 
     /// As for [`EntryStatusRecords`].
-    fn scan_cursor(&self, request: Arc<EntryStatusScan>) -> Result<Self::Cursor> {
-        self.entry_status_cursor_with_targets(
-            Arc::unwrap_or_clone(request),
-            ENTRY_STATUS_MULTI_GET_BATCH_SIZE,
-        )
-        .map(EntryStatusTargetCursor)
+    fn scan_cursor(&self, request: Arc<EntryStatusTargetScan>) -> Result<Self::Cursor> {
+        let EntryStatusTargetScan { scan, fields } = Arc::unwrap_or_clone(request);
+        self.entry_status_cursor_with_targets(scan, ENTRY_STATUS_MULTI_GET_BATCH_SIZE, fields)
+            .map(EntryStatusTargetCursor)
     }
 }
 
@@ -600,8 +626,9 @@ impl ReadCursor<EntryStatusTargetRecords> for EntryStatusTargetCursor {
 
 /// An entry as an entry index's key holds it, for a query that needs no other
 /// column: its incarnation and the index's time and, in a status index, its
-/// stage and status; and its target, which every key and value hold, if the
-/// read asks for it. A read that scans instead has all of them.
+/// stage and status; and its target, if the read asks for it, which every key
+/// and value hold but for the origin, which only `entry_by_created/1`'s value
+/// holds. A read that scans instead has all of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryKeyRow {
     pub id: CanonicalEntryId,
@@ -618,27 +645,27 @@ pub struct EntryKeyRow {
 /// ([`StatusCreatedRead`], [`StatusTransitionedRead`], [`CreatedRead`]), or the
 /// `fallback` iteration of entry statuses if the index can't stand in for it
 /// on the snapshot. `execution` is charged for the index read and learns which
-/// path it took. With `targets`, each row has its entry's target
-/// ([`EntryKeyRow::target`]).
+/// path it took. With `targets`, each row has those fields of its entry's
+/// target ([`EntryKeyRow::target`]).
 #[derive(Clone)]
 pub enum EntryKeyScan {
     StatusCreated {
         read: Arc<StatusCreatedRead>,
         fallback: Arc<KeySelection<EntryStatusKey>>,
         execution: Arc<EntryIndexExecution>,
-        targets: bool,
+        targets: TargetFields,
     },
     StatusTransitioned {
         read: Arc<StatusTransitionedRead>,
         fallback: Arc<KeySelection<EntryStatusKey>>,
         execution: Arc<EntryIndexExecution>,
-        targets: bool,
+        targets: TargetFields,
     },
     Created {
         read: Arc<CreatedRead>,
         fallback: Arc<KeySelection<EntryStatusKey>>,
         execution: Arc<EntryIndexExecution>,
-        targets: bool,
+        targets: TargetFields,
     },
 }
 
@@ -712,7 +739,9 @@ impl CursorScan<EntryKeyRecords> for ReadSnapshot {
         };
         Ok(EntryKeyCursor {
             mode,
-            targets: targets.then(|| Box::new(EntryTargets::new(self.clone()))),
+            targets: targets
+                .any()
+                .then(|| Box::new(EntryTargets::new(self.clone(), targets))),
         })
     }
 }
@@ -838,6 +867,7 @@ mod tests {
                             service: "svc",
                             handler: "run",
                         },
+                        origin: Default::default(),
                     },
                     EntryStateRef {
                         stage: Stage::Inbox,
@@ -961,6 +991,7 @@ mod tests {
                         service: "svc",
                         handler: "run",
                     },
+                    origin: Default::default(),
                 },
                 EntryStateRef {
                     stage: Stage::Inbox,

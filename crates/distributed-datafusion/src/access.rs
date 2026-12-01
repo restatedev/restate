@@ -350,8 +350,9 @@ pub struct Delivered<C> {
 ///   value field's columns, and the columns the reference gives.
 ///
 /// So `entry_by_created/1`'s description covers `created_at`, the service,
-/// the handler and the scope, and what its reference gives, for entries and
-/// invocations alike.
+/// the handler, the scope, the service key, the caller's service and the
+/// limit key, and what its reference gives, for entries and invocations
+/// alike.
 pub fn describe<V, R>(restriction: &IndexRestriction<V>) -> Description<PrimaryColumnOf<V>>
 where
     V: ViewBinding,

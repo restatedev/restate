@@ -125,10 +125,11 @@ fn append_entry_by_queue(builder: &mut EntryByQueueBatchBuilder, value: EntryByQ
 
 crate::define_schema! {
     /// Vqueue entries by creation hour and service, newest created first, each
-    /// with its handler: the entry index `entry_by_created/1`, read instead of
-    /// scanning `sys_invocation_status`. Its columns are the invocation columns
-    /// they restrict. The index also holds state mutations, which have no
-    /// handler and name no invocation; reads skip them. Not shown as a table.
+    /// with its handler, scope, service key, caller service and limit key: the
+    /// entry index `entry_by_created/1`, read instead of scanning
+    /// `sys_invocation_status`. Its columns are the invocation columns they
+    /// restrict. The index also holds state mutations, which have no handler
+    /// and name no invocation; reads skip them. Not shown as a table.
     entry_by_created {
         name: "entry_by_created/1",
         primary: invocation_status::InvocationStatus,
@@ -159,7 +160,13 @@ crate::define_schema! {
             // and proves it. Entries always show theirs.
             canonical_id        => ref gives { id, partition_key },
         }
-        stored { handler => target_handler_name, scope => scope }
+        stored {
+            handler            => target_handler_name,
+            scope              => scope,
+            service_key        => target_service_key,
+            invoked_by_service => invoked_by_service_name,
+            limit_key          => limit_key,
+        }
     }
 }
 
@@ -274,11 +281,12 @@ crate::define_schema! {
 
 crate::define_schema! {
     /// Every vqueue entry by creation hour and service, newest created first,
-    /// each with its handler and scope: the entry index `entry_by_created/1`,
-    /// read instead of scanning `sys_vqueue_entry_status` for the newest or
-    /// oldest entries, or a service's. The services split each hour into runs,
-    /// so no column orders the index as a whole; a read merges an hour's runs
-    /// into creation order. Not shown as a table.
+    /// each with its handler, scope, service key, caller service and limit
+    /// key: the entry index `entry_by_created/1`, read instead of scanning
+    /// `sys_vqueue_entry_status` for the newest or oldest entries, or a
+    /// service's. The services split each hour into runs, so no column orders
+    /// the index as a whole; a read merges an hour's runs into creation order.
+    /// Not shown as a table.
     entry_status_by_created {
         name: "entry_by_created/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
@@ -299,7 +307,13 @@ crate::define_schema! {
                 partition_key, entry_id, canonical_id, sequence_number, entry_kind,
             },
         }
-        stored { handler => target_handler_name, scope => scope }
+        stored {
+            handler            => target_handler_name,
+            scope              => scope,
+            service_key        => target_service_key,
+            invoked_by_service => invoked_by_service_name,
+            limit_key          => limit_key,
+        }
     }
 }
 

@@ -141,6 +141,7 @@ where
                     &in_flight_invocation_metadata
                         .invocation_target
                         .entry_target_ref(),
+                    in_flight_invocation_metadata.entry_origin(),
                 );
 
                 // Backfill for invocations created before creation_seq was introduced

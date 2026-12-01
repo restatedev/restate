@@ -63,7 +63,7 @@ use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
 use restate_storage_api::timer_table::TimerKey;
 use restate_storage_api::timer_table::{Timer, WriteTimerTable};
 use restate_storage_api::vqueue_table::scheduler::{self, YieldReason};
-use restate_storage_api::vqueue_table::{self, EntryKey, Stage};
+use restate_storage_api::vqueue_table::{self, EntryKey, EntryOrigin, Stage};
 use restate_storage_api::vqueue_table::{EntryStatusHeader, ReadVQueueTable, WriteVQueueTable};
 use restate_storage_api::{Result as StorageResult, journal_table};
 use restate_storage_api::{StorageError, journal_table_v2};
@@ -505,7 +505,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                                         .expect("This version does not support yielding vqueues entries other than invocations"),
                                     resume_at: yield_action.next_run_at,
                                     yield_reason: yield_action.reason,
-                                    invocation_target: None,
+                                    invocation_status: None,
                                 }
                                 .apply(self)
                                 .await?;
@@ -1055,6 +1055,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
         .enqueue_new(
             record_unique_ts,
             &metadata.invocation_target.entry_target_ref(),
+            metadata.entry_origin(),
             self.record_lsn,
             metadata.execution_time,
             EntryId::from(invocation_id),
@@ -1951,6 +1952,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     finished_at,
                     &entry_status,
                     &invocation_target.entry_target_ref(),
+                    metadata.entry_origin(),
                     new_status,
                     completion_retention,
                 );
@@ -2107,6 +2109,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     finished_at,
                     &entry_status,
                     &invocation_target.entry_target_ref(),
+                    metadata.entry_origin(),
                     new_status,
                     completion_retention,
                 );
@@ -2828,7 +2831,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 // Submit the journal event if we have one
                 lifecycle::YieldInvocationCommand {
                     invocation_id: &effect.invocation_id,
-                    invocation_target: invocation_status.invocation_target(),
+                    invocation_status: Some(&invocation_status),
                     yield_reason: reason,
                     resume_at,
                 }
@@ -3053,6 +3056,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     record_unique_ts,
                     &state_header,
                     &state_mutation.entry_target_ref(),
+                    EntryOrigin::default(),
                     wait_stats,
                     status,
                 );
@@ -3171,6 +3175,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     .invocation_target()
                     .expect("running invocation has a target")
                     .entry_target_ref(),
+                status.entry_origin(),
                 wait_stats,
                 run_status,
             );
@@ -3217,6 +3222,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     record_unique_ts,
                     &header,
                     &metadata.invocation_target.entry_target_ref(),
+                    metadata.entry_origin(),
                     wait_stats,
                     vqueue_table::Status::Started,
                 );
@@ -4529,6 +4535,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 .vqueue_move_invocation_to_inbox_stage(
                     &invocation_id,
                     &metadata.invocation_target.entry_target_ref(),
+                    metadata.entry_origin(),
                 )
                 .await?;
             // Backfill for invocations created before creation_seq was introduced
@@ -4595,6 +4602,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 now,
                 &header,
                 &metadata.invocation_target.entry_target_ref(),
+                metadata.entry_origin(),
             );
 
             // Backfill for invocations created before creation_seq was introduced
@@ -5287,6 +5295,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
         &mut self,
         invocation_id: &InvocationId,
         entry_target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
     ) -> Result<Seq, Error>
     where
         S: WriteVQueueTable + WriteLockTable + ReadVQueueTable,
@@ -5317,13 +5326,20 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
 
         match header.stage() {
             Stage::Suspended => {
-                vqueue.wake_up(now, &header, entry_target, None, None);
+                vqueue.wake_up(now, &header, entry_target, origin, None, None);
             }
             Stage::Paused => {
-                vqueue.wake_up(now, &header, entry_target, None, None);
+                vqueue.wake_up(now, &header, entry_target, origin, None, None);
             }
             Stage::Running => {
-                vqueue.yield_entry(now, &header, entry_target, None, YieldReason::Unknown);
+                vqueue.yield_entry(
+                    now,
+                    &header,
+                    entry_target,
+                    origin,
+                    None,
+                    YieldReason::Unknown,
+                );
             }
             Stage::Inbox => {
                 // nothing to do if we are already in the inbox
@@ -5360,6 +5376,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
         invocation_id: &InvocationId,
         run_at: Option<RoughTimestamp>,
         entry_target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
         pinned_deployment: Option<DeploymentId>,
     ) -> Result<bool, Error>
     where
@@ -5395,7 +5412,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
         .await?
         .expect("rescheduling in a non-existent vqueue");
 
-        vqueue.reschedule(&header, entry_target, run_at, pinned_deployment);
+        vqueue.reschedule(&header, entry_target, origin, run_at, pinned_deployment);
 
         Ok(is_waiting)
     }
@@ -5466,6 +5483,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
         vqueue.enqueue_new(
             now,
             &input.entry_target_ref(),
+            EntryOrigin::default(),
             self.record_lsn,
             None,
             entry_id,

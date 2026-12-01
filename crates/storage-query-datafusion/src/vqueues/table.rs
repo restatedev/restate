@@ -17,9 +17,9 @@ use datafusion::catalog::TableProvider;
 use restate_partition_store::keys::selection::KeySelection;
 use restate_partition_store::keys::{KeyDecode, KeyDecoder, KeyKind};
 use restate_partition_store::vqueue_table::{
-    EntryRef, EntryStatusRecords, EntryStatusScan, EntryStatusTargetRecords, EntryTargets,
-    FinishedIndexTable, InboxIndexTable, PausedIndexTable, RunningIndexTable, SuspendedIndexTable,
-    TargetSource,
+    EntryRef, EntryStatusRecords, EntryStatusScan, EntryStatusTargetRecords, EntryStatusTargetScan,
+    EntryTargets, FinishedIndexTable, InboxIndexTable, PausedIndexTable, RunningIndexTable,
+    SuspendedIndexTable, TargetSource,
 };
 use restate_partition_store::{PartitionStoreManager, QueryIoExecutor, ReadSnapshot};
 use restate_storage_api::StorageError;
@@ -87,21 +87,19 @@ impl ScanLocalPartition for VQueuesScanner {
         filter: VQueueFilter,
         mut rows: Rows<Self::Builder>,
     ) -> restate_storage_api::Result<ScanOutcome<Rows<Self::Builder>>> {
-        // Only a scan that shows an entry's target resolves them.
-        let targets = rows.builder().reads_targets();
+        // Only a scan that shows an entry's target resolves what it shows.
+        let fields = rows.builder().target_fields();
         if let Some(entry_ids) = filter.entry_ids {
             let stages = filter.stages;
             let in_stages =
                 move |stage: Stage| stages.as_ref().is_none_or(|stages| stages.contains(&stage));
-            let request = Arc::new(EntryStatusScan::from(ScanEntryIdFilter::EntryIdSet(
-                entry_ids.ids,
-            )));
-            return if targets {
+            let scan = EntryStatusScan::from(ScanEntryIdFilter::EntryIdSet(entry_ids.ids));
+            return if fields.any() {
                 rows.read::<EntryStatusTargetRecords>(
                     snapshot,
                     executor,
                     "df-vqueues-status",
-                    request,
+                    Arc::new(EntryStatusTargetScan { scan, fields }),
                     move |builder, (id, header, target)| {
                         if in_stages(header.stage) {
                             let canonical_id = id.canonicalize(header.seq);
@@ -121,7 +119,7 @@ impl ScanLocalPartition for VQueuesScanner {
                     snapshot,
                     executor,
                     "df-vqueues-status",
-                    request,
+                    Arc::new(scan),
                     move |builder, (id, header)| {
                         if in_stages(header.stage) {
                             let canonical_id = id.canonicalize(header.seq);
@@ -151,7 +149,9 @@ impl ScanLocalPartition for VQueuesScanner {
                 continue;
             }
             // The stage tables are grouped by queue: one queue lookup per run.
-            let mut targets = targets.then(|| EntryTargets::new(snapshot.clone()));
+            let mut targets = fields
+                .any()
+                .then(|| EntryTargets::new(snapshot.clone(), fields));
             macro_rules! read_stage {
                 ($table:ty) => {
                     rows.read::<$table>(

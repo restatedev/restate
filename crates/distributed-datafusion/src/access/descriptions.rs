@@ -15,7 +15,7 @@
 //! and whether reads wait for index reads to be switched on. Since then, the
 //! invocations' reader writes the columns their keys hold from the keys alone,
 //! and entries show their targets, which every entry index's keys and values
-//! hold.
+//! hold, and how they were invoked, which `entry_by_created/1`'s values hold.
 
 use restate_partition_store::index::RegisteredIndex;
 use restate_partition_store::invocation_status_table::EntryIndexRead;
@@ -128,6 +128,20 @@ const INVOCATION_COVERS: &[InvocationStatusColumn] = {
     ]
 };
 
+/// The columns only `entry_by_created/1`'s value holds of an invocation: how
+/// it was invoked.
+const INVOCATION_ORIGIN: &[InvocationStatusColumn] = {
+    use InvocationStatusColumn::*;
+    &[TargetServiceKey, InvokedByServiceName, LimitKey]
+};
+
+/// The columns only `entry_by_created/1`'s value holds of an entry: how its
+/// invocation was invoked.
+const ENTRY_ORIGIN: &[VqueueEntryStatusColumn] = {
+    use VqueueEntryStatusColumn::*;
+    &[TargetServiceKey, InvokedByServiceName, LimitKey]
+};
+
 /// The columns every entry index's keys and values hold of an entry: what its
 /// reference gives, and its target.
 const ENTRY_COVERS: &[VqueueEntryStatusColumn] = {
@@ -212,7 +226,7 @@ fn descriptions_state_what_the_planner_hooks_stated() {
         pinned::<StoredCreated>(
             None,
             newest("created_at"),
-            invocation_tags(INVOCATION_COVERS)
+            invocation_tags(&[INVOCATION_COVERS, INVOCATION_ORIGIN].concat())
         ),
         "P1"
     );
@@ -223,7 +237,7 @@ fn descriptions_state_what_the_planner_hooks_stated() {
         pinned::<StoredCreated>(
             None,
             newest("created_at"),
-            tags(&[ENTRY_COVERS, &[CreatedAt]].concat()),
+            tags(&[ENTRY_COVERS, ENTRY_ORIGIN, &[CreatedAt]].concat()),
         ),
         "P2"
     );
@@ -428,7 +442,11 @@ fn capabilities_bound_what_a_description_states() {
     let keys_only = tags(describe::<EntryByCreated, KeysOnly>(&Selection::All.into()));
     assert_eq!(
         keys_only,
-        (false, invocation_tags(INVOCATION_COVERS), false)
+        (
+            false,
+            invocation_tags(&[INVOCATION_COVERS, INVOCATION_ORIGIN].concat()),
+            false
+        )
     );
     // On the status index, the deprecated `status` and `completion_result` show
     // any of several values in the sentinel's lanes: rebuilt from a lane only

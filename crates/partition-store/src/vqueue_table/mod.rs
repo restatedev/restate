@@ -41,11 +41,15 @@ pub(crate) use entry_index::{
     ENTRY_BY_CREATED, ENTRY_BY_STATUS_CREATED, ENTRY_BY_STATUS_TRANSITIONED, ENTRY_INDEXES,
 };
 pub use entry_index::{
-    EntryByCreated, EntryByCreatedKey, EntryByStatusCreated, EntryByStatusCreatedKey,
-    EntryByStatusTransitioned, EntryByStatusTransitionedKey, EntryTargetValue, EntryTargetValueRef,
-    HOUR, hour_bucket, status_indexes_hold,
+    EntryByCreated, EntryByCreatedKey, EntryByCreatedValue, EntryByCreatedValueRef,
+    EntryByStatusCreated, EntryByStatusCreatedKey, EntryByStatusTransitioned,
+    EntryByStatusTransitionedKey, EntryByStatusTransitionedValue,
+    EntryByStatusTransitionedValueRef, EntryTargetValue, EntryTargetValueRef, HOUR, hour_bucket,
+    status_indexes_hold,
 };
-pub use entry_targets::{EntryRef, EntryTarget, EntryTargets, TargetSource};
+pub use entry_targets::{
+    EntryRef, EntryTarget, EntryTargets, IndexedTarget, TargetFields, TargetSource,
+};
 pub use inbox::InboxKey;
 pub use indexed_read::{CreatedRead, IndexedRead, StatusCreatedRead, StatusTransitionedRead};
 pub use input::InputPayloadKey;
@@ -55,6 +59,7 @@ pub use metadata::*;
 pub use read_cursor::{
     EntryKeyCursor, EntryKeyRecords, EntryKeyRow, EntryKeyScan, EntryStatusCursor, EntryStatusKeys,
     EntryStatusRecords, EntryStatusScan, EntryStatusTargetCursor, EntryStatusTargetRecords,
+    EntryStatusTargetScan,
 };
 pub use stage_index::{
     AssembledReference, FinishedIndexBinding, FinishedIndexTable, InboxIndexBinding,

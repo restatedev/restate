@@ -10,6 +10,8 @@
 
 use datafusion::arrow::datatypes::DataType;
 
+use restate_partition_store::vqueue_table::TargetFields;
+
 use crate::table_macro::*;
 
 define_sort_order!(sys_vqueue_entry_status(partition_key));
@@ -162,15 +164,41 @@ define_table!(
     /// the virtual object a state mutation changes; NULL when unscoped. Since
     /// v1.8.2.
     scope: DataType::LargeUtf8,
+
+    /// The key of the virtual object or the workflow ID. Null for regular
+    /// services. A state mutation shows the key of the virtual object whose
+    /// state it changes. As `target_service_key` in `sys_invocation_status`.
+    /// Since v1.8.2.
+    target_service_key: DataType::LargeUtf8,
+
+    /// The name of the caller service, if a service invoked the entry's
+    /// invocation; NULL otherwise, and for a state mutation. As
+    /// `invoked_by_service_name` in `sys_invocation_status`. Since v1.8.2.
+    invoked_by_service_name: DataType::LargeUtf8,
+
+    /// The limit key that was used for the entry's invocation. NULL if no
+    /// limit key was set, and for a state mutation. As `limit_key` in
+    /// `sys_invocation_status`. Since v1.8.2.
+    limit_key: DataType::LargeUtf8,
 ));
 
 impl SysVqueueEntryStatusBuilder {
-    /// Whether the scan shows an entry's target, which it then resolves for
+    /// What the scan shows of an entry's target, which it then resolves for
     /// each entry. Filters stay above the scan (inexact), so a filter's columns
     /// are shown too.
-    pub(crate) fn reads_targets(&self) -> bool {
-        self.arrays.target_service_name.is_some()
-            || self.arrays.target_handler_name.is_some()
-            || self.arrays.scope.is_some()
+    pub(crate) fn target_fields(&self) -> TargetFields {
+        let arrays = &self.arrays;
+        if arrays.target_service_key.is_some()
+            || arrays.invoked_by_service_name.is_some()
+            || arrays.limit_key.is_some()
+        {
+            TargetFields::WithOrigin
+        } else if arrays.target_handler_name.is_some() {
+            TargetFields::Handler
+        } else if arrays.target_service_name.is_some() || arrays.scope.is_some() {
+            TargetFields::Queue
+        } else {
+            TargetFields::None
+        }
     }
 }

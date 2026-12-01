@@ -319,6 +319,17 @@ pub(super) fn append_key_row(
     if let Some(scope) = key.scope {
         row.scope(scope);
     }
+    if let Some(origin) = &key.origin {
+        if let Some(service_key) = origin.target_service_key {
+            row.target_service_key(service_key);
+        }
+        if let Some(caller) = origin.invoked_by_service_name {
+            row.invoked_by_service_name(caller);
+        }
+        if let Some(limit_key) = origin.limit_key {
+            row.limit_key(limit_key);
+        }
+    }
     if let Some(at) = key.created_at {
         row.created_at(at.as_u64() as i64);
     }

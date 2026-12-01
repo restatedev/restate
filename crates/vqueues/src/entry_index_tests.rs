@@ -32,8 +32,8 @@ use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::{EntryStatistics, WaitStats};
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryStatusHeader, ReadVQueueTable,
-    Stage, Status, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryStatusHeader,
+    ReadVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_types::LimitKey;
 use restate_types::config::Configuration;
@@ -245,6 +245,7 @@ async fn entry_index_follows_vqueue_operations() {
         .enqueue_new(
             at(0),
             &target,
+            EntryOrigin::default(),
             1u64,
             None,
             entry_id,
@@ -271,7 +272,7 @@ async fn entry_index_follows_vqueue_operations() {
             .await
             .unwrap()
             .unwrap()
-            .update_entry_metadata(&header, &target, &metadata);
+            .update_entry_metadata(&header, &target, EntryOrigin::default(), &metadata);
         tx.commit().await.unwrap();
         drop(tx);
         assert_eq!(sequence(&store), before + 1, "case {case}: metadata");
@@ -282,6 +283,7 @@ async fn entry_index_follows_vqueue_operations() {
             &EntryContext {
                 qid: &qid,
                 target: &target,
+                origin: Default::default(),
             },
             StoredEntryRef::from_header(&header),
             EntryStateRef {
@@ -315,6 +317,7 @@ async fn entry_index_follows_vqueue_operations() {
                     at(1),
                     &header,
                     &target,
+                    EntryOrigin::default(),
                     None,
                     YieldReason::PartitionLeaderChange,
                 );
@@ -342,6 +345,7 @@ async fn entry_index_follows_vqueue_operations() {
                     at(2),
                     &header,
                     &target,
+                    EntryOrigin::default(),
                     WaitStats::default(),
                     Status::Started,
                 );
@@ -373,14 +377,23 @@ async fn entry_index_follows_vqueue_operations() {
                 at(3),
                 &header,
                 &target,
+                EntryOrigin::default(),
                 Status::Succeeded,
                 Duration::from_secs(1),
             ),
-            1 => queue.end(at(3), &header, &target, Status::Succeeded, Duration::ZERO),
+            1 => queue.end(
+                at(3),
+                &header,
+                &target,
+                EntryOrigin::default(),
+                Status::Succeeded,
+                Duration::ZERO,
+            ),
             _ => queue.run_then_finish(
                 at(3),
                 &header,
                 &target,
+                EntryOrigin::default(),
                 WaitStats::default(),
                 Status::Succeeded,
             ),
@@ -409,6 +422,7 @@ async fn entry_index_follows_vqueue_operations() {
                     &EntryContext {
                         qid: &qid,
                         target: &target,
+                        origin: Default::default(),
                     },
                     StoredEntryRef::from_header(&header),
                 );
@@ -444,6 +458,7 @@ async fn entry_index_moves_with_the_sequence_and_ignores_the_rest() {
         let context = EntryContext {
             qid: &qid,
             target: &target,
+            origin: Default::default(),
         };
         let id = EntryId::new(EntryKind::Invocation, [1; EntryId::REMAINDER_LEN]);
         let base = id.to_base_id(qid.partition_key());
