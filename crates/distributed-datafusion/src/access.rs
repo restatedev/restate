@@ -100,11 +100,13 @@
 //!    `[entry_by_status_transitioned/1, vqueue_stages]`, in no order, without
 //!    a bound.
 //! 3. `SELECT entry_id, status, created_at FROM sys_vqueue_entry_status WHERE
-//!    vqueue_id = 'q' ORDER BY created_at DESC LIMIT 5`: the stage tables come
-//!    first, for a list of queues (G4), in no order. `entry_by_created/1` is
-//!    read for the demand's order (G1), but after an unordered first it ships
-//!    none: `[vqueue_stages, entry_by_created/1]`, without a bound, and the plan
-//!    sorts above the source.
+//!    vqueue_id = 'q' ORDER BY created_at DESC LIMIT 5`: the queue pins its
+//!    partition key, so no index is read but one at a list of points (G0): the
+//!    stage tables, for a list of queues (G4), in no order. `entry_by_created/1`
+//!    would deliver the demand's order (G1), but G0 drops it: a partition that
+//!    can't read the stage tables reads the queue's partition key's entries
+//!    instead. `[vqueue_stages]`, without a bound, and the plan sorts above the
+//!    source.
 //! 4. `SELECT id FROM sys_invocation_status WHERE created_at >= T ORDER BY
 //!    created_at DESC LIMIT 5`: `entry_by_status_created/1` keeps all of its
 //!    lanes, so G1 declines it; it covers the query since T, but the query asks
