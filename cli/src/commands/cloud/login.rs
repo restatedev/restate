@@ -10,6 +10,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use cling::prelude::*;
+use futures::stream::{self, StreamExt};
 use indicatif::ProgressBar;
 use serde::Deserialize;
 use serde_json::json;
@@ -205,6 +206,8 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
     f.finish()
 }
 
+const MAX_DISCOVERY_CONCURRENCY: usize = 8;
+
 /// Every environment of every account the user can reach.
 async fn fetch_environments(client: &CloudClient) -> Result<Vec<CloudEnvironment>> {
     let accounts = with_progress("Listing accounts...", async {
@@ -213,42 +216,76 @@ async fn fetch_environments(client: &CloudClient) -> Result<Vec<CloudEnvironment
     .await
     .context("Failed to list the accounts")?
     .accounts;
-
-    let mut environments = Vec::new();
-    for account in accounts {
-        let listed = with_progress("Listing environments...", async {
-            client
-                .list_environments(&account.account_id)
-                .await?
-                .into_body()
-                .await
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to list the environments of account {}",
-                account.name
-            )
-        })?
-        .environments;
-        for item in listed {
-            let environment = with_progress("Describing environments...", async {
-                client
-                    .describe_environment(&account.account_id, &item.environment_id)
-                    .await?
-                    .into_body()
-                    .await
-            })
-            .await
-            .with_context(|| format!("Failed to describe environment {}", item.name))?;
-            environments.push(CloudEnvironment {
-                account_id: account.account_id.clone(),
-                account_name: account.name.clone(),
-                environment,
-            });
-        }
+    if accounts.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(environments)
+
+    let listed_by_account = with_progress("Listing environments...", async {
+        stream::iter(accounts)
+            .map(|account| async move {
+                let listed = async {
+                    client
+                        .list_environments(&account.account_id)
+                        .await?
+                        .into_body()
+                        .await
+                        .map_err(anyhow::Error::from)
+                }
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to list the environments of account {}",
+                        account.name
+                    )
+                })?;
+                Ok::<_, anyhow::Error>((account, listed.environments))
+            })
+            .buffered(MAX_DISCOVERY_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+    })
+    .await?;
+
+    let env_targets: Vec<_> = listed_by_account
+        .into_iter()
+        .flat_map(|(account, items)| {
+            items
+                .into_iter()
+                .map(move |item| (account.account_id.clone(), account.name.clone(), item))
+        })
+        .collect();
+    if env_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    with_progress("Describing environments...", async {
+        stream::iter(env_targets)
+            .map(|(account_id, account_name, item)| async move {
+                let environment = async {
+                    client
+                        .describe_environment(&account_id, &item.environment_id)
+                        .await?
+                        .into_body()
+                        .await
+                        .map_err(anyhow::Error::from)
+                }
+                .await
+                .with_context(|| format!("Failed to describe environment {}", item.name))?;
+                Ok::<_, anyhow::Error>(CloudEnvironment {
+                    account_id,
+                    account_name,
+                    environment,
+                })
+            })
+            .buffered(MAX_DISCOVERY_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+    })
+    .await
 }
 
 /// Store the user's token under `[global.cloud.users.<id>]`, dropping the single token of
@@ -474,7 +511,183 @@ struct WorkOSAuthenticateResponse {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use axum::{Router, extract::Path, http::StatusCode, routing::post};
+    use tokio::sync::Notify;
+
+    use restate_cli_util::OsEnv;
+
     use super::*;
+    use crate::app::GlobalOpts;
+    use crate::cli_env::{CLI_CONFIG_HOME_ENV, CONFIG_FILENAME};
+
+    struct ConcurrencyGate {
+        expected: usize,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        opened: AtomicBool,
+        notify: Notify,
+    }
+
+    impl ConcurrencyGate {
+        fn new(expected: usize) -> Self {
+            Self {
+                expected,
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                opened: AtomicBool::new(false),
+                notify: Notify::new(),
+            }
+        }
+
+        async fn enter_and_wait(&self) {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(cur, Ordering::SeqCst);
+            if cur >= self.expected {
+                self.opened.store(true, Ordering::Release);
+                self.notify.notify_waiters();
+            } else {
+                loop {
+                    let notified = self.notify.notified();
+                    if self.opened.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                }
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn cloud_test_env(api_base_url: &str) -> CliEnv {
+        let home = restate_test_util::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(CONFIG_FILENAME),
+            format!(
+                "[prof]\nenvironment_type = \"cloud\"\ncloud = {{ api_base_url = \"{api_base_url}\" }}\n"
+            ),
+        )
+        .unwrap();
+        let mut os_env = OsEnv::default();
+        os_env.insert(CLI_CONFIG_HOME_ENV, home.path().display().to_string());
+        CliEnv::load_from_env(
+            &os_env,
+            &GlobalOpts {
+                profile: Some(figment::Profile::new("prof")),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_environments_runs_concurrently_within_limit_and_preserves_order() {
+        let list_gate = Arc::new(ConcurrencyGate::new(4));
+        let describe_gate = Arc::new(ConcurrencyGate::new(MAX_DISCOVERY_CONCURRENCY));
+        let fail_env = Arc::new(AtomicBool::new(false));
+
+        let router = Router::new()
+            .route(
+                "/cloud/ListAccounts",
+                post(|| async {
+                    let accounts: Vec<_> = (0..4)
+                        .map(|a| json!({ "accountId": format!("acc_{a}"), "name": format!("Account {a}") }))
+                        .collect();
+                    (StatusCode::OK, axum::response::Json(json!({ "accounts": accounts })))
+                }),
+            )
+            .route(
+                "/cloud/{account_id}/ListEnvironments",
+                post({
+                    let list_gate = Arc::clone(&list_gate);
+                    move |Path(account_id): Path<String>| async move {
+                        list_gate.enter_and_wait().await;
+                        let a = account_id.trim_start_matches("acc_");
+                        let environments: Vec<_> = (0..3)
+                            .map(|e| json!({ "environmentId": format!("env_{a}_{e}"), "name": format!("env-{a}-{e}") }))
+                            .collect();
+                        (StatusCode::OK, axum::response::Json(json!({ "environments": environments })))
+                    }
+                }),
+            )
+            .route(
+                "/cloud/{account_id}/DescribeEnvironment",
+                post({
+                    let describe_gate = Arc::clone(&describe_gate);
+                    let fail_env = Arc::clone(&fail_env);
+                    move |Path(account_id): Path<String>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        let env_id = body["environmentId"].as_str().unwrap().to_owned();
+                        if fail_env.load(Ordering::Relaxed) && env_id == "env_1_1" {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::response::Json(json!({ "message": "boom" })),
+                            );
+                        }
+                        describe_gate.enter_and_wait().await;
+                        let a = account_id.trim_start_matches("acc_");
+                        (
+                            StatusCode::OK,
+                            axum::response::Json(json!({
+                                "environmentId": env_id,
+                                "region": "us-east-2",
+                                "name": format!("env-{a}-{}", env_id.rsplit('_').next().unwrap()),
+                                "ingressBaseUrl": format!("https://{env_id}.ingress.example"),
+                                "adminBaseUrl": format!("https://{env_id}.admin.example"),
+                                "proxyBaseUrl": format!("https://{env_id}.proxy.example"),
+                                "tunnelSrv": "_restate._tcp.example",
+                                "signingPublicKey": "pk_test",
+                            })),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let env = cloud_test_env(&format!("http://{addr}"));
+        let client = CloudClient::with_token(&env, "tok".to_owned()).unwrap();
+
+        let envs = tokio::time::timeout(Duration::from_secs(5), fetch_environments(&client))
+            .await
+            .expect("concurrent discovery should not deadlock")
+            .unwrap();
+
+        let expected: Vec<_> = (0..4)
+            .flat_map(|a| (0..3).map(move |e| (format!("acc_{a}"), format!("env_{a}_{e}"))))
+            .collect();
+        let actual: Vec<_> = envs
+            .into_iter()
+            .map(|e| (e.account_id, e.environment.environment_id))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(list_gate.peak.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            describe_gate.peak.load(Ordering::SeqCst),
+            MAX_DISCOVERY_CONCURRENCY
+        );
+
+        fail_env.store(true, Ordering::Relaxed);
+        let err = tokio::time::timeout(Duration::from_secs(5), fetch_environments(&client))
+            .await
+            .unwrap()
+            .err()
+            .expect("500 from DescribeEnvironment should propagate");
+        assert!(
+            err.to_string()
+                .contains("Failed to describe environment env-1-1"),
+            "{err:#}"
+        );
+
+        server.abort();
+    }
 
     #[test]
     fn resolve_login_cloud_config_handles_custom_and_default_overrides() {
