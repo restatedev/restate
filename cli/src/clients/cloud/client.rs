@@ -82,8 +82,8 @@ pub struct CloudClient {
 
 impl CloudClient {
     /// A client authenticated as the user of the current Cloud profile.
-    pub fn new(env: &CliEnv) -> anyhow::Result<Self> {
-        Self::with_token(env, env.cloud_access_token()?.to_owned())
+    pub async fn new(env: &CliEnv) -> anyhow::Result<Self> {
+        Self::with_token(env, env.cloud_access_token().await?)
     }
 
     /// A client authenticated with `access_token`, e.g. one just obtained by logging in.

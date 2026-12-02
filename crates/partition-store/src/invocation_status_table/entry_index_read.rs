@@ -17,11 +17,12 @@
 //! the hour's runs, one per service it names (or every service with an
 //! invocation in that hour), merged into creation order, and fetches the
 //! invocation of each entry, instead of reading every invocation status of the
-//! partition. The query's conditions on the handler are checked on each key's
-//! value, and the partition keys it names on each entry's ID, so an entry of
-//! another handler, or of another virtual object, is never fetched; every
-//! condition, the handler's included, is checked again on the fetched status.
-//! For a query on `target_handler_name = 'run'`:
+//! partition. The query's conditions on what each key's value holds are checked
+//! there: the handler and the scope, and, in `entry_by_created/1`, the service
+//! key, the caller's service and the limit key. The partition keys it names are
+//! checked on each entry's ID. So an entry of another handler, scope or caller,
+//! or of another virtual object, is never fetched; every condition is checked
+//! again on the fetched status. For a query on `target_handler_name = 'run'`:
 //!
 //! ```text
 //! entry index runs: time, handler     invocation statuses, 25 per multi-get
@@ -127,7 +128,7 @@ use crate::vqueue_table::{
     EntryByStatusCreatedKey, EntryByStatusTransitioned, EntryByStatusTransitionedKey,
     EntryByStatusTransitionedValueRef, EntryStatusKey, EntryTargetValueRef,
 };
-use crate::{ReadSnapshot, Result};
+use crate::{RangeEstimate, ReadSnapshot, Result};
 
 use super::read_cursor::{InvocationEntry, InvocationKeyRow, InvocationOrigin, decode_entry};
 use super::{
@@ -152,8 +153,49 @@ const LIMITS: OrderedRunsLimits = OrderedRunsLimits {
 };
 
 /// Statuses fetched per multi-get, and the window that holds their invocations.
+/// A placeholder, not a measured break-even. A read that checks
+/// ([`EntryIndexRead::scan_wide_ranges`]) scans instead where its keys take
+/// more than `1 / WIDE_RANGE` of the index's.
+///
+/// Each status the read fetches costs about one block read and decompression
+/// once the statuses it touches don't fit in the block cache: a time's
+/// statuses are spread over all of the table's blocks, about 50 to a block,
+/// and a fetch of 25 of them rarely finds two in one block. On a cluster of
+/// 112M invocations in 24 partitions, where a scan read every status block
+/// once in 23 s, three days' 7.5M statuses (10% of the index's bytes, by the
+/// estimate) missed the block cache 4M times and took 28 s.
+const WIDE_RANGE: u64 = 8;
+
 const WINDOW: usize = INVOCATION_STATUS_MULTI_GET_BATCH_SIZE.get();
 const KEY_LEN: usize = InvocationStatusKey::serialized_length_fixed();
+
+/// The conditions of `selection` on `column`, which `take` takes out of their
+/// clauses.
+fn conditions<'a, T: SelectionSchema, V: Clone + 'a>(
+    selection: &'a Selection<T>,
+    column: T::Column,
+    take: impl Fn(&'a T::Clause) -> Option<&'a ValuePredicate<V>>,
+) -> Box<[ValuePredicate<V>]> {
+    match selection {
+        Selection::Predicates(predicates) => predicates
+            .for_column(column)
+            .iter()
+            .filter_map(take)
+            .cloned()
+            .collect(),
+        Selection::All | Selection::Empty => Box::default(),
+    }
+}
+
+/// The conditions of `$selection` on the column of the clause variant `$clause`.
+macro_rules! conditions_on {
+    ($selection:expr, $column:expr, $clause:path) => {
+        conditions($selection, $column, |clause| match clause {
+            $clause(predicate) => Some(predicate),
+            _ => None,
+        })
+    };
+}
 
 /// How a read of the entry index went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +217,9 @@ pub enum ScanReason {
     NotComplete,
     /// Finding the runs takes more than one read allows.
     TooManyRuns,
+    /// The read spans more of the index than a read that fetches every status
+    /// in it should, by RocksDB's estimate ([`EntryIndexRead::scan_wide_ranges`]).
+    WideRange,
 }
 
 /// What one execution of an entry-index read charges and reports. The read takes
@@ -187,6 +232,9 @@ pub(crate) struct Execution {
     pub(crate) fetched: Box<dyn Fn(usize, u64) + Send>,
     /// Learns how many references the read skipped: missing or stale.
     pub(crate) skipped: Box<dyn Fn(u64) + Send>,
+    /// Learns RocksDB's estimate of the index's keys the read spans, if it
+    /// checked one ([`EntryIndexRead::scan_wide_ranges`]).
+    pub(crate) estimated: Box<dyn FnOnce(RangeEstimate) + Send>,
 }
 
 impl EntryIndexExecution {
@@ -206,7 +254,18 @@ impl EntryIndexExecution {
             chosen: Box::new(chosen),
             fetched: Box::new(fetched),
             skipped: Box::new(|_| {}),
+            estimated: Box::new(|_| {}),
         })))
+    }
+
+    /// Also tells `estimated` RocksDB's estimate of the index's keys the read
+    /// spans, for a read that checks it before it opens
+    /// ([`EntryIndexRead::scan_wide_ranges`]).
+    pub fn with_estimated(self, estimated: impl FnOnce(RangeEstimate) + Send + 'static) -> Self {
+        if let Some(execution) = self.0.lock().expect("not poisoned").as_mut() {
+            execution.estimated = Box::new(estimated);
+        }
+        self
     }
 
     /// Also tells `skipped` how many references the read skips, for a read that
@@ -278,8 +337,12 @@ pub struct EntryIndexRead {
 }
 
 enum IndexRead {
-    /// `entry_by_created/1`.
-    Created(Arc<KeySelection<EntryByCreatedKey>>),
+    /// `entry_by_created/1`, and whether to scan instead where the read spans
+    /// much of it ([`EntryIndexRead::scan_wide_ranges`]).
+    Created {
+        selection: Arc<KeySelection<EntryByCreatedKey>>,
+        scan_wide: bool,
+    },
     /// `entry_by_status_created/1`, a lane per stage and status.
     Status(StatusLanes<EntryByStatusCreatedKey>),
     /// `entry_by_status_transitioned/1`, a lane per stage and status.
@@ -290,15 +353,11 @@ impl EntryIndexRead {
     /// A read of `entry_by_created/1`.
     pub fn prepare(selection: &Selection<EntryIndex>, direction: ReadDirection) -> Result<Self> {
         Ok(Self {
-            index: IndexRead::Created(Arc::new(EntryByCreatedKey::prepare_candidates(selection)?)),
-            conditions: Arc::new(EntryConditions::of(
-                selection,
-                EntryIndexColumn::TargetHandlerName,
-                |clause| match clause {
-                    EntryIndexClause::TargetHandlerName(predicate) => Some(predicate),
-                    _ => None,
-                },
-            )),
+            index: IndexRead::Created {
+                selection: Arc::new(EntryByCreatedKey::prepare_candidates(selection)?),
+                scan_wide: false,
+            },
+            conditions: Arc::new(EntryConditions::created(selection)),
             direction,
         })
     }
@@ -317,13 +376,17 @@ impl EntryIndexRead {
         )?;
         Ok(Self {
             index: IndexRead::Status(lanes),
-            conditions: Arc::new(EntryConditions::of(
-                selection,
-                StatusIndexColumn::TargetHandlerName,
-                |clause| match clause {
-                    StatusIndexClause::TargetHandlerName(predicate) => Some(predicate),
-                    _ => None,
-                },
+            conditions: Arc::new(EntryConditions::of_target(
+                conditions_on!(
+                    selection,
+                    StatusIndexColumn::TargetHandlerName,
+                    StatusIndexClause::TargetHandlerName
+                ),
+                conditions_on!(
+                    selection,
+                    StatusIndexColumn::Scope,
+                    StatusIndexClause::Scope
+                ),
             )),
             direction,
         })
@@ -345,16 +408,35 @@ impl EntryIndexRead {
         )?;
         Ok(Self {
             index: IndexRead::Transitioned(lanes),
-            conditions: Arc::new(EntryConditions::of(
-                selection,
-                TransitionIndexColumn::TargetHandlerName,
-                |clause| match clause {
-                    TransitionIndexClause::TargetHandlerName(predicate) => Some(predicate),
-                    _ => None,
-                },
+            conditions: Arc::new(EntryConditions::of_target(
+                conditions_on!(
+                    selection,
+                    TransitionIndexColumn::TargetHandlerName,
+                    TransitionIndexClause::TargetHandlerName
+                ),
+                conditions_on!(
+                    selection,
+                    TransitionIndexColumn::Scope,
+                    TransitionIndexClause::Scope
+                ),
             )),
             direction,
         })
+    }
+
+    /// Makes a read of `entry_by_created/1` scan the statuses instead, before
+    /// it returns anything, on a partition where RocksDB estimates that its
+    /// keys take more than an eighth of the index's ([`WIDE_RANGE`]), such as
+    /// the invocations of the last month. For a read that fetches every status
+    /// in its range, with no LIMIT to stop it early: each status fetched
+    /// through the index costs a random read, several times what a scan pays
+    /// for one in key order. The estimate is coarse, so a range near the
+    /// threshold may go either way. A read of another index ignores this.
+    pub fn scan_wide_ranges(mut self) -> Self {
+        if let IndexRead::Created { scan_wide, .. } = &mut self.index {
+            *scan_wide = true;
+        }
+        self
     }
 
     /// Restricts the read to invocations under the partition keys `keys`
@@ -373,7 +455,7 @@ impl EntryIndexRead {
     /// index is Complete.
     pub fn unusable(&self, snapshot: &ReadSnapshot) -> Result<Option<ScanReason>> {
         let definition = match self.index {
-            IndexRead::Created(_) => EntryByCreated::DEFINITION,
+            IndexRead::Created { .. } => EntryByCreated::DEFINITION,
             IndexRead::Status(_) => EntryByStatusCreated::DEFINITION,
             IndexRead::Transitioned(_) => EntryByStatusTransitioned::DEFINITION,
         };
@@ -393,7 +475,7 @@ impl EntryIndexRead {
     fn retained_bytes(&self) -> usize {
         self.conditions.retained_bytes()
             + match &self.index {
-                IndexRead::Created(selection) => selection.shared_retained_bytes(),
+                IndexRead::Created { selection, .. } => selection.shared_retained_bytes(),
                 IndexRead::Status(lanes) => lanes.retained_bytes(),
                 IndexRead::Transitioned(lanes) => lanes.retained_bytes(),
             }
@@ -401,36 +483,67 @@ impl EntryIndexRead {
 }
 
 /// What an entry must meet before its status is fetched: the selection's
-/// conditions on the handler, which both indexes keep in each key's value, and
-/// the partition keys the read is restricted to
-/// ([`EntryIndexRead::with_partition_keys`]), which each entry's ID tells. An
-/// entry that fails one is skipped. The caller's predicate still checks the
-/// fetched status.
+/// conditions on the columns each key's value holds, and the partition keys
+/// the read is restricted to ([`EntryIndexRead::with_partition_keys`]), which
+/// each entry's ID tells. Every index's values hold the handler and the scope;
+/// `entry_by_created/1`'s also the service key, the caller's service and the
+/// limit key. An entry that fails one is skipped without fetching its status,
+/// so a page of one caller's invocations, or of a range of scopes, fetches
+/// only theirs. The caller's predicate still checks every fetched status.
+///
+/// For example, `invoked_by_service_name = 'Edge'` skips an entry whose value
+/// holds the caller `Billing`, or no caller, and fetches one whose value holds
+/// `Edge`.
 #[derive(Clone)]
 struct EntryConditions {
     handlers: Box<[ValuePredicate<ReString>]>,
+    scopes: Box<[ValuePredicate<Option<ReString>>]>,
+    service_keys: Box<[ValuePredicate<Option<ReString>>]>,
+    callers: Box<[ValuePredicate<Option<ReString>>]>,
+    limit_keys: Box<[ValuePredicate<Option<ReString>>]>,
     partition_keys: PartitionKeyFilter,
 }
 
 impl EntryConditions {
-    /// The conditions of `selection` on `column`, the handler, which
-    /// `handler` takes out of their clauses.
-    fn of<'a, T: SelectionSchema>(
-        selection: &'a Selection<T>,
-        column: T::Column,
-        handler: impl Fn(&'a T::Clause) -> Option<&'a ValuePredicate<ReString>>,
+    /// The conditions of a read of `entry_by_created/1`, on every column its
+    /// values hold.
+    fn created(selection: &Selection<EntryIndex>) -> Self {
+        use EntryIndexClause as Clause;
+        use EntryIndexColumn as Column;
+        Self {
+            handlers: conditions_on!(
+                selection,
+                Column::TargetHandlerName,
+                Clause::TargetHandlerName
+            ),
+            scopes: conditions_on!(selection, Column::Scope, Clause::Scope),
+            service_keys: conditions_on!(
+                selection,
+                Column::TargetServiceKey,
+                Clause::TargetServiceKey
+            ),
+            callers: conditions_on!(
+                selection,
+                Column::InvokedByServiceName,
+                Clause::InvokedByServiceName
+            ),
+            limit_keys: conditions_on!(selection, Column::LimitKey, Clause::LimitKey),
+            partition_keys: PartitionKeyFilter::ALL,
+        }
+    }
+
+    /// The conditions of a read of a status index, on the handler and the
+    /// scope, which its values hold.
+    fn of_target(
+        handlers: Box<[ValuePredicate<ReString>]>,
+        scopes: Box<[ValuePredicate<Option<ReString>>]>,
     ) -> Self {
-        let handlers = match selection {
-            Selection::Predicates(predicates) => predicates
-                .for_column(column)
-                .iter()
-                .filter_map(handler)
-                .cloned()
-                .collect(),
-            Selection::All | Selection::Empty => Box::default(),
-        };
         Self {
             handlers,
+            scopes,
+            service_keys: Box::default(),
+            callers: Box::default(),
+            limit_keys: Box::default(),
             partition_keys: PartitionKeyFilter::ALL,
         }
     }
@@ -441,49 +554,117 @@ impl EntryConditions {
         if !self.partition_keys.admits(id.partition_key()) {
             return Ok(false);
         }
-        if self.handlers.is_empty() {
+        if self.handlers.is_empty()
+            && self.scopes.is_empty()
+            && self.service_keys.is_empty()
+            && self.callers.is_empty()
+            && self.limit_keys.is_empty()
+        {
             return Ok(true);
         }
-        let handler = value
-            .decode()?
-            .handler
-            .ok_or(StorageError::DataIntegrityError)?;
-        Ok(self.handlers.iter().all(|predicate| match predicate {
-            ValuePredicate::Equal(expected) => expected.as_str() == handler,
-            ValuePredicate::In(values) => values.iter().any(|value| value.as_str() == handler),
-            ValuePredicate::Range { lower, upper } => RangeBounds::<str>::contains(
-                &(
-                    lower.as_ref().map(ReString::as_str),
-                    upper.as_ref().map(ReString::as_str),
-                ),
-                handler,
-            ),
-        }))
+        let target = value.decode()?;
+        if !self.handlers.is_empty() {
+            let handler = target.handler.ok_or(StorageError::DataIntegrityError)?;
+            if !self
+                .handlers
+                .iter()
+                .all(|predicate| holds(predicate, handler))
+            {
+                return Ok(false);
+            }
+        }
+        let all = |predicates: &[ValuePredicate<Option<ReString>>], value: Option<&str>| {
+            predicates
+                .iter()
+                .all(|predicate| holds_nullable(predicate, value))
+        };
+        if !all(&self.scopes, target.scope) {
+            return Ok(false);
+        }
+        // Only `entry_by_created/1`'s values hold how the invocation was
+        // invoked, and only its reads have conditions on it.
+        let Some(origin) = target.origin else {
+            return Ok(true);
+        };
+        Ok(all(&self.service_keys, origin.target_service_key)
+            && all(&self.callers, origin.invoked_by_service_name)
+            && all(&self.limit_keys, origin.limit_key))
     }
 
     /// Everything the shared conditions hold, the two reference counts of
     /// their `Arc` included.
     fn retained_bytes(&self) -> usize {
-        let string = |value: &ReString| value.len();
-        let heap = |predicate: &ValuePredicate<ReString>| match predicate {
-            ValuePredicate::Equal(value) => string(value),
-            ValuePredicate::In(values) => {
-                values.capacity() * std::mem::size_of::<ReString>()
-                    + values.iter().map(string).sum::<usize>()
-            }
-            ValuePredicate::Range { lower, upper } => [lower, upper]
-                .into_iter()
-                .map(|bound| match bound {
-                    Bound::Included(value) | Bound::Excluded(value) => string(value),
-                    Bound::Unbounded => 0,
-                })
-                .sum(),
+        let nullable = |value: &Option<ReString>| value.as_ref().map_or(0, |value| value.len());
+        let nullable_heap = |predicates: &[ValuePredicate<Option<ReString>>]| {
+            std::mem::size_of_val(predicates)
+                + predicates
+                    .iter()
+                    .map(|predicate| predicate_heap(predicate, nullable))
+                    .sum::<usize>()
         };
         std::mem::size_of::<Self>()
             + 2 * std::mem::size_of::<usize>()
             + std::mem::size_of_val(&*self.handlers)
-            + self.handlers.iter().map(heap).sum::<usize>()
+            + self
+                .handlers
+                .iter()
+                .map(|predicate| predicate_heap(predicate, |value: &ReString| value.len()))
+                .sum::<usize>()
+            + nullable_heap(&self.scopes)
+            + nullable_heap(&self.service_keys)
+            + nullable_heap(&self.callers)
+            + nullable_heap(&self.limit_keys)
             + self.partition_keys.heap_bytes()
+    }
+}
+
+/// Whether `value` meets `predicate`.
+fn holds(predicate: &ValuePredicate<ReString>, value: &str) -> bool {
+    match predicate {
+        ValuePredicate::Equal(expected) => expected.as_str() == value,
+        ValuePredicate::In(values) => values.iter().any(|expected| expected.as_str() == value),
+        ValuePredicate::Range { lower, upper } => RangeBounds::<str>::contains(
+            &(
+                lower.as_ref().map(ReString::as_str),
+                upper.as_ref().map(ReString::as_str),
+            ),
+            value,
+        ),
+    }
+}
+
+/// Whether `value`, `None` for NULL, meets `predicate` on a nullable column. A
+/// condition orders NULL before every string, as `Option` does
+/// ([`ValuePredicate::matches`]): `scope IS NULL` is `Equal(None)`, and
+/// `scope >= 'a'` excludes NULL.
+fn holds_nullable(predicate: &ValuePredicate<Option<ReString>>, value: Option<&str>) -> bool {
+    fn text(expected: &Option<ReString>) -> Option<&str> {
+        expected.as_deref()
+    }
+    match predicate {
+        ValuePredicate::Equal(expected) => text(expected) == value,
+        ValuePredicate::In(values) => values.iter().any(|expected| text(expected) == value),
+        ValuePredicate::Range { lower, upper } => RangeBounds::<Option<&str>>::contains(
+            &(lower.as_ref().map(text), upper.as_ref().map(text)),
+            &value,
+        ),
+    }
+}
+
+/// The heap bytes of `predicate`, whose values each hold `bytes`.
+fn predicate_heap<V>(predicate: &ValuePredicate<V>, bytes: impl Fn(&V) -> usize) -> usize {
+    match predicate {
+        ValuePredicate::Equal(value) => bytes(value),
+        ValuePredicate::In(values) => {
+            values.capacity() * std::mem::size_of::<V>() + values.iter().map(&bytes).sum::<usize>()
+        }
+        ValuePredicate::Range { lower, upper } => [lower, upper]
+            .into_iter()
+            .map(|bound| match bound {
+                Bound::Included(value) | Bound::Excluded(value) => bytes(value),
+                Bound::Unbounded => 0,
+            })
+            .sum(),
     }
 }
 
@@ -788,12 +969,24 @@ impl EntryIndexCursor {
             memory,
             chosen,
             fetched,
+            estimated,
             ..
         } = execution.take()?;
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened = Self::try_open(snapshot, read, memory, hands, &mut discovered);
+        let mut estimate = None;
+        let opened = Self::try_open(
+            snapshot,
+            read,
+            memory,
+            hands,
+            &mut discovered,
+            &mut estimate,
+        );
+        if let Some(estimate) = estimate {
+            estimated(estimate);
+        }
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -835,9 +1028,20 @@ impl EntryIndexCursor {
         memory: SharedMemory,
         hands: Hands,
         discovered: &mut u64,
+        estimate: &mut Option<RangeEstimate>,
     ) -> Result<Opened> {
         if let Some(reason) = read.unusable(snapshot)? {
             return Ok(Opened::Scan(reason, 0));
+        }
+        if let IndexRead::Created {
+            selection,
+            scan_wide: true,
+        } = &read.index
+        {
+            *estimate = snapshot.approximate_range::<EntryByCreated>(selection)?;
+            if estimate.is_some_and(|estimate| estimate.wider_than(WIDE_RANGE)) {
+                return Ok(Opened::Scan(ScanReason::WideRange, 0));
+            }
         }
         // The caller's selections, their handler conditions included, and the
         // window with its keys, before the window is allocated. A keys-only
@@ -859,7 +1063,7 @@ impl EntryIndexCursor {
                 },
         )?;
         let lanes = match &read.index {
-            IndexRead::Created(selection) => {
+            IndexRead::Created { selection, .. } => {
                 let discovery = snapshot.ordered_runs_counted::<EntryByCreated>(
                     Arc::clone(selection),
                     RUN_FIELDS,
@@ -2086,5 +2290,328 @@ mod tests {
         assert!(EntryIndexCursor::open(&snapshot, &wide, &opening).is_err());
         assert!(path.try_recv().is_err(), "a failed open chooses no path");
         assert_eq!(refusing.now(), 0, "a refused open holds nothing");
+    }
+
+    /// A read checks every condition on a column the index's values hold before
+    /// it fetches a status: the scope, as a point, a prefix or NULL, through
+    /// every index, and, through `entry_by_created/1`, the service key, the
+    /// caller's service and the limit key. Only the matching entries' statuses
+    /// are fetched, and every one of them is returned.
+    #[restate_core::test]
+    async fn value_conditions_skip_entries_before_their_statuses_are_fetched() {
+        use std::collections::BTreeSet;
+        use std::ops::Bound::{Excluded, Included};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use restate_storage_query_api::tables::index::{
+            EntryByStatusCreatedClause, EntryByStatusTransitionedClause,
+        };
+        use restate_types::Scope;
+        use restate_types::invocation::{Source, VirtualObjectHandlerType};
+
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let mut store = manager
+            .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+            .await
+            .unwrap();
+        let mut config = Configuration::default();
+        config.common.experimental.set_indexes(true);
+        store.mark_fully_migrated_to_vqueues().await;
+        store
+            .verify_and_run_migrations(CancellationToken::new(), &config)
+            .await
+            .unwrap();
+
+        // 24 finished invocations of an object S: by turns unscoped, in scope
+        // tenant-a and in tenant-b; every other one called by Edge; limit keys
+        // acme/eu, acme, none, none; object keys k0 and k1.
+        const BASE: u64 = 1_744_010_000_000;
+        let scope = |n: u64| [None, Some("tenant-a"), Some("tenant-b")][(n % 3) as usize];
+        let caller = |n: u64| n.is_multiple_of(2).then_some("Edge");
+        let limit_key = |n: u64| [Some("acme/eu"), Some("acme"), None, None][(n % 4) as usize];
+        let object_key = |n: u64| format!("k{}", n % 2);
+        let mut tx = store.transaction();
+        for n in 0..24u64 {
+            let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
+            let target = InvocationTarget::virtual_object(
+                "S",
+                object_key(n),
+                "h",
+                VirtualObjectHandlerType::Exclusive,
+            )
+            .with_scope(scope(n).map(|scope| Scope::try_non_interned(scope).unwrap()));
+            let created = MillisSinceEpoch::new(BASE + n);
+            let mut completed = CompletedInvocation::mock_neo();
+            completed.invocation_target = target.clone();
+            completed.timestamps = StatusTimestamps::init(created);
+            completed.creation_seq = Some(Seq::new(n));
+            if let Some(caller) = caller(n) {
+                completed.source = Source::Service(
+                    InvocationId::from_parts(1, InvocationUuid::from_u128(999)),
+                    InvocationTarget::service(caller, "route"),
+                );
+            }
+            if let Some(limit_key) = limit_key(n) {
+                completed.limit_key = limit_key.parse().unwrap();
+            }
+            let status = InvocationStatus::Completed(completed);
+            tx.put_invocation_status(&id, &status).unwrap();
+            let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+            let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &VQueueId::custom(id.partition_key(), "q"),
+                    target: &target.entry_target_ref(),
+                    origin: status.entry_origin(),
+                },
+                EntryStateRef {
+                    stage: Stage::Finished,
+                    status: Status::Succeeded,
+                    entry_key: &key,
+                    metadata: &EntryMetadata::default(),
+                    stats: &EntryStatistics::new(created, key.run_at()),
+                },
+            );
+        }
+        tx.put_state_machine_features(&PersistedFeatures {
+            vqueues: true,
+            ..Default::default()
+        })
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+        let memory = Counting::default();
+        // The invocations a read returns, by their index n, and how many
+        // statuses it fetched.
+        let records = |read: EntryIndexRead| {
+            let fetched = Arc::new(AtomicU64::new(0));
+            let execution = EntryIndexExecution::new(Box::new(memory.clone()), |_| {}, {
+                let fetched = Arc::clone(&fetched);
+                move |statuses, _| {
+                    fetched.fetch_add(statuses as u64, Ordering::Relaxed);
+                }
+            });
+            let mut cursor = EntryIndexCursor::open(&snapshot, &read, &execution)
+                .unwrap()
+                .unwrap();
+            let mut returned = BTreeSet::new();
+            loop {
+                match cursor.advance().unwrap() {
+                    CursorStep::Record => {
+                        let created = cursor.current().unwrap().1.inner.creation_time;
+                        returned.insert(created - BASE);
+                    }
+                    CursorStep::Skipped => {}
+                    CursorStep::Done => break,
+                }
+            }
+            drop(cursor);
+            (returned, fetched.load(Ordering::Relaxed))
+        };
+        let expected = |keep: &dyn Fn(u64) -> bool| (0..24).filter(|n| keep(*n)).collect();
+        let text = |value: &str| Some(ReString::from(value));
+        let created = |clause: EntryIndexClause| {
+            EntryIndexRead::prepare(&Selection::All.and(clause), ReadDirection::Forward).unwrap()
+        };
+
+        // A condition, its clause, and the invocations it keeps.
+        type Case<'a> = (&'a str, EntryIndexClause, &'a dyn Fn(u64) -> bool);
+        #[rustfmt::skip]
+        let cases: [Case<'_>; 7] = [
+            ("scope = 'tenant-a'",
+                EntryIndexClause::Scope(ValuePredicate::Equal(text("tenant-a"))),
+                &|n| scope(n) == Some("tenant-a")),
+            ("scope LIKE 'tenant-%'",
+                EntryIndexClause::Scope(ValuePredicate::Range {
+                    lower: Included(text("tenant-")),
+                    upper: Excluded(text("tenant.")),
+                }),
+                &|n| scope(n).is_some()),
+            ("scope IS NULL",
+                EntryIndexClause::Scope(ValuePredicate::Equal(None)),
+                &|n| scope(n).is_none()),
+            ("target_service_key = 'k1'",
+                EntryIndexClause::TargetServiceKey(ValuePredicate::Equal(text("k1"))),
+                &|n| object_key(n) == "k1"),
+            ("invoked_by_service_name = 'Edge'",
+                EntryIndexClause::InvokedByServiceName(ValuePredicate::Equal(text("Edge"))),
+                &|n| caller(n).is_some()),
+            ("invoked_by_service_name IS NULL",
+                EntryIndexClause::InvokedByServiceName(ValuePredicate::Equal(None)),
+                &|n| caller(n).is_none()),
+            ("limit_key IN ('acme', 'beta')",
+                EntryIndexClause::LimitKey(ValuePredicate::In(vec![text("acme"), text("beta")])),
+                &|n| limit_key(n) == Some("acme")),
+        ];
+        for (condition, clause, keep) in cases {
+            let want: BTreeSet<u64> = expected(keep);
+            let (returned, fetched) = records(created(clause));
+            assert_eq!(returned, want, "{condition}");
+            assert_eq!(
+                fetched,
+                want.len() as u64,
+                "{condition}: only matches are fetched"
+            );
+        }
+        // Conditions on several columns all apply.
+        let (returned, fetched) = records(
+            EntryIndexRead::prepare(
+                &Selection::All
+                    .and(EntryIndexClause::Scope(ValuePredicate::Equal(text(
+                        "tenant-a",
+                    ))))
+                    .and(EntryIndexClause::InvokedByServiceName(
+                        ValuePredicate::Equal(text("Edge")),
+                    )),
+                ReadDirection::Forward,
+            )
+            .unwrap(),
+        );
+        let want: BTreeSet<u64> =
+            expected(&|n| scope(n) == Some("tenant-a") && caller(n).is_some());
+        assert_eq!((returned, fetched), (want.clone(), want.len() as u64));
+
+        // The status indexes' values hold the scope too.
+        let want: BTreeSet<u64> = expected(&|n| scope(n) == Some("tenant-b"));
+        let by_status = EntryIndexRead::prepare_by_status(
+            &Selection::All
+                .and(EntryByStatusCreatedClause::Scope(ValuePredicate::Equal(
+                    text("tenant-b"),
+                )))
+                .into(),
+            ReadDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(records(by_status), (want.clone(), want.len() as u64));
+        let by_transition = EntryIndexRead::prepare_by_status_transitioned(
+            &Selection::All
+                .and(EntryByStatusTransitionedClause::Scope(
+                    ValuePredicate::Equal(text("tenant-b")),
+                ))
+                .into(),
+            ReadDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(records(by_transition), (want.clone(), want.len() as u64));
+        assert_eq!(memory.now(), 0, "everything is released at the end");
+    }
+
+    #[restate_core::test]
+    async fn reads_that_check_their_range_scan_where_it_spans_much_of_the_index() {
+        use std::ops::Bound::{Included, Unbounded};
+
+        use restate_types::invocation::VirtualObjectHandlerType;
+
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let mut store = manager
+            .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+            .await
+            .unwrap();
+        let mut config = Configuration::default();
+        config.common.experimental.set_indexes(true);
+        store.mark_fully_migrated_to_vqueues().await;
+        store
+            .verify_and_run_migrations(CancellationToken::new(), &config)
+            .await
+            .unwrap();
+
+        // 8192 finished invocations, flushed, so that the index's keys span
+        // several of the files' blocks.
+        const BASE: u64 = 1_744_010_000_000;
+        const COUNT: u64 = 8192;
+        let mut tx = store.transaction();
+        for n in 0..COUNT {
+            let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
+            let target = InvocationTarget::virtual_object(
+                "S",
+                format!("k{n}"),
+                "h",
+                VirtualObjectHandlerType::Exclusive,
+            );
+            let created = MillisSinceEpoch::new(BASE + n);
+            let mut completed = CompletedInvocation::mock_neo();
+            completed.invocation_target = target.clone();
+            completed.timestamps = StatusTimestamps::init(created);
+            completed.creation_seq = Some(Seq::new(n));
+            let status = InvocationStatus::Completed(completed);
+            tx.put_invocation_status(&id, &status).unwrap();
+            let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+            let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &VQueueId::custom(id.partition_key(), "q"),
+                    target: &target.entry_target_ref(),
+                    origin: status.entry_origin(),
+                },
+                EntryStateRef {
+                    stage: Stage::Finished,
+                    status: Status::Succeeded,
+                    entry_key: &key,
+                    metadata: &EntryMetadata::default(),
+                    stats: &EntryStatistics::new(created, key.run_at()),
+                },
+            );
+        }
+        tx.put_state_machine_features(&PersistedFeatures {
+            vqueues: true,
+            ..Default::default()
+        })
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        store.partition_db().flush_memtables(true).await.unwrap();
+
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+        // The path a read takes, and the estimate it learned, if any.
+        let open = |read: EntryIndexRead| {
+            let path = Arc::new(Mutex::new(None));
+            let estimate = Arc::new(Mutex::new(None));
+            let execution = EntryIndexExecution::new(
+                Box::new(()),
+                {
+                    let path = Arc::clone(&path);
+                    move |chosen| *path.lock().unwrap() = Some(chosen)
+                },
+                |_, _| {},
+            )
+            .with_estimated({
+                let estimate = Arc::clone(&estimate);
+                move |found| *estimate.lock().unwrap() = Some(found)
+            });
+            drop(EntryIndexCursor::open(&snapshot, &read, &execution).unwrap());
+            let path = path.lock().unwrap().take().unwrap();
+            let estimate = estimate.lock().unwrap().take();
+            (path, estimate)
+        };
+        let since = |millis: u64| {
+            EntryIndexRead::prepare(
+                &Selection::All.and(EntryIndexClause::CreatedAt(ValuePredicate::Range {
+                    lower: Included(MillisSinceEpoch::new(millis)),
+                    upper: Unbounded,
+                })),
+                ReadDirection::Forward,
+            )
+            .unwrap()
+        };
+
+        // Since before the first invocation, the read spans the whole index.
+        let (path, estimate) = open(since(BASE).scan_wide_ranges());
+        assert_eq!(path, EntryIndexPath::Scan(ScanReason::WideRange));
+        let estimate = estimate.expect("a read that checks learns the estimate");
+        assert_eq!(estimate.range, estimate.whole);
+        assert!(estimate.whole.files > 0, "{estimate:?}");
+        // Since an hour after the last one, it spans none of it.
+        let (path, estimate) = open(since(BASE + COUNT + 3_600_000).scan_wide_ranges());
+        assert_eq!(path, EntryIndexPath::Index { runs: 0 });
+        let estimate = estimate.unwrap();
+        assert_eq!(estimate.range.total(), 0, "{estimate:?}");
+        // A read that doesn't check reads the index however much it spans.
+        let (path, estimate) = open(since(BASE));
+        assert!(matches!(path, EntryIndexPath::Index { .. }), "{path:?}");
+        assert_eq!(estimate, None);
     }
 }

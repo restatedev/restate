@@ -10,9 +10,10 @@
 
 use anyhow::Result;
 use cling::prelude::*;
+use figment::Profile;
 
-use crate::cli_env::{CliEnv, LOCAL_PROFILE};
-use crate::console::choose;
+use crate::cli_env::{CliConfig, CliEnv, EnvironmentType, LOCAL_PROFILE};
+use crate::console::choose_fuzzy;
 use crate::error::RestateCliError;
 use crate::ui::fmt::{Field, Formatter, IncludeFormatting, Outcome, OutputFormatter};
 
@@ -57,20 +58,20 @@ pub async fn run_use(State(env): State<CliEnv>, opts: &Use) -> Result<()> {
         }
         None => {
             let current = env.saved_profile()?;
-            let labels: Vec<String> = names
-                .iter()
-                .map(|name| {
-                    let mut label = name.clone();
-                    if let Some(summary) = cloud_summary(&doc, name).filter(|s| s != name) {
-                        label.push_str(&format!("  ({summary})"));
-                    }
-                    if current.as_deref() == Some(name.as_str()) {
-                        label.push_str(" (current)");
-                    }
-                    label
-                })
-                .collect();
-            names[choose("Select a profile:", &labels)?].clone()
+            let mut labels = Vec::with_capacity(names.len());
+            for name in &names {
+                let config = CliEnv::profile_config(&env.config_file, &Profile::new(name))?;
+                labels.push(format_profile_label(
+                    &doc,
+                    config.as_ref(),
+                    name,
+                    current.as_deref(),
+                ));
+            }
+            let default_index = current
+                .as_deref()
+                .and_then(|cur| names.iter().position(|name| name == cur));
+            names[choose_fuzzy("Select a profile:", &labels, default_index)?].clone()
         }
     };
 
@@ -130,4 +131,93 @@ fn cloud_summary(doc: &toml_edit::DocumentMut, name: &str) -> Option<String> {
         Some(user) => format!("{user}/{account}/{environment}"),
         None => format!("{account}/{environment}"),
     })
+}
+
+fn short_api_label(url: &url::Url) -> String {
+    if url.scheme() == "https"
+        && url.port().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && let Some(host) = url.host_str()
+    {
+        return host.to_owned();
+    }
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+fn format_profile_label(
+    doc: &toml_edit::DocumentMut,
+    config: Option<&CliConfig>,
+    name: &str,
+    current: Option<&str>,
+) -> String {
+    let mut label = name.to_owned();
+    if let Some(summary) = cloud_summary(doc, name).filter(|s| s != name) {
+        label.push_str(&format!("  ({summary})"));
+    }
+    if let Some(cfg) = config
+        && matches!(cfg.environment_type, EnvironmentType::Cloud)
+        && let Some(url) = cfg.cloud.custom_api_base_url()
+    {
+        label.push_str(&format!(" [{}]", short_api_label(url)));
+    }
+    if current == Some(name) {
+        label.push_str(" (current)");
+    }
+    label
+}
+
+#[cfg(test)]
+mod tests {
+    use restate_cli_util::OsEnv;
+
+    use super::*;
+    use crate::app::GlobalOpts;
+    use crate::cli_env::{CLI_CONFIG_HOME_ENV, CONFIG_FILENAME};
+
+    #[test]
+    fn format_profile_label_includes_custom_api_endpoint_only_when_overridden() {
+        let toml = concat!(
+            "[global.cloud.users.u1]\nemail = \"pavel@restate.dev\"\naccess_token = \"tok\"\n\n",
+            "[prod_prof]\nenvironment_type = \"cloud\"\ncloud = { user_id = \"u1\", account_id = \"a1\", account_name = \"acct\", environment_id = \"e1\", environment_name = \"prod\" }\n\n",
+            "[dev_prof]\nenvironment_type = \"cloud\"\ncloud = { user_id = \"u1\", account_id = \"a2\", account_name = \"acct\", environment_id = \"e2\", environment_name = \"hooks\", api_base_url = \"https://api.dev.restate.cloud\" }\n\n",
+            "[local_api_prof]\nenvironment_type = \"cloud\"\ncloud = { user_id = \"u1\", account_id = \"a3\", account_name = \"acct\", environment_id = \"e3\", environment_name = \"test\", api_base_url = \"http://127.0.0.1:8080\" }\n",
+        );
+        let doc: toml_edit::DocumentMut = toml.parse().unwrap();
+        let home = restate_test_util::tempdir().unwrap();
+        std::fs::write(home.path().join(CONFIG_FILENAME), toml).unwrap();
+        let mut os_env = OsEnv::default();
+        os_env.insert(CLI_CONFIG_HOME_ENV, home.path().display().to_string());
+        let env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
+
+        let cfg =
+            |name: &str| CliEnv::profile_config(&env.config_file, &Profile::new(name)).unwrap();
+
+        assert_eq!(
+            format_profile_label(&doc, cfg("local").as_ref(), "local", Some("dev_prof")),
+            "local"
+        );
+        assert_eq!(
+            format_profile_label(
+                &doc,
+                cfg("prod_prof").as_ref(),
+                "prod_prof",
+                Some("dev_prof")
+            ),
+            "prod_prof  (pavel@restate.dev/acct/prod)"
+        );
+        assert_eq!(
+            format_profile_label(&doc, cfg("dev_prof").as_ref(), "dev_prof", Some("dev_prof")),
+            "dev_prof  (pavel@restate.dev/acct/hooks) [api.dev.restate.cloud] (current)"
+        );
+        assert_eq!(
+            format_profile_label(
+                &doc,
+                cfg("local_api_prof").as_ref(),
+                "local_api_prof",
+                Some("dev_prof")
+            ),
+            "local_api_prof  (pavel@restate.dev/acct/test) [http://127.0.0.1:8080]"
+        );
+    }
 }

@@ -440,7 +440,8 @@ async fn cloud_environment(env: &CliEnv) -> Result<(String, url::Url)> {
         .into());
     };
 
-    let proxy_base_url = CloudClient::new(env)?
+    let proxy_base_url = CloudClient::new(env)
+        .await?
         .describe_environment(
             &environment_info.account_id,
             &environment_info.environment_id,

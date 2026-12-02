@@ -123,6 +123,17 @@ pub mod types {
     pub struct GetUserIdentityResponse {
         pub user_id: String,
         pub email: Option<String>,
+        pub name: Option<String>,
+        pub organization: Option<UserIdentityOrganization>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct UserIdentityOrganization {
+        pub organization_id: String,
+        pub name: String,
+        #[serde(default)]
+        pub roles: Vec<String>,
     }
 
     #[derive(Deserialize)]

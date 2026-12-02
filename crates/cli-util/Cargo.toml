@@ -27,7 +27,7 @@ cling = { workspace = true }
 dirs = { version = "7.0.0" }
 comfy-table = { workspace = true }
 crossterm = { workspace = true }
-dialoguer = { workspace = true }
+dialoguer = { workspace = true, features = ["fuzzy-select"] }
 lambda_runtime = "1.0.2"
 serde = { workspace = true }
 tokio = { workspace = true, features = ["time", "process"] }

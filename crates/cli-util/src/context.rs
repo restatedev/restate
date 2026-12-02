@@ -45,6 +45,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use clap_verbosity_flag::log::LevelFilter;
 use tracing::warn;
 use tracing_log::AsTrace;
 
@@ -69,6 +70,7 @@ pub struct CliContext {
     colors_enabled: bool,
     json_output: bool,
     non_interactive: bool,
+    verbose: bool,
     /// The `CI` environment variable is set to a truthy value.
     ci: bool,
 }
@@ -82,6 +84,7 @@ impl Default for CliContext {
             colors_enabled: true,
             json_output: false,
             non_interactive: false,
+            verbose: false,
             ci: false,
         }
     }
@@ -185,6 +188,10 @@ impl CliContext {
             || opts.output.json
             || !std::io::stdin().is_terminal()
             || ci;
+        let verbose = matches!(
+            opts.verbose.log_level_filter(),
+            LevelFilter::Warn | LevelFilter::Info | LevelFilter::Debug | LevelFilter::Trace
+        );
 
         Self {
             confirm_mode: opts.confirm.clone(),
@@ -193,6 +200,7 @@ impl CliContext {
             colors_enabled: colorful,
             json_output: opts.output.json,
             non_interactive,
+            verbose,
             ci,
         }
     }
@@ -252,6 +260,11 @@ impl CliContext {
     /// human-readable tables.
     pub fn json_output(&self) -> bool {
         self.json_output
+    }
+
+    /// Whether increased verbosity (`-v` or higher) was requested.
+    pub fn verbose(&self) -> bool {
+        self.verbose
     }
 
     /// Whether interactive prompts are allowed.

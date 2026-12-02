@@ -1587,6 +1587,61 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             let read = source(mixed).await;
             assert!(read.contains("index=entry_by_status_created/1"), "{read}");
             assert!(metric(&read, "entry_index_statuses") > Some(0), "{read}");
+            // With a column only the statuses hold, the conditions on what the
+            // creation index's values hold still apply to each key before its
+            // status is fetched: only the matching invocations' are.
+            for condition in [
+                "invoked_by_service_name = 'Edge'",
+                "scope >= 'ten' AND scope < 'teo'",
+                "limit_key IN ('tenant/eu', 'other')",
+                "target_service_name = 'Counter' AND target_service_key IN ('k2', 'k5', 'k11')",
+                "scope IS NULL AND invoked_by_service_name IS NULL",
+            ] {
+                let sql = format!(
+                    "SELECT id, modified_at FROM sys_invocation_status WHERE {condition} \
+                     ORDER BY created_at DESC LIMIT 100"
+                );
+                let expected = rows(old.as_ref(), &sql).await;
+                assert!(!expected.is_empty(), "{sql}");
+                assert_eq!(rows(new.as_ref(), &sql).await, expected, "{sql}");
+                let read = source(&sql).await;
+                assert!(read.contains("index=entry_by_created/1"), "{read}");
+                assert_eq!(
+                    metric(&read, "entry_index_statuses"),
+                    Some(expected.len() as u64),
+                    "{read}"
+                );
+            }
+            // Since a time, without a LIMIT, the same (G7): the read fetches
+            // the matching statuses since then, or, where RocksDB estimates
+            // that the keys since then take much of the index, scans instead.
+            for condition in ["TRUE", "invoked_by_service_name = 'Edge'"] {
+                let sql = format!(
+                    "SELECT id, modified_at FROM sys_invocation_status \
+                     WHERE {condition} AND {} ORDER BY id",
+                    since(200)
+                );
+                let expected = rows(old.as_ref(), &sql).await;
+                assert!(!expected.is_empty(), "{sql}");
+                assert_eq!(rows(new.as_ref(), &sql).await, expected, "{sql}");
+                let read = source(&sql).await;
+                assert!(read.contains("index=entry_by_created/1"), "{read}");
+                // The read checked the estimate, of the memtables' keys here.
+                assert!(
+                    metric(&read, "entry_index_bytes_memtables") > Some(0),
+                    "{read}"
+                );
+                let paths = (
+                    metric(&read, "entry_index_reads"),
+                    metric(&read, "entry_index_scans_wide_range"),
+                );
+                assert!(
+                    paths == (Some(1), Some(0))
+                        && metric(&read, "entry_index_statuses") == Some(expected.len() as u64)
+                        || paths == (Some(0), Some(1)),
+                    "{read}"
+                );
+            }
         }
         // `canonical_id` is fetched: the old status shows none.
         let expected = rows(old.as_ref(), canonical).await;

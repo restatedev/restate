@@ -399,20 +399,32 @@ async fn each_table_chooses_its_index_reads_as_today() {
         // No rows asked for, an ORDER BY without a LIMIT included: the status
         // index's keys alone where they hold every column read, since a time
         // (G3) or instead of a scan (G6), here only the failed lane. Not for
-        // `canonical_id`.
+        // `canonical_id`. Since a time, the creation index's statuses after
+        // them (G7), which a partition fetches unless they're much of it.
         ("SELECT id WHERE effective_status = 'failed'",
             "entry_by_status_created/1"),
         ("SELECT id WHERE effective_status = 'failed' ORDER BY created_at DESC NULLS LAST",
             "entry_by_status_created/1"),
         ("SELECT count(*) WHERE stage = 'finished' AND created_at >= T1",
-            "entry_by_status_created/1"),
+            "entry_by_status_created/1, entry_by_created/1"),
         ("SELECT count(*) WHERE effective_status = 'failed' AND created_at >= T1",
-            "entry_by_status_created/1"),
+            "entry_by_status_created/1, entry_by_created/1"),
         ("SELECT count(*) WHERE completed AND transitioned_at >= T1",
             "entry_by_status_transitioned/1"),
         ("SELECT id WHERE transitioned_at >= T1 LIMIT 5",
             "entry_by_status_transitioned/1"),
         ("SELECT canonical_id WHERE stage = 'finished' AND created_at >= T1",
+            "entry_by_created/1"),
+        ("SELECT modified_at WHERE created_at >= T1",
+            "entry_by_created/1"),
+        ("SELECT modified_at WHERE created_at >= T1 ORDER BY modified_at DESC NULLS LAST LIMIT 5",
+            "entry_by_created/1"),
+        // The status index holds the status, the creation index the caller;
+        // neither both.
+        ("SELECT status WHERE invoked_by_service_name = 'Edge' AND created_at >= T1",
+            "entry_by_created/1"),
+        // Up to a time, the statuses of most invocations: a scan.
+        ("SELECT modified_at WHERE created_at <= T1",
             "scan"),
     ];
     #[rustfmt::skip]
@@ -597,10 +609,11 @@ async fn the_same_conditions_choose_alike_on_both_tables() {
         // And for the newest finished, by when they finished.
         (ids, "completed", "stage = 'finished'", "ORDER BY transitioned_at DESC NULLS LAST LIMIT 5",
             "entry_by_status_transitioned/1 (transitioned_at DESC NULLS LAST); bound 5", Alike),
-        // Both read a status index's keys alone; entries the stage tables'
-        // records too.
+        // Both read a status index's keys alone; invocations the creation
+        // index's statuses since the time too (G7), entries the stage tables'
+        // records.
         (count, "stage = 'finished' AND created_at >= T1", "stage = 'finished' AND created_at >= T1", "",
-            "entry_by_status_created/1", Differ("entry_by_status_created/1, vqueue_stages")),
+            "entry_by_status_created/1, entry_by_created/1", Differ("entry_by_status_created/1, vqueue_stages")),
         // Each alternative of the active entries keeps its own lanes, below,
         // which narrow the status index as their union did.
         (("id", "entry_id"), active_invocations.as_str(), active_entries.as_str(), "ORDER BY created_at DESC NULLS LAST LIMIT 250",

@@ -160,7 +160,7 @@ impl AdminClient {
             }
         };
 
-        let bearer_token = env.bearer_token()?.map(str::to_string);
+        let bearer_token = env.bearer_token().await?;
 
         let client = Self {
             inner: raw_client,

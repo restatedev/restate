@@ -82,7 +82,7 @@ pub async fn run_connect_sdk(State(env): State<CliEnv>, opts: &ConnectSdk) -> Re
             .into());
         }
     };
-    let client = CloudClient::new(&env)?;
+    let client = CloudClient::new(&env).await?;
 
     // The coordinates the keys carry besides the API key.
     let environment = client

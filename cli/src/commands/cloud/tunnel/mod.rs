@@ -96,18 +96,20 @@ pub async fn run_tunnel(State(env): State<CliEnv>, opts: &Tunnel) -> Result<()> 
         }
     };
 
-    let bearer_token = match &env.config.bearer_token {
+    let (bearer_token, client) = match &env.config.bearer_token {
         // the user may have specifically set an api token
-        Some(bearer_token) => bearer_token.clone(),
-        None => env.cloud_access_token()?.to_owned(),
+        Some(bearer_token) => (bearer_token.clone(), CloudClient::new(&env).await?),
+        None => {
+            let token = env.cloud_access_token().await?;
+            let client = CloudClient::with_token(&env, token.clone())?;
+            (token, client)
+        }
     };
 
     let mut opts = opts.clone();
     if !opts.no_remote_ports && opts.remote_port.is_empty() {
         opts.remote_port = vec![RemotePort::Ingress, RemotePort::Admin];
     }
-
-    let client = CloudClient::new(&env)?;
 
     let environment_info = client
         .describe_environment(

@@ -48,7 +48,7 @@ pub async fn run_view(State(env): State<CliEnv>, _opts: &View) -> Result<()> {
     Ok(())
 }
 
-const REDACTED_KEYS: [&str; 2] = ["bearer_token", "access_token"];
+const REDACTED_KEYS: [&str; 3] = ["bearer_token", "access_token", "refresh_token"];
 const REDACTED: &str = "<redacted>";
 
 /// Replace the value of every credential key, at any depth, keeping the file's layout.
@@ -82,12 +82,18 @@ mod tests {
 
     #[test]
     fn redacts_tokens_at_any_depth_and_keeps_the_rest() {
-        let config = "[global]\nenvironment = \"prod\"\n\n[global.cloud]\naccess_token = \"eyJ\"\n\n[prod]\nadmin_base_url = \"https://prod:9070\"\nbearer_token = \"secret\"\ncloud = { account_id = \"acc\", access_token = \"x\" }\n";
+        let config = "[global]\nenvironment = \"prod\"\n\n[global.cloud]\naccess_token = \"eyJ\"\n\n[global.cloud.users.u1]\naccess_token = \"at_secret\"\nrefresh_token = \"rt_secret\"\n\n[prod]\nadmin_base_url = \"https://prod:9070\"\nbearer_token = \"secret\"\ncloud = { account_id = \"acc\", access_token = \"x\" }\n";
         let out = redacted(config);
-        assert!(!out.contains("eyJ") && !out.contains("secret") && !out.contains("\"x\""));
+        assert!(
+            !out.contains("eyJ")
+                && !out.contains("at_secret")
+                && !out.contains("rt_secret")
+                && !out.contains("secret")
+                && !out.contains("\"x\"")
+        );
         assert!(out.contains("environment = \"prod\""));
         assert!(out.contains("admin_base_url = \"https://prod:9070\""));
         assert!(out.contains("account_id = \"acc\""));
-        assert_eq!(out.matches(REDACTED).count(), 3);
+        assert_eq!(out.matches(REDACTED).count(), 5);
     }
 }

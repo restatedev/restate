@@ -121,7 +121,8 @@ pub async fn run_curl(State(env): State<CliEnv>, opts: &Curl) -> Result<()> {
         .split_first()
         .expect("clap requires at least one argument");
     let url = ingress_url(&env, path, Tool::Curl)?;
-    let argv = curl_argv(&url, env.bearer_token()?, rest);
+    let token = env.bearer_token().await?;
+    let argv = curl_argv(&url, token.as_deref(), rest);
     exec(Tool::Curl, &url, argv)
 }
 
@@ -137,7 +138,8 @@ pub async fn run_http(State(env): State<CliEnv>, opts: &Http) -> Result<()> {
         .into());
     };
     let url = ingress_url(&env, path, Tool::Httpie)?;
-    let argv = httpie_argv(&url, env.bearer_token()?, method, rest);
+    let token = env.bearer_token().await?;
+    let argv = httpie_argv(&url, token.as_deref(), method, rest);
     exec(Tool::Httpie, &url, argv)
 }
 
