@@ -24,7 +24,10 @@ background jobs doing that work:
   migration (`migration`), with its status (`pending`, `running`, `waiting`,
   `completed` or `cancelled`), its progress and an estimate of when the current
   pass ends (`eta`), the rows it examined and changed, its work time, and its
-  failures with the last error.
+  failures with the last error. `walk` names the pass over the replica's data a
+  running job is part of: indexes that start building together share one walk,
+  and each of their jobs reports the walk's rows examined, work time and
+  failures, so those don't add up across the jobs of one walk.
   `blocked_by` gives the reason the replica last saw for it not to progress:
   `unknown-migration` (the node runs a release that doesn't know the
   migration, for example after a rollback; a release that knows it runs it),
