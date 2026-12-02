@@ -131,6 +131,7 @@ where
                         &invocation_id,
                         None,
                         &metadata.invocation_target.entry_target_ref(),
+                        metadata.entry_origin(),
                         None,
                     )
                     .await?;

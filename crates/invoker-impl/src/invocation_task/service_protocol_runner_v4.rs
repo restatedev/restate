@@ -1932,6 +1932,7 @@ mod tests {
     use restate_types::invocation::FencingToken;
     use restate_types::live::Live;
     use restate_types::time::MillisSinceEpoch;
+    use restate_worker_api::invoker::invocation_reader::ErAttemptMetadata;
 
     use super::*;
     use crate::fair_channel;
@@ -1981,25 +1982,15 @@ mod tests {
         async fn read_er_metadata(
             &mut self,
             _invocation_id: &InvocationId,
-        ) -> Result<
-            Option<restate_worker_api::invoker::invocation_reader::ErAttemptMetadata>,
-            Self::Error,
-        > {
+        ) -> Result<Option<ErAttemptMetadata>, Self::Error> {
             Ok(None)
         }
 
         async fn read_er_input_budgeted(
             &mut self,
             _invocation_id: &InvocationId,
-            _budget: &mut restate_memory::LocalMemoryPool,
-        ) -> Result<
-            Option<(
-                Vec<restate_types::invocation::Header>,
-                Bytes,
-                LocalMemoryLease,
-            )>,
-            Self::Error,
-        > {
+            _budget: &mut LocalMemoryPool,
+        ) -> Result<Option<(Vec<Header>, Bytes, LocalMemoryLease)>, Self::Error> {
             Ok(None)
         }
 

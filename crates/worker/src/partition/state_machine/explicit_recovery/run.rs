@@ -130,6 +130,7 @@ where
             record_unique_ts,
             header,
             &metadata.invocation_target.entry_target_ref(),
+            metadata.entry_origin(),
             wait_stats,
             run_status,
         );
