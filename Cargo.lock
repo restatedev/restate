@@ -9448,7 +9448,7 @@ dependencies = [
 [[package]]
 name = "restate-web-ui"
 version = "1.1.9"
-source = "git+https://github.com/restatedev/restate-web-ui-crate?branch=session-objects-protocol#b51b2106f42297f5604d7a55e37f63402a944f32"
+source = "git+https://github.com/restatedev/restate-web-ui-crate?branch=session-objects-protocol#40c125f3d147cfd102193419858f16133d9a0ce1"
 
 [[package]]
 name = "restate-worker"
