@@ -313,18 +313,6 @@ jobs:
       actions: read
     needs: docker
     steps:
-      - name: Set up Docker containerd snapshotter
-        uses: docker/setup-docker-action@v4.7.0
-        with:
-          version: "v28.5.2"
-          set-host: true
-          daemon-config: |
-            {
-              "features": {
-                "containerd-snapshotter": true
-              }
-            }
-
       ### Get the Restate container image from the Namespace registry
       - name: Log into the Namespace registry
         uses: namespacelabs/nscloud-setup@v0.0.12
@@ -358,18 +346,6 @@ jobs:
       actions: read
     needs: docker
     steps:
-      - name: Set up Docker containerd snapshotter
-        uses: docker/setup-docker-action@v4.7.0
-        with:
-          version: "v28.5.2"
-          set-host: true
-          daemon-config: |
-            {
-              "features": {
-                "containerd-snapshotter": true
-              }
-            }
-
       ### Get the Restate container image from the Namespace registry
       - name: Log into the Namespace registry
         uses: namespacelabs/nscloud-setup@v0.0.12
@@ -410,18 +386,6 @@ jobs:
       actions: read
     needs: docker
     steps:
-      - name: Set up Docker containerd snapshotter
-        uses: docker/setup-docker-action@v4.7.0
-        with:
-          version: "v28.5.2"
-          set-host: true
-          daemon-config: |
-            {
-              "features": {
-                "containerd-snapshotter": true
-              }
-            }
-
       ### Get the Restate container image from the Namespace registry
       - name: Log into the Namespace registry
         uses: namespacelabs/nscloud-setup@v0.0.12
