@@ -188,9 +188,34 @@ pub struct RangeEstimate {
 }
 
 impl RangeEstimate {
-    /// Whether the range takes more than `1 / denominator` of the whole.
-    pub fn wider_than(&self, denominator: u64) -> bool {
-        self.range.total().saturating_mul(denominator) > self.whole.total()
+    /// Whether the range takes more than `share` of the whole.
+    pub fn exceeds(&self, share: Share) -> bool {
+        u128::from(self.range.total()) * u128::from(Share::ALL.0)
+            > u128::from(self.whole.total()) * u128::from(share.0)
+    }
+}
+
+/// A share of a table's or an index's bytes, in millionths: `Share::of(0.125)`
+/// is an eighth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Share(u32);
+
+impl Share {
+    /// Everything: no range exceeds it.
+    pub const ALL: Self = Self(1_000_000);
+
+    /// `fraction` of the whole, clamped to none and all; NaN is none.
+    pub fn of(fraction: f32) -> Self {
+        Self::from_millionths((f64::from(fraction) * f64::from(Self::ALL.0)) as u32)
+    }
+
+    /// `millionths` of the whole, at most all.
+    pub fn from_millionths(millionths: u32) -> Self {
+        Self(millionths.min(Self::ALL.0))
+    }
+
+    pub fn millionths(self) -> u32 {
+        self.0
     }
 }
 

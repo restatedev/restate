@@ -167,10 +167,14 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
                 IndexCandidate {
                     index: ReString::from_static("vqueue_stages"),
                     ordering: Vec::new(),
+                    max_share: None,
+                    sorted_fetch: None,
                 },
                 IndexCandidate {
                     index: ReString::from_static("entry_by_status_created/1"),
                     ordering: Vec::new(),
+                    max_share: None,
+                    sorted_fetch: None,
                 },
             ],
         }),
@@ -512,6 +516,8 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
             candidates: vec![IndexCandidate {
                 index: ReString::from_static("test_index/1"),
                 ordering: Vec::new(),
+                max_share: None,
+                sorted_fetch: None,
             }],
             bound: None,
         },
@@ -671,6 +677,8 @@ fn partition_reads_keep_template_order_only_with_a_lane_per_partition() {
                     descending: true,
                     nulls_first: false,
                 }],
+                max_share: None,
+                sorted_fetch: None,
             }],
         }),
     };
@@ -1030,6 +1038,8 @@ async fn partition_reads_filter_before_emitting_only_without_a_fetch() {
             candidates: vec![IndexCandidate {
                 index: ReString::from_static("test_index/1"),
                 ordering: Vec::new(),
+                max_share: None,
+                sorted_fetch: None,
             }],
         }),
         None,
