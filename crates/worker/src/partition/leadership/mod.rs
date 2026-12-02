@@ -856,7 +856,6 @@ where
                 partition_store.clone(),
                 processor.partition_id(),
                 config.worker.cleanup_interval(),
-                config.worker.cleanup_max_in_flight_purges(),
             );
 
             let cleaner_handle = cleaner.start()?;

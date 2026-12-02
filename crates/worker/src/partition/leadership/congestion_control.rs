@@ -57,8 +57,8 @@ impl Controller {
 pub struct CongestionControl {
     controller: Controller,
     classes: EnumMap<SelfProposerSchedulerFlow, FlowClass>,
-    latency_share: f32,
-    background_share: f32,
+    latency_share: f64,
+    background_share: f64,
     // The records each class may have in flight, as of the controller's current limit.
     shares: EnumMap<FlowClass, usize>,
     // The records the non-latency classes may have in flight together.
@@ -137,9 +137,9 @@ impl CongestionControl {
     /// least one record and one without gets none.
     fn update_shares(&mut self) {
         let limit = self.controller.limit();
-        let share = |class: FlowClass, fraction: f32| {
+        let share = |class: FlowClass, fraction: f64| {
             if self.classes.values().any(|c| *c == class) {
-                ((limit as f64 * fraction as f64).round() as usize).max(1)
+                ((limit as f64 * fraction).round() as usize).max(1)
             } else {
                 0
             }

@@ -4572,7 +4572,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "Delay between a completed invocation's (or its journal's) retention expiry and its actual purge. In steady state the max should stay within about twice `worker.cleanup-interval`; a growing value means cleanup is falling behind (see `worker.cleanup-max-in-flight-purges`).",
+      "description": "Delay between a completed invocation's (or its journal's) retention expiry and its actual purge. In steady state the max should stay within about twice `worker.cleanup-interval`; a growing value means cleanup is falling behind (see `background-share` in `worker.self-proposer-congestion-control`).",
       "fieldConfig": {
         "defaults": {
           "color": {

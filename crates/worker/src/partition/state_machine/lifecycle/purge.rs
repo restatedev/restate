@@ -39,7 +39,7 @@ use restate_vqueues::VQueue;
 
 use crate::metric_definitions::PARTITION_CLEANER_PURGE_DELAY;
 use crate::partition::processor::ProcessorContext;
-use crate::partition::state_machine::{Action, CommandHandler, Error, StateMachineApplyContext};
+use crate::partition::state_machine::{CommandHandler, Error, StateMachineApplyContext};
 
 pub struct OnPurgeCommand<'a> {
     pub invocation_id: &'a InvocationId,
@@ -75,10 +75,6 @@ where
             response_sink,
             is_cleaner_purge,
         } = self;
-
-        if is_cleaner_purge {
-            ctx.action_collector.push(Action::CleanerPurgeApplied);
-        }
 
         match ctx.get_invocation_status(invocation_id).await? {
             InvocationStatus::Completed(completed) => {

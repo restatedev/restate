@@ -81,25 +81,11 @@ pub struct WorkerOptions {
     /// This interval sets the scan interval of the cleanup procedure. Default: 1 hour.
     cleanup_interval: NonZeroFriendlyDuration,
 
-    /// # Cleanup max in-flight purges
-    ///
-    /// The maximum number of purges the cleanup procedure keeps in flight per partition, i.e.
-    /// proposed to the log but not yet applied. Higher values let the cleanup procedure purge
-    /// completed invocations faster, but can increase tail latencies of other operations in
-    /// the system while it's being processed.
-    ///
-    /// If purging is not keeping up with the rate of completed invocations, consider increasing
-    /// this value further. This is mostly relevant in deployments with high (100ms+) base write to read
-    /// latency baseline (e.g. multi-regional deployments).
-    ///
-    /// Default: 32
-    ///
-    /// Since v1.8.0
-    #[serde(
-        default = "serde_helpers::cleanup_max_in_flight_purges_default",
-        skip_serializing_if = "serde_helpers::is_cleanup_max_in_flight_purges_default"
-    )]
-    cleanup_max_in_flight_purges: NonZeroU32,
+    /// Deprecated since v1.8.2 and ignored: the self-proposer congestion control paces the
+    /// cleanup procedure. Its `background-share` sets the purges kept in flight per partition.
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_max_in_flight_purges: Option<NonZeroU32>,
 
     pub storage: StorageOptions,
 
@@ -256,10 +242,9 @@ pub struct WorkerOptions {
     /// Limits how many records a partition leader keeps in flight, i.e. proposed to its own log
     /// but not yet applied. Changes take effect when a partition processor becomes leader.
     ///
-    /// Default: disabled
+    /// Default: a static limit of 500 records
     ///
     /// Since v1.8.2
-    #[cfg_attr(feature = "schemars", schemars(skip))]
     #[serde(
         default,
         skip_serializing_if = "SelfProposerCongestionControl::is_default"
@@ -285,6 +270,13 @@ impl WorkerOptions {
     /// set networking-derived values if they are not configured to reduce verbose configurations
     pub fn set_derived_values(&mut self, common: &CommonOptions, opts: &NetworkingOptions) {
         self.invoker.merge(common, opts);
+        if self.cleanup_max_in_flight_purges.is_some() {
+            warn!(
+                "'worker.cleanup-max-in-flight-purges' is deprecated and ignored. The cleanup \
+                 is now paced by 'worker.self-proposer-congestion-control', whose \
+                 'background-share' sets the purges kept in flight per partition."
+            );
+        }
     }
 
     pub fn internal_queue_length(&self) -> usize {
@@ -301,10 +293,6 @@ impl WorkerOptions {
 
     pub fn cleanup_interval(&self) -> Duration {
         self.cleanup_interval.into()
-    }
-
-    pub fn cleanup_max_in_flight_purges(&self) -> NonZeroU32 {
-        self.cleanup_max_in_flight_purges
     }
 
     pub fn quantized_action_size(&self) -> Option<NonZeroByteCount> {
@@ -330,7 +318,7 @@ impl Default for WorkerOptions {
             internal_queue_length: NonZeroUsize::new(1000).expect("Non zero number"),
             num_timers_in_memory_limit: None,
             cleanup_interval: NonZeroFriendlyDuration::from_secs_unchecked(60 * 60),
-            cleanup_max_in_flight_purges: serde_helpers::cleanup_max_in_flight_purges_default(),
+            cleanup_max_in_flight_purges: None,
             storage: StorageOptions::default(),
             disable_scheduler: false,
             invoker: Default::default(),
@@ -1727,18 +1715,10 @@ impl SnapshotsOptions {
 }
 
 mod serde_helpers {
-    use std::num::{NonZeroU32, NonZeroUsize};
+    use std::num::NonZeroUsize;
 
     use restate_util_bytecount::ByteCount;
     use restate_util_time::FriendlyDuration;
-
-    pub const fn cleanup_max_in_flight_purges_default() -> NonZeroU32 {
-        NonZeroU32::new(32).unwrap()
-    }
-
-    pub fn is_cleanup_max_in_flight_purges_default(v: &NonZeroU32) -> bool {
-        *v == cleanup_max_in_flight_purges_default()
-    }
 
     pub const fn vqueue_metadata_cache_size_default() -> u32 {
         32_000
