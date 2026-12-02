@@ -14,6 +14,7 @@ mod epoch_metadata;
 mod gen_metadata;
 mod leadership;
 pub mod list;
+mod migrations;
 mod placement;
 
 use cling::prelude::*;
@@ -35,4 +36,12 @@ pub enum Partitions {
     DropStore(drop_store::DropStoreOpts),
     /// Delete the local copies of partitions that nodes keep although they are no longer replicas
     DropStaleStores(drop_stale_stores::DropStaleStoresOpts),
+    /// Show how the partition stores' migration jobs progress: the backfills of indexes and
+    /// statistics, and one-time migrations
+    #[command(hide = !crate::preview::enabled())]
+    Migrations(migrations::MigrationsOpts),
+    /// Show what the partition stores' registries hold: their indexes, statistics and
+    /// migrations, and their status on each replica
+    #[command(hide = !crate::preview::enabled())]
+    Registry(migrations::RegistryOpts),
 }
