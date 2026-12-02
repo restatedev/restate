@@ -87,9 +87,19 @@ impl Source {
 
     /// The cluster's status: its current one, or the newest in the file.
     pub async fn view(&self, connection: &ConnectionInfo) -> anyhow::Result<ClusterView> {
+        self.view_with(connection, &[]).await
+    }
+
+    /// The cluster's status with the SQL tables in `more_tables` read besides, or the newest in
+    /// the file with whatever tables it kept.
+    pub async fn view_with(
+        &self,
+        connection: &ConnectionInfo,
+        more_tables: &[&str],
+    ) -> anyhow::Result<ClusterView> {
         match &self.file {
             Some(path) => Ok(dump::load(path)?.pop().expect("a dump has a sample")),
-            None => Ok(ClusterView::fetch(connection).await?),
+            None => Ok(ClusterView::fetch_with(connection, more_tables).await?),
         }
     }
 
@@ -110,7 +120,7 @@ reconfigurations is listed without affecting the verdict.
 On a terminal that shows colors, the cluster is drawn as panels: a card per node with its \
 leadership, and a tile per partition whose color tells its health (green healthy, blue \
 reconfiguring, amber degraded, red unavailable, grey unknown when the cluster state can't be \
-read) and whose left edge has the color of the node leading it. With -w, a live dashboard opens instead: switch views with Tab or 1-5, select a \
+read) and whose left edge has the color of the node leading it. With -w, a live dashboard opens instead: switch views with Tab or 1-7, select a \
 partition, log or node for its details and rates over time, and press ? for the keys. Use \
 --plain for text tables; output that isn't a terminal gets them anyway.
 

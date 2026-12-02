@@ -1084,3 +1084,104 @@ pub(crate) fn large_cluster_snapshot() -> Snapshot {
         },
     }
 }
+
+/// Migration jobs and registries for `view`'s partition replicas: an index complete everywhere,
+/// two backfilling at different paces, one held back on some replicas and failing on others, a
+/// completed migration, and the entries an earlier build dropped.
+pub(crate) fn migrations_of(view: &ClusterView) -> migrations::MigrationsView {
+    use super::sql::{MigrationJobRow, RegistryRow};
+
+    let now = view.captured_at;
+    let minutes = chrono::Duration::minutes;
+    let mut jobs = Vec::new();
+    let mut registry = Vec::new();
+    for p in &view.partitions {
+        for r in &p.replicas {
+            let node = r.node.as_plain();
+            let row = |definition: &str, kind: &str, id: u32, status: &str| RegistryRow {
+                plain_node_id: node.to_string(),
+                partition_id: p.id,
+                definition: definition.to_owned(),
+                kind: kind.to_owned(),
+                id,
+                status: status.to_owned(),
+                registered_at: Some(now - minutes(40)),
+                registered_by_version: Some("1.8.2".to_owned()),
+                ..Default::default()
+            };
+            registry.push(row("registry", "registry", 0, "present"));
+            for (i, (name, kind)) in [
+                ("entry_by_created/1", "secondary"),
+                ("service_stats/1", "aggregate"),
+                ("scope_stats/1", "aggregate"),
+                ("jc_orphan_cleanup/1", "migration"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let i = i as u32;
+                let id = 70 + i;
+                let progress = match i {
+                    1 => (p.id * 7 + u32::from(node) * 13) % 100,
+                    2 => (p.id * 3) % 40,
+                    _ => 100,
+                };
+                let complete = progress >= 98;
+                let migration = kind == "migration";
+                let mut job = MigrationJobRow {
+                    plain_node_id: node.to_string(),
+                    partition_id: p.id,
+                    job_id: id,
+                    kind: if migration {
+                        "migration"
+                    } else {
+                        "index_backfill"
+                    }
+                    .to_owned(),
+                    name: name.to_owned(),
+                    status: if complete { "completed" } else { "running" }.to_owned(),
+                    mode: Some("active".to_owned()),
+                    progress_percent: (!complete).then_some(progress),
+                    eta: (!complete).then(|| now + minutes(i64::from(120 - progress))),
+                    created_at: Some(now - minutes(40)),
+                    started_at: Some(now - minutes(39)),
+                    finished_at: complete.then(|| now - minutes(5)),
+                    rows_examined: u64::from(progress) * 2_000,
+                    rows_changed: u64::from(progress) * 1_000,
+                    ..Default::default()
+                };
+                if i == 2 && p.id % 17 == 3 {
+                    job.consecutive_failures = 2;
+                    job.failures = 5;
+                    job.last_error = Some("storage error: no space left on device".to_owned());
+                    job.last_error_at = Some(now - minutes(1));
+                } else if i == 2 && p.id % 11 == 0 {
+                    job.blocked_by = Some("snapshot-export".to_owned());
+                }
+                jobs.push(job);
+                let status = match (complete, migration) {
+                    (true, _) => "complete",
+                    (false, true) => "in_progress",
+                    (false, false) => "backfilling",
+                };
+                registry.push(RegistryRow {
+                    approx_size_bytes: (!migration).then_some(u64::from(progress) << 16),
+                    completed_at: complete.then(|| now - minutes(5)),
+                    ..row(name, kind, id, status)
+                });
+                if !migration {
+                    registry.push(RegistryRow {
+                        dropped_at: Some(now - minutes(41)),
+                        drop_reason: Some("not-enabled".to_owned()),
+                        approx_size_bytes: Some(4 << 20),
+                        ..row(name, kind, 60 + i, "dropped")
+                    });
+                }
+            }
+        }
+    }
+    migrations::MigrationsView {
+        jobs: Ok(jobs),
+        registry: Ok(registry),
+    }
+}

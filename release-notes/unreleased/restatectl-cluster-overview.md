@@ -72,7 +72,8 @@ that applies slowly.
 On a terminal, `-w` on any of the three commands opens a live dashboard that refreshes every
 second (`-n <seconds>` changes the interval):
 
-- Views for the overview, partitions, logs, nodes and findings: switch with `Tab` or `1`-`5`.
+- Views for the overview, partitions, logs, nodes, findings, migrations and registry: switch
+  with `Tab` or `1`-`7`.
 - Select a partition, log or node with the arrow keys to see its details: replicas with their
   LSNs, the replica set, the sequencer, and charts of its apply rate and lag, or its append rate,
   over the time the dashboard has been running. The overview charts the cluster's appends per
@@ -107,6 +108,45 @@ second (`-n <seconds>` changes the interval):
 Without a terminal (or with `--plain`), `-w` refreshes the plain output instead. It also refreshes
 the command's own output when the command selects partitions or logs by id, or uses `--node` or
 `--replicas`.
+
+#### Migrations and registries
+
+`restatectl partitions migrations` shows how the background jobs that build indexes and
+statistics, and run one-time migrations, progress on the partition replicas. Each replica runs
+its own. A row per definition shows how many of its jobs completed, a bar of the work done, its
+state (running, waiting, pending, held back with the reason, or failing), when the last job should
+end, how long the jobs have been running or took, the rows they changed in one copy of the data
+(a partition's replicas each change the same rows) and their failed attempts on all replicas.
+Above the rows, all jobs share one bar with their ETA, the job expected to finish last, and how
+long they've been running. The indexes created together on a replica share one walk of its data,
+whose rows and failures each of their jobs reports: the totals count each walk once.
+
+`restatectl partitions registry` shows what each replica's registry holds: a row per index,
+statistic or migration with a bar of the replicas where it's complete or still being built, how
+long it took to build from its registration to its completion on a replica (the median and the
+slowest), or how long it has been building so far, RocksDB's estimate of the storage one copy of
+it takes (the average of its replicas; the title adds what all replicas take on disk), and the
+version that registered it. Dropped entries, kept for
+`worker.storage.finished-migration-jobs-retention`, are left out, with their count and size on
+disk in the title; `--dropped` shows them, with what they still take until compaction.
+
+Both accept definitions to show (`service_stats/1`, or `service_stats` for any version),
+`--node N2`, `--unfinished` (`-u`), and `--replicas` (`-r`) for a row per job or entry with its
+progress, ETA, duration or build time, failures and last error. They read the `migration_jobs` and `registry` cluster
+tables, work with `--json`, `--plain` and `--file`, and `-w` opens them in the dashboard:
+
+- The migrations view has the bar of all jobs with their ETA and a chart of the rows their walks
+  examine per second, their progress on each node, a row per definition, and for the selected
+  definition its details (how long it has been running or took, and how long its jobs took, with
+  the slowest), a chart of its rate, and a tile per replica filled as far as its job is, in red
+  when it fails and amber when it's held back.
+- The registry view has a row per definition, and for the selected one its status, IDs, when it
+  was registered and completed, its build time with the slowest replica, and its size, with a
+  tile per replica, filled as far as its backfill is. `d` shows or hides the dropped entries and
+  why they were dropped.
+- `u` shows only the definitions that haven't finished everywhere.
+
+`status --dump` also saves both tables.
 
 #### Saving the status to a file
 
