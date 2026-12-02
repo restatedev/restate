@@ -16,7 +16,7 @@ use std::time::Duration;
 use rocksdb::table_properties::TablePropertiesExt;
 use rocksdb::{
     AsColumnFamilyRef, BoundColumnFamily, DBRawIteratorWithThreadMode, ExportImportFilesMetaData,
-    ReadOptions,
+    Range, ReadOptions, SizeApproximationOptions,
 };
 use tokio::sync::{RwLock as AsyncRwLock, watch};
 use tokio::time::Instant;
@@ -131,6 +131,66 @@ pub struct PhysicalPartition {
 impl PhysicalPartition {
     pub(crate) fn partition(&self) -> &Arc<Partition> {
         &self.meta
+    }
+
+    /// RocksDB's estimate of the bytes each of `ranges` takes in the column
+    /// family of `key_kind`, in its memtables and in its files, apart. It
+    /// estimates the data as it is now, not as of any snapshot.
+    pub(crate) fn approximate_sizes(
+        &self,
+        key_kind: KeyKind,
+        ranges: &[Range<'_>],
+    ) -> Result<Vec<ApproximateBytes>, rocksdb::Error> {
+        let rocksdb = self.cfs.database().inner().as_raw_db();
+        let cf = self.cfs.get(key_kind);
+        let estimate = |memtables: bool| {
+            let mut options = SizeApproximationOptions::new();
+            options.set_include_memtables(memtables);
+            options.set_include_files(!memtables);
+            rocksdb.get_approximate_sizes_cf_with_options(cf, &options, ranges)
+        };
+        Ok(estimate(true)?
+            .into_iter()
+            .zip(estimate(false)?)
+            .map(|(memtables, files)| ApproximateBytes { memtables, files })
+            .collect())
+    }
+}
+
+/// RocksDB's estimate of the bytes a range of keys takes, in the memtables and
+/// in the files. Coarse: a file's share is known to about a data block, and the
+/// memtables' as a count of entries times their average size, over all the keys
+/// they hold.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApproximateBytes {
+    /// In the memtables: RocksDB's count of their entries in the range times
+    /// the average size of all their entries.
+    pub memtables: u64,
+    /// In the files, to about a data block per file.
+    pub files: u64,
+}
+
+impl ApproximateBytes {
+    /// Both together.
+    pub fn total(&self) -> u64 {
+        self.memtables.saturating_add(self.files)
+    }
+}
+
+/// RocksDB's estimate of the keys a read spans, and of all the keys of its
+/// table or index in the partition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RangeEstimate {
+    /// The keys from the read's first key to the end of its scan.
+    pub range: ApproximateBytes,
+    /// Every key of the table or index in the partition.
+    pub whole: ApproximateBytes,
+}
+
+impl RangeEstimate {
+    /// Whether the range takes more than `1 / denominator` of the whole.
+    pub fn wider_than(&self, denominator: u64) -> bool {
+        self.range.total().saturating_mul(denominator) > self.whole.total()
     }
 }
 

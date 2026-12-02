@@ -1612,6 +1612,36 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
                     "{read}"
                 );
             }
+            // Since a time, without a LIMIT, the same (G7): the read fetches
+            // the matching statuses since then, or, where RocksDB estimates
+            // that the keys since then take much of the index, scans instead.
+            for condition in ["TRUE", "invoked_by_service_name = 'Edge'"] {
+                let sql = format!(
+                    "SELECT id, modified_at FROM sys_invocation_status \
+                     WHERE {condition} AND {} ORDER BY id",
+                    since(200)
+                );
+                let expected = rows(old.as_ref(), &sql).await;
+                assert!(!expected.is_empty(), "{sql}");
+                assert_eq!(rows(new.as_ref(), &sql).await, expected, "{sql}");
+                let read = source(&sql).await;
+                assert!(read.contains("index=entry_by_created/1"), "{read}");
+                // The read checked the estimate, of the memtables' keys here.
+                assert!(
+                    metric(&read, "entry_index_bytes_memtables") > Some(0),
+                    "{read}"
+                );
+                let paths = (
+                    metric(&read, "entry_index_reads"),
+                    metric(&read, "entry_index_scans_wide_range"),
+                );
+                assert!(
+                    paths == (Some(1), Some(0))
+                        && metric(&read, "entry_index_statuses") == Some(expected.len() as u64)
+                        || paths == (Some(0), Some(1)),
+                    "{read}"
+                );
+            }
         }
         // `canonical_id` is fetched: the old status shows none.
         let expected = rows(old.as_ref(), canonical).await;

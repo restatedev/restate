@@ -103,6 +103,13 @@ pub(crate) struct EntryIndex;
 impl CompleteIndex for EntryIndex {
     type Index = EntryByCreated;
     type Reader = EntryIndexRead;
+
+    /// Since a time, such as the last hour's invocations with their
+    /// `modified_at`, its read fetches the statuses of the invocations created
+    /// since then, which a scan would read among all of them. Each partition's
+    /// read scans instead where RocksDB estimates that they take much of the
+    /// index ([`EntryIndexRead::scan_wide_ranges`]).
+    const FETCHES_SINCE_A_TIME: bool = true;
 }
 
 /// The invocations of some stages, statuses or outcomes through
@@ -361,13 +368,19 @@ impl ScanPartition for StatusScanner {
                 } else {
                     let restriction = index_restriction::<EntryByCreated>(predicate.as_slice())?
                         .unwrap_or_else(|| Selection::Empty.into());
-                    (
-                        EntryIndexRead::prepare(
-                            restriction.union(),
-                            read.direction::<EntryIndex>()?,
-                        )?,
-                        covers::<EntryIndex>(&projection),
-                    )
+                    let index = EntryIndexRead::prepare(
+                        restriction.union(),
+                        read.direction::<EntryIndex>()?,
+                    )?;
+                    let keys_only = covers::<EntryIndex>(&projection);
+                    // A read that fetches every status in its range, with no order
+                    // or LIMIT to stop it early, scans instead where that's much
+                    // of the index (rule G7).
+                    if !keys_only && read.is_unordered() && limit.is_none() {
+                        (index.scan_wide_ranges(), keys_only)
+                    } else {
+                        (index, keys_only)
+                    }
                 };
                 // An entry of another partition key is skipped before its status
                 // is fetched.
@@ -536,14 +549,23 @@ impl StatusRead {
                 } => {
                     // Why a read scanned, and how much of the index a read
                     // examined: the runs it merged and the keys it went through.
-                    let (not_migrated, not_complete, too_many_runs) = (
+                    let (not_migrated, not_complete, too_many_runs, wide_range) = (
                         metrics.counter("entry_index_scans_not_migrated"),
                         metrics.counter("entry_index_scans_not_complete"),
                         metrics.counter("entry_index_scans_too_many_runs"),
+                        metrics.counter("entry_index_scans_wide_range"),
                     );
+                    // RocksDB's estimates of the index's bytes a read spans,
+                    // and of all of them, where the read checked them.
+                    let estimates = [
+                        metrics.counter("entry_index_range_bytes_memtables"),
+                        metrics.counter("entry_index_range_bytes_files"),
+                        metrics.counter("entry_index_bytes_memtables"),
+                        metrics.counter("entry_index_bytes_files"),
+                    ];
                     let runs = metrics.counter("entry_index_runs");
                     let examined = metrics.counter("entry_index_keys_examined");
-                    let execution = Arc::new(EntryIndexExecution::new(
+                    let execution = EntryIndexExecution::new(
                         memory,
                         move |path| {
                             match path {
@@ -557,6 +579,7 @@ impl StatusRead {
                                         ScanReason::NotMigrated => not_migrated.add(1),
                                         ScanReason::NotComplete => not_complete.add(1),
                                         ScanReason::TooManyRuns => too_many_runs.add(1),
+                                        ScanReason::WideRange => wide_range.add(1),
                                     }
                                 }
                             }
@@ -568,7 +591,19 @@ impl StatusRead {
                             index_statuses.add(statuses);
                             examined.add(usize::try_from(keys).unwrap_or(usize::MAX));
                         },
-                    ));
+                    )
+                    .with_estimated(move |estimate| {
+                        let bytes = [
+                            estimate.range.memtables,
+                            estimate.range.files,
+                            estimate.whole.memtables,
+                            estimate.whole.files,
+                        ];
+                        for (counter, bytes) in estimates.iter().zip(bytes) {
+                            counter.add(usize::try_from(bytes).unwrap_or(usize::MAX));
+                        }
+                    });
+                    let execution = Arc::new(execution);
                     if keys_only {
                         // The keys alone, or the fallback's statuses with the
                         // entries the projection reads.
