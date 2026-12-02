@@ -701,3 +701,98 @@ fn lanes_are_chosen_per_alternative() {
         assert_eq!((&read[..], &union[..]), (expected, expected), "{sql}");
     }
 }
+
+/// A top-level `LIKE 'p%'`, or `starts_with`, on a column both the table and
+/// an index view declare `#[starts_with]` reaches the index read, in its union
+/// and in every alternative, as the prefix a scan of the table reads: only a
+/// literal followed by one `%` (`compile`'s tests cover escapes). One inside an
+/// OR, a negated or case-insensitive one, and any other pattern stay the
+/// query's to check.
+#[test]
+fn index_restrictions_carry_top_level_prefixes() {
+    use crate::schema::index::index_restriction;
+    use crate::tables::index::EntryByCreated;
+    use crate::tables::invocation_status::InvocationStatus;
+
+    // The prefixes of a selection, by column.
+    fn prefixes(selection: &Selection<EntryByCreated>) -> Vec<(&'static str, String)> {
+        let Selection::Predicates(predicates) = selection else {
+            return Vec::new();
+        };
+        EntryByCreated::COLUMNS
+            .iter()
+            .flat_map(|&column| {
+                predicates
+                    .for_column(column)
+                    .iter()
+                    .filter_map(move |clause| {
+                        let prefix = EntryByCreated::starts_with_prefix(clause)?;
+                        Some((EntryByCreated::tag(column), prefix.to_owned()))
+                    })
+            })
+            .collect()
+    }
+    // The prefixes of the union and of each alternative of a read for `sql`,
+    // as the optimizer plans it: coerced, with its casts of literals folded.
+    let schema = DFSchema::try_from(InvocationStatus::arrow_schema().as_ref().clone()).unwrap();
+    let context = SessionContext::new();
+    let simplifier = ExprSimplifier::new(
+        SimplifyContext::builder()
+            .with_schema(Arc::new(schema.clone()))
+            .build(),
+    );
+    let carried = |sql: &str| {
+        let expr = context.parse_sql_expr(sql, &schema).unwrap();
+        let expr = simplifier.simplify(simplifier.coerce(expr, &schema).unwrap());
+        let filter = context
+            .create_physical_expr(expr.unwrap(), &schema)
+            .unwrap();
+        let restriction = index_restriction::<EntryByCreated>(&[filter])
+            .unwrap()
+            .unwrap();
+        let alternatives: Vec<_> = restriction.alternatives().iter().map(prefixes).collect();
+        (prefixes(restriction.union()), alternatives)
+    };
+    let owned = |pairs: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+        pairs
+            .iter()
+            .map(|(column, prefix)| (*column, prefix.to_string()))
+            .collect()
+    };
+
+    let scope = owned(&[("scope", "tenant-")]);
+    assert_eq!(
+        carried("scope LIKE 'tenant-%'"),
+        (scope.clone(), vec![scope.clone()])
+    );
+    let both = owned(&[
+        ("target_service_name", "Coun"),
+        ("invoked_by_service_name", "Ed"),
+    ]);
+    assert_eq!(
+        carried("starts_with(target_service_name, 'Coun') AND invoked_by_service_name LIKE 'Ed%'"),
+        (both.clone(), vec![both])
+    );
+    // Every alternative of a conjoined OR is within the prefix.
+    assert_eq!(
+        carried("scope LIKE 'tenant-%' AND (target_handler_name = 'a' OR limit_key = 'b')"),
+        (scope.clone(), vec![scope.clone(), scope])
+    );
+
+    for sql in [
+        "scope LIKE 'tenant-%' OR target_handler_name = 'a'",
+        "scope NOT LIKE 'tenant-%'",
+        "scope ILIKE 'tenant-%'",
+        "scope LIKE 'tenant_%'",
+        "scope LIKE 'ten%ant%'",
+        "scope LIKE 'tenant-%a'",
+        "scope LIKE 'tenant-'",
+        "lower(scope) LIKE 'tenant-%'",
+    ] {
+        let (union, alternatives) = carried(sql);
+        assert!(
+            union.is_empty() && alternatives.iter().all(Vec::is_empty),
+            "{sql}: {union:?} {alternatives:?}"
+        );
+    }
+}

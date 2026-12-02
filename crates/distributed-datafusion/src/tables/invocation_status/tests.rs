@@ -1589,13 +1589,19 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             assert!(metric(&read, "entry_index_statuses") > Some(0), "{read}");
             // With a column only the statuses hold, the conditions on what the
             // creation index's values hold still apply to each key before its
-            // status is fetched: only the matching invocations' are.
+            // status is fetched: only the matching invocations' are. So do
+            // prefixes, which a read seeks of the service its keys hold.
             for condition in [
                 "invoked_by_service_name = 'Edge'",
                 "scope >= 'ten' AND scope < 'teo'",
                 "limit_key IN ('tenant/eu', 'other')",
                 "target_service_name = 'Counter' AND target_service_key IN ('k2', 'k5', 'k11')",
                 "scope IS NULL AND invoked_by_service_name IS NULL",
+                "scope LIKE 'ten%'",
+                "invoked_by_service_name LIKE 'Ed%'",
+                "starts_with(limit_key, 'tenant/')",
+                "target_service_name LIKE 'Coun%'",
+                "target_service_name LIKE 'C%' AND target_service_key LIKE 'k1%'",
             ] {
                 let sql = format!(
                     "SELECT id, modified_at FROM sys_invocation_status WHERE {condition} \

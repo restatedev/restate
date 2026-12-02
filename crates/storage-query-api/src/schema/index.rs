@@ -100,7 +100,7 @@ use datafusion::physical_plan::PhysicalExpr;
 
 use super::LogicalSchema;
 use crate::SelectionSchema;
-use crate::selection::{Selection, ValuePredicate, static_conjuncts};
+use crate::selection::{Selection, ValuePredicate, parse_clause, static_conjuncts};
 
 pub mod lane;
 
@@ -388,6 +388,17 @@ pub trait PrepareKeyColumn<T> {
         predicate: &ValuePredicate<T>,
         literals: &mut Vec<u8>,
     ) -> Result<Option<Self::Prepared>, Self::Error>;
+
+    /// The condition on the field's bytes for a literal prefix of the column,
+    /// a `#[starts_with]` clause; `None` if the field's codec can't seek one,
+    /// which the caller then keeps to check on each row.
+    fn prepare_prefix(
+        &self,
+        _prefix: &str,
+        _literals: &mut Vec<u8>,
+    ) -> Result<Option<Self::Prepared>, Self::Error> {
+        Ok(None)
+    }
 }
 
 /// A stored key field derived from a column of native type `T`, such as the hour
@@ -448,7 +459,8 @@ pub fn index_alternatives<I: IndexSchema>(
 pub fn index_restriction<I: IndexSchema>(
     filters: &[Arc<dyn PhysicalExpr>],
 ) -> anyhow::Result<Option<IndexRestriction<I>>> {
-    Ok(IndexRestriction::new(index_alternatives::<I>(filters)?))
+    Ok(IndexRestriction::new(index_alternatives::<I>(filters)?)
+        .map(|restriction| restriction.with_prefixes(filters)))
 }
 
 /// A query's restriction on index view `I`, from its predicate on the primary
@@ -502,6 +514,39 @@ impl<I: SelectionSchema> IndexRestriction<I> {
         self.alternatives
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&self.union))
+    }
+}
+
+impl<I: IndexSchema> IndexRestriction<I> {
+    /// Adds the literal prefixes the query's conjuncts require of a column, such
+    /// as `scope LIKE 'tenant-%'`, to the union and to every alternative, as
+    /// [`compile`](crate::selection::compile) reads them: one trailing `%`, no
+    /// `_`, case-sensitive, not negated, or `starts_with(column, 'tenant-')`.
+    /// Domains hold values, not prefixes, so they come from the primary's
+    /// clauses, for a column both the primary and the index declare
+    /// `#[starts_with]`. A prefix inside an OR stays the caller's to check.
+    fn with_prefixes(mut self, filters: &[Arc<dyn PhysicalExpr>]) -> Self {
+        for conjunct in static_conjuncts(filters) {
+            let Some(clause) = parse_clause::<I::Primary>(&conjunct) else {
+                continue;
+            };
+            let Some(prefix) = I::Primary::starts_with_prefix(&clause) else {
+                continue;
+            };
+            let Some(column) =
+                I::Primary::sql_name(I::Primary::column(&clause)).and_then(I::column_from_sql)
+            else {
+                continue;
+            };
+            for selection in
+                std::iter::once(&mut self.union).chain(self.alternatives.iter_mut().flatten())
+            {
+                if let Some(clause) = I::starts_with_clause(column, prefix) {
+                    *selection = std::mem::replace(selection, Selection::All).and(clause);
+                }
+            }
+        }
+        self
     }
 }
 
