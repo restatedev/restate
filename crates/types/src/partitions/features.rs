@@ -195,6 +195,11 @@ impl PartitionFeatureChange {
         }
     }
 
+    /// The change whose [`Self::enabled_name`] is `name`, if any.
+    pub fn from_enabled_name(name: &str) -> Option<Self> {
+        Self::iter().find(|change| change.enabled_name() == name)
+    }
+
     /// Apply this change to the persisted feature set. Returns true if the feature
     /// change had an effect on the state machine features.
     pub fn apply_to(self, features: &mut PersistedFeatures) -> bool {

@@ -300,6 +300,14 @@ pub(crate) fn state_machine_features_key(
     create_key(partition_id, fsm_variable::STATE_MACHINE_FEATURES).to_bytes()
 }
 
+/// The key of the partition's persisted storage features, for reads through a
+/// snapshot.
+pub(crate) fn storage_features_key(
+    partition_id: PartitionId,
+) -> [u8; PartitionStateMachineKey::serialized_length_fixed()] {
+    create_key(partition_id, fsm_variable::STORAGE_FEATURES).to_bytes()
+}
+
 #[cfg(test)]
 pub(crate) async fn put_storage_features_json<S: StorageAccess>(
     storage: &mut S,

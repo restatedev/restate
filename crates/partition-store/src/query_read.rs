@@ -72,9 +72,11 @@ use crate::table::ReadMetadata;
 use crate::{PartitionDb, PartitionReadSnapshot, PartitionSnapshotScan, Result};
 
 mod executor;
+mod features;
 mod report;
 
 pub use executor::QueryIoExecutor;
+pub use features::{FeatureReport, ReplicaFeatures, StorageFeatureEntry};
 pub use report::{IndexSizes, MigrationReport, ReplicaMigrations, UnreadableReplica};
 
 /// A read's view of one partition, admitted by its processor: the RocksDB

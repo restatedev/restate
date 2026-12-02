@@ -57,10 +57,14 @@ define_schema! {
             /// Applied schema version.
             applied_schema_version: Option<u32> => DataType::UInt32,
             /// Enabled state-machine features; NULL unless reported.
+            /// Deprecated since v1.8.2: use `partition_features`.
+            // TODO: remove in v1.9.0.
             enabled_features: Option<Vec<Option<ReString>>> => Utf8List,
             /// Why the processor stopped running, absent while healthy.
             broken_reason: Option<ReString> => DataType::Utf8,
             /// Enabled partition-store features; NULL unless reported.
+            /// Deprecated since v1.8.2: use `partition_features`.
+            // TODO: remove in v1.9.0.
             enabled_storage_features: Option<Vec<Option<ReString>>> => Utf8List,
             /// LSN of the record that turned byte offsets on for the partition, which
             /// they count from. NULL while the partition doesn't track byte offsets.

@@ -130,6 +130,21 @@ impl QueryEngineBuilder {
                 &self.distributed_scanners,
             );
             v2::local_scanners::register_live_scanners(&self.distributed_scanners);
+            // One scanner for both engines.
+            let scanner = v1::partition_features::create_local_scanner(
+                Arc::clone(partition_store_manager),
+                processor_manager.clone(),
+                self.metadata.clone(),
+                io.clone(),
+            );
+            self.scanners
+                .register_node_scanner::<v1::partition_features::PartitionFeaturesTable>(
+                    Arc::clone(&scanner),
+                );
+            self.distributed_scanners
+                .register_node_scanner::<v2::tables::partition_features::PartitionFeaturesTable>(
+                    scanner,
+                );
         }
         if let Some(log_server) = log_server {
             let scanner = introspection::loglet_workers::create_local_scanner(

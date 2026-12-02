@@ -408,6 +408,9 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
                         let _ = reply.send(Default::default());
                         continue;
                     }
+                    Some(ProcessorsManagerCommand::GetLatestSnapshots(_)) => {
+                        unreachable!("reads don't ask for the latest snapshots")
+                    }
                 };
                 admitted_reads += 1;
                 if admitted_reads > ADMISSIONS {
@@ -827,6 +830,9 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
                         trace.push(Event::Barrier);
                         let _ = reply.send(Default::default());
                         continue;
+                    }
+                    Some(ProcessorsManagerCommand::GetLatestSnapshots(_)) => {
+                        unreachable!("reads don't ask for the latest snapshots")
                     }
                 };
                 let (admitted, partition) = (execution(&request.metadata), request.partition);
