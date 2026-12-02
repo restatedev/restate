@@ -24,9 +24,9 @@ use restate_types::art::render_restate_logo;
 
 use crate::build_info;
 use crate::cli_env::{CliEnv, EnvironmentType, LOCAL_PROFILE, ProfileSource};
-use crate::clients::AdminClientInterface;
-use crate::clients::{MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
-use crate::commands::cloud::Credentials;
+use crate::clients::cloud::{CloudClient, CloudClientInterface, types::GetUserIdentityResponse};
+use crate::clients::{AdminClientInterface, MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
+use crate::commands::cloud::{CloudConfig, Credentials};
 use crate::ui::fmt::{Field, Formatter, OutputFormatter};
 
 /// Show the server the CLI talks to, and check that it's reachable
@@ -156,31 +156,8 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
     match env.config.environment_type {
         EnvironmentType::Default => {}
         EnvironmentType::Cloud => {
-            // Named things show their name, with the id in JSON; older profiles only have ids.
-            let named = |id: Option<&str>, name: Option<&str>| match (id, name) {
-                (Some(id), name) => Field::with_display(
-                    json!({ "id": id, "name": name }),
-                    name.unwrap_or(id).to_owned(),
-                ),
-                (None, _) => or_none(None::<String>),
-            };
             let info = env.config.cloud.environment_info.as_ref();
             let user_id = info.and_then(|info| info.user_id.as_deref());
-            let user = named(
-                user_id,
-                user_id
-                    .and_then(|id| env.config.cloud.users.get(id))
-                    .and_then(|user| user.email.as_deref()),
-            );
-            let account = named(
-                info.map(|info| info.account_id.as_str()),
-                info.and_then(|info| info.account_name.as_deref()),
-            );
-            let environment = named(
-                info.map(|info| info.environment_id.as_str()),
-                info.and_then(|info| info.environment_name.as_deref()),
-            );
-
             let in_memory_creds = env.cloud_credentials();
             let disk_creds = user_id.and_then(|id| {
                 crate::commands::cloud::refresh::read_user_credentials(&env.config_file, id)
@@ -193,29 +170,46 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
                 (None, Err(_)) => None,
             };
 
+            let now = chrono::Utc::now();
+            let active_access_token = creds_ref
+                .filter(|creds| creds.is_valid_at(now))
+                .map(Credentials::raw_access_token);
             let (logged_in, logged_in_status) = cloud_login_status(
                 creds_ref,
                 info.is_some_and(|info| info.user_id.is_none()),
                 env.config.bearer_token.is_some(),
                 CliContext::get().verbose(),
-                chrono::Utc::now(),
+                now,
             );
+
+            let identity = match active_access_token {
+                Some(token) if env.config.bearer_token.is_none() => {
+                    fetch_cloud_identity(&env, token).await
+                }
+                _ => None,
+            };
+
+            let local_email = user_id
+                .and_then(|id| env.config.cloud.users.get(id))
+                .and_then(|u| u.email.as_deref());
+            let fields: Vec<(&'static str, Field)> = build_cloud_rows(
+                &env.config.cloud,
+                local_email,
+                identity.as_ref(),
+                logged_in,
+                &logged_in_status,
+            )
+            .into_iter()
+            .map(|(key, val, display)| {
+                let field = match display {
+                    Some(display) => Field::with_display(val, display),
+                    None => Field::new(val),
+                };
+                (key, field)
+            })
+            .collect();
             f.title("☁️", "Cloud");
-            f.detail(
-                "cloud",
-                [
-                    ("user", user),
-                    ("account", account),
-                    ("environment", environment),
-                    (
-                        "logged_in",
-                        Field::with_display(
-                            json!({ "value": logged_in, "status": logged_in_status }),
-                            format!("{logged_in} ({logged_in_status})"),
-                        ),
-                    ),
-                ],
-            );
+            f.detail("cloud", fields);
         }
     }
 
@@ -351,11 +345,283 @@ fn cloud_login_status(
     }
 }
 
+async fn fetch_cloud_identity(env: &CliEnv, access_token: &str) -> Option<GetUserIdentityResponse> {
+    let client = match CloudClient::with_token(env, access_token.to_owned()) {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::debug!("Failed to build CloudClient for identity lookup: {err:#}");
+            return None;
+        }
+    };
+    let response = match client.get_user_identity().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::debug!("Failed to fetch Restate Cloud identity: {err:#}");
+            return None;
+        }
+    };
+    match response.into_body().await {
+        Ok(identity) => Some(identity),
+        Err(err) => {
+            tracing::debug!("Failed to decode Restate Cloud identity response: {err:#}");
+            None
+        }
+    }
+}
+
+fn build_cloud_rows(
+    cloud: &CloudConfig,
+    local_email: Option<&str>,
+    identity: Option<&GetUserIdentityResponse>,
+    logged_in: bool,
+    logged_in_status: &str,
+) -> Vec<(&'static str, Value, Option<String>)> {
+    let info = cloud.environment_info.as_ref();
+    let user_id = info.and_then(|info| info.user_id.as_deref());
+
+    let resolved_user_id = identity.map(|i| i.user_id.as_str()).or(user_id);
+    let resolved_email = identity
+        .and_then(|i| i.email.as_deref())
+        .filter(|s| !s.is_empty())
+        .or(local_email);
+    let resolved_name = identity
+        .and_then(|i| i.name.as_deref())
+        .filter(|s| !s.is_empty());
+
+    let user_row = match resolved_user_id {
+        Some(id) => {
+            let display = match (resolved_name, resolved_email) {
+                (Some(name), Some(email)) if name != email => format!("{name} ({email})"),
+                (Some(name), _) => name.to_owned(),
+                (None, Some(email)) => email.to_owned(),
+                (None, None) => id.to_owned(),
+            };
+            (
+                "user",
+                json!({
+                    "id": id,
+                    "name": resolved_name.or(resolved_email),
+                    "email": resolved_email,
+                }),
+                Some(display),
+            )
+        }
+        None => ("user", Value::Null, Some("(NONE)".to_owned())),
+    };
+
+    let mut rows = vec![user_row];
+
+    if let Some(org) = identity.and_then(|i| i.organization.as_ref()) {
+        rows.push((
+            "organization",
+            json!({ "id": org.organization_id, "name": org.name }),
+            Some(org.name.clone()),
+        ));
+        if !org.roles.is_empty() {
+            rows.push(("roles", json!(org.roles), Some(org.roles.join(", "))));
+        }
+    }
+
+    let named = |key: &'static str, id: Option<&str>, name: Option<&str>| match id {
+        Some(id) => (
+            key,
+            json!({ "id": id, "name": name }),
+            Some(name.unwrap_or(id).to_owned()),
+        ),
+        None => (key, Value::Null, Some("(NONE)".to_owned())),
+    };
+
+    rows.push(named(
+        "account",
+        info.map(|info| info.account_id.as_str()),
+        info.and_then(|info| info.account_name.as_deref()),
+    ));
+    rows.push(named(
+        "environment",
+        info.map(|info| info.environment_id.as_str()),
+        info.and_then(|info| info.environment_name.as_deref()),
+    ));
+    rows.push((
+        "logged_in",
+        json!({ "value": logged_in, "status": logged_in_status }),
+        Some(format!("{logged_in} ({logged_in_status})")),
+    ));
+
+    rows
+}
+
 #[cfg(test)]
 mod tests {
+    use axum::{Router, http::StatusCode, routing::post};
     use base64::Engine;
+    use url::Url;
+
+    use restate_cli_util::OsEnv;
 
     use super::*;
+    use crate::app::GlobalOpts;
+    use crate::cli_env::{CLI_CONFIG_HOME_ENV, CONFIG_FILENAME};
+
+    fn test_cloud_env(api_base_url: Url) -> CliEnv {
+        let home = restate_test_util::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(CONFIG_FILENAME),
+            format!(
+                "[global.cloud.users.usr_10v1IfwmGxbYDA13VfH0Rq4]\nemail = \"pavel@restate.dev\"\naccess_token = \"tok\"\n\n[cloud_prof]\nenvironment_type = \"cloud\"\ncloud = {{ user_id = \"usr_10v1IfwmGxbYDA13VfH0Rq4\", account_id = \"acc_1\", account_name = \"pavel\", environment_id = \"env_1\", environment_name = \"hooks\", api_base_url = \"{api_base_url}\" }}\n"
+            ),
+        )
+        .unwrap();
+        let mut os_env = OsEnv::default();
+        os_env.insert(CLI_CONFIG_HOME_ENV, home.path().display().to_string());
+        CliEnv::load_from_env(
+            &os_env,
+            &GlobalOpts {
+                profile: Some(figment::Profile::new("cloud_prof")),
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_cloud_identity_and_formats_org_personal_and_fallback_rows() {
+        // 1. Organization user
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/cloud/GetUserIdentity",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    axum::response::Json(json!({
+                        "userId": "usr_10v1IfwmGxbYDA13VfH0Rq4",
+                        "email": "pavel@restate.dev",
+                        "name": "Pavel Tcholakov",
+                        "username": "pavel@restate.dev",
+                        "organization": {
+                            "organizationId": "org_10v5b4UA0uXD8TIZbamIqKw",
+                            "name": "Restate (Development)",
+                            "roles": ["restate/OrganizationOwner"]
+                        }
+                    })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let env = test_cloud_env(Url::parse(&format!("http://{addr}")).unwrap());
+        let identity = fetch_cloud_identity(&env, "tok").await.unwrap();
+        server.abort();
+
+        let org_rows = build_cloud_rows(
+            &env.config.cloud,
+            Some("pavel@restate.dev"),
+            Some(&identity),
+            true,
+            "expires in 4 days",
+        );
+        assert_eq!(
+            org_rows[0],
+            (
+                "user",
+                json!({
+                    "id": "usr_10v1IfwmGxbYDA13VfH0Rq4",
+                    "name": "Pavel Tcholakov",
+                    "email": "pavel@restate.dev",
+                }),
+                Some("Pavel Tcholakov (pavel@restate.dev)".to_owned()),
+            )
+        );
+        assert_eq!(
+            org_rows[1],
+            (
+                "organization",
+                json!({
+                    "id": "org_10v5b4UA0uXD8TIZbamIqKw",
+                    "name": "Restate (Development)",
+                }),
+                Some("Restate (Development)".to_owned()),
+            )
+        );
+        assert_eq!(
+            org_rows[2],
+            (
+                "roles",
+                json!(["restate/OrganizationOwner"]),
+                Some("restate/OrganizationOwner".to_owned()),
+            )
+        );
+        assert_eq!(org_rows[3].0, "account");
+        assert_eq!(org_rows[4].0, "environment");
+        assert_eq!(org_rows[5].0, "logged_in");
+
+        // 2. Personal user (no organization)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/cloud/GetUserIdentity",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    axum::response::Json(json!({
+                        "userId": "usr_personal",
+                        "email": "alice@example.com",
+                        "name": null,
+                        "organization": null
+                    })),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let personal_env = test_cloud_env(Url::parse(&format!("http://{addr}")).unwrap());
+        let personal_identity = fetch_cloud_identity(&personal_env, "tok").await.unwrap();
+        server.abort();
+
+        let personal_rows = build_cloud_rows(
+            &personal_env.config.cloud,
+            None,
+            Some(&personal_identity),
+            true,
+            "expires in 4 days",
+        );
+        assert_eq!(
+            personal_rows.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
+            vec!["user", "account", "environment", "logged_in"]
+        );
+        assert_eq!(personal_rows[0].2.as_deref(), Some("alice@example.com"));
+
+        // 3. Best-effort fallback when Cloud API returns 500
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/cloud/GetUserIdentity",
+            post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let failing_env = test_cloud_env(Url::parse(&format!("http://{addr}")).unwrap());
+        assert!(fetch_cloud_identity(&failing_env, "tok").await.is_none());
+        server.abort();
+
+        let fallback_rows = build_cloud_rows(
+            &failing_env.config.cloud,
+            Some("pavel@restate.dev"),
+            None,
+            true,
+            "expires in 4 days",
+        );
+        assert_eq!(fallback_rows[0].2.as_deref(), Some("pavel@restate.dev"));
+        assert_eq!(
+            fallback_rows.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
+            vec!["user", "account", "environment", "logged_in"]
+        );
+    }
 
     fn test_jwt(exp: i64) -> String {
         let header = base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
