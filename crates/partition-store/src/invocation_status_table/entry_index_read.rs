@@ -128,7 +128,7 @@ use crate::vqueue_table::{
     EntryByStatusCreatedKey, EntryByStatusTransitioned, EntryByStatusTransitionedKey,
     EntryByStatusTransitionedValueRef, EntryStatusKey, EntryTargetValueRef,
 };
-use crate::{RangeEstimate, ReadSnapshot, Result};
+use crate::{RangeEstimate, ReadSnapshot, Result, Share};
 
 use super::read_cursor::{InvocationEntry, InvocationKeyRow, InvocationOrigin, decode_entry};
 use super::{
@@ -151,25 +151,6 @@ const LIMITS: OrderedRunsLimits = OrderedRunsLimits {
     // Runs of an hour and a service, merged one hour at a time.
     bucket_fields: 1,
 };
-
-/// A placeholder, not a measured break-even. A read that checks
-/// ([`EntryIndexRead::scan_wide_ranges`]) scans instead where its keys take
-/// more than `1 / WIDE_RANGE` of the index's.
-///
-/// Each status the read fetches costs about one block read and decompression
-/// once the statuses it touches don't fit in the block cache: a time's
-/// statuses are spread over all of the table's blocks, about 50 to a block,
-/// and a fetch of 25 of them rarely finds two in one block. On a cluster of
-/// 112M invocations in 24 partitions, where a scan read every status block
-/// once in 23 s, three days' 7.5M statuses (10% of the index's bytes, by the
-/// estimate) missed the block cache 4M times and took 28 s.
-///
-/// The estimate measures the keys the read spans, not the statuses it
-/// fetches: a condition on what the keys' values hold, such as
-/// `invoked_by_service_name = 'Edge'`, skips keys without shrinking it. So a
-/// week of a rare caller's invocations scans, as it did before, although the
-/// index would walk its keys and fetch few statuses.
-const WIDE_RANGE: u64 = 8;
 
 /// Statuses fetched per multi-get, and the window that holds their invocations.
 /// A placeholder, not a measured break-even. A read that checks
@@ -356,11 +337,11 @@ pub struct EntryIndexRead {
 }
 
 enum IndexRead {
-    /// `entry_by_created/1`, and whether to scan instead where the read spans
-    /// much of it ([`EntryIndexRead::scan_wide_ranges`]).
+    /// `entry_by_created/1`, and the share of it past which the read scans
+    /// instead ([`EntryIndexRead::scan_wide_ranges`]).
     Created {
         selection: Arc<KeySelection<EntryByCreatedKey>>,
-        scan_wide: bool,
+        scan_wide: Option<Share>,
     },
     /// `entry_by_status_created/1`, a lane per stage and status.
     Status(StatusLanes<EntryByStatusCreatedKey>),
@@ -374,7 +355,7 @@ impl EntryIndexRead {
         Ok(Self {
             index: IndexRead::Created {
                 selection: Arc::new(EntryByCreatedKey::prepare_candidates(selection)?),
-                scan_wide: false,
+                scan_wide: None,
             },
             conditions: Arc::new(EntryConditions::created(selection)),
             direction,
@@ -445,15 +426,27 @@ impl EntryIndexRead {
 
     /// Makes a read of `entry_by_created/1` scan the statuses instead, before
     /// it returns anything, on a partition where RocksDB estimates that its
-    /// keys take more than an eighth of the index's ([`WIDE_RANGE`]), such as
-    /// the invocations of the last month. For a read that fetches every status
-    /// in its range, with no LIMIT to stop it early: each status fetched
-    /// through the index costs a random read, several times what a scan pays
-    /// for one in key order. The estimate is coarse, so a range near the
-    /// threshold may go either way. A read of another index ignores this.
-    pub fn scan_wide_ranges(mut self) -> Self {
+    /// keys take more than `max` of the index's, such as the invocations of the
+    /// last month. For a read that fetches every status in its range, with no
+    /// LIMIT to stop it early. A read of another index ignores this.
+    ///
+    /// Each status the read fetches costs about one block read and
+    /// decompression once the statuses it touches don't fit in the block
+    /// cache: a time's statuses are spread over all of the table's blocks,
+    /// about 50 to a block, and a fetch of 25 of them rarely finds two in one
+    /// block. On a cluster of 112M invocations in 24 partitions, where a scan
+    /// read every status block once in 23 s, three days' 7.5M statuses (10% of
+    /// the index's bytes, by the estimate) missed the block cache 4M times and
+    /// took 28 s.
+    ///
+    /// The estimate measures the keys the read spans, not the statuses it
+    /// fetches: a condition on what the keys' values hold, such as
+    /// `invoked_by_service_name = 'Edge'`, skips keys without shrinking it. So
+    /// a week of a rare caller's invocations scans, although the index would
+    /// walk its keys and fetch few statuses.
+    pub fn scan_wide_ranges(mut self, max: Share) -> Self {
         if let IndexRead::Created { scan_wide, .. } = &mut self.index {
-            *scan_wide = true;
+            *scan_wide = Some(max);
         }
         self
     }
@@ -1054,11 +1047,11 @@ impl EntryIndexCursor {
         }
         if let IndexRead::Created {
             selection,
-            scan_wide: true,
+            scan_wide: Some(max),
         } = &read.index
         {
             *estimate = snapshot.approximate_range::<EntryByCreated>(selection)?;
-            if estimate.is_some_and(|estimate| estimate.wider_than(WIDE_RANGE)) {
+            if estimate.is_some_and(|estimate| estimate.exceeds(*max)) {
                 return Ok(Opened::Scan(ScanReason::WideRange, 0));
             }
         }
@@ -2618,16 +2611,21 @@ mod tests {
         };
 
         // Since before the first invocation, the read spans the whole index.
-        let (path, estimate) = open(since(BASE).scan_wide_ranges());
+        let (path, estimate) = open(since(BASE).scan_wide_ranges(Share::of(0.125)));
         assert_eq!(path, EntryIndexPath::Scan(ScanReason::WideRange));
         let estimate = estimate.expect("a read that checks learns the estimate");
         assert_eq!(estimate.range, estimate.whole);
         assert!(estimate.whole.files > 0, "{estimate:?}");
         // Since an hour after the last one, it spans none of it.
-        let (path, estimate) = open(since(BASE + COUNT + 3_600_000).scan_wide_ranges());
+        let (path, estimate) =
+            open(since(BASE + COUNT + 3_600_000).scan_wide_ranges(Share::of(0.125)));
         assert_eq!(path, EntryIndexPath::Index { runs: 0 });
         let estimate = estimate.unwrap();
         assert_eq!(estimate.range.total(), 0, "{estimate:?}");
+        // Allowed all of it, a read that checks reads the index too.
+        let (path, estimate) = open(since(BASE).scan_wide_ranges(Share::ALL));
+        assert!(matches!(path, EntryIndexPath::Index { .. }), "{path:?}");
+        assert!(estimate.is_some());
         // A read that doesn't check reads the index however much it spans.
         let (path, estimate) = open(since(BASE));
         assert!(matches!(path, EntryIndexPath::Index { .. }), "{path:?}");

@@ -704,10 +704,13 @@ impl SourcePlan {
             .iter()
             .filter(|candidate| reader.supports_index(&candidate.index))
             .map(|candidate| {
-                prepare(PrimaryRead::Index(IndexRead::new(
-                    candidate.index.clone(),
-                    candidate.ordering.as_slice().into(),
-                )))
+                prepare(PrimaryRead::Index(
+                    IndexRead::new(
+                        candidate.index.clone(),
+                        candidate.ordering.as_slice().into(),
+                    )
+                    .with_max_share(candidate.max_share),
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(match reads.len() {
