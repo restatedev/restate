@@ -316,7 +316,7 @@ async fn check_stage_records(store: &mut PartitionStore) -> Result<(), String> {
             let reference = StageReference::assemble(&queue, seq, entry_id);
             let status = store
                 .transaction()
-                .get_vqueue_entry_status(&reference.to_base_entry_id())
+                .get_vqueue_entry_status(reference.base())
                 .await
                 .unwrap()
                 .ok_or_else(|| format!("{reference}: a stage record without an entry status"))?;
@@ -348,7 +348,7 @@ async fn check_created_keys(store: &mut PartitionStore) -> Result<(), String> {
         let reference = key.canonical_id;
         let status = store
             .transaction()
-            .get_vqueue_entry_status(&reference.to_base_entry_id())
+            .get_vqueue_entry_status(reference.base())
             .await
             .unwrap()
             .ok_or_else(|| format!("{reference}: a key without an entry status"))?;

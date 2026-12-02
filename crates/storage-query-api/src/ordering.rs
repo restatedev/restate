@@ -68,9 +68,9 @@ pub enum OrderFunction {
     /// The base vqueue entry ID: partition key, entry kind, then the resource's
     /// remainder. An invocation's is its entry's.
     BaseEntryId,
-    /// The canonical vqueue entry ID: partition key, the sequence number of the
-    /// record that created the incarnation, entry kind, then the resource's
-    /// remainder.
+    /// The canonical vqueue entry ID: partition key, entry kind, the resource's
+    /// remainder, then the sequence number of the record that created the
+    /// incarnation.
     CanonicalEntryId,
     /// The vqueue ID: partition key, then the queue's digest.
     VQueueId,
@@ -182,7 +182,7 @@ impl OrderInput for CanonicalEntryId {
     fn order_key<R>(&self, function: OrderFunction, with: impl FnOnce(&[u8]) -> R) -> Option<R> {
         match function {
             OrderFunction::CanonicalEntryId => Some(with(self.as_bytes())),
-            function => self.to_base_entry_id().order_key(function, with),
+            function => self.base().order_key(function, with),
         }
     }
 }
@@ -290,7 +290,7 @@ mod tests {
                 .order_key(OrderFunction::InvocationId, |_| ())
                 .is_none()
         );
-        // Canonical IDs sort by partition key, then sequence number, where their
+        // Canonical IDs sort by their base ID, then sequence number, where their
         // text doesn't; a base ID has none.
         let canonical = [(7, 1), (7, 256), (8, 0)].map(|(key, seq)| {
             BaseEntryId::from(ids[0])
@@ -346,7 +346,7 @@ mod tests {
             );
             assert_eq!(
                 id.order_key(OrderFunction::BaseEntryId, <[u8]>::to_vec),
-                id.to_base_entry_id()
+                id.base()
                     .order_key(OrderFunction::BaseEntryId, <[u8]>::to_vec)
             );
         }

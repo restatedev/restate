@@ -477,7 +477,7 @@ impl RoutingFixture {
             .iter()
             .map(|id| {
                 branches.iter().any(|branch| {
-                    branch.base.contains(&id.to_base_entry_id())
+                    branch.base.contains(id.base())
                         && branch.partition_key.contains(&id.partition_key())
                 })
             })
@@ -488,7 +488,7 @@ impl RoutingFixture {
             .map(|id| {
                 branches.iter().any(|branch| {
                     branch.canonical.contains(id)
-                        && branch.base.contains(&id.to_base_entry_id())
+                        && branch.base.contains(id.base())
                         && branch.partition_key.contains(&id.partition_key())
                 })
             })
