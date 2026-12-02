@@ -69,8 +69,8 @@ serving while they are built.
   updates.
 - **Turning the option off drops everything** when each partition next starts: the indexes and
   counts are deleted (`drop_reason` `not-enabled` in `restate.cluster.registry`), and queries read
-  as before. Turning it on again builds them from scratch. Invocation and entry data are never
-  affected.
+  as before. Turning it on again builds them from scratch. Dropping or rebuilding indexes does
+  not delete invocations or entries.
 - **To stop queries from reading the indexes without dropping them**, for example if an index read
   misbehaves, set this on the nodes that run queries:
 
@@ -82,9 +82,15 @@ serving while they are built.
   Queries then read as before, while the indexes and counts stay built and up to date, so
   removing the setting uses them again right away. The statistics tables stay available. The
   next query sees the change, also in an existing session.
-- **Turning the option on raises the partition's minimum Restate version to v1.8.2, for good:** a
-  node that has run with it cannot be rolled back to an older version, also after the option is
-  turned off.
+- **Turning the option on raises the local partition store's minimum Restate version to v1.8.2,
+  for good.** When that worker becomes a partition's leader, every replica of that partition
+  requires v1.8.2, including workers where indexes were never enabled. Older replicas stop
+  processing the partition. Turning the option off does not lower the minimum or allow those
+  replicas to roll back to an older version.
+- At that leader election, the partition also automatically enables
+  [retention for invocations terminated before execution](automatic-preflight-termination-retention.md)
+  and [refined VQueue lifecycle tracking](vq-lifecycle-refined.md). Both stay enabled after indexes
+  are turned off.
 
 ### Migration Guidance
 

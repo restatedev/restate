@@ -24,10 +24,12 @@ next change.
 
 ### Enabling it
 
-A partition turns it on by itself as soon as it no longer limits rollbacks: when it already
-requires v1.8.2, for example because it turned byte offsets on, or when it turns on another feature
-that does. Leaders running v1.9.0 or newer also turn it on once every worker node in the cluster runs
-v1.9.0 or newer. To turn it on earlier, upgrade all nodes to v1.8.2 or newer, then enable:
+At leader election, a partition turns it on automatically when its existing or proposed minimum
+Restate version is v1.8.2 or newer, for example because it turned byte offsets on or its elected
+leader has indexes enabled. The minimum then applies to every replica of the partition, including
+workers where indexes are off. Leaders running v1.9.0 or newer also turn it on once every worker
+node in the cluster runs v1.9.0 or newer. To turn it on earlier, upgrade all nodes to v1.8.2 or newer,
+then enable:
 
 ```toml
 experimental-enable-vq-lifecycle-refined = true
