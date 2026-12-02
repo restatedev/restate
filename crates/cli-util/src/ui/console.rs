@@ -288,6 +288,31 @@ pub fn choose<T: ToString + std::fmt::Display>(
         .interact()?)
 }
 
+/// Present an interactive fuzzy-searchable selection menu and return the chosen index.
+pub fn choose_fuzzy<T: ToString + std::fmt::Display>(
+    prompt: &str,
+    choices: &[T],
+    default: Option<usize>,
+) -> anyhow::Result<usize> {
+    if !CliContext::get().can_prompt() {
+        return Err(crate::exit::Aborted {
+            reason: Some(format!(
+                "Cannot show an interactive selection ({prompt:?}) with --yes or in \
+                 non-interactive mode. Provide the value via command-line arguments."
+            )),
+        }
+        .into());
+    }
+    let theme = dialoguer::theme::ColorfulTheme::default();
+    let mut select = dialoguer::FuzzySelect::with_theme(&theme)
+        .with_prompt(prompt)
+        .items(choices);
+    if let Some(index) = default {
+        select = select.default(index);
+    }
+    Ok(select.interact()?)
+}
+
 /// Prompt for text input with a default value.
 ///
 /// # Example

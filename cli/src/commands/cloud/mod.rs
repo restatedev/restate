@@ -71,19 +71,23 @@ impl CloudConfig {
             .unwrap_or_else(|| Url::parse(DEFAULT_API_BASE_URL).expect("default API URL is valid"))
     }
 
+    /// Returns the configured Cloud API base URL when it differs from the default production URL.
+    pub fn custom_api_base_url(&self) -> Option<&Url> {
+        let url = self.api_base_url.as_ref()?;
+        let default = Url::parse(DEFAULT_API_BASE_URL).expect("default API URL is valid");
+        (url != &default).then_some(url)
+    }
+
     pub async fn resolve_workos_client_id(&self) -> anyhow::Result<String> {
         if let Some(client_id) = &self.client_id {
             debug!("Using configured WorkOS client_id={}", client_id);
             return Ok(client_id.clone());
         }
 
-        let api_base_url = self.api_base_url();
-        let default_api_base_url =
-            Url::parse(DEFAULT_API_BASE_URL).expect("default API URL is valid");
-        if api_base_url == default_api_base_url {
+        let Some(api_base_url) = self.custom_api_base_url() else {
             debug!("Using built-in prod WorkOS client_id");
             return Ok(DEFAULT_WORKOS_CLIENT_ID.to_string());
-        }
+        };
 
         let discovery_url = api_base_url
             .join(".auth-config")

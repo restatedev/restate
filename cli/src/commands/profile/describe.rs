@@ -18,7 +18,7 @@ use crate::{
     ui::fmt::{Field, Formatter, IncludeFormatting, OutputFormatter},
 };
 
-use super::list::cloud_columns;
+use super::list::{cloud_columns, custom_api_base_url};
 
 /// Show a profile: its type, the Cloud user, account and environment, and its URLs
 ///
@@ -70,36 +70,40 @@ pub async fn run_describe(State(env): State<CliEnv>, opts: &Describe) -> Result<
         (None, EnvironmentType::Default) => "none",
     };
 
+    let mut details = vec![
+        ("name", Field::new(name)),
+        (
+            "current",
+            Field::with_display(current, if current { "yes" } else { "no" }),
+        ),
+        (
+            "type",
+            Field::new(match config.environment_type {
+                EnvironmentType::Default => "self_hosted",
+                EnvironmentType::Cloud => "cloud",
+            }),
+        ),
+        ("user", user),
+        ("account", account),
+        ("environment", environment),
+    ];
+    if let Some((raw, display)) = custom_api_base_url(&config) {
+        details.push(("api_base_url", Field::with_display(raw, display)));
+    }
+    details.extend([
+        (
+            "admin_base_url",
+            url(config.admin_base_url.as_ref().map(ToString::to_string)),
+        ),
+        (
+            "ingress_base_url",
+            url(config.ingress_base_url.as_ref().map(ToString::to_string)),
+        ),
+        ("credential", Field::new(credential)),
+    ]);
+
     let mut f = Formatter::new();
-    f.detail(
-        "profile",
-        [
-            ("name", Field::new(name)),
-            (
-                "current",
-                Field::with_display(current, if current { "yes" } else { "no" }),
-            ),
-            (
-                "type",
-                Field::new(match config.environment_type {
-                    EnvironmentType::Default => "self_hosted",
-                    EnvironmentType::Cloud => "cloud",
-                }),
-            ),
-            ("user", user),
-            ("account", account),
-            ("environment", environment),
-            (
-                "admin_base_url",
-                url(config.admin_base_url.as_ref().map(ToString::to_string)),
-            ),
-            (
-                "ingress_base_url",
-                url(config.ingress_base_url.as_ref().map(ToString::to_string)),
-            ),
-            ("credential", Field::new(credential)),
-        ],
-    );
+    f.detail("profile", details);
     if !current {
         f.next_step(
             &format!("restate profile use {name}"),
