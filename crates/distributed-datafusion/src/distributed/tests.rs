@@ -762,6 +762,47 @@ async fn ipc_delivers_zero_body_batches_before_failure_and_discards_failed_lanes
     );
 }
 
+/// datafusion-distributed sets some DataFusion options on the sessions it plans
+/// (`with_distributed_planner`), which its distribution relies on. Ours plan
+/// without it, so `library_options` must set the same: this fails when an
+/// upgrade of the library adds one. One of them plans uncorrelated scalar
+/// subqueries as joins, which the scalar subquery case of the corpus below
+/// runs through a remote owner.
+#[test]
+fn distributed_sessions_set_the_options_the_library_sets() {
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion_distributed::SessionStateBuilderExt;
+
+    let options = |config: &SessionConfig| -> BTreeMap<String, Option<String>> {
+        config
+            .options()
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.key.starts_with("datafusion."))
+            .map(|entry| (entry.key, entry.value))
+            .collect()
+    };
+    let defaults = options(&SessionConfig::new());
+    let library = SessionStateBuilder::new()
+        .with_distributed_planner()
+        .build();
+    let changed: Vec<_> = options(library.config())
+        .into_iter()
+        .filter(|(key, value)| defaults.get(key) != Some(value))
+        .collect();
+    assert!(!changed.is_empty());
+    let mut ours = SessionConfig::new();
+    super::library_options(&mut ours);
+    let ours = options(&ours);
+    for (key, value) in changed {
+        assert_eq!(
+            ours.get(&key),
+            Some(&value),
+            "the library's sessions set {key}"
+        );
+    }
+}
+
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_owner_runtime_matches_independent_references() {
     let mut fixture = setup(false).await;
