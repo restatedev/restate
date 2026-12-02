@@ -150,6 +150,38 @@ pub struct QueryEngineOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub disable_key_pinned_scans: bool,
+
+    /// # Max index read share
+    ///
+    /// The largest share of an index, by RocksDB's estimate of its bytes, that a
+    /// V2 read fetching the row of every key it spans reads through the index;
+    /// a partition where the read spans more scans the table instead. For
+    /// example, `count(status)` of the invocations created since a time reads
+    /// `entry_by_created/1`'s keys since then and fetches each one's status by
+    /// key, a random read, where a scan reads every status in order: past
+    /// some share of the index, fetching costs more than scanning. `1.0` never
+    /// scans instead; `0.0` always does.
+    ///
+    /// Takes effect for the next query planned on this node, also in existing
+    /// sessions. A query follows the setting of the node that planned it.
+    ///
+    /// Default: 0.125
+    ///
+    /// Since v1.8.2
+    #[serde(
+        default = "default_max_index_read_share",
+        skip_serializing_if = "is_default_max_index_read_share"
+    )]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub max_index_read_share: f32,
+}
+
+fn default_max_index_read_share() -> f32 {
+    0.125
+}
+
+fn is_default_max_index_read_share(share: &f32) -> bool {
+    *share == default_max_index_read_share()
 }
 
 fn is_default_batch_compression(compression: &QueryBatchCompression) -> bool {
@@ -190,6 +222,7 @@ impl Default for QueryEngineOptions {
             disable_index_reads: false,
             disable_dynamic_filters: false,
             disable_key_pinned_scans: false,
+            max_index_read_share: default_max_index_read_share(),
         }
     }
 }

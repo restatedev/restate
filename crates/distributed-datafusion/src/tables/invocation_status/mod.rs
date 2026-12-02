@@ -377,7 +377,7 @@ impl ScanPartition for StatusScanner {
                     // or LIMIT to stop it early, scans instead where that's much
                     // of the index (rule G7).
                     if !keys_only && read.is_unordered() && limit.is_none() {
-                        (index.scan_wide_ranges(), keys_only)
+                        (index.scan_wide_ranges(read.max_share()), keys_only)
                     } else {
                         (index, keys_only)
                     }

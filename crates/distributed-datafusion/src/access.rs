@@ -125,7 +125,8 @@
 //!    `[entry_by_created/1]`, in no order, without a bound. It checks the
 //!    caller on each key since T, and fetches the statuses of Edge's
 //!    invocations alone. A partition where RocksDB estimates that the keys
-//!    since T take more than an eighth of the index's scans instead, before
+//!    since T take more than `max-index-read-share` of the index's, an eighth
+//!    by default, scans instead, before
 //!    returning anything.
 
 use std::fmt::Debug;
@@ -139,6 +140,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{physical_exprs_bag_equal, split_conjunction};
 use datafusion::physical_plan::PhysicalExpr;
 
+use restate_partition_store::Share;
 use restate_partition_store::index::{Lanes, ViewBinding};
 use restate_partition_store::lookup::{LookupBinding, LookupCandidates, LookupTable};
 use restate_storage_api::vqueue_table::Stage;
@@ -155,7 +157,7 @@ use restate_storage_query_api::selection::{
 };
 use restate_storage_query_api::{LogicalSchema, SelectionSchema};
 use restate_types::SemanticRestateVersion;
-use restate_types::config::Configuration;
+use restate_types::config::{Configuration, QueryEngineOptions};
 use restate_types::nodes_config::NodesConfiguration;
 use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
@@ -1102,6 +1104,10 @@ pub(crate) struct IndexCandidate {
     pub(crate) index: ReString,
     #[bilrost(2)]
     pub(crate) ordering: Vec<SortedColumn>,
+    /// The planning node's `max-index-read-share`, in millionths, for a read
+    /// in no order that fetches rows ([`IndexRead::max_share`]).
+    #[bilrost(3)]
+    pub(crate) max_share: Option<u32>,
 }
 
 /// The access path chosen for one source before distribution.
@@ -1190,6 +1196,14 @@ pub(crate) fn select_access_with(
             .map(|pins| pins(filters))
             .transpose()?
             .unwrap_or(false);
+    // Read once for the query's plan, which carries it to the workers.
+    let max_share = Share::of(
+        Configuration::pinned()
+            .admin
+            .query_engine
+            .max_index_read_share,
+    )
+    .millionths();
     let mut candidates: Vec<IndexCandidate> = Vec::new();
     let mut bound = None;
     for index in &source.indexes {
@@ -1244,9 +1258,13 @@ pub(crate) fn select_access_with(
             // Rows in another order would break the plan above.
             Some(_) => continue,
         };
+        // A read in no order that fetches rows checks how much of the index
+        // it spans; one of the keys alone fetches none.
+        let max_share = (ordering.is_empty() && !candidate.covered).then_some(max_share);
         candidates.push(IndexCandidate {
             index: ReString::from_static(index.identity()),
             ordering,
+            max_share,
         });
     }
     // G6: where nothing was chosen, the first index that covers the query, in
@@ -1268,6 +1286,7 @@ pub(crate) fn select_access_with(
             candidates.push(IndexCandidate {
                 index: ReString::from_static(index.identity()),
                 ordering: Vec::new(),
+                max_share: None,
             });
             break;
         }
@@ -1389,11 +1408,32 @@ pub enum PrimaryRead {
 pub struct IndexRead {
     name: ReString,
     ordering: Arc<[SortedColumn]>,
+    max_share: Option<Share>,
 }
 
 impl IndexRead {
     pub(crate) fn new(name: ReString, ordering: Arc<[SortedColumn]>) -> Self {
-        Self { name, ordering }
+        Self {
+            name,
+            ordering,
+            max_share: None,
+        }
+    }
+
+    /// The planning node's `max-index-read-share`, in millionths
+    /// ([`Self::max_share`]).
+    pub(crate) fn with_max_share(mut self, millionths: Option<u32>) -> Self {
+        self.max_share = millionths.map(Share::from_millionths);
+        self
+    }
+
+    /// The largest share of the index a read that fetches the row of every key
+    /// it spans reads through the index, scanning instead where it spans more:
+    /// the planning node's `max-index-read-share`, or its default for a plan
+    /// that doesn't carry one.
+    pub fn max_share(&self) -> Share {
+        self.max_share
+            .unwrap_or_else(|| Share::of(QueryEngineOptions::default().max_index_read_share))
     }
 
     /// The index's name.
