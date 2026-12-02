@@ -15,7 +15,9 @@ use serde::Deserialize;
 use serde_json::json;
 use toml_edit::{DocumentMut, table, value};
 
-use restate_cli_util::{CliContext, c_println};
+use restate_cli_util::{CliContext, c_println, c_warn};
+
+use super::{CloudConfig, DEFAULT_API_BASE_URL};
 
 use crate::{
     build_info,
@@ -50,6 +52,22 @@ pub struct Login {
     /// Import the profiles without selecting one
     #[clap(long, alias = "no-env")]
     no_select: bool,
+    /// Override the Restate Cloud API base URL for this login
+    #[clap(long, hide = true)]
+    api_base_url: Option<url::Url>,
+}
+
+fn resolve_login_cloud_config(
+    current: &CloudConfig,
+    api_base_url_override: Option<&url::Url>,
+) -> CloudConfig {
+    let mut cloud = current.clone();
+    if let Some(url) = api_base_url_override {
+        let default = url::Url::parse(DEFAULT_API_BASE_URL).expect("default API URL is valid");
+        cloud.api_base_url = (url != &default).then(|| url.clone());
+        cloud.client_id = None;
+    }
+    cloud
 }
 
 pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
@@ -63,10 +81,14 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
         .into());
     }
 
-    let client_id = env.config.cloud.resolve_workos_client_id().await?;
+    let login_cloud = resolve_login_cloud_config(&env.config.cloud, opts.api_base_url.as_ref());
+    let mut login_env = env.clone();
+    login_env.config.cloud = login_cloud.clone();
+
+    let client_id = login_cloud.resolve_workos_client_id().await?;
     let tokens = workos_auth_flow(&client_id).await?;
 
-    let client = CloudClient::with_token(&env, tokens.access_token.clone())?;
+    let client = CloudClient::with_token(&login_env, tokens.access_token.clone())?;
     let identity = with_progress("Checking who you are...", async {
         client.get_user_identity().await?.into_body().await
     })
@@ -79,21 +101,37 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
     let environments = fetch_environments(&client).await?;
 
     let mut doc = env.load_config_document()?;
+    if doc
+        .get("global")
+        .and_then(|g| g.get("cloud"))
+        .and_then(|c| c.get("api_base_url"))
+        .is_some()
+    {
+        c_warn!(
+            "`[global.cloud] api_base_url` overrides every profile (including production). \
+             Remove it from `{}` and pass `restate cloud login --api-base-url <url>` instead.",
+            env.config_file.display()
+        );
+    }
     write_user_credentials(&mut doc, &identity, &tokens);
     let report = sync_cloud_profiles(
         &mut doc,
-        &env.config.cloud,
+        &login_cloud,
         &identity.user_id,
         &user_label,
         &environments,
     );
 
+    let login_target = match login_cloud.custom_api_base_url() {
+        Some(url) => format!(" ({})", url.as_str().trim_end_matches('/')),
+        None => String::new(),
+    };
     let mut f = Formatter::new();
     f.outcome(
         "login",
         Field::with_display(
             json!({ "user_id": identity.user_id, "email": identity.email }),
-            format!("Logged in to Restate Cloud as {user_label}"),
+            format!("Logged in to Restate Cloud{login_target} as {user_label}"),
         ),
         Outcome::Success,
     );
@@ -111,7 +149,7 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
         write_user_credentials(&mut fresh_doc, &identity, &tokens);
         sync_cloud_profiles(
             &mut fresh_doc,
-            &env.config.cloud,
+            &login_cloud,
             &identity.user_id,
             &user_label,
             &environments,
@@ -432,4 +470,33 @@ struct WorkOSAuthenticateResponse {
     access_token: Option<String>,
     refresh_token: Option<String>,
     error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_login_cloud_config_handles_custom_and_default_overrides() {
+        let dev_url = url::Url::parse("https://api.dev.restate.cloud").unwrap();
+        let prod_url = url::Url::parse(DEFAULT_API_BASE_URL).unwrap();
+        let current = CloudConfig {
+            api_base_url: Some(dev_url.clone()),
+            client_id: Some("client_dev".to_owned()),
+            ..Default::default()
+        };
+
+        let unchanged = resolve_login_cloud_config(&current, None);
+        assert_eq!(unchanged.api_base_url.as_ref(), Some(&dev_url));
+        assert_eq!(unchanged.client_id.as_deref(), Some("client_dev"));
+
+        let custom = url::Url::parse("https://api.staging.restate.cloud").unwrap();
+        let overridden = resolve_login_cloud_config(&current, Some(&custom));
+        assert_eq!(overridden.api_base_url.as_ref(), Some(&custom));
+        assert_eq!(overridden.client_id, None);
+
+        let cleared_to_prod = resolve_login_cloud_config(&current, Some(&prod_url));
+        assert_eq!(cleared_to_prod.api_base_url, None);
+        assert_eq!(cleared_to_prod.client_id, None);
+    }
 }
