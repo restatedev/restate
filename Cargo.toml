@@ -15,7 +15,6 @@ members = [
     "tools/mock-service-endpoint",
     "tools/restate-doctor",
     "tools/restatectl",
-    "tools/service-protocol-wireshark-dissector",
     "tools/xtask",
     "workspace-hack",
 ]
@@ -358,10 +357,6 @@ debug = "line-tables-only"
 # restores full debuginfo for the workspace crates.
 [profile.dev.package."*"]
 debug = "line-tables-only"
-
-[profile.release.package.service-protocol-wireshark-dissector]
-opt-level = "z" # Optimize for size.
-strip = true    # Automatically strip symbols from the binary.
 
 [profile.bench]
 # Should be enabled for benchmarking runs; increases binary size

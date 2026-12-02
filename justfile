@@ -140,7 +140,6 @@ build *flags: (_target-installed target)
 
 build-tools *flags: (_target-installed target)
     cd {{justfile_directory()}}/tools/xtask; cargo build {{ _target-option }} {{ _features }} "$@"
-    cd {{justfile_directory()}}/tools/service-protocol-wireshark-dissector; cargo build {{ _target-option }} {{ _features }} "$@"
 
 # Might be able to use cross-rs at some point but for now it could not handle a container image that
 # has a rust toolchain installed. Alternatively, we can create a separate cross-rs builder image.
