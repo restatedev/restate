@@ -495,6 +495,7 @@ mod tests {
                 .encode::<ServiceProtocolV4Codec>(),
             ),
             &[],
+            None,
         )
         .unwrap();
         txn.put_user_state(&service_id, &a, Bytes::from_static(b"object"))
