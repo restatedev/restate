@@ -30,8 +30,8 @@ use crate::vqueues::{EntryId, EntryKind, ParseError, Seq};
 ///
 /// The 25-byte raw layout is `partition key (8B, big-endian) | kind (1B) | remainder (16B)`.
 /// It is byte-aligned and ordered lexicographically by those fields.
-/// [`CanonicalEntryId`] inserts its sequence between the partition key and kind;
-/// projecting it to a base ID reconstructs this layout by value.
+/// [`CanonicalEntryId`] appends its sequence to this layout, so a base ID's bytes
+/// are a prefix of each of its canonical IDs' bytes.
 ///
 /// See the [identifier module](crate::identifiers) for the relationship between
 /// local, base, and canonical entry IDs and their validation boundaries.
@@ -70,11 +70,6 @@ impl BaseEntryId {
     /// Adds a caller-assigned incarnation sequence without generating or validating it.
     pub const fn canonicalize(self, seq: Seq) -> CanonicalEntryId {
         CanonicalEntryId::new(self, seq)
-    }
-
-    /// Separates the partition key from the local entry ID.
-    pub const fn split(self) -> (PartitionKey, EntryId) {
-        (self.partition_key.get(), self.id)
     }
 
     #[inline]
