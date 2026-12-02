@@ -25,10 +25,10 @@ define_schema! {
     /// separate from the one `registry` reads, except `blocked_by`, which its
     /// background driver reports apart from the snapshot.
     ///
-    /// Jobs that share a walk are each charged the walk's rows examined, slices
-    /// and work time, so those columns don't add up across jobs; `rows_changed`
-    /// is per job. Rows and slices count committed slices only; work time and
-    /// failures also count failed attempts.
+    /// Jobs that share a walk (`walk`) are each charged the walk's rows examined,
+    /// slices, work time and failures, so those columns don't add up across jobs;
+    /// `rows_changed` is per job. Rows and slices count committed slices only;
+    /// work time and failures also count failed attempts.
     migration_jobs {
         name: "migration_jobs",
         sharding: ShardingScheme::ByNode(Some(Role::Worker)),
@@ -55,6 +55,11 @@ define_schema! {
             /// migration does, `passive` when only writes and deletions cover them;
             /// NULL for a definition this binary doesn't know.
             mode: Option<ReString> => DataType::Utf8,
+            /// The walk running it: the pass over the replica's data that it's
+            /// part of, by an ID never reused on the replica. The indexes that
+            /// start building together share one walk. NULL before it joins one,
+            /// while waiting between passes, and once finished.
+            walk: Option<u64> => DataType::UInt64,
             /// How far the current pass is through the replica's key range, in percent.
             /// Approximate, never evidence of completion; NULL between passes, before
             /// the first slice, or over a single partition key.
