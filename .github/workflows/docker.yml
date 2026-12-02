@@ -299,6 +299,10 @@ jobs:
           annotations: |
             index:org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
             manifest:org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
+          # build-push-action doesn't add its default provenance on Namespace's builders, and
+          # buildx's fallback (inline-only) is dropped by the oci exporter, which then writes a
+          # single-platform manifest that can't carry the index annotation above. Set it explicitly.
+          provenance: mode=max
           # on main, always push both platforms, otherwise use platform input
           platforms: ${{ github.ref == 'refs/heads/main' && 'linux/arm64,linux/amd64' || (inputs.platforms || 'linux/arm64,linux/amd64') }}
           build-args: |
