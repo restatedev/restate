@@ -361,6 +361,14 @@ impl<C: FieldPredicateCodec> PrepareKeyColumn<C::Literal> for ColumnField<C> {
     ) -> crate::Result<Option<PreparedFieldPredicate>> {
         C::try_prepare_value(predicate, literals)
     }
+
+    fn prepare_prefix(
+        &self,
+        prefix: &str,
+        literals: &mut Vec<u8>,
+    ) -> crate::Result<Option<PreparedFieldPredicate>> {
+        C::try_prepare_prefix(prefix, literals)
+    }
 }
 
 /// A bucket field, as a binding passes it to a view's hooks: its codec and the

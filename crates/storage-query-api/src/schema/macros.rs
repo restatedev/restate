@@ -500,7 +500,7 @@ macro_rules! define_schema {
                     literals: &mut ::std::vec::Vec<u8>,
                     ($($crate::define_schema!(@clause_pattern $kinds),)*): ($($crate::define_schema!(@clause_type [<$schema:camel>] $kinds),)*),
                 ) -> ::core::result::Result<::core::option::Option<O>, E> {
-                    $($crate::define_schema! { @clause_arm [<$schema:camel Clause>] clause literals $kinds })*
+                    $($crate::define_schema! { @clause_arm [<$schema:camel>] clause literals $kinds })*
                     Ok(None)
                 }
 
@@ -552,14 +552,24 @@ macro_rules! define_schema {
         }
     };
     (@clause_type $schema:ident $kind:tt) => { impl ::core::marker::Sized };
-    (@clause_arm $clause:ident $value:ident $literals:ident (column $field:ident)) => {
+    (@clause_arm $schema:ident $value:ident $literals:ident (column $field:ident)) => {
         $crate::schema::__private::paste! {
-            if let $clause::[<$field:camel>](predicate) = $value {
+            if let [<$schema Clause>]::[<$field:camel>](predicate) = $value {
                 return $crate::schema::index::PrepareKeyColumn::prepare(&$field, predicate, $literals);
+            }
+            // A `#[starts_with]` column's prefix, which the field's codec may seek.
+            if let ::core::option::Option::Some(prefix) =
+                <$schema as $crate::SelectionSchema>::starts_with_prefix($value)
+                && ::core::matches!(
+                    <$schema as $crate::SelectionSchema>::column($value),
+                    [<$schema Column>]::[<$field:camel>]
+                )
+            {
+                return $crate::schema::index::PrepareKeyColumn::prepare_prefix(&$field, prefix, $literals);
             }
         }
     };
-    (@clause_arm $clause:ident $value:ident $literals:ident $kind:tt) => {};
+    (@clause_arm $schema:ident $value:ident $literals:ident $kind:tt) => {};
     (@bucket_pattern (bucket $field:ident $column:ident)) => { $field };
     (@bucket_pattern $kind:tt) => { _ };
     (@bucket_type $schema:ident (bucket $field:ident $column:ident)) => {
