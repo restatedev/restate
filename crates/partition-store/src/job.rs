@@ -260,6 +260,11 @@ pub struct MigrationJob {
     /// unfinished: unfinished jobs never expire.
     #[bilrost(27)]
     pub expires_at: Option<u64>,
+    /// The walk it was last part of, kept once it left it, as it waits or
+    /// finishes, so readers can tell which jobs shared one. The walks go by
+    /// `walk` alone.
+    #[bilrost(28)]
+    pub last_walk: Option<u64>,
 }
 
 impl MigrationJob {
@@ -319,6 +324,7 @@ impl MigrationJob {
             recheck_interval_ms: None,
             next_eligible_at: None,
             expires_at: None,
+            last_walk: None,
         }
     }
 
@@ -424,9 +430,24 @@ impl MigrationJob {
     /// with the schedule's `interval`, if any.
     pub(crate) fn wait(&mut self, interval: Option<u64>, next_eligible_at: Option<u64>) {
         self.status = MigrationJobStatus::Waiting;
-        self.walk = None;
+        self.leave_walk();
         self.recheck_interval_ms = interval;
         self.next_eligible_at = next_eligible_at;
+    }
+
+    /// Runs in `walk`, or in none: it then leaves its walk, as [`Self::leave_walk`].
+    pub(crate) fn set_walk(&mut self, walk: Option<u64>) {
+        match walk {
+            Some(_) => self.walk = walk,
+            None => self.leave_walk(),
+        }
+    }
+
+    /// Leaves its walk, which it keeps as the last it was part of.
+    fn leave_walk(&mut self) {
+        if let Some(walk) = self.walk.take() {
+            self.last_walk = Some(walk);
+        }
     }
 
     /// Whether a `Waiting` job may start its next pass at `now`.
@@ -439,7 +460,7 @@ impl MigrationJob {
     pub(crate) fn finish(&mut self, status: MigrationJobStatus, at: Option<u64>, expires_at: u64) {
         debug_assert!(status.is_finished());
         self.status = status;
-        self.walk = None;
+        self.leave_walk();
         self.finished_at = at;
         self.recheck_interval_ms = None;
         self.next_eligible_at = None;
@@ -658,6 +679,7 @@ mod tests {
         for index in [70, 71] {
             records.unfinished.insert(MigrationJob {
                 id: index,
+                walk: Some(9),
                 ..job.clone()
             });
         }
@@ -673,7 +695,7 @@ mod tests {
                     job.status,
                     job.finished_at,
                     job.expires_at,
-                    job.walk,
+                    (job.walk, job.last_walk),
                 )
             })
             .collect();
@@ -685,14 +707,14 @@ mod tests {
                     MigrationJobStatus::Completed,
                     Some(2_000),
                     Some(3_602_000),
-                    None
+                    (None, Some(9))
                 ),
                 (
                     id(71),
                     MigrationJobStatus::Cancelled,
                     None,
                     Some(3_609_000),
-                    None
+                    (None, Some(9))
                 ),
             ]
         );

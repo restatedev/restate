@@ -21,10 +21,10 @@ define_table!(
     /// separate from the one `registry` reads, except `blocked_by`, which its
     /// background driver reports apart from the snapshot.
     ///
-    /// Jobs that share a walk are each charged the walk's rows examined, slices
-    /// and work time, so those columns don't add up across jobs; `rows_changed`
-    /// is per job. Rows and slices count committed slices only; work time and
-    /// failures also count failed attempts.
+    /// Jobs that share a walk (`walk`) are each charged the walk's rows examined,
+    /// slices, work time and failures, so those columns don't add up across jobs;
+    /// `rows_changed` is per job. Rows and slices count committed slices only;
+    /// work time and failures also count failed attempts.
     migration_jobs(
         /// The node holding the replica.
         plain_node_id: DataType::Utf8,
@@ -54,6 +54,13 @@ define_table!(
         /// migration does, `passive` when only writes and deletions cover them;
         /// NULL for a definition this binary doesn't know.
         mode: DataType::Utf8,
+
+        /// The walk running it, or the last one it was part of, as while it
+        /// waits between passes and once it finished: the pass over the
+        /// replica's data, by an ID never reused on the replica. The indexes
+        /// that start building together share one walk. NULL before it first
+        /// joins one.
+        walk: DataType::UInt64,
 
         /// How far the current pass is through the replica's key range, in percent.
         /// Approximate, never evidence of completion; NULL between passes, before

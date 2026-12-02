@@ -841,7 +841,7 @@ mod tests {
         );
 
         // Complete for good: in the stored and the published registry, with the
-        // job completed and the walk gone.
+        // job completed and the walk gone, which the job keeps as its last.
         let mark = store.entry::<Mark>().unwrap();
         assert_eq!((mark.state(), mark.walk), (Some(Complete), None));
         assert!(mark.timeline.completed_at.is_some() && mark.timeline.completed_by.is_some());
@@ -850,8 +850,14 @@ mod tests {
         assert!(published.walks().entries().is_empty());
         let job = store.job::<Mark>().unwrap();
         assert_eq!(
-            (job.status, job.passes, job.rows_changed, job.walk),
-            (MigrationJobStatus::Completed, 1, 5, None)
+            (
+                job.status,
+                job.passes,
+                job.rows_changed,
+                job.walk,
+                job.last_walk
+            ),
+            (MigrationJobStatus::Completed, 1, 5, None, Some(walk))
         );
         assert!(job.finished_at.is_some() && job.expires_at.is_some());
         assert!(
@@ -921,16 +927,18 @@ mod tests {
         assert_eq!(records::get_registry(&db).unwrap(), registry);
 
         // One that doesn't know a kept migration keeps its entry and discards
-        // its walk; the job, which never ran a slice, stays pending without it.
+        // its walk; the job, which never ran a slice, stays pending without it,
+        // and keeps it as the last it was part of.
         store.knowing(&[REFUSE]);
         store.open().await.unwrap();
         let kept = store.entry::<Mark>().unwrap();
         assert_eq!((kept.state(), kept.walk), (Some(InProgress), None));
         let waiting = store.job::<Mark>().unwrap();
         assert_eq!(
-            (waiting.status, waiting.walk),
-            (MigrationJobStatus::Pending, None)
+            (waiting.status, waiting.walk, waiting.last_walk),
+            (MigrationJobStatus::Pending, None, job.walk)
         );
+        assert!(job.walk.is_some());
 
         // A binary that knows it again restarts it from the beginning. Rows the
         // other migration marked meanwhile count as unchanged.

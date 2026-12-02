@@ -814,7 +814,7 @@ fn settle_jobs(registry: &Registry, walks: &Walks, jobs: &mut MigrationJobRecord
                     if job.walk != walk && started(walk) {
                         job.pass_started_at = None;
                     }
-                    job.walk = walk;
+                    job.set_walk(walk);
                     match job.status {
                         MigrationJobStatus::Pending if started(walk) => {
                             job.status = MigrationJobStatus::Running;

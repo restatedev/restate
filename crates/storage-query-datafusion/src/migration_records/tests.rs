@@ -137,7 +137,8 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
         count(
             "SELECT count(*) FROM migration_jobs
              WHERE kind = 'index_backfill' AND status = 'completed' AND mode = 'active'
-               AND passes = 0 AND progress_percent IS NULL AND finished_at IS NOT NULL"
+               AND passes = 0 AND progress_percent IS NULL AND finished_at IS NOT NULL
+               AND walk IS NULL"
         )
         .await,
         14
@@ -216,10 +217,12 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
         disabled: true,
         ..DriverState::default()
     });
-    let finished = replica.jobs.entries()[0].clone();
+    let mut finished = replica.jobs.entries()[0].clone();
+    finished.last_walk = Some(5);
     assert!(finished.status.is_finished() && finished.expires_at.is_some());
     let mut running = finished.clone();
     running.status = MigrationJobStatus::Running;
+    running.walk = Some(7);
     // A migration's job is active, whatever its name.
     let mut migration = finished.clone();
     (migration.kind, migration.name) = (MigrationJobKind::Migration, "cleanup/1".into());
@@ -260,6 +263,12 @@ async fn worker_nodes_list_their_replicas_indexes_and_jobs() {
         (column("kind").value(2), column("mode").value(2)),
         ("migration", "active")
     );
+    // The walk an unfinished job runs in, the last a finished one ran in.
+    let walks = rendered[0]
+        .column_by_name("walk")
+        .unwrap()
+        .as_primitive::<datafusion::arrow::datatypes::UInt64Type>();
+    assert_eq!((walks.value(0), walks.value(1)), (7, 5));
 
     let partitions = ctx
         .sql("SELECT DISTINCT partition_id FROM registry ORDER BY partition_id")

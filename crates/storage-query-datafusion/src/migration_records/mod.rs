@@ -407,6 +407,9 @@ fn append_job(
         Some(false) => row.mode("passive"),
         None => {}
     }
+    if let Some(walk) = job.walk.or(job.last_walk) {
+        row.walk(walk);
+    }
     let walk = job.walk.and_then(|walk| replica.walks.get(walk));
     if let Some(progress) = walk.and_then(|walk| replica.progress_percent(walk)) {
         row.progress_percent(progress);
