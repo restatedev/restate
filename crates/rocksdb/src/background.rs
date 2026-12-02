@@ -9,15 +9,11 @@
 // by the Apache License, Version 2.0.
 
 use std::num::NonZeroUsize;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Instant;
 
-use futures::FutureExt;
-use futures::executor::{LocalPool, LocalSpawner};
 use futures::future::{self, Either};
-use futures::task::{LocalFutureObj, LocalSpawn};
 use metrics::{Gauge, gauge, histogram};
 use tracing::Instrument;
 
@@ -426,8 +422,8 @@ where
     /// called inline with [`StorageOp::call`]: submit it to an executor. The
     /// worker runs other tasks while it waits, so use
     /// [`StorageOp::with_read_perf`] rather than [`StorageOp::with_guard`] for
-    /// RocksDB perf counters. Workers don't run a tokio runtime: the work can
-    /// await channels, but not tokio timers, IO or `tokio::spawn`.
+    /// RocksDB perf counters. The work can await channels and tokio timers,
+    /// but not tokio IO.
     ///
     /// ```no_run
     /// use restate_core::io::IoExecutor;
@@ -1021,10 +1017,9 @@ impl SinglePoolExecutor {
         self.0
             .queue
             .try_send(Box::new(move || {
-                // Unlike tokio, `LocalPool` doesn't contain a task's panic, which would
-                // otherwise end the worker. The panic was already reported by the hook.
-                let task = AssertUnwindSafe(task()).catch_unwind().map(drop);
-                LocalFutureObj::new(Box::new(task))
+                // tokio contains a task's panic, which was already reported by the
+                // hook, so the worker keeps running.
+                drop(tokio::task::spawn_local(task()));
             }))
             .expect("storage workers outlive the pool's handles");
     }
@@ -1067,40 +1062,39 @@ impl IoExecutor for SinglePoolExecutor {
     }
 }
 
-type QueuedTask = Box<dyn FnOnce() -> LocalFutureObj<'static, ()> + Send>;
+// Spawns the task on the worker that takes it from the queue.
+type QueuedTask = Box<dyn FnOnce() + Send>;
 
 struct Worker {
-    spawner: LocalSpawner,
     queue: async_channel::Receiver<QueuedTask>,
 }
 
 impl Worker {
-    // Runs tasks on a thread's own `LocalPool`, so they need not be `Send`. The
-    // thread exits once all senders are dropped and the queued tasks are done.
+    // Runs tasks on a thread's own current-thread tokio runtime with only timers
+    // enabled, as local tasks, so they need not be `Send`. The thread exits once
+    // all senders are dropped and the queued tasks are done.
     //
-    // The worker deliberately doesn't run a tokio runtime. Most tasks are blocking
-    // work that may call tokio's `blocking_*` methods (or drop values that do),
-    // which panic on a thread driving a runtime. In turn, tasks can't use tokio's
-    // timers, IO or `tokio::spawn`.
+    // Tasks must not call tokio's `blocking_*` methods (or drop values that do),
+    // which panic on a thread driving a runtime.
     fn start(name: &'static str, queue: async_channel::Receiver<QueuedTask>) {
         std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
-                let mut pool = LocalPool::new();
-                let worker = Self {
-                    spawner: pool.spawner(),
-                    queue,
-                };
-                pool.run_until(worker.run());
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .expect("storage worker runtime builds");
+                let tasks = tokio::task::LocalSet::new();
+                tasks.block_on(&runtime, Self { queue }.run());
                 // Finish the tasks that are still running.
-                pool.run();
+                runtime.block_on(tasks);
             })
             .expect("storage worker thread starts");
     }
 
     async fn run(self) {
         while let Ok(task) = self.queue.recv().await {
-            self.spawn(task);
+            task();
             // Takes one task at a time, and the next only after this one has
             // finished or is suspended. A worker blocked in a task that never
             // suspends leaves the queue to the others instead of holding tasks
@@ -1110,15 +1104,10 @@ impl Worker {
             yield_now().await;
         }
     }
-
-    fn spawn(&self, task: QueuedTask) {
-        self.spawner
-            .spawn_local_obj(task())
-            .expect("the pool outlives its worker loop");
-    }
 }
 
-// Lets the pool run its tasks before the worker loop continues.
+// Lets the worker run its other tasks before this one continues. Unlike
+// `tokio::task::yield_now`, it doesn't wait for the runtime to poll its driver.
 pub(crate) async fn yield_now() {
     let mut yielded = false;
     std::future::poll_fn(|cx| {
@@ -1314,7 +1303,7 @@ mod tests {
         }
         let leased_at_drop = Arc::new(AtomicBool::new(false));
         let capture = Capture(gate.clone(), leased_at_drop.clone());
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             StorageOp::with_context(
                 &PanicsOnClone,
                 &gate,
