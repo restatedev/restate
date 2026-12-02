@@ -20,7 +20,7 @@ use metrics::{Histogram, histogram};
 use rocksdb::{BoundColumnFamily, WriteBatch};
 use smallvec::SmallVec;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 
 use restate_rocksdb::{IoMode, Priority, RocksDb, RocksError};
 use restate_types::GenerationalNodeId;
@@ -362,7 +362,7 @@ fn set_writer_io_priority() {
     // calling thread's I/O priority; it does not access caller-owned memory.
     let result = unsafe { libc::syscall(libc::SYS_ioprio_set, 1, 0, BEST_EFFORT_HIGH) };
     if result == -1 {
-        warn!(error = %std::io::Error::last_os_error(), "Cannot raise log-server writer I/O priority");
+        tracing::warn!(error = %std::io::Error::last_os_error(), "Cannot raise log-server writer I/O priority");
     }
 }
 
