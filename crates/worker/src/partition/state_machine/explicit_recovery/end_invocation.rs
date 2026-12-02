@@ -35,7 +35,7 @@ use restate_storage_api::service_status_table::WriteVirtualObjectStatusTable;
 use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
 use restate_storage_api::timer_table::WriteTimerTable;
 use restate_storage_api::vqueue_table;
-use restate_storage_api::vqueue_table::{ReadVQueueTable, WriteVQueueTable};
+use restate_storage_api::vqueue_table::{EntryOrigin, ReadVQueueTable, WriteVQueueTable};
 use restate_types::errors::codes;
 use restate_types::identifiers::{BaseEntryId, InvocationId};
 use restate_types::invocation::{ResponseResult, TerminationFlavor};
@@ -82,6 +82,10 @@ where
     let completion_retention = invocation_metadata.completion_retention_duration;
     let journal_retention = invocation_metadata.journal_retention_duration;
     let vqueue_id = invocation_metadata.vqueue_id.clone();
+    let (source, limit_key) = (
+        invocation_metadata.source.clone(),
+        invocation_metadata.limit_key.clone(),
+    );
     let finished_at = ctx.vqueue_finished_at(&invocation_metadata.timestamps);
 
     let mut end_status = match &response_result {
@@ -202,6 +206,7 @@ where
             finished_at,
             &entry_status,
             &invocation_target.entry_target_ref(),
+            EntryOrigin::of(&source, &limit_key),
             end_status,
             completion_retention,
         );

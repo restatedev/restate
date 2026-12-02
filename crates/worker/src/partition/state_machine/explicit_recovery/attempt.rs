@@ -125,6 +125,7 @@ where
         .update_entry_metadata(
             &header,
             &metadata.invocation_target.entry_target_ref(),
+            metadata.entry_origin(),
             &entry_metadata,
         );
     }
@@ -289,7 +290,7 @@ where
     }
     YieldInvocationCommand {
         invocation_id: &invocation_id,
-        invocation_target: status.invocation_target(),
+        invocation_status: Some(&status),
         yield_reason: reason,
         resume_at,
     }
@@ -356,7 +357,7 @@ where
         )
         .await?
         .expect("suspending in a non-existent vqueue")
-        .suspend_entry(now, &header, &target);
+        .suspend_entry(now, &header, &target, metadata.entry_origin());
 
         // A suspend is not a failure, and it does not reset the retry counters either.
         metadata.creation_seq.get_or_insert_with(|| header.seq());
