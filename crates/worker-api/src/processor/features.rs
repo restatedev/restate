@@ -244,7 +244,10 @@ impl<T: PartitionFeatures> PartitionFeatures for &mut T {
 
 #[cfg(test)]
 mod tests {
-    use restate_types::{RESTATE_VERSION_1_8_1, RESTATE_VERSION_1_8_2};
+    use restate_types::{
+        RESTATE_VERSION_1_7_5, RESTATE_VERSION_1_7_8, RESTATE_VERSION_1_8_0, RESTATE_VERSION_1_8_1,
+        RESTATE_VERSION_1_8_2,
+    };
 
     use super::*;
 
@@ -259,35 +262,67 @@ mod tests {
         let features = |changes: &[PartitionFeatureChange]| {
             PersistedFeatures::from_iter(changes.iter().copied())
         };
-        let before_1_8_2 = features(&[EnableJournalV2, EnableVqueues]);
+        let defaults = features(&[EnableJournalV2, EnableVqueues, EnableUniqueRandomSeeds]);
         let with_byte_offsets = features(&[EnableVqueues, EnableByteOffsets]);
         assert_eq!(
             with_byte_offsets.required_version(),
             Some(&*RESTATE_VERSION_1_8_2)
         );
 
-        // Nothing holds the replicas to v1.8.2 yet.
-        assert!(before_1_8_2.riding_along(&[], None).is_empty());
+        // The default features alone do not raise the floor enough to enable retention.
+        assert!(defaults.riding_along(&[], None).is_empty());
         assert!(
-            before_1_8_2
-                .riding_along(&[], Some(&RESTATE_VERSION_1_8_1))
+            defaults
+                .riding_along(&[], Some(&RESTATE_VERSION_1_7_5))
                 .is_empty()
         );
+        for version in [
+            &*RESTATE_VERSION_1_7_8,
+            &*RESTATE_VERSION_1_8_0,
+            &*RESTATE_VERSION_1_8_1,
+        ] {
+            assert_eq!(
+                defaults.riding_along(&[], Some(version)),
+                [EnablePreflightInvocationTerminationRetention]
+            );
+        }
+        for riding in [
+            features(&[EnablePreflightSignalRecording]).riding_along(&[], None),
+            defaults.riding_along(&[EnablePreflightSignalRecording], None),
+        ] {
+            assert_eq!(riding, [EnablePreflightInvocationTerminationRetention]);
+        }
         // An earlier barrier, this barrier's changes, or this barrier's own version.
         for riding in [
             with_byte_offsets.riding_along(&[], None),
-            before_1_8_2.riding_along(&[EnableByteOffsets], None),
-            before_1_8_2.riding_along(&[], Some(&RESTATE_VERSION_1_8_2)),
+            defaults.riding_along(&[EnableByteOffsets], None),
+            defaults.riding_along(&[], Some(&RESTATE_VERSION_1_8_2)),
         ] {
-            assert_eq!(riding, [EnableVqLifecycleRefined]);
+            assert_eq!(
+                riding,
+                [
+                    EnablePreflightInvocationTerminationRetention,
+                    EnableVqLifecycleRefined
+                ]
+            );
         }
         // Not twice.
         assert!(
             with_byte_offsets
-                .riding_along(&[EnableVqLifecycleRefined], None)
+                .riding_along(
+                    &[
+                        EnablePreflightInvocationTerminationRetention,
+                        EnableVqLifecycleRefined
+                    ],
+                    None
+                )
                 .is_empty()
         );
-        let refined = features(&[EnableByteOffsets, EnableVqLifecycleRefined]);
-        assert!(refined.riding_along(&[], None).is_empty());
+        let enabled = features(&[
+            EnableByteOffsets,
+            EnablePreflightInvocationTerminationRetention,
+            EnableVqLifecycleRefined,
+        ]);
+        assert!(enabled.riding_along(&[], None).is_empty());
     }
 }
