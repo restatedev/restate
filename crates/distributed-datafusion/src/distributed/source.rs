@@ -704,10 +704,14 @@ impl SourcePlan {
             .iter()
             .filter(|candidate| reader.supports_index(&candidate.index))
             .map(|candidate| {
-                prepare(PrimaryRead::Index(IndexRead::new(
-                    candidate.index.clone(),
-                    candidate.ordering.as_slice().into(),
-                )))
+                prepare(PrimaryRead::Index(
+                    IndexRead::new(
+                        candidate.index.clone(),
+                        candidate.ordering.as_slice().into(),
+                    )
+                    .with_max_share(candidate.max_share)
+                    .with_sorted_fetch(candidate.sorted_fetch),
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(match reads.len() {
@@ -1630,6 +1634,10 @@ macro_rules! impl_access_exec {
                         }
                         if let Some(bound) = bound {
                             write!(f, ", fallback_fetch={bound}")?;
+                        }
+                        if let Some(keys) = candidates.first().and_then(|first| first.sorted_fetch)
+                        {
+                            write!(f, ", sorted_fetch={keys}")?;
                         }
                         work.fmt_summary(f, |read| read.partition)?;
                         Some(work.placement)
