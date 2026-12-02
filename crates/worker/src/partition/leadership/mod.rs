@@ -655,15 +655,13 @@ where
                 feature_changes.push(PartitionFeatureChange::RetireJournalV1);
             }
 
-            // Changes that cost no rollback ride along once every replica is held to their
-            // minimum version: by the changes enabled before, or by the barrier this round
-            // proposes anyway, which also holds the replicas to the partition's current minimum.
-            let barrier_version = (!feature_changes.is_empty())
-                .then(|| processor.fsm().min_restate_version().clone());
-            let riding = processor
-                .fsm()
-                .features()
-                .riding_along(&feature_changes, barrier_version.as_ref());
+            // Piggyback on the existing or proposed minimum, including a local storage feature
+            // such as the index registry. Even with no other changes queued, propose a barrier
+            // so every replica enables the riding features at the same log position.
+            let riding = processor.fsm().features().riding_along(
+                &feature_changes,
+                Some(processor.fsm().min_restate_version()),
+            );
             feature_changes.extend(riding);
 
             if !feature_changes.is_empty() {
@@ -1164,16 +1162,19 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
 
+    use rstest::rstest;
     use test_log::test;
     use tokio_stream::StreamExt;
 
     use restate_bifrost::Bifrost;
     use restate_core::network::Reciprocal;
     use restate_core::partitions::PartitionRouting;
-    use restate_core::{TaskCenter, TestCoreEnv};
+    use restate_core::{TaskCenter, TestCoreEnv, cancellation_token};
     use restate_ingestion_client::{IngestionClient, SessionOptions};
     use restate_partition_store::PartitionStoreManager;
     use restate_rocksdb::RocksDbManager;
+    use restate_storage_api::Transaction;
+    use restate_storage_api::fsm_table::{ReadFsmTable, WriteFsmTable};
     use restate_types::config::Configuration;
     use restate_types::deployment::PinnedDeployment;
     use restate_types::identifiers::{
@@ -1188,7 +1189,7 @@ mod tests {
     };
     use restate_types::service_protocol::ServiceProtocolVersion;
     use restate_types::sharding::KeyRange;
-    use restate_types::{GenerationalNodeId, Version};
+    use restate_types::{GenerationalNodeId, SemanticRestateVersion, Version};
     use restate_wal_protocol::control::{AnnounceLeaderCommand, VersionBarrierCommand};
     use restate_wal_protocol::invocation::PauseInvocationCommand;
     use restate_wal_protocol::v2::{CommandKind, Envelope, Raw, commands};
@@ -1339,11 +1340,15 @@ mod tests {
         Ok(())
     }
 
-    /// A partition that turned byte offsets on already holds every replica to v1.8.2, so its next
-    /// leader proposes the refined vqueue lifecycle along, which costs no rollback: before taking
-    /// over, it proposes a barrier carrying exactly that change, at v1.8.2.
-    #[test(restate_core::test)]
-    async fn refined_vqueue_lifecycle_rides_along_with_byte_offsets() -> googletest::Result<()> {
+    /// Both an earlier partition feature and the index registry's local version floor cause
+    /// the next leader to propose the riding features, even with no other changes queued.
+    #[rstest]
+    #[case::byte_offsets(false)]
+    #[case::index_registry(true)]
+    #[restate_core::test(flavor = "local")]
+    async fn features_ride_along_with_existing_version_requirements(
+        #[case] indexes: bool,
+    ) -> googletest::Result<()> {
         let env = TestCoreEnv::create_with_single_node(0, 0).await;
 
         RocksDbManager::init();
@@ -1367,21 +1372,40 @@ mod tests {
             PartitionLeaderHandlesRegistry::default(),
         );
         let mut partition_store = partition_store_manager.open(&PARTITION, None).await?;
-        let mut ctx = ProcessorRawContext::new(
-            Arc::new(PARTITION),
-            PersistedFeatures {
-                vq_lifecycle_refined: false,
-                ..PersistedFeatures::from_iter([
-                    PartitionFeatureChange::EnableJournalV2,
-                    PartitionFeatureChange::EnableVqueues,
-                    PartitionFeatureChange::EnableUniqueRandomSeeds,
-                    PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
-                    PartitionFeatureChange::EnableInconsistentStateMutationCleanup,
-                    PartitionFeatureChange::EnablePreflightSignalRecording,
-                    PartitionFeatureChange::EnableByteOffsets,
-                ])
-            },
+        let enabled_features = PersistedFeatures {
+            journal_v2: true,
+            vqueues: true,
+            unique_random_seeds: true,
+            byte_offsets: !indexes,
+            ..PersistedFeatures::default()
+        };
+        let mut txn = partition_store.transaction();
+        txn.put_state_machine_features(&enabled_features)?;
+        txn.commit().await?;
+        drop(txn);
+        let mut config = Configuration::default();
+        config.common.experimental.set_indexes(indexes);
+        assert!(
+            !config
+                .common
+                .experimental
+                .is_preflight_invocation_termination_retention_enabled()
         );
+        partition_store
+            .verify_and_run_migrations(cancellation_token(), &config)
+            .await?;
+        if indexes {
+            assert_eq!(
+                partition_store.get_min_restate_version().await?,
+                *restate_types::RESTATE_VERSION_1_8_2
+            );
+        }
+        let mut ctx = ProcessorRawContext::create(
+            SemanticRestateVersion::current(),
+            &mut partition_store,
+            10_000,
+        )
+        .await?;
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();
         let mut state = LeadershipState::new(PARTITION_ID, ingress, leader_query_tx);
         state
@@ -1430,9 +1454,30 @@ mod tests {
             .unwrap();
         assert_eq!(
             barrier.feature_changes,
-            [PartitionFeatureChange::EnableVqLifecycleRefined.id()]
+            [
+                PartitionFeatureChange::EnablePreflightInvocationTerminationRetention.id(),
+                PartitionFeatureChange::EnableVqLifecycleRefined.id(),
+            ]
         );
         assert_eq!(barrier.version, *restate_types::RESTATE_VERSION_1_8_2);
+        // Proposing alone must not change the local FSM. Once the barrier is applied,
+        // leadership completes without proposing these features a second time.
+        assert_eq!(*ctx.enabled_features(), enabled_features);
+        let mut updated = enabled_features;
+        for id in barrier.feature_changes {
+            PartitionFeatureChange::from_repr(id)
+                .unwrap()
+                .apply_to(&mut updated);
+        }
+        ctx.set_enabled_features_in_memory(updated);
+        state
+            .finish_becoming_leader(&mut node_ctx, &mut ctx, &mut partition_store)
+            .await?;
+        assert!(matches!(state.state, State::Leader(_)));
+        state.step_down().await;
+        TaskCenter::current()
+            .shutdown_node("test_completed", 0)
+            .await;
         Ok(())
     }
 

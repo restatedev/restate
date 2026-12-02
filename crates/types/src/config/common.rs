@@ -1124,6 +1124,9 @@ experimental! {
 
     /// Apply completion and journal retention when terminating a preflight invocation.
     ///
+    /// Also enabled automatically when a partition's existing or proposed minimum Restate
+    /// version is v1.7.8 or newer. Once enabled, it stays enabled even if this option is removed.
+    ///
     /// Since v1.7.8
     preflight_invocation_termination_retention,
 
