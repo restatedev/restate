@@ -32,3 +32,5 @@ line tables; use `CARGO_PROFILE_RELEASE_LITE_DEBUG=full` there.
 5. Set up the filter `http2` in the main top bar.
 
 Now you should be able to see all the HTTP/2 messages, which on top should have the deserialized GRPC messages.
+
+To decode the service protocol messages exchanged between the runtime and SDKs, use the Wireshark dissector in the [sdk-shared-core](https://github.com/restatedev/sdk-shared-core/tree/main/wireshark-dissector) repository.
