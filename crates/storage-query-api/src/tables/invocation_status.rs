@@ -80,18 +80,23 @@ define_schema! {
             /// e.g. `Greeter/Francesco/greet`.
             target: ReString => DataType::LargeUtf8,
             /// The name of the invoked service.
+            #[starts_with]
             target_service_name: ReString => DataType::LargeUtf8,
             /// The key of the virtual object or the workflow ID. Null for regular services.
+            #[starts_with]
             target_service_key: Option<ReString> => DataType::LargeUtf8,
             /// The invoked handler.
+            #[starts_with]
             target_handler_name: ReString => DataType::LargeUtf8,
             /// The service type. Either `service` or `virtual_object` or `workflow`.
             target_service_ty: ReString => DataType::Utf8,
             /// The scope of the invocation for vqueue partitioning, if scoped. NULL for unscoped invocations.
             /// Since v1.7.0.
+            #[starts_with]
             scope: Option<ReString> => DataType::Utf8,
             /// The limit key that was used for the invocation. NULL if no limit key was set.
             /// Since v1.7.0.
+            #[starts_with]
             limit_key: Option<ReString> => DataType::Utf8,
             /// Idempotency key, if any.
             idempotency_key: Option<ReString> => DataType::LargeUtf8,
@@ -107,6 +112,7 @@ define_schema! {
             /// The subscription id if `invoked_by = 'subscription'`.
             invoked_by_subscription_id: Option<ReString> => DataType::Utf8,
             /// The name of caller service if `invoked_by = 'service'`.
+            #[starts_with]
             invoked_by_service_name: Option<ReString> => DataType::LargeUtf8,
             /// The caller invocation target if `invoked_by = 'service'`.
             invoked_by_target: Option<ReString> => DataType::LargeUtf8,

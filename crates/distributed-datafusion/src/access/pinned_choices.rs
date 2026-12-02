@@ -381,13 +381,18 @@ async fn each_table_chooses_its_index_reads_as_today() {
         ("SELECT id WHERE created_at >= T1 ORDER BY id ASC NULLS LAST LIMIT 5",
             "entry_by_status_created/1, entry_by_created/1"),
         // Any rows: an index whose read the conditions narrow, in no order,
-        // without a bound. The creation index narrows by service or time; since
-        // a time, the status index's keys alone come first, as they hold the
-        // IDs, but not `canonical_id`.
+        // without a bound. The creation index narrows by service, or a prefix
+        // of it, or time, not by what its values hold; since a time, the
+        // status index's keys alone come first, as they hold the IDs, but not
+        // `canonical_id`.
         ("SELECT id LIMIT 5",
             "scan"),
         ("SELECT id WHERE target_service_name = 'Utils' LIMIT 5",
             "entry_by_created/1"),
+        ("SELECT id WHERE target_service_name LIKE 'Util%' LIMIT 5",
+            "entry_by_created/1"),
+        ("SELECT id WHERE scope LIKE 'tenant-%' LIMIT 5",
+            "scan"),
         ("SELECT id WHERE created_at >= T1 LIMIT 5",
             "entry_by_status_created/1, entry_by_created/1"),
         ("SELECT id, canonical_id WHERE created_at >= T1 LIMIT 5",

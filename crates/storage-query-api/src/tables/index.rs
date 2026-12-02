@@ -135,18 +135,24 @@ crate::define_schema! {
         primary: invocation_status::InvocationStatus,
         columns {
             /// The invoked service.
+            #[starts_with]
             target_service_name => DataType::LargeUtf8,
             /// The invoked handler.
+            #[starts_with]
             target_handler_name => DataType::LargeUtf8,
             /// The invocation's scope. Like the handler and the next three
             /// columns, each key's value holds it, so a read checks a condition
             /// on it before it fetches the invocation's status.
+            #[starts_with]
             scope => DataType::Utf8,
             /// The virtual object's key or the workflow's ID.
+            #[starts_with]
             target_service_key => DataType::LargeUtf8,
             /// The service of the invocation that invoked this one.
+            #[starts_with]
             invoked_by_service_name => DataType::LargeUtf8,
             /// The invocation's limit key.
+            #[starts_with]
             limit_key => DataType::Utf8,
             /// When the invocation was created. The index keeps its full
             /// timestamp; this column compares at millisecond precision.
@@ -206,10 +212,13 @@ crate::define_schema! {
             /// Whether a completed invocation succeeded or failed.
             completion_result => DataType::Utf8,
             /// The invoked service.
+            #[starts_with]
             target_service_name => DataType::LargeUtf8,
             /// The invoked handler, held in each key's value.
+            #[starts_with]
             target_handler_name => DataType::LargeUtf8,
             /// The invocation's scope, held in each key's value too.
+            #[starts_with]
             scope => DataType::Utf8,
             /// When the invocation was created. The index keeps its full
             /// timestamp; this column compares at millisecond precision.
@@ -262,10 +271,13 @@ crate::define_schema! {
             /// Whether a completed invocation succeeded or failed.
             completion_result => DataType::Utf8,
             /// The invoked service.
+            #[starts_with]
             target_service_name => DataType::LargeUtf8,
             /// The invoked handler, held in each key's value.
+            #[starts_with]
             target_handler_name => DataType::LargeUtf8,
             /// The invocation's scope, held in each key's value too.
+            #[starts_with]
             scope => DataType::Utf8,
             /// When the invocation's entry entered its stage. The index keeps
             /// its full timestamp; this column compares at millisecond

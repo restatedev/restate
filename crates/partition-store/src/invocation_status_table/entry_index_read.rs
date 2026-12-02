@@ -157,19 +157,32 @@ const LIMITS: OrderedRunsLimits = OrderedRunsLimits {
 const WINDOW: usize = INVOCATION_STATUS_MULTI_GET_BATCH_SIZE.get();
 const KEY_LEN: usize = InvocationStatusKey::serialized_length_fixed();
 
-/// The conditions of `selection` on `column`, which `take` takes out of their
-/// clauses.
+/// A condition on a column whose value an index key's value holds.
+#[derive(Clone)]
+enum ValueCondition<V> {
+    /// A comparison, a list or a NULL check.
+    Is(ValuePredicate<V>),
+    /// A literal prefix of a `#[starts_with]` column, such as `LIKE 'p%'`,
+    /// which NULL never meets.
+    StartsWith(ReString),
+}
+
+/// The conditions of `selection` on `column`: those `take` takes out of their
+/// clauses, and the column's prefixes.
 fn conditions<'a, T: SelectionSchema, V: Clone + 'a>(
     selection: &'a Selection<T>,
     column: T::Column,
     take: impl Fn(&'a T::Clause) -> Option<&'a ValuePredicate<V>>,
-) -> Box<[ValuePredicate<V>]> {
+) -> Box<[ValueCondition<V>]> {
     match selection {
         Selection::Predicates(predicates) => predicates
             .for_column(column)
             .iter()
-            .filter_map(take)
-            .cloned()
+            .filter_map(|clause| match take(clause) {
+                Some(predicate) => Some(ValueCondition::Is(predicate.clone())),
+                None => T::starts_with_prefix(clause)
+                    .map(|prefix| ValueCondition::StartsWith(prefix.into())),
+            })
             .collect(),
         Selection::All | Selection::Empty => Box::default(),
     }
@@ -532,11 +545,11 @@ impl EntryIndexRead {
 /// `Edge`.
 #[derive(Clone)]
 struct EntryConditions {
-    handlers: Box<[ValuePredicate<ReString>]>,
-    scopes: Box<[ValuePredicate<Option<ReString>>]>,
-    service_keys: Box<[ValuePredicate<Option<ReString>>]>,
-    callers: Box<[ValuePredicate<Option<ReString>>]>,
-    limit_keys: Box<[ValuePredicate<Option<ReString>>]>,
+    handlers: Box<[ValueCondition<ReString>]>,
+    scopes: Box<[ValueCondition<Option<ReString>>]>,
+    service_keys: Box<[ValueCondition<Option<ReString>>]>,
+    callers: Box<[ValueCondition<Option<ReString>>]>,
+    limit_keys: Box<[ValueCondition<Option<ReString>>]>,
     partition_keys: PartitionKeyFilter,
 }
 
@@ -571,8 +584,8 @@ impl EntryConditions {
     /// The conditions of a read of a status index, on the handler and the
     /// scope, which its values hold.
     fn of_target(
-        handlers: Box<[ValuePredicate<ReString>]>,
-        scopes: Box<[ValuePredicate<Option<ReString>>]>,
+        handlers: Box<[ValueCondition<ReString>]>,
+        scopes: Box<[ValueCondition<Option<ReString>>]>,
     ) -> Self {
         Self {
             handlers,
@@ -604,15 +617,15 @@ impl EntryConditions {
             if !self
                 .handlers
                 .iter()
-                .all(|predicate| holds(predicate, handler))
+                .all(|condition| holds(condition, handler))
             {
                 return Ok(false);
             }
         }
-        let all = |predicates: &[ValuePredicate<Option<ReString>>], value: Option<&str>| {
-            predicates
+        let all = |conditions: &[ValueCondition<Option<ReString>>], value: Option<&str>| {
+            conditions
                 .iter()
-                .all(|predicate| holds_nullable(predicate, value))
+                .all(|condition| holds_nullable(condition, value))
         };
         if !all(&self.scopes, target.scope) {
             return Ok(false);
@@ -631,11 +644,11 @@ impl EntryConditions {
     /// their `Arc` included.
     fn retained_bytes(&self) -> usize {
         let nullable = |value: &Option<ReString>| value.as_ref().map_or(0, |value| value.len());
-        let nullable_heap = |predicates: &[ValuePredicate<Option<ReString>>]| {
-            std::mem::size_of_val(predicates)
-                + predicates
+        let nullable_heap = |conditions: &[ValueCondition<Option<ReString>>]| {
+            std::mem::size_of_val(conditions)
+                + conditions
                     .iter()
-                    .map(|predicate| predicate_heap(predicate, nullable))
+                    .map(|condition| condition_heap(condition, nullable))
                     .sum::<usize>()
         };
         std::mem::size_of::<Self>()
@@ -644,7 +657,7 @@ impl EntryConditions {
             + self
                 .handlers
                 .iter()
-                .map(|predicate| predicate_heap(predicate, |value: &ReString| value.len()))
+                .map(|condition| condition_heap(condition, |value: &ReString| value.len()))
                 .sum::<usize>()
             + nullable_heap(&self.scopes)
             + nullable_heap(&self.service_keys)
@@ -654,8 +667,12 @@ impl EntryConditions {
     }
 }
 
-/// Whether `value` meets `predicate`.
-fn holds(predicate: &ValuePredicate<ReString>, value: &str) -> bool {
+/// Whether `value` meets `condition`.
+fn holds(condition: &ValueCondition<ReString>, value: &str) -> bool {
+    let predicate = match condition {
+        ValueCondition::Is(predicate) => predicate,
+        ValueCondition::StartsWith(prefix) => return value.starts_with(prefix.as_str()),
+    };
     match predicate {
         ValuePredicate::Equal(expected) => expected.as_str() == value,
         ValuePredicate::In(values) => values.iter().any(|expected| expected.as_str() == value),
@@ -669,14 +686,20 @@ fn holds(predicate: &ValuePredicate<ReString>, value: &str) -> bool {
     }
 }
 
-/// Whether `value`, `None` for NULL, meets `predicate` on a nullable column. A
+/// Whether `value`, `None` for NULL, meets `condition` on a nullable column. A
 /// condition orders NULL before every string, as `Option` does
 /// ([`ValuePredicate::matches`]): `scope IS NULL` is `Equal(None)`, and
-/// `scope >= 'a'` excludes NULL.
-fn holds_nullable(predicate: &ValuePredicate<Option<ReString>>, value: Option<&str>) -> bool {
+/// `scope >= 'a'` excludes NULL, as a prefix does.
+fn holds_nullable(condition: &ValueCondition<Option<ReString>>, value: Option<&str>) -> bool {
     fn text(expected: &Option<ReString>) -> Option<&str> {
         expected.as_deref()
     }
+    let predicate = match condition {
+        ValueCondition::Is(predicate) => predicate,
+        ValueCondition::StartsWith(prefix) => {
+            return value.is_some_and(|value| value.starts_with(prefix.as_str()));
+        }
+    };
     match predicate {
         ValuePredicate::Equal(expected) => text(expected) == value,
         ValuePredicate::In(values) => values.iter().any(|expected| text(expected) == value),
@@ -687,8 +710,12 @@ fn holds_nullable(predicate: &ValuePredicate<Option<ReString>>, value: Option<&s
     }
 }
 
-/// The heap bytes of `predicate`, whose values each hold `bytes`.
-fn predicate_heap<V>(predicate: &ValuePredicate<V>, bytes: impl Fn(&V) -> usize) -> usize {
+/// The heap bytes of `condition`, whose values each hold `bytes`.
+fn condition_heap<V>(condition: &ValueCondition<V>, bytes: impl Fn(&V) -> usize) -> usize {
+    let predicate = match condition {
+        ValueCondition::Is(predicate) => predicate,
+        ValueCondition::StartsWith(prefix) => return prefix.len(),
+    };
     match predicate {
         ValuePredicate::Equal(value) => bytes(value),
         ValuePredicate::In(values) => {
@@ -2435,7 +2462,9 @@ mod tests {
     /// it fetches a status: the scope, as a point, a prefix or NULL, through
     /// every index, and, through `entry_by_created/1`, the service key, the
     /// caller's service and the limit key. Only the matching entries' statuses
-    /// are fetched, and every one of them is returned.
+    /// are fetched, and every one of them is returned. A prefix of the service,
+    /// which the keys hold, seeks: the read doesn't examine the other services'
+    /// keys.
     #[restate_core::test]
     async fn value_conditions_skip_entries_before_their_statuses_are_fetched() {
         use std::collections::BTreeSet;
@@ -2462,10 +2491,11 @@ mod tests {
             .await
             .unwrap();
 
-        // 24 finished invocations of an object S: by turns unscoped, in scope
-        // tenant-a and in tenant-b; every other one called by Edge; limit keys
-        // acme/eu, acme, none, none; object keys k0 and k1.
+        // 24 finished invocations of objects Sa, Sb and T, 8 each: by turns
+        // unscoped, in scope tenant-a and in tenant-b; every other one called by
+        // Edge; limit keys acme/eu, acme, none, none; object keys k0 and k1.
         const BASE: u64 = 1_744_010_000_000;
+        let service = |n: u64| ["Sa", "Sb", "T"][(n / 8) as usize];
         let scope = |n: u64| [None, Some("tenant-a"), Some("tenant-b")][(n % 3) as usize];
         let caller = |n: u64| n.is_multiple_of(2).then_some("Edge");
         let limit_key = |n: u64| [Some("acme/eu"), Some("acme"), None, None][(n % 4) as usize];
@@ -2474,7 +2504,7 @@ mod tests {
         for n in 0..24u64 {
             let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
             let target = InvocationTarget::virtual_object(
-                "S",
+                service(n),
                 object_key(n),
                 "h",
                 VirtualObjectHandlerType::Exclusive,
@@ -2523,14 +2553,18 @@ mod tests {
 
         let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
         let memory = Counting::default();
-        // The invocations a read returns, by their index n, and how many
-        // statuses it fetched.
+        // The invocations a read returns, by their index n, how many statuses
+        // it fetched and how many index keys it examined.
+        let examined = Arc::new(AtomicU64::new(0));
         let records = |read: EntryIndexRead| {
             let fetched = Arc::new(AtomicU64::new(0));
+            examined.store(0, Ordering::Relaxed);
             let execution = EntryIndexExecution::new(Box::new(memory.clone()), |_| {}, {
                 let fetched = Arc::clone(&fetched);
-                move |statuses, _| {
+                let examined = Arc::clone(&examined);
+                move |statuses, keys| {
                     fetched.fetch_add(statuses as u64, Ordering::Relaxed);
+                    examined.fetch_add(keys, Ordering::Relaxed);
                 }
             });
             let mut cursor = EntryIndexCursor::open(&snapshot, &read, &execution)
@@ -2559,15 +2593,22 @@ mod tests {
         // A condition, its clause, and the invocations it keeps.
         type Case<'a> = (&'a str, EntryIndexClause, &'a dyn Fn(u64) -> bool);
         #[rustfmt::skip]
-        let cases: [Case<'_>; 7] = [
+        let cases: [Case<'_>; 13] = [
             ("scope = 'tenant-a'",
                 EntryIndexClause::Scope(ValuePredicate::Equal(text("tenant-a"))),
                 &|n| scope(n) == Some("tenant-a")),
-            ("scope LIKE 'tenant-%'",
+            ("scope >= 'tenant-' AND scope < 'tenant.'",
                 EntryIndexClause::Scope(ValuePredicate::Range {
                     lower: Included(text("tenant-")),
                     upper: Excluded(text("tenant.")),
                 }),
+                &|n| scope(n).is_some()),
+            ("scope LIKE 'tenant-b%'",
+                EntryIndexClause::ScopeStartsWith("tenant-b".into()),
+                &|n| scope(n) == Some("tenant-b")),
+            // NULL doesn't start with the empty string either.
+            ("scope LIKE '%'",
+                EntryIndexClause::ScopeStartsWith("".into()),
                 &|n| scope(n).is_some()),
             ("scope IS NULL",
                 EntryIndexClause::Scope(ValuePredicate::Equal(None)),
@@ -2584,7 +2625,26 @@ mod tests {
             ("limit_key IN ('acme', 'beta')",
                 EntryIndexClause::LimitKey(ValuePredicate::In(vec![text("acme"), text("beta")])),
                 &|n| limit_key(n) == Some("acme")),
+            ("limit_key LIKE 'acme/%'",
+                EntryIndexClause::LimitKeyStartsWith("acme/".into()),
+                &|n| limit_key(n) == Some("acme/eu")),
+            ("invoked_by_service_name LIKE 'Ed%'",
+                EntryIndexClause::InvokedByServiceNameStartsWith("Ed".into()),
+                &|n| caller(n).is_some()),
+            ("target_service_key LIKE 'k1%'",
+                EntryIndexClause::TargetServiceKeyStartsWith("k1".into()),
+                &|n| object_key(n) == "k1"),
+            ("target_handler_name LIKE 'g%'",
+                EntryIndexClause::TargetHandlerNameStartsWith("g".into()),
+                &|_| false),
         ];
+        // How many keys a read examines.
+        let examines = |read: EntryIndexRead| {
+            records(read);
+            examined.load(Ordering::Relaxed)
+        };
+        let every_key =
+            examines(EntryIndexRead::prepare(&Selection::All, ReadDirection::Forward).unwrap());
         for (condition, clause, keep) in cases {
             let want: BTreeSet<u64> = expected(keep);
             let (returned, fetched) = records(created(clause));
@@ -2594,7 +2654,32 @@ mod tests {
                 want.len() as u64,
                 "{condition}: only matches are fetched"
             );
+            assert_eq!(
+                examined.load(Ordering::Relaxed),
+                every_key,
+                "{condition}: the value holds the column"
+            );
         }
+        // The key holds the service: a prefix of it seeks, as the services it
+        // names do, and examines no other service's keys.
+        let services = |names: &[&str]| {
+            EntryIndexClause::TargetServiceName(ValuePredicate::In(
+                names.iter().map(|name| ReString::from(*name)).collect(),
+            ))
+        };
+        for (prefix, names) in [("S", &["Sa", "Sb"][..]), ("T", &["T"]), ("U", &["U"])] {
+            let want: BTreeSet<u64> = expected(&|n| names.contains(&service(n)));
+            let read = created(EntryIndexClause::TargetServiceNameStartsWith(prefix.into()));
+            assert_eq!(
+                (records(read), examined.load(Ordering::Relaxed)),
+                (
+                    (want.clone(), want.len() as u64),
+                    examines(created(services(names)))
+                ),
+                "target_service_name LIKE '{prefix}%'"
+            );
+        }
+        assert!(examines(created(services(&["T"]))) < every_key);
         // Conditions on several columns all apply.
         let (returned, fetched) = records(
             EntryIndexRead::prepare(
@@ -2635,6 +2720,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(records(by_transition), (want.clone(), want.len() as u64));
+        // So do a prefix of the scope, which they check, and of the service,
+        // which they seek.
+        let want: BTreeSet<u64> = expected(&|n| scope(n) == Some("tenant-b") && service(n) == "T");
+        let by_status = EntryIndexRead::prepare_by_status(
+            &Selection::All
+                .and(EntryByStatusCreatedClause::ScopeStartsWith(
+                    "tenant-b".into(),
+                ))
+                .and(EntryByStatusCreatedClause::TargetServiceNameStartsWith(
+                    "T".into(),
+                ))
+                .into(),
+            ReadDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(records(by_status), (want.clone(), want.len() as u64));
+        let prefixed = examined.load(Ordering::Relaxed);
+        let named = EntryIndexRead::prepare_by_status(
+            &Selection::All
+                .and(EntryByStatusCreatedClause::TargetServiceName(
+                    ValuePredicate::Equal("T".into()),
+                ))
+                .into(),
+            ReadDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(prefixed, examines(named));
+        let by_transition = EntryIndexRead::prepare_by_status_transitioned(
+            &Selection::All
+                .and(EntryByStatusTransitionedClause::ScopeStartsWith(
+                    "tenant-b".into(),
+                ))
+                .and(EntryByStatusTransitionedClause::TargetServiceNameStartsWith("T".into()))
+                .into(),
+            ReadDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(records(by_transition), (want.clone(), want.len() as u64));
+        let prefixed = examined.load(Ordering::Relaxed);
+        let named = EntryIndexRead::prepare_by_status_transitioned(
+            &Selection::All
+                .and(EntryByStatusTransitionedClause::TargetServiceName(
+                    ValuePredicate::Equal("T".into()),
+                ))
+                .into(),
+            ReadDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(prefixed, examines(named));
         assert_eq!(memory.now(), 0, "everything is released at the end");
     }
 
