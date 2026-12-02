@@ -197,6 +197,7 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
                 creds_ref,
                 info.is_some_and(|info| info.user_id.is_none()),
                 env.config.bearer_token.is_some(),
+                CliContext::get().verbose(),
                 chrono::Utc::now(),
             );
             f.title("☁️", "Cloud");
@@ -306,6 +307,7 @@ fn cloud_login_status(
     creds: Option<&Credentials>,
     legacy_missing_user_id: bool,
     has_bearer_token_override: bool,
+    verbose: bool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> (bool, String) {
     match creds {
@@ -314,7 +316,18 @@ fn cloud_login_status(
                 let delta = expiry.signed_duration_since(now);
                 if delta > chrono::TimeDelta::zero() {
                     if credentials.has_refresh_token() {
-                        (true, "refreshes automatically".to_string())
+                        if verbose {
+                            let left = restate_cli_util::ui::duration_to_human_rough(
+                                delta,
+                                chrono_humanize::Tense::Present,
+                            );
+                            (
+                                true,
+                                format!("refreshes automatically; access token expires in {left}"),
+                            )
+                        } else {
+                            (true, "refreshes automatically".to_string())
+                        }
                     } else {
                         let left = restate_cli_util::ui::duration_to_human_rough(
                             delta,
@@ -358,31 +371,37 @@ mod tests {
 
         let refreshable = Credentials::new(valid_jwt.clone(), Some("rt_valid".to_owned()));
         assert_eq!(
-            cloud_login_status(Some(&refreshable), false, false, now),
+            cloud_login_status(Some(&refreshable), false, false, false, now),
             (true, "refreshes automatically".to_string())
+        );
+        let (logged_in, status) = cloud_login_status(Some(&refreshable), false, false, true, now);
+        assert!(logged_in);
+        assert!(
+            status.starts_with("refreshes automatically; access token expires in "),
+            "got {status}"
         );
 
         let legacy = Credentials::new(valid_jwt, None);
-        let (logged_in, status) = cloud_login_status(Some(&legacy), false, false, now);
+        let (logged_in, status) = cloud_login_status(Some(&legacy), false, false, false, now);
         assert!(logged_in);
         assert!(status.starts_with("expires in "), "got {status}");
 
         let expired_with_refresh = Credentials::new(expired_jwt, Some("rt_valid".to_owned()));
         assert_eq!(
-            cloud_login_status(Some(&expired_with_refresh), false, true, now),
+            cloud_login_status(Some(&expired_with_refresh), false, true, false, now),
             (true, "refreshes automatically".to_string())
         );
         assert_eq!(
-            cloud_login_status(Some(&expired_with_refresh), false, false, now),
+            cloud_login_status(Some(&expired_with_refresh), false, false, false, now),
             (false, "token expired".to_string())
         );
 
-        let (logged_in, status) = cloud_login_status(None, true, false, now);
+        let (logged_in, status) = cloud_login_status(None, true, false, false, now);
         assert!(!logged_in);
         assert!(status.contains("restate cloud login"), "got {status}");
 
         assert_eq!(
-            cloud_login_status(None, false, false, now),
+            cloud_login_status(None, false, false, false, now),
             (false, "no token".to_string())
         );
     }
