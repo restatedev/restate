@@ -13,6 +13,7 @@ mod connect_sdk;
 mod deployment_name;
 mod environments;
 mod login;
+pub(crate) mod refresh;
 mod tunnel;
 
 use std::collections::BTreeMap;
@@ -56,6 +57,8 @@ pub struct UserCredentials {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
     access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
 }
 
 pub const DEFAULT_API_BASE_URL: &str = "https://api.us.restate.cloud";
@@ -93,23 +96,37 @@ impl CloudConfig {
 }
 
 impl Credentials {
-    pub fn expiry(&self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-        let claims = match self.access_token.split('.').nth(1).and_then(
-            |claims: &str| -> Option<TokenClaims> {
-                base64::prelude::BASE64_URL_SAFE_NO_PAD
-                    .decode(claims)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            },
-        ) {
-            Some(claims) => claims,
-            None => {
-                return Err(anyhow::anyhow!(
-                    "Restate Cloud credentials are invalid; first run `restate cloud login`"
-                ));
-            }
-        };
+    pub(crate) fn new(access_token: String, refresh_token: Option<String>) -> Self {
+        Self {
+            access_token,
+            refresh_token: refresh_token.filter(|t| !t.is_empty()),
+        }
+    }
 
+    pub(crate) fn decode_jwt_claims(token: &str) -> Option<TokenClaims> {
+        let mut parts = token.split('.');
+        let _header = parts.next()?;
+        let payload = parts.next()?;
+        let _sig = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        base64::prelude::BASE64_URL_SAFE_NO_PAD
+            .decode(payload)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    }
+
+    pub(crate) fn claims(&self) -> anyhow::Result<TokenClaims> {
+        Self::decode_jwt_claims(&self.access_token).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Restate Cloud credentials are invalid; first run `restate cloud login`"
+            )
+        })
+    }
+
+    pub fn expiry(&self) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+        let claims = self.claims()?;
         chrono::DateTime::from_timestamp(claims.exp, 0).ok_or_else(|| {
             anyhow::anyhow!(
                 "Restate Cloud credentials are invalid; first run `restate cloud login`"
@@ -117,20 +134,36 @@ impl Credentials {
         })
     }
 
-    pub fn access_token(&self) -> anyhow::Result<&str> {
-        if self.expiry()? > chrono::Local::now() {
-            Ok(&self.access_token)
-        } else {
-            Err(anyhow::anyhow!(
-                "Restate Cloud credentials have expired; first run `restate cloud login`"
-            ))
-        }
+    pub fn refresh_token(&self) -> Option<&str> {
+        self.refresh_token.as_deref().filter(|t| !t.is_empty())
+    }
+
+    pub fn has_refresh_token(&self) -> bool {
+        self.refresh_token().is_some()
+    }
+
+    pub(crate) fn raw_access_token(&self) -> &str {
+        &self.access_token
+    }
+
+    pub(crate) fn is_valid_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.expiry().is_ok_and(|exp| exp > now)
+    }
+
+    pub(crate) fn needs_refresh_at(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        skew: chrono::TimeDelta,
+    ) -> bool {
+        self.expiry().is_ok_and(|exp| exp <= now + skew)
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct TokenClaims {
-    exp: i64,
+#[derive(Deserialize)]
+pub(crate) struct TokenClaims {
+    pub exp: i64,
+    pub iss: Option<String>,
+    pub sub: Option<String>,
 }
 
 #[derive(Run, Subcommand, Clone)]

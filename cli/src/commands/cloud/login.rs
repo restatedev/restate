@@ -64,9 +64,9 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
     }
 
     let client_id = env.config.cloud.resolve_workos_client_id().await?;
-    let access_token = workos_auth_flow(&client_id).await?;
+    let tokens = workos_auth_flow(&client_id).await?;
 
-    let client = CloudClient::with_token(&env, access_token.clone())?;
+    let client = CloudClient::with_token(&env, tokens.access_token.clone())?;
     let identity = with_progress("Checking who you are...", async {
         client.get_user_identity().await?.into_body().await
     })
@@ -79,7 +79,7 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
     let environments = fetch_environments(&client).await?;
 
     let mut doc = env.load_config_document()?;
-    write_user_credentials(&mut doc, &identity, &access_token);
+    write_user_credentials(&mut doc, &identity, &tokens);
     let report = sync_cloud_profiles(
         &mut doc,
         &env.config.cloud,
@@ -104,8 +104,24 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
     } else {
         select_profile(&env, &mut doc, &report, &environments)?
     };
-    env.write_config(&doc.to_string())
-        .context("Failed to write the config file")?;
+
+    {
+        let _lock = super::refresh::acquire_config_lock(&env.config_file).await?;
+        let mut fresh_doc = env.load_config_document()?;
+        write_user_credentials(&mut fresh_doc, &identity, &tokens);
+        sync_cloud_profiles(
+            &mut fresh_doc,
+            &env.config.cloud,
+            &identity.user_id,
+            &user_label,
+            &environments,
+        );
+        if let Some(Selection { name, kept: false }) = &selected {
+            set_saved_profile(&mut fresh_doc, Some(name));
+        }
+        env.write_config(&fresh_doc.to_string())
+            .context("Failed to write the config file")?;
+    }
 
     match selected {
         Some(Selection { name, kept: true }) => f.outcome(
@@ -203,11 +219,12 @@ async fn fetch_environments(client: &CloudClient) -> Result<Vec<CloudEnvironment
 fn write_user_credentials(
     doc: &mut DocumentMut,
     identity: &GetUserIdentityResponse,
-    access_token: &str,
+    tokens: &WorkOSAuthTokens,
 ) {
     let cloud = doc["global"].or_insert(table())["cloud"].or_insert(table());
     if let Some(cloud) = cloud.as_table_like_mut() {
         cloud.remove("access_token");
+        cloud.remove("refresh_token");
     }
     let user = cloud["users"].or_insert(table())[&identity.user_id].or_insert(table());
     match &identity.email {
@@ -218,7 +235,15 @@ fn write_user_credentials(
             }
         }
     }
-    user["access_token"] = value(access_token);
+    user["access_token"] = value(&tokens.access_token);
+    match &tokens.refresh_token {
+        Some(refresh_token) => user["refresh_token"] = value(refresh_token),
+        None => {
+            if let Some(user) = user.as_table_like_mut() {
+                user.remove("refresh_token");
+            }
+        }
+    }
 }
 
 /// The profiles table: what the sync did to each.
@@ -287,7 +312,12 @@ fn select_profile(
     }))
 }
 
-async fn workos_auth_flow(client_id: &str) -> Result<String> {
+struct WorkOSAuthTokens {
+    access_token: String,
+    refresh_token: Option<String>,
+}
+
+async fn workos_auth_flow(client_id: &str) -> Result<WorkOSAuthTokens> {
     let client = reqwest::Client::builder()
         .user_agent(format!(
             "{}/{} {}-{}",
@@ -356,7 +386,10 @@ async fn workos_auth_flow(client_id: &str) -> Result<String> {
         match token_result {
             Ok(response) if response.access_token.is_some() => {
                 progress.finish_and_clear();
-                return Ok(response.access_token.unwrap());
+                return Ok(WorkOSAuthTokens {
+                    access_token: response.access_token.unwrap(),
+                    refresh_token: response.refresh_token.filter(|t| !t.is_empty()),
+                });
             }
             Ok(response) if response.error.as_deref() == Some("authorization_pending") => {
                 continue;
@@ -397,5 +430,6 @@ struct DeviceAuthorizationResponse {
 #[derive(Deserialize)]
 struct WorkOSAuthenticateResponse {
     access_token: Option<String>,
+    refresh_token: Option<String>,
     error: Option<String>,
 }

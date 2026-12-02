@@ -11,6 +11,9 @@
 //! Resolves restate's CLI default data/config directory paths
 
 use std::fmt::Display;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -325,23 +328,20 @@ impl CliEnv {
         }
     }
 
-    pub fn bearer_token(&self) -> Result<Option<&str>> {
+    pub async fn bearer_token(&self) -> Result<Option<String>> {
         match self.config.environment_type {
-            EnvironmentType::Default => Ok(self.config.bearer_token.as_deref()),
+            EnvironmentType::Default => Ok(self.config.bearer_token.clone()),
             EnvironmentType::Cloud => {
                 // a bearer token in the profile wins over the Cloud credentials
                 if let Some(bearer_token) = &self.config.bearer_token {
-                    return Ok(Some(bearer_token));
+                    return Ok(Some(bearer_token.clone()));
                 }
-                Ok(Some(self.cloud_access_token()?))
+                Ok(Some(self.cloud_access_token().await?))
             }
         }
     }
 
-    /// The Restate Cloud credentials of the profile's user, and who that is (email, else
-    /// user id): valid or not. A Cloud profile without a user was written by an older CLI
-    /// and needs a login first.
-    pub fn cloud_credentials(&self) -> Result<(String, &Credentials)> {
+    fn cloud_user_credentials(&self) -> Result<(&str, String, &Credentials)> {
         use crate::error::{ErrorKind, RestateCliError};
 
         let cloud = &self.config.cloud;
@@ -369,17 +369,29 @@ impl CliEnv {
             .into());
         };
         let who = user.email.clone().unwrap_or_else(|| user_id.to_owned());
-        Ok((who, &user.credentials))
+        Ok((user_id, who, &user.credentials))
     }
 
-    /// A valid Restate Cloud access token for the profile's user.
-    pub fn cloud_access_token(&self) -> Result<&str> {
-        let (who, credentials) = self.cloud_credentials()?;
-        credentials.access_token().map_err(|_| {
-            anyhow::anyhow!(
-                "The Restate Cloud credentials of {who} have expired or are invalid; run `restate cloud login` and log in as them"
-            )
-        })
+    /// The Restate Cloud credentials of the profile's user, and who that is (email, else
+    /// user id): valid or not. A Cloud profile without a user was written by an older CLI
+    /// and needs a login first.
+    pub fn cloud_credentials(&self) -> Result<(String, &Credentials)> {
+        let (_, who, credentials) = self.cloud_user_credentials()?;
+        Ok((who, credentials))
+    }
+
+    /// A valid Restate Cloud access token for the profile's user, refreshing it with WorkOS
+    /// if a refresh token is stored and the access token is near expiry or expired.
+    pub async fn cloud_access_token(&self) -> Result<String> {
+        let (user_id, who, credentials) = self.cloud_user_credentials()?;
+        crate::commands::cloud::refresh::resolve_cloud_access_token(
+            &self.config_file,
+            user_id,
+            &who,
+            credentials,
+            &self.config.cloud,
+        )
+        .await
     }
 
     /// The config file as a TOML document, empty when there is none yet.
@@ -410,12 +422,7 @@ impl CliEnv {
     /// Write the config file, and drop the legacy `environment` file: the config file is the
     /// only place the current profile is saved from now on.
     pub fn write_config(&self, config: &str) -> Result<()> {
-        if let Some(parent) = self.config_file.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create {}", parent.display()))?;
-        }
-        std::fs::write(self.config_file.as_path(), config)
-            .with_context(|| format!("Failed to write {}", self.config_file.display()))?;
+        write_config_atomic(&self.config_file, config)?;
         match std::fs::remove_file(&self.legacy_profile_file) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -424,6 +431,45 @@ impl CliEnv {
             }),
         }
     }
+}
+
+/// Atomically write `config_file` with `0600` permissions on Unix.
+pub(crate) fn write_config_atomic(config_file: &Path, config: &str) -> Result<()> {
+    // Follow symlinks (e.g. dotfile managers) so persist() updates the target instead of replacing
+    // the symlink itself with a regular file.
+    let config_file =
+        std::fs::canonicalize(config_file).unwrap_or_else(|_| config_file.to_path_buf());
+    let parent = match config_file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create {}", parent.display()))?;
+
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed to create temporary file in {}", parent.display()))?;
+
+    #[cfg(unix)]
+    {
+        let perms = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(temp.path(), perms).with_context(|| {
+            format!(
+                "Failed to set permissions on temporary file {}",
+                temp.path().display()
+            )
+        })?;
+    }
+
+    temp.write_all(config.as_bytes())
+        .with_context(|| format!("Failed to write {}", config_file.display()))?;
+    temp.as_file()
+        .sync_all()
+        .with_context(|| format!("Failed to sync {}", config_file.display()))?;
+    temp.persist(&config_file)
+        .map_err(|err| err.error)
+        .with_context(|| format!("Failed to write {}", config_file.display()))?;
+
+    Ok(())
 }
 
 /// Set (or with `None`, clear) the current profile in a config document.
@@ -773,8 +819,8 @@ mod tests {
         assert!(cli_env.warnings.is_empty());
     }
 
-    #[test]
-    fn a_token_alone_targets_localhost_and_beats_the_selected_profile() {
+    #[tokio::test]
+    async fn a_token_alone_targets_localhost_and_beats_the_selected_profile() {
         let home = tempfile::tempdir().unwrap();
         let mut os_env = OsEnv::default();
         os_env.insert(CLI_CONFIG_HOME_ENV, home.path().display().to_string());
@@ -785,12 +831,18 @@ mod tests {
         .unwrap();
         let cli_env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
         assert_eq!(cli_env.profile, Profile::new("staging"));
-        assert_eq!(cli_env.bearer_token().unwrap(), Some("staging-token"));
+        assert_eq!(
+            cli_env.bearer_token().await.unwrap().as_deref(),
+            Some("staging-token")
+        );
 
         os_env.insert(RESTATE_AUTH_TOKEN_ENV, "token".to_string());
         let cli_env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
         assert_eq!(cli_env.profile, VARIABLES_PROFILE);
-        assert_eq!(cli_env.bearer_token().unwrap(), Some("token"));
+        assert_eq!(
+            cli_env.bearer_token().await.unwrap().as_deref(),
+            Some("token")
+        );
         assert_eq!(
             cli_env.admin_base_url().unwrap().to_string(),
             "http://127.0.0.1:9070/"
@@ -833,8 +885,8 @@ mod tests {
         assert_eq!(cli_env.profile_source.to_string(), "$RESTATE_PROFILE");
     }
 
-    #[test]
-    fn cloud_credentials_come_from_the_profiles_user() {
+    #[tokio::test]
+    async fn cloud_credentials_come_from_the_profiles_user() {
         use base64::Engine;
         let token = |exp: i64| {
             format!(
@@ -865,21 +917,33 @@ mod tests {
         };
 
         assert_eq!(
-            load("alice").cloud_access_token().unwrap(),
+            load("alice").cloud_access_token().await.unwrap(),
             token(4_000_000_001)
         );
         assert_eq!(
-            load("alice").bearer_token().unwrap(),
-            Some(token(4_000_000_001).as_str())
+            load("alice").bearer_token().await.unwrap(),
+            Some(token(4_000_000_001))
         );
-        let old = load("old").cloud_access_token().unwrap_err().to_string();
+        let old = load("old")
+            .cloud_access_token()
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(old.contains("older CLI"), "{old}");
-        let expired = load("bob").cloud_access_token().unwrap_err().to_string();
+        let expired = load("bob")
+            .cloud_access_token()
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             expired.contains("u2") && expired.contains("expired"),
             "{expired}"
         );
-        let missing = load("nobody").cloud_access_token().unwrap_err().to_string();
+        let missing = load("nobody")
+            .cloud_access_token()
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             missing.contains("No Restate Cloud credentials for user u3"),
             "{missing}"
@@ -898,5 +962,28 @@ mod tests {
         os_env.insert(RESTATE_AUTH_TOKEN_ENV, "token".to_string());
         let cli_env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
         assert_eq!(cli_env.config.bearer_token, Some("token".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_atomic_preserves_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-restate.toml");
+        std::fs::write(&target, "[global]\n").unwrap();
+        let link = dir.path().join(CONFIG_FILENAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_config_atomic(&link, "[global]\nprofile = \"prod\"\n").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "[global]\nprofile = \"prod\"\n"
+        );
     }
 }

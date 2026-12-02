@@ -26,6 +26,7 @@ use crate::build_info;
 use crate::cli_env::{CliEnv, EnvironmentType, LOCAL_PROFILE, ProfileSource};
 use crate::clients::AdminClientInterface;
 use crate::clients::{MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
+use crate::commands::cloud::Credentials;
 use crate::ui::fmt::{Field, Formatter, OutputFormatter};
 
 /// Show the server the CLI talks to, and check that it's reachable
@@ -147,6 +148,10 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
     f.title("🔧", "Restate CLI Build Information");
     f.detail("build", &build);
 
+    // Refresh Cloud credentials (via `AdminClient::new`) before displaying Cloud status so
+    // `logged_in` reflects the updated expiry.
+    let admin_client_result = crate::clients::AdminClient::new(&env).await;
+
     // Cloud.
     match env.config.environment_type {
         EnvironmentType::Default => {}
@@ -176,28 +181,25 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
                 info.and_then(|info| info.environment_name.as_deref()),
             );
 
-            let (logged_in, logged_in_status) = match env.cloud_credentials() {
-                Ok((_, credentials)) => match credentials.expiry() {
-                    Ok(expiry) => {
-                        let delta = expiry.signed_duration_since(chrono::Utc::now());
-                        if delta > chrono::TimeDelta::zero() {
-                            let left = restate_cli_util::ui::duration_to_human_rough(
-                                delta,
-                                chrono_humanize::Tense::Present,
-                            );
-                            (true, format!("expires in {left}"))
-                        } else {
-                            (false, "token expired".to_string())
-                        }
-                    }
-                    Err(_) => (false, "invalid token".to_string()),
-                },
-                Err(_) if info.is_some_and(|info| info.user_id.is_none()) => (
-                    false,
-                    "written by an older CLI; run `restate cloud login`".to_string(),
-                ),
-                Err(_) => (false, "no token".to_string()),
+            let in_memory_creds = env.cloud_credentials();
+            let disk_creds = user_id.and_then(|id| {
+                crate::commands::cloud::refresh::read_user_credentials(&env.config_file, id)
+                    .ok()
+                    .flatten()
+            });
+            let creds_ref = match (&disk_creds, &in_memory_creds) {
+                (Some(creds), _) => Some(creds),
+                (None, Ok((_, creds))) => Some(*creds),
+                (None, Err(_)) => None,
             };
+
+            let (logged_in, logged_in_status) = cloud_login_status(
+                creds_ref,
+                info.is_some_and(|info| info.user_id.is_none()),
+                env.config.bearer_token.is_some(),
+                CliContext::get().verbose(),
+                chrono::Utc::now(),
+            );
             f.title("☁️", "Cloud");
             f.detail(
                 "cloud",
@@ -222,7 +224,7 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
     // status messages (errors on stderr), which the formatter has no block for.
     let mut health = Vec::new();
     let mut health_exit_code = None;
-    let (headline, details) = match crate::clients::AdminClient::new(&env).await {
+    let (headline, details) = match admin_client_result {
         Ok(client) => {
             let base_url = client.base_url.to_string();
             health.push(("base_url", Field::new(base_url.as_str())));
@@ -298,5 +300,109 @@ pub async fn run(State(env): State<CliEnv>) -> Result<()> {
     match health_exit_code {
         Some(code) => Err(exit::AlreadyReported { code }.into()),
         None => Ok(()),
+    }
+}
+
+fn cloud_login_status(
+    creds: Option<&Credentials>,
+    legacy_missing_user_id: bool,
+    has_bearer_token_override: bool,
+    verbose: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (bool, String) {
+    match creds {
+        Some(credentials) => match credentials.expiry() {
+            Ok(expiry) => {
+                let delta = expiry.signed_duration_since(now);
+                if delta > chrono::TimeDelta::zero() {
+                    if credentials.has_refresh_token() {
+                        if verbose {
+                            let left = restate_cli_util::ui::duration_to_human_rough(
+                                delta,
+                                chrono_humanize::Tense::Present,
+                            );
+                            (
+                                true,
+                                format!("refreshes automatically; access token expires in {left}"),
+                            )
+                        } else {
+                            (true, "refreshes automatically".to_string())
+                        }
+                    } else {
+                        let left = restate_cli_util::ui::duration_to_human_rough(
+                            delta,
+                            chrono_humanize::Tense::Present,
+                        );
+                        (true, format!("expires in {left}"))
+                    }
+                } else if has_bearer_token_override && credentials.has_refresh_token() {
+                    (true, "refreshes automatically".to_string())
+                } else {
+                    (false, "token expired".to_string())
+                }
+            }
+            Err(_) => (false, "invalid token".to_string()),
+        },
+        None if legacy_missing_user_id => (
+            false,
+            "written by an older CLI; run `restate cloud login`".to_string(),
+        ),
+        None => (false, "no token".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+
+    use super::*;
+
+    fn test_jwt(exp: i64) -> String {
+        let header = base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = base64::prelude::BASE64_URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn cloud_login_status_distinguishes_refreshable_legacy_and_expired_tokens() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let valid_jwt = test_jwt(now.timestamp() + 240);
+        let expired_jwt = test_jwt(now.timestamp() - 60);
+
+        let refreshable = Credentials::new(valid_jwt.clone(), Some("rt_valid".to_owned()));
+        assert_eq!(
+            cloud_login_status(Some(&refreshable), false, false, false, now),
+            (true, "refreshes automatically".to_string())
+        );
+        let (logged_in, status) = cloud_login_status(Some(&refreshable), false, false, true, now);
+        assert!(logged_in);
+        assert!(
+            status.starts_with("refreshes automatically; access token expires in "),
+            "got {status}"
+        );
+
+        let legacy = Credentials::new(valid_jwt, None);
+        let (logged_in, status) = cloud_login_status(Some(&legacy), false, false, false, now);
+        assert!(logged_in);
+        assert!(status.starts_with("expires in "), "got {status}");
+
+        let expired_with_refresh = Credentials::new(expired_jwt, Some("rt_valid".to_owned()));
+        assert_eq!(
+            cloud_login_status(Some(&expired_with_refresh), false, true, false, now),
+            (true, "refreshes automatically".to_string())
+        );
+        assert_eq!(
+            cloud_login_status(Some(&expired_with_refresh), false, false, false, now),
+            (false, "token expired".to_string())
+        );
+
+        let (logged_in, status) = cloud_login_status(None, true, false, false, now);
+        assert!(!logged_in);
+        assert!(status.contains("restate cloud login"), "got {status}");
+
+        assert_eq!(
+            cloud_login_status(None, false, false, false, now),
+            (false, "no token".to_string())
+        );
     }
 }
