@@ -375,9 +375,14 @@ impl ScanPartition for StatusScanner {
                     let keys_only = covers::<EntryIndex>(&projection);
                     // A read that fetches every status in its range, with no order
                     // or LIMIT to stop it early, scans instead where that's much
-                    // of the index (rule G7).
+                    // of the index (rule G7), and may fetch them sorted by their
+                    // keys, as the planning node says.
                     if !keys_only && read.is_unordered() && limit.is_none() {
-                        (index.scan_wide_ranges(), keys_only)
+                        let index = index.scan_wide_ranges(read.max_share());
+                        match read.sorted_fetch() {
+                            Some(keys) => (index.fetch_sorted(keys), keys_only),
+                            None => (index, keys_only),
+                        }
                     } else {
                         (index, keys_only)
                     }

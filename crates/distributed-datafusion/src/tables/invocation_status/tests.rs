@@ -35,7 +35,7 @@ use restate_storage_query_api::QuerySession;
 use restate_storage_query_api::tables::invocation_status::InvocationStatus as InvocationStatusSchema;
 use restate_types::LimitKey;
 use restate_types::blob::BlobId;
-use restate_types::config::Configuration;
+use restate_types::config::{Configuration, QueryEngineOptions};
 use restate_types::errors::{KILLED_INVOCATION_ERROR, codes};
 use restate_types::identifiers::{
     InvocationId, InvocationUuid, PartitionId, ServiceId, WithPartitionKey,
@@ -1642,6 +1642,57 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
                     "{read}"
                 );
             }
+            // The planning node's `max-index-read-share` decides: all of the
+            // index reads through it, none scans instead.
+            let sql = format!(
+                "SELECT id, modified_at FROM sys_invocation_status WHERE {} ORDER BY id",
+                since(200)
+            );
+            let expected = rows(old.as_ref(), &sql).await;
+            for (share, reads, scans) in [(1.0, 1, 0), (0.0, 0, 1)] {
+                let mut config = Configuration::pinned().as_ref().clone();
+                config.admin.query_engine.max_index_read_share = share;
+                Configuration::set(config);
+                assert_eq!(rows(new.as_ref(), &sql).await, expected, "{share}: {sql}");
+                let read = source(&sql).await;
+                assert_eq!(
+                    (
+                        metric(&read, "entry_index_reads"),
+                        metric(&read, "entry_index_scans_wide_range")
+                    ),
+                    (Some(reads), Some(scans)),
+                    "{share}: {read}"
+                );
+            }
+            let mut config = Configuration::pinned().as_ref().clone();
+            config.admin.query_engine.max_index_read_share =
+                QueryEngineOptions::default().max_index_read_share;
+            Configuration::set(config);
+            // Allowed all of the index, such a read fetches the same statuses
+            // sorted by their keys, in a batch from the planning node's query
+            // memory, unless the planning node's switch turns that off.
+            for disable in [false, true] {
+                let mut config = Configuration::pinned().as_ref().clone();
+                config.admin.query_engine.disable_sorted_index_fetches = disable;
+                config.admin.query_engine.max_index_read_share = 1.0;
+                Configuration::set(config);
+                assert_eq!(rows(new.as_ref(), &sql).await, expected, "{sql}");
+                let read = source(&sql).await;
+                assert_eq!(read.contains("sorted_fetch="), !disable, "{read}");
+                assert_eq!(
+                    (
+                        metric(&read, "entry_index_reads"),
+                        metric(&read, "entry_index_statuses")
+                    ),
+                    (Some(1), Some(expected.len() as u64)),
+                    "{read}"
+                );
+            }
+            let mut config = Configuration::pinned().as_ref().clone();
+            config.admin.query_engine.disable_sorted_index_fetches = false;
+            config.admin.query_engine.max_index_read_share =
+                QueryEngineOptions::default().max_index_read_share;
+            Configuration::set(config);
         }
         // `canonical_id` is fetched: the old status shows none.
         let expected = rows(old.as_ref(), canonical).await;

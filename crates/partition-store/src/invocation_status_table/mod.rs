@@ -63,7 +63,9 @@ const INVOCATION_STATUS_MULTI_GET_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(2
 
 pub(crate) mod entry_index_read;
 mod read_cursor;
-pub use entry_index_read::{EntryIndexExecution, EntryIndexPath, EntryIndexRead, ScanReason};
+pub use entry_index_read::{
+    EntryIndexExecution, EntryIndexPath, EntryIndexRead, SORTED_FETCH_KEY_BYTES, ScanReason,
+};
 pub use read_cursor::{
     InvocationEntry, InvocationKeyCursor, InvocationKeyRecord, InvocationKeyRecords,
     InvocationKeyRow, InvocationKeyScan, InvocationOrigin, InvocationStatusCursor,

@@ -125,7 +125,8 @@
 //!    `[entry_by_created/1]`, in no order, without a bound. It checks the
 //!    caller on each key since T, and fetches the statuses of Edge's
 //!    invocations alone. A partition where RocksDB estimates that the keys
-//!    since T take more than an eighth of the index's scans instead, before
+//!    since T take more than `max-index-read-share` of the index's, an eighth
+//!    by default, scans instead, before
 //!    returning anything.
 
 use std::fmt::Debug;
@@ -139,7 +140,9 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{physical_exprs_bag_equal, split_conjunction};
 use datafusion::physical_plan::PhysicalExpr;
 
+use restate_partition_store::Share;
 use restate_partition_store::index::{Lanes, ViewBinding};
+use restate_partition_store::invocation_status_table::SORTED_FETCH_KEY_BYTES;
 use restate_partition_store::lookup::{LookupBinding, LookupCandidates, LookupTable};
 use restate_storage_api::vqueue_table::Stage;
 use restate_storage_query_api::scan::ReadDirection;
@@ -155,7 +158,7 @@ use restate_storage_query_api::selection::{
 };
 use restate_storage_query_api::{LogicalSchema, SelectionSchema};
 use restate_types::SemanticRestateVersion;
-use restate_types::config::Configuration;
+use restate_types::config::{Configuration, QueryEngineOptions};
 use restate_types::nodes_config::NodesConfiguration;
 use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
@@ -1102,6 +1105,15 @@ pub(crate) struct IndexCandidate {
     pub(crate) index: ReString,
     #[bilrost(2)]
     pub(crate) ordering: Vec<SortedColumn>,
+    /// The planning node's `max-index-read-share`, in millionths, for a read
+    /// in no order that fetches rows ([`IndexRead::max_share`]).
+    #[bilrost(3)]
+    pub(crate) max_share: Option<u32>,
+    /// How many keys a read in no order sorts before it fetches their rows,
+    /// from the planning node's query memory; none for the index's order,
+    /// with `disable-sorted-index-fetches` ([`IndexRead::sorted_fetch`]).
+    #[bilrost(4)]
+    pub(crate) sorted_fetch: Option<u32>,
 }
 
 /// The access path chosen for one source before distribution.
@@ -1190,6 +1202,23 @@ pub(crate) fn select_access_with(
             .map(|pins| pins(filters))
             .transpose()?
             .unwrap_or(false);
+    // Read once for the query's plan, which carries it to the workers.
+    let max_share = Share::of(
+        Configuration::pinned()
+            .admin
+            .query_engine
+            .max_index_read_share,
+    )
+    .millionths();
+    // The batch a read sorts its keys in, read once for the query's plan:
+    // 1/64 of the planning node's query memory.
+    let sorted_fetch = {
+        let options = &Configuration::pinned().admin.query_engine;
+        (!options.disable_sorted_index_fetches).then(|| {
+            let keys = options.memory_size.get() / 64 / SORTED_FETCH_KEY_BYTES;
+            u32::try_from(keys.max(1)).unwrap_or(u32::MAX)
+        })
+    };
     let mut candidates: Vec<IndexCandidate> = Vec::new();
     let mut bound = None;
     for index in &source.indexes {
@@ -1244,9 +1273,19 @@ pub(crate) fn select_access_with(
             // Rows in another order would break the plan above.
             Some(_) => continue,
         };
+        // A read in no order that fetches rows checks how much of the index
+        // it spans; one of the keys alone fetches none.
+        let max_share = (ordering.is_empty() && !candidate.covered).then_some(max_share);
+        // A read in no order that fetches rows may fetch them in their own
+        // order instead; one of the keys alone fetches none.
+        let sorted_fetch = (ordering.is_empty() && !candidate.covered)
+            .then_some(sorted_fetch)
+            .flatten();
         candidates.push(IndexCandidate {
             index: ReString::from_static(index.identity()),
             ordering,
+            max_share,
+            sorted_fetch,
         });
     }
     // G6: where nothing was chosen, the first index that covers the query, in
@@ -1268,6 +1307,8 @@ pub(crate) fn select_access_with(
             candidates.push(IndexCandidate {
                 index: ReString::from_static(index.identity()),
                 ordering: Vec::new(),
+                max_share: None,
+                sorted_fetch: None,
             });
             break;
         }
@@ -1389,11 +1430,50 @@ pub enum PrimaryRead {
 pub struct IndexRead {
     name: ReString,
     ordering: Arc<[SortedColumn]>,
+    max_share: Option<Share>,
+    sorted_fetch: Option<NonZeroUsize>,
 }
 
 impl IndexRead {
     pub(crate) fn new(name: ReString, ordering: Arc<[SortedColumn]>) -> Self {
-        Self { name, ordering }
+        Self {
+            name,
+            ordering,
+            max_share: None,
+            sorted_fetch: None,
+        }
+    }
+
+    /// The planning node's `max-index-read-share`, in millionths
+    /// ([`Self::max_share`]).
+    pub(crate) fn with_max_share(mut self, millionths: Option<u32>) -> Self {
+        self.max_share = millionths.map(Share::from_millionths);
+        self
+    }
+
+    /// The largest share of the index a read that fetches the row of every key
+    /// it spans reads through the index, scanning instead where it spans more:
+    /// the planning node's `max-index-read-share`, or its default for a plan
+    /// that doesn't carry one.
+    pub fn max_share(&self) -> Share {
+        self.max_share
+            .unwrap_or_else(|| Share::of(QueryEngineOptions::default().max_index_read_share))
+    }
+
+    /// Fetches the rows of a read in no order sorted by their keys, `keys` at a
+    /// time ([`Self::sorted_fetch`]).
+    pub(crate) fn with_sorted_fetch(mut self, keys: Option<u32>) -> Self {
+        self.sorted_fetch = keys
+            .and_then(|keys| usize::try_from(keys).ok())
+            .and_then(NonZeroUsize::new);
+        self
+    }
+
+    /// How many keys a read in no order collects and sorts by their rows' keys
+    /// before it fetches the rows, as the planning node decided from its query
+    /// memory; `None` to fetch in the index's order.
+    pub fn sorted_fetch(&self) -> Option<NonZeroUsize> {
+        self.sorted_fetch.filter(|_| self.is_unordered())
     }
 
     /// The index's name.
