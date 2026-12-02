@@ -150,17 +150,18 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use rocksdb::Range;
 
 use restate_storage_api::StorageError;
 use restate_storage_query_api::scan::{CursorStep, ReadDirection};
 
-use crate::keys::KeyDecoder;
 use crate::keys::header::{KeyHeader, KeySchema};
 use crate::keys::selection::{KeyMatch, KeySelection, KeySelectionCursor, OrderedKeySchema};
+use crate::keys::{KeyDecoder, KeyKind};
 use crate::query_read::SnapshotCursor;
 use crate::scan::PhysicalScan;
 use crate::table::PhysicalTable;
-use crate::{ReadSnapshot, Result, ScanMode};
+use crate::{RangeEstimate, ReadSnapshot, Result, ScanMode};
 
 #[cfg(test)]
 mod tests;
@@ -506,6 +507,53 @@ impl ReadSnapshot {
             examined,
         };
         self.ordered_runs_within(request, run_fields, direction, limits, memory, opening)
+    }
+
+    /// RocksDB's estimate of the keys of `T` that a read of `request` spans in
+    /// this snapshot's partition, from its first key to the end of its scan,
+    /// and of all of `T`'s keys there; `None` if the table isn't active or the
+    /// request selects none of its keys here. It reads no key, but it is coarse
+    /// ([`ApproximateBytes`](crate::ApproximateBytes)), and of the data as it
+    /// is now rather than as of this snapshot.
+    pub fn approximate_range<T>(
+        &self,
+        request: &Arc<KeySelection<T::Key>>,
+    ) -> Result<Option<RangeEstimate>>
+    where
+        T: PhysicalTable,
+        T::Key: OrderedKeySchema,
+    {
+        self.check_active()?;
+        let metadata = self.metadata();
+        if !T::is_active(&metadata) {
+            return Ok(None);
+        }
+        let scope = <<T::Key as KeySchema>::Header as KeyHeader>::scope(&metadata)?;
+        let (Some(selection), Some(whole)) = (
+            Arc::clone(request).cursor(scope)?,
+            <<T::Key as KeySchema>::Header as KeyHeader>::bounds(scope),
+        ) else {
+            return Ok(None);
+        };
+        let (kind, start, end) = total_bounds(selection.scan())?;
+        let (_, whole_start, whole_end) = total_bounds(&whole.0)?;
+        let estimates = self
+            .storage_snapshot()
+            .approximate_sizes(
+                kind,
+                &[
+                    Range::new(&start, &end),
+                    Range::new(&whole_start, &whole_end),
+                ],
+            )
+            .map_err(|error| StorageError::Generic(error.into()))?;
+        match estimates.as_slice() {
+            [range, whole] => Ok(Some(RangeEstimate {
+                range: *range,
+                whole: *whole,
+            })),
+            _ => Err(StorageError::DataIntegrityError),
+        }
     }
 
     /// [`Self::ordered_runs_counted`] as one of several reads that share the
@@ -1348,6 +1396,18 @@ impl<K: KeySchema> Merge<K> {
 /// target the key just past a run, outside the prefix that prefix seeks stay
 /// within.
 fn total_order(scan: &PhysicalScan<Bytes>) -> Result<PhysicalScan<Bytes>> {
+    let (kind, start, end) = total_bounds(scan)?;
+    Ok(PhysicalScan::RangeExclusive(
+        kind,
+        ScanMode::TotalOrder,
+        start,
+        end,
+    ))
+}
+
+/// The first key of `scan` and the end of its keys, exclusive, copied at their
+/// exact lengths.
+fn total_bounds(scan: &PhysicalScan<Bytes>) -> Result<(KeyKind, Bytes, Bytes)> {
     let (kind, start, end) = match scan {
         PhysicalScan::Prefix(kind, prefix) => (
             *kind,
@@ -1356,9 +1416,8 @@ fn total_order(scan: &PhysicalScan<Bytes>) -> Result<PhysicalScan<Bytes>> {
         ),
         PhysicalScan::RangeExclusive(kind, _, start, end) => (*kind, start, end.to_vec()),
     };
-    Ok(PhysicalScan::RangeExclusive(
+    Ok((
         kind,
-        ScanMode::TotalOrder,
         Bytes::copy_from_slice(start),
         Bytes::copy_from_slice(&end),
     ))

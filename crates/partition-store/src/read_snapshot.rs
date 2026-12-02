@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rocksdb::ReadOptions;
+use rocksdb::{Range, ReadOptions};
 
 use restate_core::io::{AdmissionClosed, Gate};
 use restate_rocksdb::reads::{
@@ -21,7 +21,7 @@ use restate_rocksdb::{Cooperative, Gated, IterAction, StorageOp};
 use restate_types::partitions::Partition;
 
 use crate::keys::KeyKind;
-use crate::partition_db::{PartitionDb, PhysicalPartition};
+use crate::partition_db::{ApproximateBytes, PartitionDb, PhysicalPartition};
 use crate::scan::PhysicalScan;
 
 /// A read snapshot of one partition, taken with [`PartitionDb::read_snapshot`].
@@ -86,6 +86,20 @@ impl PartitionReadSnapshot {
     /// The partition this snapshot was taken of.
     pub fn partition(&self) -> &Arc<Partition> {
         self.inner.scope().payload().partition()
+    }
+
+    /// RocksDB's estimate of the bytes each of `ranges` takes in the column
+    /// family of `key_kind`, of the data as it is now rather than as of this
+    /// snapshot. Reads no key.
+    pub(crate) fn approximate_sizes(
+        &self,
+        key_kind: KeyKind,
+        ranges: &[Range<'_>],
+    ) -> Result<Vec<ApproximateBytes>, rocksdb::Error> {
+        self.inner
+            .scope()
+            .payload()
+            .approximate_sizes(key_kind, ranges)
     }
 
     /// A reader for point lookups. Each lookup takes the [`KeyKind`](crate::keys::KeyKind) of its key,

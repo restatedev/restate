@@ -514,6 +514,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
             chosen,
             fetched,
             skipped,
+            ..
         } = execution.take()?;
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
