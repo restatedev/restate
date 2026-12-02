@@ -92,6 +92,7 @@
 //! keys-only read, like any other, reads only a Complete index of a fully
 //! migrated partition.
 
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Arc, Mutex};
@@ -128,7 +129,7 @@ use crate::vqueue_table::{
     EntryByStatusCreatedKey, EntryByStatusTransitioned, EntryByStatusTransitionedKey,
     EntryByStatusTransitionedValueRef, EntryStatusKey, EntryTargetValueRef,
 };
-use crate::{RangeEstimate, ReadSnapshot, Result};
+use crate::{RangeEstimate, ReadSnapshot, Result, Share};
 
 use super::read_cursor::{InvocationEntry, InvocationKeyRow, InvocationOrigin, decode_entry};
 use super::{
@@ -151,25 +152,6 @@ const LIMITS: OrderedRunsLimits = OrderedRunsLimits {
     // Runs of an hour and a service, merged one hour at a time.
     bucket_fields: 1,
 };
-
-/// A placeholder, not a measured break-even. A read that checks
-/// ([`EntryIndexRead::scan_wide_ranges`]) scans instead where its keys take
-/// more than `1 / WIDE_RANGE` of the index's.
-///
-/// Each status the read fetches costs about one block read and decompression
-/// once the statuses it touches don't fit in the block cache: a time's
-/// statuses are spread over all of the table's blocks, about 50 to a block,
-/// and a fetch of 25 of them rarely finds two in one block. On a cluster of
-/// 112M invocations in 24 partitions, where a scan read every status block
-/// once in 23 s, three days' 7.5M statuses (10% of the index's bytes, by the
-/// estimate) missed the block cache 4M times and took 28 s.
-///
-/// The estimate measures the keys the read spans, not the statuses it
-/// fetches: a condition on what the keys' values hold, such as
-/// `invoked_by_service_name = 'Edge'`, skips keys without shrinking it. So a
-/// week of a rare caller's invocations scans, as it did before, although the
-/// index would walk its keys and fetch few statuses.
-const WIDE_RANGE: u64 = 8;
 
 /// Statuses fetched per multi-get, and the window that holds their invocations.
 const WINDOW: usize = INVOCATION_STATUS_MULTI_GET_BATCH_SIZE.get();
@@ -343,11 +325,14 @@ pub struct EntryIndexRead {
 }
 
 enum IndexRead {
-    /// `entry_by_created/1`, and whether to scan instead where the read spans
-    /// much of it ([`EntryIndexRead::scan_wide_ranges`]).
+    /// `entry_by_created/1`, and the share of it past which the read scans
+    /// instead ([`EntryIndexRead::scan_wide_ranges`]).
     Created {
         selection: Arc<KeySelection<EntryByCreatedKey>>,
-        scan_wide: bool,
+        scan_wide: Option<Share>,
+        /// How many admitted keys to collect and sort by their statuses' keys
+        /// before fetching them ([`EntryIndexRead::fetch_sorted`]).
+        sorted: Option<NonZeroUsize>,
     },
     /// `entry_by_status_created/1`, a lane per stage and status.
     Status(StatusLanes<EntryByStatusCreatedKey>),
@@ -361,7 +346,8 @@ impl EntryIndexRead {
         Ok(Self {
             index: IndexRead::Created {
                 selection: Arc::new(EntryByCreatedKey::prepare_candidates(selection)?),
-                scan_wide: false,
+                scan_wide: None,
+                sorted: None,
             },
             conditions: Arc::new(EntryConditions::created(selection)),
             direction,
@@ -432,17 +418,61 @@ impl EntryIndexRead {
 
     /// Makes a read of `entry_by_created/1` scan the statuses instead, before
     /// it returns anything, on a partition where RocksDB estimates that its
-    /// keys take more than an eighth of the index's ([`WIDE_RANGE`]), such as
-    /// the invocations of the last month. For a read that fetches every status
-    /// in its range, with no LIMIT to stop it early: each status fetched
-    /// through the index costs a random read, several times what a scan pays
-    /// for one in key order. The estimate is coarse, so a range near the
-    /// threshold may go either way. A read of another index ignores this.
-    pub fn scan_wide_ranges(mut self) -> Self {
+    /// keys take more than `max` of the index's, such as the invocations of the
+    /// last month. For a read that fetches every status in its range, with no
+    /// LIMIT to stop it early. A read of another index ignores this.
+    ///
+    /// Each status the read fetches costs about one block read and
+    /// decompression once the statuses it touches don't fit in the block
+    /// cache: a time's statuses are spread over all of the table's blocks,
+    /// about 50 to a block, and a fetch of 25 of them rarely finds two in one
+    /// block. On a cluster of 112M invocations in 24 partitions, where a scan
+    /// read every status block once in 23 s, three days' 7.5M statuses (10% of
+    /// the index's bytes, by the estimate) missed the block cache 4M times and
+    /// took 28 s.
+    ///
+    /// The estimate measures the keys the read spans, not the statuses it
+    /// fetches: a condition on what the keys' values hold, such as
+    /// `invoked_by_service_name = 'Edge'`, skips keys without shrinking it. So
+    /// a week of a rare caller's invocations scans, although the index would
+    /// walk its keys and fetch few statuses.
+    pub fn scan_wide_ranges(mut self, max: Share) -> Self {
         if let IndexRead::Created { scan_wide, .. } = &mut self.index {
-            *scan_wide = true;
+            *scan_wide = Some(max);
         }
         self
+    }
+
+    /// Makes a read of `entry_by_created/1` that fetches statuses collect up to
+    /// `keys` of its admitted index keys, sort them by their statuses' keys and
+    /// fetch them in that order, instead of the index's. A time's statuses are
+    /// spread over all of the table's blocks, about 50 to a block: fetched in
+    /// creation order, 25 at a time, each costs a block read once they don't
+    /// fit in the block cache ([`Self::scan_wide_ranges`]); sorted, the statuses of one
+    /// block are fetched together, so the batch reads each block once. The
+    /// statuses then come out in no order, so this is for a read in no order.
+    /// The batch holds [`SORTED_FETCH_KEY_BYTES`] per key it collects, charged
+    /// as it grows, until it is fetched; a read with fewer keys than `keys`
+    /// holds only those. A read of another index ignores this.
+    ///
+    /// On a cluster of 112M invocations in 24 partitions, with batches of
+    /// 400K keys: three days' 7M statuses took 9.5 s sorted, 33 s in creation
+    /// order, and 0.9M block-cache misses instead of 3.8M; a scan took 23 s.
+    /// Past the batch, each batch rereads the blocks the previous one read:
+    /// seven days' 18M statuses took 35 s sorted, 126 s in creation order.
+    pub fn fetch_sorted(mut self, keys: NonZeroUsize) -> Self {
+        if let IndexRead::Created { sorted, .. } = &mut self.index {
+            *sorted = Some(keys);
+        }
+        self
+    }
+
+    /// The batch of a read that fetches sorted ([`Self::fetch_sorted`]).
+    fn sorted_batch(&self) -> Option<NonZeroUsize> {
+        match &self.index {
+            IndexRead::Created { sorted, .. } => *sorted,
+            IndexRead::Status(_) | IndexRead::Transitioned(_) => None,
+        }
     }
 
     /// Restricts the read to invocations under the partition keys `keys`
@@ -674,6 +704,32 @@ fn predicate_heap<V>(predicate: &ValuePredicate<V>, bytes: impl Fn(&V) -> usize)
     }
 }
 
+/// A key a read that fetches sorted collected: its invocation, its entry's
+/// creation record, its creation time where the key holds it, and its entry
+/// where the read hands it out and the key tells it.
+type Collected = (
+    InvocationId,
+    Seq,
+    Option<MillisSinceEpoch>,
+    Option<InvocationEntry>,
+);
+
+/// What a read that fetches sorted holds per key it collects
+/// ([`EntryIndexRead::fetch_sorted`]).
+pub const SORTED_FETCH_KEY_BYTES: usize = std::mem::size_of::<Collected>();
+
+/// The keys a read that fetches sorted collected ([`EntryIndexRead::fetch_sorted`]).
+struct SortedBatch {
+    /// How many it collects before it sorts them. The keys' room grows as they
+    /// come, charged as it grows, up to this.
+    capacity: usize,
+    /// In index order while collecting; once sorted, windows take them from
+    /// the front.
+    keys: VecDeque<Collected>,
+    /// Whether collection ended and the keys are sorted.
+    sorted: bool,
+}
+
 /// What one key of an entry index holds of its entry: its canonical ID, when
 /// it was created (but in `entry_by_status_transitioned/1`), its service, the
 /// key's value (its handler and scope, and more in some indexes) and, for a
@@ -877,6 +933,9 @@ pub(super) struct EntryIndexCursor {
     /// The window's entries, if the read asked for them: a status lane's from
     /// its keys, any other's fetched with the statuses.
     entries: Option<Vec<Option<InvocationEntry>>>,
+    /// The keys a read that fetches sorted collected, which windows take once
+    /// they're sorted ([`EntryIndexRead::fetch_sorted`]).
+    sorted: Option<SortedBatch>,
     /// Whether the read hands out the entries' transition times, which only
     /// the entries hold: it fetches them even where a lane's keys tell the rest.
     transitions: bool,
@@ -1010,6 +1069,7 @@ impl EntryIndexCursor {
                 held,
                 fetched,
                 hands,
+                read.sorted_batch(),
             )),
             Opened::Scan(reason, examined) => {
                 // What discovery examined before it gave up is work done too.
@@ -1041,11 +1101,12 @@ impl EntryIndexCursor {
         }
         if let IndexRead::Created {
             selection,
-            scan_wide: true,
+            scan_wide: Some(max),
+            ..
         } = &read.index
         {
             *estimate = snapshot.approximate_range::<EntryByCreated>(selection)?;
-            if estimate.is_some_and(|estimate| estimate.wider_than(WIDE_RANGE)) {
+            if estimate.is_some_and(|estimate| estimate.exceeds(*max)) {
                 return Ok(Opened::Scan(ScanReason::WideRange, 0));
             }
         }
@@ -1117,8 +1178,16 @@ impl EntryIndexCursor {
         held: Held,
         fetched: Box<dyn Fn(usize, u64) + Send>,
         hands: Hands,
+        sorted: Option<NonZeroUsize>,
     ) -> Self {
         let window = if hands == Hands::Key { 0 } else { WINDOW };
+        let sorted = sorted
+            .filter(|_| hands != Hands::Key)
+            .map(|keys| SortedBatch {
+                capacity: keys.get(),
+                keys: VecDeque::new(),
+                sorted: false,
+            });
         Self {
             source: Some(source),
             runs_done: false,
@@ -1127,6 +1196,7 @@ impl EntryIndexCursor {
             next: None,
             entries: matches!(hands, Hands::StatusAndEntry { .. })
                 .then(|| Vec::with_capacity(WINDOW)),
+            sorted,
             transitions: hands == Hands::StatusAndEntry { transitions: true },
             key_buf: Vec::with_capacity(window * KEY_LEN),
             results: None,
@@ -1174,6 +1244,7 @@ impl EntryIndexCursor {
         self.results_bytes = 0;
         self.window = Vec::new();
         self.entries = self.entries.as_ref().map(|_| Vec::new());
+        self.sorted = None;
         self.key_buf = Vec::new();
         self.next = None;
         self.current = None;
@@ -1241,7 +1312,69 @@ impl EntryIndexCursor {
             self.results = None;
             self.held.shrink(std::mem::take(&mut self.results_bytes));
         }
-        if self.window.len() == WINDOW || (self.runs_done && !self.window.is_empty()) {
+        if let Some(batch) = &mut self.sorted {
+            if !batch.sorted {
+                if batch.keys.len() < batch.capacity && !self.runs_done {
+                    match source.advance()? {
+                        CursorStep::Done => self.runs_done = true,
+                        CursorStep::Skipped => {}
+                        CursorStep::Record => {
+                            let key = source.current()?;
+                            if let Some(id) = key.canonical_id.to_base_entry_id().to_invocation_id()
+                                && self.conditions.admit(&id, key.value)?
+                            {
+                                let entry = key.entry.filter(|entry| {
+                                    !self.transitions || entry.transitioned_at.is_some()
+                                });
+                                // Room for more, charged before it's allocated:
+                                // a short read holds only what it collects.
+                                if batch.keys.len() == batch.keys.capacity() {
+                                    let more = batch
+                                        .keys
+                                        .capacity()
+                                        .max(1024)
+                                        .min(batch.capacity - batch.keys.len());
+                                    self.held.grow(more * SORTED_FETCH_KEY_BYTES)?;
+                                    batch.keys.reserve_exact(more);
+                                }
+                                batch.keys.push_back((
+                                    id,
+                                    key.canonical_id.seq(),
+                                    key.created_at,
+                                    entry,
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(CursorStep::Skipped);
+                }
+                // By ID: by partition key, then UUID, as the status keys'
+                // big-endian bytes order them, without encoding any.
+                batch
+                    .keys
+                    .make_contiguous()
+                    .sort_unstable_by_key(|(id, ..)| *id);
+                batch.sorted = true;
+            }
+            if batch.keys.is_empty() {
+                batch.sorted = false;
+                return Ok(if self.runs_done {
+                    CursorStep::Done
+                } else {
+                    CursorStep::Skipped
+                });
+            }
+            let take = WINDOW.min(batch.keys.len());
+            for (id, seq, created_at, entry) in batch.keys.drain(..take) {
+                self.window.push((id, seq, created_at));
+                if let Some(entries) = &mut self.entries {
+                    entries.push(entry);
+                }
+            }
+        }
+        if self.window.len() == WINDOW
+            || ((self.runs_done || self.sorted.is_some()) && !self.window.is_empty())
+        {
             self.fetch()?;
             self.next = Some(0);
             return Ok(CursorStep::Skipped);
@@ -2506,7 +2639,7 @@ mod tests {
     }
 
     #[restate_core::test]
-    async fn reads_that_check_their_range_scan_where_it_spans_much_of_the_index() {
+    async fn reads_since_a_time_scan_wide_ranges_and_fetch_sorted() {
         use std::ops::Bound::{Included, Unbounded};
 
         use restate_types::invocation::VirtualObjectHandlerType;
@@ -2526,12 +2659,16 @@ mod tests {
             .unwrap();
 
         // 8192 finished invocations, flushed, so that the index's keys span
-        // several of the files' blocks.
+        // several of the files' blocks. Their partition keys are scattered, so
+        // their statuses' key order isn't their creation order.
         const BASE: u64 = 1_744_010_000_000;
         const COUNT: u64 = 8192;
         let mut tx = store.transaction();
         for n in 0..COUNT {
-            let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
+            let id = InvocationId::from_parts(
+                n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 1,
+                InvocationUuid::from_u128(n.into()),
+            );
             let target = InvocationTarget::virtual_object(
                 "S",
                 format!("k{n}"),
@@ -2605,19 +2742,90 @@ mod tests {
         };
 
         // Since before the first invocation, the read spans the whole index.
-        let (path, estimate) = open(since(BASE).scan_wide_ranges());
+        let (path, estimate) = open(since(BASE).scan_wide_ranges(Share::of(0.125)));
         assert_eq!(path, EntryIndexPath::Scan(ScanReason::WideRange));
         let estimate = estimate.expect("a read that checks learns the estimate");
         assert_eq!(estimate.range, estimate.whole);
         assert!(estimate.whole.files > 0, "{estimate:?}");
         // Since an hour after the last one, it spans none of it.
-        let (path, estimate) = open(since(BASE + COUNT + 3_600_000).scan_wide_ranges());
+        let (path, estimate) =
+            open(since(BASE + COUNT + 3_600_000).scan_wide_ranges(Share::of(0.125)));
         assert_eq!(path, EntryIndexPath::Index { runs: 0 });
         let estimate = estimate.unwrap();
         assert_eq!(estimate.range.total(), 0, "{estimate:?}");
+        // Allowed all of it, a read that checks reads the index too.
+        let (path, estimate) = open(since(BASE).scan_wide_ranges(Share::ALL));
+        assert!(matches!(path, EntryIndexPath::Index { .. }), "{path:?}");
+        assert!(estimate.is_some());
         // A read that doesn't check reads the index however much it spans.
         let (path, estimate) = open(since(BASE));
         assert!(matches!(path, EntryIndexPath::Index { .. }), "{path:?}");
         assert_eq!(estimate, None);
+
+        // The invocations a read returns, in its order, and the statuses it
+        // fetched.
+        let read_all = |read: EntryIndexRead| {
+            let fetched = Arc::new(Mutex::new(0));
+            let execution = EntryIndexExecution::new(Box::new(()), |_| {}, {
+                let fetched = Arc::clone(&fetched);
+                move |statuses, _| *fetched.lock().unwrap() += statuses
+            });
+            let mut cursor = EntryIndexCursor::open(&snapshot, &read, &execution)
+                .unwrap()
+                .unwrap();
+            let mut returned = Vec::new();
+            while let step = cursor.advance().unwrap()
+                && step != CursorStep::Done
+            {
+                if step == CursorStep::Record {
+                    returned.push(cursor.current().unwrap().0);
+                }
+            }
+            drop(cursor);
+            let fetched = *fetched.lock().unwrap();
+            (returned, fetched)
+        };
+        // Fetched sorted, 1000 at a time, the same invocations come out, each
+        // fetched once: within each batch in their statuses' key order, where
+        // the index's order is their creation order.
+        let (in_order, fetched) = read_all(since(BASE));
+        assert_eq!((in_order.len(), fetched), (COUNT as usize, COUNT as usize));
+        let (sorted, fetched) =
+            read_all(since(BASE).fetch_sorted(NonZeroUsize::new(1000).unwrap()));
+        assert_eq!(fetched, COUNT as usize);
+        // Their statuses' keys, as RocksDB orders them.
+        let keys = |ids: &[InvocationId]| {
+            ids.iter()
+                .map(|id| {
+                    let mut key = Vec::new();
+                    create_invocation_status_key(id).serialize_to(&mut key);
+                    key
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(keys(&sorted).chunks(1000).all(|batch| batch.is_sorted()));
+        assert!(!keys(&in_order).chunks(1000).all(|batch| batch.is_sorted()));
+        let set =
+            |ids: Vec<InvocationId>| ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(set(sorted), set(in_order));
+
+        // A read with fewer keys than its batch holds only those: the last
+        // hundred invocations, with room for a million.
+        let memory = Counting::default();
+        let execution = EntryIndexExecution::new(Box::new(memory.clone()), |_| {}, |_, _| {});
+        let read = since(BASE + COUNT - 100).fetch_sorted(NonZeroUsize::new(1_000_000).unwrap());
+        let mut cursor = EntryIndexCursor::open(&snapshot, &read, &execution)
+            .unwrap()
+            .unwrap();
+        let mut returned = 0;
+        while let step = cursor.advance().unwrap()
+            && step != CursorStep::Done
+        {
+            returned += usize::from(step == CursorStep::Record);
+        }
+        drop(cursor);
+        assert_eq!(returned, 100);
+        assert!(memory.peak() < 100_000, "{}", memory.peak());
+        assert_eq!(memory.now(), 0);
     }
 }
