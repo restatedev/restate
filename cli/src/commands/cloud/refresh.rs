@@ -375,10 +375,15 @@ fn try_fast_path(
     stored: &Credentials,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<String>> {
-    if stored.expiry().is_err() {
+    let Ok(expiry) = stored.expiry() else {
         return Err(invalid_credentials_error(who).into());
-    }
+    };
     if !stored.needs_refresh_at(now, REFRESH_SKEW) {
+        let remaining_secs = (expiry - now).num_seconds();
+        tracing::debug!(
+            remaining_secs,
+            "Restate Cloud access token for {who} is still fresh; skipping refresh"
+        );
         return Ok(Some(stored.raw_access_token().to_owned()));
     }
     if !stored.has_refresh_token() {
@@ -482,10 +487,13 @@ where
         };
 
         let check_now = now();
-        if current.expiry().is_err() {
+        let Ok(current_expiry) = current.expiry() else {
             return Err(invalid_credentials_error(&who).into());
-        }
+        };
         if !current.needs_refresh_at(check_now, REFRESH_SKEW) && current.is_valid_at(check_now) {
+            tracing::info!(
+                "Reusing Restate Cloud access token for {who} refreshed by another process"
+            );
             return Ok(current.raw_access_token().to_owned());
         }
         let Some(refresh_token) = current.refresh_token().map(str::to_owned) else {
@@ -498,6 +506,18 @@ where
             Ok(claims) => claims,
             Err(_) => return Err(invalid_credentials_error(&who).into()),
         };
+
+        let remaining_secs = (current_expiry - check_now).num_seconds();
+        if remaining_secs >= 0 {
+            tracing::info!(
+                "Refreshing Restate Cloud access token for {who} (expires in {remaining_secs}s, client_id={client_id})"
+            );
+        } else {
+            let expired_ago_secs = -remaining_secs;
+            tracing::info!(
+                "Refreshing Restate Cloud access token for {who} (expired {expired_ago_secs}s ago, client_id={client_id})"
+            );
+        }
 
         match http.refresh(&client_id, &refresh_token).await {
             RefreshHttpOutcome::Ok {
@@ -533,6 +553,23 @@ where
                         "Refreshed Restate Cloud credentials for {who}, but failed to save them to {}: {err:#}. Run `restate cloud login` if the next command fails.",
                         config_file.display()
                     );
+                } else {
+                    let new_ttl_secs = Credentials::decode_jwt_claims(&access_token)
+                        .and_then(|claims| chrono::DateTime::from_timestamp(claims.exp, 0))
+                        .map(|exp| (exp - after).num_seconds());
+                    let rotation = if next_refresh_token.as_deref().is_some_and(|t| !t.is_empty()) {
+                        "rotated"
+                    } else {
+                        "cleared"
+                    };
+                    match new_ttl_secs {
+                        Some(ttl_secs) => tracing::info!(
+                            "Refreshed Restate Cloud access token for {who} (valid for {ttl_secs}s, refresh token {rotation})"
+                        ),
+                        None => tracing::info!(
+                            "Refreshed Restate Cloud access token for {who} (refresh token {rotation})"
+                        ),
+                    }
                 }
                 Ok(access_token)
             }
