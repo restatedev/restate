@@ -17,10 +17,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use arrow::json::ArrayWriter;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use futures::StreamExt;
 use futures::future::join_all;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tonic::Streaming;
 use tonic::transport::Channel;
@@ -38,6 +39,9 @@ pub const SETTLED: &[&str] = &["partitions"];
 pub const SAMPLED: &[&str] = &["loglet_workers", "bifrost_read_streams"];
 /// More tables a dump keeps for a closer look; the views don't use them.
 pub const DUMPED: &[&str] = &["nodes", "logs", "partition_state", "partition_replica_set"];
+/// The partition stores' registries and background migration jobs, for the views of their
+/// progress; read only by what shows them.
+pub const MIGRATIONS: &[&str] = &["registry", "migration_jobs"];
 
 /// Tables by name: their rows, or why they couldn't be read.
 pub type Tables = BTreeMap<String, Result<Vec<Value>, String>>;
@@ -83,11 +87,13 @@ fn incomplete<'a>(
 }
 
 /// What `table` holds, for warnings.
-fn label(table: &str) -> &str {
+pub(crate) fn label(table: &str) -> &str {
     match table {
         "partitions" => "partition replica sets",
         "loglet_workers" => "log tails and trim points",
         "bifrost_read_streams" => "read streams",
+        "registry" => "partition store registries",
+        "migration_jobs" => "migration jobs",
         other => other,
     }
 }
@@ -138,6 +144,100 @@ pub struct ReadStreamRow {
     /// Since v1.8.2: records the stream delivered since it was created, and their size
     pub records_read: Option<u64>,
     pub bytes_read: Option<u64>,
+}
+
+/// An entry of a partition replica's registry (`registry` table): an index, a statistic or a
+/// one-time migration, or the registry itself.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RegistryRow {
+    pub plain_node_id: String,
+    pub partition_id: u32,
+    /// e.g. `service_stats/1`; `registry` for the registry's own row
+    pub definition: String,
+    /// `secondary`, `aggregate`, `migration` or `registry`
+    pub kind: String,
+    pub id: u32,
+    /// `backfilling`, `complete` or `dropped` for an index; `in_progress` or `complete` for a
+    /// migration; `present` for the registry row
+    pub status: String,
+    pub job_id: Option<u32>,
+    #[serde(deserialize_with = "timestamp")]
+    pub registered_at: Option<DateTime<Utc>>,
+    pub registered_by_version: Option<String>,
+    #[serde(deserialize_with = "timestamp")]
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "timestamp")]
+    pub dropped_at: Option<DateTime<Utc>>,
+    pub drop_reason: Option<String>,
+    pub approx_size_bytes: Option<u64>,
+}
+
+/// A partition replica's background job building an index or running a migration
+/// (`migration_jobs` table).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MigrationJobRow {
+    pub plain_node_id: String,
+    pub partition_id: u32,
+    pub job_id: u32,
+    /// `index_backfill` or `migration`
+    pub kind: String,
+    /// the definition it runs, e.g. `service_stats/1`
+    pub name: String,
+    /// `pending`, `running`, `waiting`, `completed` or `cancelled`
+    pub status: String,
+    pub mode: Option<String>,
+    /// the walk running it, unique on its replica; the jobs of one walk share its rows examined
+    /// and failures. Unset while waiting or finished, and from servers without the column.
+    pub walk: Option<u64>,
+    /// through the current pass's key range
+    pub progress_percent: Option<u32>,
+    #[serde(deserialize_with = "timestamp")]
+    pub eta: Option<DateTime<Utc>>,
+    /// why it isn't progressing right now, e.g. `throttled`
+    pub blocked_by: Option<String>,
+    #[serde(deserialize_with = "timestamp")]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "timestamp")]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "timestamp")]
+    pub pass_started_at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "timestamp")]
+    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(deserialize_with = "timestamp")]
+    pub next_eligible_at: Option<DateTime<Utc>>,
+    pub passes: u32,
+    /// shared by the jobs of one walk: doesn't add up across jobs
+    pub rows_examined: u64,
+    pub rows_changed: u64,
+    pub rows_uncovered: Option<u64>,
+    pub slices: u64,
+    pub work_ms: u64,
+    #[serde(deserialize_with = "timestamp")]
+    pub last_slice_at: Option<DateTime<Utc>>,
+    pub failures: u32,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    #[serde(deserialize_with = "timestamp")]
+    pub last_error_at: Option<DateTime<Utc>>,
+}
+
+/// A timestamp column as the JSON writer prints it, RFC 3339 with the column's `+00:00` zone,
+/// or without a zone, as UTC.
+fn timestamp<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DateTime<Utc>>, D::Error> {
+    let Some(text) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    DateTime::parse_from_rfc3339(&text)
+        .map(|at| at.to_utc())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S%.f").map(|at| at.and_utc())
+        })
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Default)]

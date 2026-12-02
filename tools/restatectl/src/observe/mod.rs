@@ -17,6 +17,7 @@
 
 pub mod dump;
 mod health;
+pub mod migrations;
 mod model;
 mod placement;
 pub(crate) mod sql;
@@ -87,8 +88,9 @@ pub struct Sample {
 }
 
 impl Sample {
-    /// Reads a sample from the first admin node that answers, and returns that node's channel.
-    pub async fn fetch(connection: &ConnectionInfo) -> (Self, Option<Channel>) {
+    /// Reads a sample, with the SQL tables in `tables`, from the first admin node that answers,
+    /// and returns that node's channel.
+    pub async fn fetch(connection: &ConnectionInfo, tables: &[&str]) -> (Self, Option<Channel>) {
         let captured_at = Utc::now();
         let admin = connection
             .try_each(Some(Role::Admin), |channel| async move {
@@ -102,7 +104,7 @@ impl Sample {
             .await;
         match admin {
             Ok((channel, cluster_state)) => {
-                let (tables, warnings) = sql::fetch(&channel, sql::SAMPLED).await;
+                let (tables, warnings) = sql::fetch(&channel, tables).await;
                 let sample = Self {
                     captured_at,
                     cluster_state,
@@ -137,7 +139,7 @@ impl Snapshot {
         let (logs, partition_table, (sample, admin)) = tokio::join!(
             connection.get_logs(),
             connection.get_partition_table(),
-            Sample::fetch(connection),
+            Sample::fetch(connection, sql::SAMPLED),
         );
         let logs = logs
             .inspect_err(|err| warnings.push(format!("logs metadata unavailable: {err}")))
@@ -254,7 +256,14 @@ impl Snapshot {
 }
 
 impl ClusterView {
-    pub async fn fetch(connection: &ConnectionInfo) -> Result<Self, ConnectionInfoError> {
-        Ok(ClusterView::build(Snapshot::fetch(connection, &[]).await?))
+    /// The view, with the SQL tables in `more_tables` read besides those it always reads, e.g.
+    /// [`sql::MIGRATIONS`].
+    pub async fn fetch_with(
+        connection: &ConnectionInfo,
+        more_tables: &[&str],
+    ) -> Result<Self, ConnectionInfoError> {
+        Ok(ClusterView::build(
+            Snapshot::fetch(connection, more_tables).await?,
+        ))
     }
 }

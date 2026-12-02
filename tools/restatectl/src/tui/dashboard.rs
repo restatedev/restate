@@ -14,6 +14,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{self, AtomicBool};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -32,6 +33,7 @@ use tokio::sync::{Notify, mpsc};
 use restate_memory::ByteCount;
 use restate_types::PlainNodeId;
 
+use super::migrations::{self as mig, Tiles};
 use super::mouse::{self, Selection, token_at};
 use super::theme::{self, AMBER, BLUE, GREEN, RED};
 use super::widgets::{
@@ -40,6 +42,8 @@ use super::widgets::{
     partitions_table, replicas_table, show_node_cards,
 };
 use crate::connection::ConnectionInfo;
+use crate::observe::migrations::{DefinitionGroup, JobGroup, JobState};
+use crate::observe::sql;
 use crate::observe::{
     ClusterView, Finding, LocatedAddress, LogPlacement, LogView, NodeView, PartitionHealth,
     PartitionPlacement, PartitionView, ReaderPhase, ReaderView, SequencerState, Severity,
@@ -66,14 +70,20 @@ pub enum Tab {
     Logs,
     Nodes,
     Findings,
+    /// the partition stores' migration jobs: their progress by definition and replica
+    Migrations,
+    /// the partition stores' registries: their indexes, statistics and migrations
+    Registry,
 }
 
-const TABS: [Tab; 5] = [
+const TABS: [Tab; 7] = [
     Tab::Overview,
     Tab::Partitions,
     Tab::Logs,
     Tab::Nodes,
     Tab::Findings,
+    Tab::Migrations,
+    Tab::Registry,
 ];
 
 pub struct Options {
@@ -331,12 +341,15 @@ pub async fn run(feed: Feed<'_>, options: Options) -> anyhow::Result<()> {
     let mut app = App::new(options);
     let (updates_tx, mut updates) = mpsc::channel(1);
     let refresh = Arc::new(Notify::new());
+    // whether the fetches read the migration tables: only while a view shows them
+    let migrations_shown = Arc::new(AtomicBool::new(app.shows_migrations()));
     let fetcher = match feed {
         Feed::Live(connection) => Some(tokio::spawn(fetch_loop(
             connection.clone(),
             app.interval,
             updates_tx,
             Arc::clone(&refresh),
+            Arc::clone(&migrations_shown),
         ))),
         Feed::Recorded(views) => {
             app.replay(views);
@@ -393,6 +406,11 @@ pub async fn run(feed: Feed<'_>, options: Options) -> anyhow::Result<()> {
             }
             Action::None => {}
         }
+        // and at once when such a view opens
+        let shown = app.shows_migrations();
+        if !migrations_shown.swap(shown, atomic::Ordering::Relaxed) && shown {
+            refresh.notify_one();
+        }
     }
     if let Some(fetcher) = fetcher {
         fetcher.abort();
@@ -407,10 +425,17 @@ async fn fetch_loop(
     interval: Duration,
     updates: mpsc::Sender<Update>,
     refresh: Arc<Notify>,
+    migrations_shown: Arc<AtomicBool>,
 ) {
     loop {
         connection.reset().await;
-        let update = ClusterView::fetch(&connection)
+        // they cost every worker a report of each of its replicas, with RocksDB's size estimates
+        let tables: &[&str] = if migrations_shown.load(atomic::Ordering::Relaxed) {
+            sql::MIGRATIONS
+        } else {
+            &[]
+        };
+        let update = ClusterView::fetch_with(&connection, tables)
             .await
             .map(|view| {
                 let findings = analyze(&view);
@@ -445,6 +470,10 @@ enum Hit {
     Partition(u32),
     Log(u32),
     Node(PlainNodeId),
+    /// a definition's jobs, by its index in the listed ones
+    JobGroup(usize),
+    /// a definition in the registries, by its index in the listed ones
+    Definition(usize),
     /// a finding, by its index
     Finding(usize),
     /// a key shown in the footer: as if it was pressed
@@ -496,6 +525,10 @@ struct History {
     reader_since: HashMap<ReaderKey, (String, Instant)>,
     /// per read stream: the bytes it read, by its own counter, which restarts with the stream
     reader_bytes: HashMap<ReaderKey, Series>,
+    /// per definition: the rows its jobs changed
+    rows_changed: HashMap<String, Series>,
+    /// the source rows the migration jobs' walks examined, in one copy of the data
+    rows_walked: Series,
 }
 
 /// Who reads `log` with `reader`, as short as the log's details allow: the role alone for the
@@ -556,6 +589,19 @@ impl History {
         if total > 0 {
             self.appends.push(at, total);
         }
+        if let Some(migrations) = &view.migrations {
+            let groups = migrations.job_groups();
+            for group in &groups {
+                self.rows_changed
+                    .entry(group.name.to_owned())
+                    .or_default()
+                    .push(at, group.rows_changed());
+            }
+            if !groups.is_empty() {
+                let walked = JobGroup::merged(&groups).rows_walked();
+                self.rows_walked.push(at, walked);
+            }
+        }
         for p in &view.partitions {
             if let Some(applied) = p.leader_replica().and_then(|r| r.applied_lsn) {
                 self.applied.entry(p.id).or_default().push(at, applied);
@@ -580,9 +626,17 @@ struct App {
     selected_partition: Option<u32>,
     selected_log: Option<u32>,
     selected_node: Option<PlainNodeId>,
+    /// the definition selected in the migrations view
+    selected_job_group: Option<String>,
+    /// the definition selected in the registry view
+    selected_definition: Option<String>,
+    /// whether the registry view lists the dropped entries
+    show_dropped: bool,
     partitions_state: TableState,
     logs_state: TableState,
     nodes_state: TableState,
+    job_groups_state: TableState,
+    definitions_state: TableState,
     findings_scroll: u16,
     /// the finding selected in the findings view
     selected_finding: usize,
@@ -631,9 +685,14 @@ impl App {
             selected_partition: None,
             selected_log: None,
             selected_node: None,
+            selected_job_group: None,
+            selected_definition: None,
+            show_dropped: false,
             partitions_state: TableState::default(),
             logs_state: TableState::default(),
             nodes_state: TableState::default(),
+            job_groups_state: TableState::default(),
+            definitions_state: TableState::default(),
             findings_scroll: 0,
             selected_finding: 0,
             partition_sort: Sorting::new(options.partition_sort),
@@ -652,6 +711,11 @@ impl App {
 
     fn update(&mut self, update: Update) {
         self.update_at(update, Instant::now());
+    }
+
+    /// Whether the view shown needs the migration tables.
+    fn shows_migrations(&self) -> bool {
+        matches!(self.tab, Tab::Migrations | Tab::Registry)
     }
 
     fn update_at(&mut self, update: Update, at: Instant) {
@@ -734,17 +798,20 @@ impl App {
             KeyCode::Char('r') => return Action::Refresh,
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('u') => self.unhealthy_only = !self.unhealthy_only,
+            KeyCode::Char('d') if self.tab == Tab::Registry => {
+                self.show_dropped = !self.show_dropped;
+            }
             KeyCode::Char('s') => match self.tab {
                 Tab::Partitions => self.partition_sort.cycle(),
                 Tab::Logs => self.log_sort.cycle(),
                 Tab::Nodes => self.node_sort.cycle(),
-                Tab::Overview | Tab::Findings => {}
+                Tab::Overview | Tab::Findings | Tab::Migrations | Tab::Registry => {}
             },
             KeyCode::Char('S') => match self.tab {
                 Tab::Partitions => self.partition_sort.reversed ^= true,
                 Tab::Logs => self.log_sort.reversed ^= true,
                 Tab::Nodes => self.node_sort.reversed ^= true,
-                Tab::Overview | Tab::Findings => {}
+                Tab::Overview | Tab::Findings | Tab::Migrations | Tab::Registry => {}
             },
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                 self.tab = TABS[(tab_index + 1) % TABS.len()];
@@ -752,7 +819,7 @@ impl App {
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                 self.tab = TABS[(tab_index + TABS.len() - 1) % TABS.len()];
             }
-            KeyCode::Char(c @ '1'..='5') => self.tab = TABS[c as usize - '1' as usize],
+            KeyCode::Char(c @ '1'..='7') => self.tab = TABS[c as usize - '1' as usize],
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::PageDown => self.move_selection(10),
@@ -835,8 +902,16 @@ impl App {
         let action = hit.map_or(Action::None, |hit| self.on_hit(hit));
         // a second click copies, unless the first pressed a button or changed the view; on a
         // finding, it opens it
-        let selects =
-            hit.is_none_or(|hit| matches!(hit, Hit::Partition(_) | Hit::Log(_) | Hit::Node(_)));
+        let selects = hit.is_none_or(|hit| {
+            matches!(
+                hit,
+                Hit::Partition(_)
+                    | Hit::Log(_)
+                    | Hit::Node(_)
+                    | Hit::JobGroup(_)
+                    | Hit::Definition(_)
+            )
+        });
         if selects && self.tab == tab {
             self.last_click = Some((now, at));
         }
@@ -850,11 +925,17 @@ impl App {
                 Tab::Partitions => self.partition_sort.by_column(column),
                 Tab::Logs => self.log_sort.by_column(column),
                 Tab::Nodes => self.node_sort.by_column(column),
-                Tab::Overview | Tab::Findings => {}
+                Tab::Overview | Tab::Findings | Tab::Migrations | Tab::Registry => {}
             },
             Hit::Partition(id) => self.go_to(Subject::Partition(id)),
             Hit::Log(id) => self.go_to(Subject::Log(id)),
             Hit::Node(id) => self.go_to(Subject::Node(id)),
+            Hit::JobGroup(at) => {
+                self.selected_job_group = self.job_group_names().get(at).cloned();
+            }
+            Hit::Definition(at) => {
+                self.selected_definition = self.definition_names().get(at).cloned();
+            }
             // a click on the selected finding opens it
             Hit::Finding(at) if self.tab == Tab::Findings && self.selected_finding == at => {
                 self.open();
@@ -883,7 +964,7 @@ impl App {
     }
 
     fn move_selection(&mut self, by: i64) {
-        fn step<T: Copy + PartialEq>(ids: &[T], current: Option<T>, by: i64) -> Option<T> {
+        fn step<T: Clone + PartialEq>(ids: &[T], current: Option<T>, by: i64) -> Option<T> {
             if ids.is_empty() {
                 return None;
             }
@@ -892,7 +973,7 @@ impl App {
                 Some(at) => (at as i64).saturating_add(by),
                 None => 0,
             };
-            Some(ids[next.clamp(0, ids.len() as i64 - 1) as usize])
+            Some(ids[next.clamp(0, ids.len() as i64 - 1) as usize].clone())
         }
         match self.tab {
             Tab::Partitions => {
@@ -906,6 +987,14 @@ impl App {
             Tab::Nodes => {
                 let ids: Vec<PlainNodeId> = self.nodes().iter().map(|n| n.plain()).collect();
                 self.selected_node = step(&ids, self.selected_node, by);
+            }
+            Tab::Migrations => {
+                let names = self.job_group_names();
+                self.selected_job_group = step(&names, self.selected_job_group.take(), by);
+            }
+            Tab::Registry => {
+                let names = self.definition_names();
+                self.selected_definition = step(&names, self.selected_definition.take(), by);
             }
             Tab::Overview => {
                 self.findings_scroll =
@@ -932,7 +1021,7 @@ impl App {
                     self.go_to(finding.subject);
                 }
             }
-            Tab::Partitions | Tab::Logs | Tab::Nodes => {}
+            Tab::Partitions | Tab::Logs | Tab::Nodes | Tab::Migrations | Tab::Registry => {}
         }
     }
 
@@ -1009,6 +1098,8 @@ impl App {
             Tab::Partitions => self.draw_partitions(frame, body),
             Tab::Logs => self.draw_logs(frame, body),
             Tab::Nodes => self.draw_nodes(frame, body),
+            Tab::Migrations => self.draw_migrations(frame, body),
+            Tab::Registry => self.draw_registry(frame, body),
             Tab::Findings => {
                 self.selected_finding = self
                     .selected_finding
@@ -1124,6 +1215,8 @@ impl App {
                 ),
                 Span::raw(" "),
             ]),
+            migrations_title(view),
+            registry_title(view),
         ];
         // as `Tabs` lays them out: a space before each title, a divider after
         let mut x = area.x;
@@ -1150,7 +1243,7 @@ impl App {
     fn draw_footer(&mut self, frame: &mut Frame, area: Rect) {
         let mut keys = vec![
             ("q", "quit", Some(KeyCode::Char('q'))),
-            ("⇥/1-5", "views", Some(KeyCode::Tab)),
+            ("⇥/1-7", "views", Some(KeyCode::Tab)),
             ("↑↓", "select", None),
             (
                 "u",
@@ -1164,6 +1257,17 @@ impl App {
         ];
         if matches!(self.tab, Tab::Partitions | Tab::Logs | Tab::Nodes) {
             keys.push(("s/S", "sort, reverse", Some(KeyCode::Char('s'))));
+        }
+        if self.tab == Tab::Registry {
+            keys.push((
+                "d",
+                if self.show_dropped {
+                    "hide dropped"
+                } else {
+                    "show dropped"
+                },
+                Some(KeyCode::Char('d')),
+            ));
         }
         match self.tab {
             Tab::Overview => keys.push(("⏎", "findings", Some(KeyCode::Enter))),
@@ -1800,6 +1904,553 @@ impl App {
         }
         text.render(frame, pad(inner), &mut self.wraps);
     }
+
+    /// The definitions listed in the migrations view, by name.
+    fn job_group_names(&self) -> Vec<String> {
+        let Some(migrations) = self.view.as_ref().and_then(|v| v.migrations.as_ref()) else {
+            return Vec::new();
+        };
+        migrations
+            .job_groups()
+            .iter()
+            .filter(|g| !self.unhealthy_only || !g.state().is_finished())
+            .map(|g| g.name.to_owned())
+            .collect()
+    }
+
+    /// The definitions listed in the registry view, by name.
+    fn definition_names(&self) -> Vec<String> {
+        let Some(migrations) = self.view.as_ref().and_then(|v| v.migrations.as_ref()) else {
+            return Vec::new();
+        };
+        migrations
+            .definitions(self.show_dropped)
+            .iter()
+            .filter(|g| !self.unhealthy_only || !g.is_complete())
+            .map(|g| g.definition.to_owned())
+            .collect()
+    }
+
+    /// The jobs' progress: all of them on a bar, with their rate; a row per definition; and the
+    /// selected one's details with a tile per replica.
+    fn draw_migrations(&mut self, frame: &mut Frame, area: Rect) {
+        let view = self.view.as_ref().expect("drawn with a view");
+        let now = view.captured_at;
+        let Some(migrations) = &view.migrations else {
+            return message(frame, area, "The migration jobs weren't read.");
+        };
+        if let Err(err) = &migrations.jobs {
+            return message(
+                frame,
+                area,
+                &format!("Can't read the migration jobs: {}", first_line(err)),
+            );
+        }
+        let all_groups = migrations.job_groups();
+        let all = JobGroup::merged(&all_groups);
+        if all.jobs.is_empty() {
+            return message(
+                frame,
+                area,
+                "No migration jobs: nothing is being built or migrated, and none finished \
+                 recently.",
+            );
+        }
+        let groups: Vec<&JobGroup> = all_groups
+            .iter()
+            .filter(|g| !self.unhealthy_only || !g.state().is_finished())
+            .collect();
+        if self
+            .selected_job_group
+            .as_ref()
+            .is_none_or(|name| !groups.iter().any(|g| g.name == name))
+        {
+            // the first still going, else the first
+            self.selected_job_group = groups
+                .iter()
+                .find(|g| !g.state().is_finished())
+                .or_else(|| groups.first())
+                .map(|g| g.name.to_owned());
+        }
+
+        let list_height = (groups.len() as u16 + 3).min(area.height / 3).max(4);
+        let [summary, list, detail] = Layout::vertical([
+            Constraint::Length(5),
+            Constraint::Length(list_height),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+
+        // all jobs: a bar, the ETA and the rate
+        let [overall, rate] = if summary.width >= 110 {
+            Layout::horizontal([Constraint::Fill(1), Constraint::Length(48)]).areas(summary)
+        } else {
+            [summary, Rect::default()]
+        };
+        let block = panel(mig::jobs_title(&all));
+        let inner = pad(block.inner(overall));
+        frame.render_widget(block, overall);
+        let pct = mig::percent(all.percent());
+        let mut line = mig::group_bar(&all, inner.width.saturating_sub(pct.len() as u16 + 2));
+        line.spans.push(Span::raw("  "));
+        line.spans
+            .push(Span::styled(pct, theme::bold().fg(theme::rgb(BLUE))));
+        let last = all.last_eta();
+        let mut eta = Vec::new();
+        if all.finished_at().is_none() {
+            eta.push(Span::styled("ETA ", theme::muted()));
+        }
+        match (all.finished_at(), last) {
+            (Some(at), _) => eta.push(Span::styled(
+                format!("all done {} ago", short_duration((now - at).num_seconds())),
+                theme::fg(GREEN),
+            )),
+            (None, Some((job, at))) => {
+                eta.push(Span::styled(mig::eta_text(Some(at), now), theme::bold()));
+                eta.push(Span::styled(
+                    format!(
+                        "  last to finish: {} on partition {} {}",
+                        job.name, job.partition_id, job.plain_node_id
+                    ),
+                    theme::muted(),
+                ));
+            }
+            (None, None) => eta.push(Span::styled("unknown yet", theme::muted())),
+        }
+        if let Some(elapsed) = all.elapsed(now) {
+            let finished = all.finished_at().is_some();
+            eta.push(Span::styled(
+                if finished {
+                    format!("  · took {}", mig::duration(elapsed))
+                } else {
+                    format!("  · running for {}", mig::duration(elapsed))
+                },
+                theme::muted(),
+            ));
+        }
+        // by node: a replica that falls behind shows on its node
+        let mut nodes = vec![Span::styled("by node  ", theme::muted())];
+        for (node, jobs) in all
+            .jobs
+            .iter()
+            .copied()
+            .into_group_map_by(|j| j.node())
+            .into_iter()
+            .sorted_by_key(|(node, _)| *node)
+        {
+            let group = JobGroup {
+                name: "",
+                kind: "",
+                jobs,
+            };
+            match node {
+                Some(node) => nodes.push(node_span(node)),
+                None => nodes.push(Span::raw("?")),
+            }
+            nodes.push(Span::raw(" "));
+            nodes.extend(mig::group_bar(&group, 12).spans);
+            nodes.push(Span::styled(
+                format!(" {:<6}", mig::percent(group.percent())),
+                theme::bold(),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(vec![line, Line::from(eta), Line::from(nodes)]),
+            inner,
+        );
+        self.panes.push(inner);
+        if !rate.is_empty() {
+            self.draw_rate(
+                frame,
+                rate,
+                "Rows walked",
+                "",
+                &self.history.rows_walked,
+                GREEN,
+            );
+            self.panes.push(inside(rate));
+        }
+
+        // a row per definition
+        let mut table = mig::job_groups_table(&groups, &all, now, 24);
+        table.title = vec![Span::styled("By definition", theme::bold())];
+        let selected = self
+            .selected_job_group
+            .as_ref()
+            .and_then(|name| groups.iter().position(|g| g.name == name));
+        self.job_groups_state.select(selected);
+        frame.render_stateful_widget(selectable(&table), list, &mut self.job_groups_state);
+        self.panes.push(inside(list));
+        row_hits(
+            &mut self.hits,
+            &table,
+            list,
+            &self.job_groups_state,
+            Hit::JobGroup,
+        );
+
+        let Some(group) = selected.map(|i| groups[i]) else {
+            return;
+        };
+        let (fields, tiles) = if detail.width >= 120 {
+            let [fields, tiles] =
+                Layout::horizontal([Constraint::Length(64), Constraint::Fill(1)]).areas(detail);
+            (fields, tiles)
+        } else {
+            let [fields, tiles] =
+                Layout::vertical([Constraint::Length(12), Constraint::Fill(1)]).areas(detail);
+            (fields, tiles)
+        };
+
+        // the selected definition's details, and its rate
+        let [text_area, rate] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(4)]).areas(fields);
+        let block = panel(vec![
+            Span::styled(group.name.to_owned(), theme::bold()),
+            Span::styled(format!("  {}", group.kind), theme::muted()),
+        ]);
+        let inner = block.inner(text_area);
+        frame.render_widget(block, text_area);
+        let label = |name: &str| Span::styled(format!("{name:<14}"), theme::muted());
+        let mut text = Detail::new(pad(inner).width);
+        let pct = mig::percent(group.percent());
+        let mut progress = mig::group_bar(group, 24);
+        progress
+            .spans
+            .push(Span::styled(format!("  {pct}"), theme::bold()));
+        text.field(label("progress"), progress);
+        let states = [
+            JobState::Failing,
+            JobState::Blocked,
+            JobState::Running,
+            JobState::Waiting,
+            JobState::Pending,
+            JobState::Completed,
+            JobState::Cancelled,
+        ]
+        .into_iter()
+        .filter_map(|state| match group.count(state) {
+            0 => None,
+            n => Some(format!("{n} {}", state.label())),
+        })
+        .join(" · ");
+        text.field(label("jobs"), format!("{} · {states}", group.jobs.len()));
+        match (group.finished_at(), group.last_eta()) {
+            (Some(at), _) => text.field(label("finished"), mig::when_text(Some(at), now)),
+            (None, Some((job, at))) => text.field(
+                label("eta"),
+                format!(
+                    "{} · last: partition {} {}",
+                    mig::eta_text(Some(at), now),
+                    job.partition_id,
+                    job.plain_node_id
+                ),
+            ),
+            (None, None) => text.field(label("eta"), "unknown yet"),
+        }
+        if let (Some(elapsed), Some(start)) = (group.elapsed(now), group.started_at()) {
+            let start: chrono::DateTime<chrono::Local> = start.into();
+            match group.finished_at() {
+                Some(_) => text.field(
+                    label("took"),
+                    format!(
+                        "{} · started {}",
+                        mig::duration(elapsed),
+                        start.format("%H:%M:%S")
+                    ),
+                ),
+                None => text.field(
+                    label("running for"),
+                    Line::styled(
+                        format!(
+                            "{} · since {}",
+                            mig::duration(elapsed),
+                            start.format("%H:%M:%S")
+                        ),
+                        theme::fg(BLUE),
+                    ),
+                ),
+            }
+        }
+        if let Some(times) = group.job_times(now) {
+            text.field(
+                label("per job"),
+                format!(
+                    "{} · slowest: partition {} {}",
+                    mig::spread_text(&times),
+                    times.slowest.partition_id,
+                    times.slowest.plain_node_id
+                ),
+            );
+        }
+        text.field(label("rows changed"), mig::count(group.rows_changed()));
+        let modes = group
+            .jobs
+            .iter()
+            .filter_map(|j| j.mode.as_deref())
+            .unique()
+            .join(", ");
+        if !modes.is_empty() {
+            text.field(label("mode"), modes);
+        }
+        let blocked = group.blocked();
+        if !blocked.is_empty() {
+            text.field(
+                label("blocked"),
+                Line::styled(
+                    blocked
+                        .iter()
+                        .map(|(reason, n)| format!("{n} {reason}"))
+                        .join(", "),
+                    theme::fg(AMBER),
+                ),
+            );
+        }
+        text.field(label("failures"), group.failures().to_string());
+        if let Some(job) = group.last_error() {
+            text.field(
+                label("last error"),
+                Line::styled(
+                    format!(
+                        "partition {} {} {}: {}",
+                        job.partition_id,
+                        job.plain_node_id,
+                        mig::when_text(job.last_error_at, now),
+                        job.last_error.as_deref().unwrap_or_default()
+                    ),
+                    theme::fg(RED),
+                ),
+            );
+        }
+        self.panes.push(inside(text_area));
+        text.render(frame, pad(inner), &mut self.wraps);
+        let series = self.history.rows_changed.get(group.name);
+        let empty = Series::default();
+        self.draw_rate(
+            frame,
+            rate,
+            "Rows changed",
+            "",
+            series.unwrap_or(&empty),
+            BLUE,
+        );
+        self.panes.push(inside(rate));
+
+        // a tile per replica's job
+        let mut jobs = group.jobs.clone();
+        let block = panel(vec![
+            Span::styled("Replicas", theme::bold()),
+            Span::styled(
+                format!("  {} jobs, by partition", jobs.len()),
+                theme::muted(),
+            ),
+        ]);
+        let inner = pad(block.inner(tiles));
+        frame.render_widget(block, tiles);
+        // the ones still going first when they don't all fit
+        if Tiles::of_jobs(&jobs).height(inner.width) > inner.height {
+            jobs.sort_by(|a, b| {
+                (a.state().is_finished(), a.percent() as u64)
+                    .cmp(&(b.state().is_finished(), b.percent() as u64))
+            });
+        }
+        self.panes.push(inner);
+        frame.render_widget(Tiles::of_jobs(&jobs), inner);
+    }
+
+    /// The registries: a row per definition, and the selected one's details with a tile per
+    /// replica that lists it.
+    fn draw_registry(&mut self, frame: &mut Frame, area: Rect) {
+        let view = self.view.as_ref().expect("drawn with a view");
+        let now = view.captured_at;
+        let Some(migrations) = &view.migrations else {
+            return message(frame, area, "The registries weren't read.");
+        };
+        if let Err(err) = &migrations.registry {
+            return message(
+                frame,
+                area,
+                &format!("Can't read the registries: {}", first_line(err)),
+            );
+        }
+        let registries = migrations.registries();
+        let all_groups = migrations.definitions(self.show_dropped);
+        let hidden = if self.show_dropped {
+            (0, 0)
+        } else {
+            migrations.dropped()
+        };
+        if registries == 0 && all_groups.is_empty() {
+            return message(
+                frame,
+                area,
+                "No registries: no partition store was opened with indexes enabled.",
+            );
+        }
+        let all: Vec<&DefinitionGroup> = all_groups.iter().collect();
+        let groups: Vec<&DefinitionGroup> = all
+            .iter()
+            .copied()
+            .filter(|g| !self.unhealthy_only || !g.is_complete())
+            .collect();
+        if self
+            .selected_definition
+            .as_ref()
+            .is_none_or(|name| !groups.iter().any(|g| g.definition == name))
+        {
+            // the first still being built, else the first
+            self.selected_definition = groups
+                .iter()
+                .find(|g| g.live().count() > 0 && !g.is_complete())
+                .or_else(|| groups.first())
+                .map(|g| g.definition.to_owned());
+        }
+        let list_height = (groups.len() as u16 + 3).min(area.height / 2).max(4);
+        let [list, detail] =
+            Layout::vertical([Constraint::Length(list_height), Constraint::Fill(1)]).areas(area);
+
+        let mut table =
+            mig::definitions_table(&groups, registries, 24, now, self.show_dropped, hidden);
+        table.title = mig::registry_title(&all, registries, hidden);
+        let selected = self
+            .selected_definition
+            .as_ref()
+            .and_then(|name| groups.iter().position(|g| g.definition == name));
+        self.definitions_state.select(selected);
+        frame.render_stateful_widget(selectable(&table), list, &mut self.definitions_state);
+        self.panes.push(inside(list));
+        row_hits(
+            &mut self.hits,
+            &table,
+            list,
+            &self.definitions_state,
+            Hit::Definition,
+        );
+
+        let Some(group) = selected.map(|i| groups[i]) else {
+            return;
+        };
+        let (fields, tiles) = if detail.width >= 120 {
+            let [fields, tiles] =
+                Layout::horizontal([Constraint::Length(64), Constraint::Fill(1)]).areas(detail);
+            (fields, tiles)
+        } else {
+            let [fields, tiles] =
+                Layout::vertical([Constraint::Length(10), Constraint::Fill(1)]).areas(detail);
+            (fields, tiles)
+        };
+        let block = panel(vec![
+            Span::styled(group.definition.to_owned(), theme::bold()),
+            Span::styled(format!("  {}", group.kind), theme::muted()),
+        ]);
+        let inner = block.inner(fields);
+        frame.render_widget(block, fields);
+        let label = |name: &str| Span::styled(format!("{name:<14}"), theme::muted());
+        let mut text = Detail::new(pad(inner).width);
+        let mut replicas = mig::definition_bar(group, 24);
+        replicas.spans.push(Span::styled(
+            format!(
+                "  {} complete of {}",
+                group.count("complete"),
+                group.live().count()
+            ),
+            theme::bold(),
+        ));
+        text.field(label("replicas"), replicas);
+        let statuses = group
+            .entries
+            .iter()
+            .map(|e| e.status.as_str())
+            .counts()
+            .into_iter()
+            .sorted()
+            .map(|(status, n)| format!("{n} {status}"))
+            .join(" · ");
+        text.field(label("entries"), statuses);
+        let ids = group.live().map(|e| e.id).unique().sorted().join(", ");
+        if !ids.is_empty() {
+            text.field(label("ids"), ids);
+        }
+        text.field(
+            label("registered"),
+            mig::when_text(group.live().filter_map(|e| e.registered_at).max(), now),
+        );
+        if group.is_complete() {
+            text.field(
+                label("completed"),
+                mig::when_text(group.live().filter_map(|e| e.completed_at).max(), now),
+            );
+        }
+        if let Some(times) = group.build_times() {
+            text.field(
+                label("build time"),
+                format!(
+                    "{} · slowest: partition {} {}",
+                    mig::spread_text(&times),
+                    times.slowest.partition_id,
+                    times.slowest.plain_node_id
+                ),
+            );
+        }
+        if let Some(building) = group.building_for(now) {
+            let n = group
+                .entries
+                .iter()
+                .filter(|e| e.building_for(now).is_some())
+                .count();
+            text.field(
+                label("building"),
+                Line::styled(
+                    format!("{n} replicas, the longest for {}", mig::duration(building)),
+                    theme::fg(BLUE),
+                ),
+            );
+        }
+        let versions = group.versions().join(", ");
+        if !versions.is_empty() {
+            text.field(label("registered by"), versions);
+        }
+        if group.kind != "migration" {
+            let mut size = format!(
+                "~{} per copy · ~{} on disk",
+                ByteCount::from(group.size_per_copy()),
+                ByteCount::from(group.size_on_disk(None))
+            );
+            if self.show_dropped {
+                size += &format!(
+                    " · ~{} dropped",
+                    ByteCount::from(group.size_on_disk(Some("dropped")))
+                );
+            }
+            text.field(label("size"), size);
+        }
+        let reasons = group.drop_reasons();
+        if !reasons.is_empty() {
+            text.field(
+                label("dropped"),
+                reasons
+                    .iter()
+                    .map(|(reason, n)| format!("{n} {reason}"))
+                    .join(", "),
+            );
+        }
+        self.panes.push(inside(fields));
+        text.render(frame, pad(inner), &mut self.wraps);
+
+        // with `d`, the dropped entries too: they may be all that's left
+        let block = panel(vec![
+            Span::styled("Replicas", theme::bold()),
+            Span::styled(
+                format!("  {} listing it, by partition", group.entries.len()),
+                theme::muted(),
+            ),
+        ]);
+        let inner = pad(block.inner(tiles));
+        frame.render_widget(block, tiles);
+        self.panes.push(inner);
+        let jobs = migrations.jobs.as_deref().unwrap_or_default();
+        frame.render_widget(Tiles::of_entries(&group.entries, jobs), inner);
+    }
 }
 
 /// The text of a detail pane, with long values wrapped under themselves.
@@ -2032,6 +2683,93 @@ fn list_hits<K: SortKey>(
     hits.extend(rows.into_iter().map(|(rect, i)| (rect, row(i))));
 }
 
+/// The rows of a list drawn by `selectable` in `area` select `row(index)`.
+fn row_hits(
+    hits: &mut Vec<(Rect, Hit)>,
+    table: &RichTable,
+    area: Rect,
+    state: &TableState,
+    row: impl Fn(usize) -> Hit,
+) {
+    let selection = if state.selected().is_some() {
+        Span::raw(HIGHLIGHT).width() as u16
+    } else {
+        0
+    };
+    let (_, rows) = table.layout(area, state.offset(), selection);
+    hits.extend(rows.into_iter().map(|(rect, i)| (rect, row(i))));
+}
+
+/// A view that has nothing to show but `text`.
+fn message(frame: &mut Frame, area: Rect, text: &str) {
+    frame.render_widget(
+        Paragraph::new(Line::styled(text.to_owned(), theme::muted()))
+            .centered()
+            .wrap(Wrap { trim: true }),
+        Rect {
+            y: area.y + area.height / 3,
+            height: 3.min(area.height),
+            ..area
+        },
+    );
+}
+
+/// The migrations view's tab: the unfinished jobs, amber when some are failing or held back.
+fn migrations_title(view: &ClusterView) -> Line<'static> {
+    // `-` unless read: a server without the table, e.g. an older one, has nothing complete
+    let groups = view
+        .migrations
+        .as_ref()
+        .filter(|m| m.jobs.is_ok())
+        .map(|m| m.job_groups());
+    let all = groups.as_deref().map(JobGroup::merged);
+    let count = match &all {
+        None => Span::styled(" -", theme::muted()),
+        Some(all) => {
+            let unfinished = all.jobs.iter().filter(|j| !j.state().is_finished()).count();
+            let failing = all.count(JobState::Failing);
+            let blocked = all.count(JobState::Blocked);
+            if failing > 0 {
+                Span::styled(format!(" {failing}✗/{unfinished}"), theme::fg(RED))
+            } else if blocked > 0 {
+                Span::styled(format!(" {blocked}▲/{unfinished}"), theme::fg(AMBER))
+            } else if unfinished > 0 {
+                Span::styled(
+                    format!(" {unfinished} {}", mig::percent(all.percent())),
+                    theme::fg(BLUE),
+                )
+            } else {
+                Span::styled(" ✓", theme::fg(GREEN))
+            }
+        }
+    };
+    Line::from(vec![Span::raw(" Migrations"), count, Span::raw(" ")])
+}
+
+/// The registry view's tab: how many definitions, and how many aren't complete everywhere.
+fn registry_title(view: &ClusterView) -> Line<'static> {
+    let count = match view
+        .migrations
+        .as_ref()
+        .filter(|m| m.registry.is_ok())
+        .map(|m| m.definitions(false))
+    {
+        None => Span::styled(" -", theme::muted()),
+        Some(groups) => {
+            let building = groups
+                .iter()
+                .filter(|g| g.live().count() > 0 && !g.is_complete())
+                .count();
+            if building > 0 {
+                Span::styled(format!(" {building}/{}", groups.len()), theme::fg(BLUE))
+            } else {
+                Span::styled(format!(" {}", groups.len()), theme::muted())
+            }
+        }
+    };
+    Line::from(vec![Span::raw(" Registry"), count, Span::raw(" ")])
+}
+
 /// The inside of a panel drawn in `area`.
 fn inside(area: Rect) -> Rect {
     area.inner(Margin::new(1, 1))
@@ -2171,17 +2909,24 @@ fn draw_help(frame: &mut Frame, area: Rect, live: bool) {
     let rows = [
         ("q, Esc, Ctrl-C", "quit"),
         ("Tab, →, l / Shift-Tab, ←, h", "next / previous view"),
-        ("1 … 5", "overview, partitions, logs, nodes, findings"),
+        (
+            "1 … 7",
+            "overview, partitions, logs, nodes, findings, migrations, registry",
+        ),
         ("↑ ↓, j k, PgUp PgDn, g G", "select / scroll"),
         (
             "Enter",
             "overview: list the findings; findings: open the selected one",
         ),
-        ("u", "only partitions and logs that need attention"),
+        (
+            "u",
+            "only partitions, logs and migrations that need attention",
+        ),
         (
             "s / S",
             "sort the list by its next column / reverse the order",
         ),
+        ("d", "registry: show or hide the dropped entries"),
         ("r", "refresh now"),
         (
             "click",
@@ -2606,11 +3351,64 @@ mod tests {
         assert!(screen.contains(&per_second), "{screen}");
     }
 
+    /// A migrations tab shows `-` where its table couldn't be read, as from a server without it,
+    /// not that everything is complete. With `d`, a definition whose entries were all dropped
+    /// shows them in its replicas' tiles.
+    #[test]
+    fn migration_tabs_show_what_was_read() {
+        use crate::observe::migrations::MigrationsView;
+        use crate::observe::tests::{large_cluster, migrations_of};
+
+        let content =
+            |line: Line| -> String { line.spans.iter().map(|s| s.content.as_ref()).collect() };
+        let mut view = large_cluster();
+        view.migrations = Some(MigrationsView {
+            jobs: Err("no such table".to_owned()),
+            registry: Err("no such table".to_owned()),
+        });
+        assert_eq!(
+            (
+                content(migrations_title(&view)),
+                content(registry_title(&view))
+            ),
+            (" Migrations - ".to_owned(), " Registry - ".to_owned())
+        );
+
+        // an index whose live entries are gone: only those an earlier build dropped are left
+        let mut migrations = migrations_of(&view);
+        let rows = migrations.registry.as_mut().unwrap();
+        let gone = rows
+            .iter()
+            .find(|r| r.status == "dropped")
+            .unwrap()
+            .definition
+            .clone();
+        rows.retain(|r| r.definition != gone || r.status == "dropped");
+        let replicas = rows.iter().filter(|r| r.definition == gone).count();
+        view.migrations = Some(migrations);
+        let mut app = App::new(Options {
+            tab: Tab::Registry,
+            interval: Duration::from_secs(1),
+            unhealthy_only: false,
+            partition_sort: PartitionSort::Partition,
+        });
+        app.view = Some(view);
+        app.show_dropped = true;
+        app.selected_definition = Some(gone);
+        let mut terminal = Terminal::new(TestBackend::new(200, 56)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = text(terminal.backend().buffer());
+        assert!(
+            screen.contains(&format!("Replicas  {replicas} listing it")),
+            "{screen}"
+        );
+    }
+
     /// A 20-node, 256-partition cluster renders in every view, inline and in the dashboard,
     /// with a minute of history behind the dashboard's charts.
     #[test]
     fn large_cluster_renders() {
-        use crate::observe::tests::large_cluster;
+        use crate::observe::tests::{large_cluster, migrations_of};
         use crate::tui::views;
 
         let mut app = App::new(Options {
@@ -2621,6 +3419,7 @@ mod tests {
         });
         // a minute of samples: tails and applied LSNs move on, N12 catches up
         let mut view = large_cluster();
+        view.migrations = Some(migrations_of(&view));
         let start = Instant::now() - Duration::from_secs(61);
         for second in 0..60u64 {
             for log in &mut view.logs {
@@ -2689,6 +3488,34 @@ mod tests {
             ),
         ];
         assert!(frames[0].1.iter().any(|l| l.contains("CRITICAL")));
+        // the inline tables of `partitions migrations -r` and `partitions registry -r`
+        let migrations = view.migrations.as_ref().unwrap();
+        let groups = migrations.job_groups();
+        let all = JobGroup::merged(&groups);
+        let definitions = migrations.definitions(true);
+        let entries: Vec<_> = definitions[0].entries.clone();
+        for table in [
+            mig::job_groups_table(
+                &groups.iter().collect::<Vec<_>>(),
+                &all,
+                view.captured_at,
+                30,
+            ),
+            mig::jobs_table(&all.jobs[..50], view.captured_at, 20),
+            mig::definitions_table(
+                &definitions.iter().collect::<Vec<_>>(),
+                700,
+                30,
+                view.captured_at,
+                true,
+                (0, 0),
+            ),
+            mig::entries_table(&entries[..50], view.captured_at, true),
+        ] {
+            let mut page = views::Page::new(180);
+            page.table(table);
+            assert!(page.into_lines().len() > 5);
+        }
 
         // a partition N12 catches up on, whose log has older segments
         let catching_up = view
@@ -2718,6 +3545,8 @@ mod tests {
                 Tab::Logs => "dashboard: logs",
                 Tab::Nodes => "dashboard: nodes",
                 Tab::Findings => "dashboard: findings",
+                Tab::Migrations => "dashboard: migrations",
+                Tab::Registry => "dashboard: registry",
             };
             frames.push((name.to_owned(), to_ansi(terminal.backend().buffer())));
         }
@@ -2730,6 +3559,40 @@ mod tests {
         // N1 runs every server, and the nodes are sorted by the partitions they lead
         assert!(nodes.contains("listens on"));
         assert!(nodes.contains("LEADS ▼"));
+        // the jobs' progress by definition, the slowest last to finish, a failing one's error
+        let migrations = frames[10].1.join("\n");
+        for text in [
+            "service_stats/1",
+            "ETA",
+            "last to finish",
+            "failing",
+            "Replicas",
+            "running for",
+        ] {
+            assert!(migrations.contains(text), "{text}: {migrations}");
+        }
+        // without the dropped entries until `d`, with the build time of each definition
+        let registry = frames[11].1.join("\n");
+        for text in [
+            "entry_by_created/1",
+            "complete of",
+            "BUILD TIME",
+            "so far",
+            "entries hidden",
+            "SIZE/COPY",
+            "per copy",
+            "on disk",
+        ] {
+            assert!(registry.contains(text), "{text}: {registry}");
+        }
+        assert!(!registry.contains("not-enabled"), "{registry}");
+        app.tab = Tab::Registry;
+        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let mut terminal = Terminal::new(TestBackend::new(200, 56)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let registry = text(terminal.backend().buffer());
+        assert!(registry.contains("not-enabled") && registry.contains("DROPPED"));
+        assert!(!registry.contains("entries hidden"), "{registry}");
 
         // a double-click copies a wrapped socket path whole
         app.tab = Tab::Nodes;

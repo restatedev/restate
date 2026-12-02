@@ -63,11 +63,14 @@ impl Dump {
         let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tick.tick().await;
-        let snapshot = Snapshot::fetch(connection, sql::DUMPED).await?;
+        let snapshot =
+            Snapshot::fetch(connection, &[sql::DUMPED, sql::MIGRATIONS].concat()).await?;
+        // and the migration jobs, for the rates of the rows they walk and change
+        let sampled = [sql::SAMPLED, &["migration_jobs"][..]].concat();
         let mut later = Vec::with_capacity(SAMPLES - 1);
         for _ in 1..SAMPLES {
             tick.tick().await;
-            later.push(Sample::fetch(connection).await.0);
+            later.push(Sample::fetch(connection, &sampled).await.0);
         }
         Ok(Self { snapshot, later })
     }

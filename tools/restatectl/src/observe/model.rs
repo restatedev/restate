@@ -30,6 +30,7 @@ use restate_types::protobuf::cluster::{
 use restate_types::replication::NodeSetChecker;
 use restate_types::{GenerationalNodeId, PlainNodeId, Version, Versioned};
 
+use super::migrations::MigrationsView;
 use super::sql::{LogletWorkerRow, SqlData};
 use super::{Sample, Snapshot};
 use crate::commands::log::deserialize_replicated_log_params;
@@ -59,6 +60,9 @@ pub struct ClusterView {
     /// the file the status was read from, when it isn't the cluster's current one
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// the partition stores' migration jobs and registries, when they were read
+    #[serde(skip)]
+    pub migrations: Option<MigrationsView>,
 }
 
 /// The error of a metadata server that can't report its status: it isn't replicated.
@@ -594,6 +598,7 @@ impl ClusterView {
         warnings.extend(sample_warnings);
         tables.extend(sampled);
         let sql = SqlData::parse(&tables, &mut warnings);
+        let migrations = MigrationsView::parse(&tables);
         let has_cluster_state = cluster_state.is_some();
 
         let liveness = |node: PlainNodeId| -> (Liveness, Option<&State>) {
@@ -1047,6 +1052,7 @@ impl ClusterView {
             nodes_probed,
             has_cluster_state,
             file: None,
+            migrations,
         }
     }
 
