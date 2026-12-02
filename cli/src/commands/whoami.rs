@@ -409,7 +409,11 @@ fn build_cloud_rows(
         None => ("user", Value::Null, Some("(NONE)".to_owned())),
     };
 
-    let mut rows = vec![user_row];
+    let mut rows = Vec::new();
+    if let Some(api_base_url) = cloud.custom_api_base_url() {
+        rows.push(("api_base_url", json!(api_base_url.as_str()), None));
+    }
+    rows.push(user_row);
 
     if let Some(org) = identity.and_then(|i| i.organization.as_ref()) {
         rows.push((
@@ -510,7 +514,8 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let env = test_cloud_env(Url::parse(&format!("http://{addr}")).unwrap());
+        let api_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let env = test_cloud_env(api_url.clone());
         let identity = fetch_cloud_identity(&env, "tok").await.unwrap();
         server.abort();
 
@@ -521,8 +526,9 @@ mod tests {
             true,
             "expires in 4 days",
         );
+        assert_eq!(org_rows[0], ("api_base_url", json!(api_url.as_str()), None));
         assert_eq!(
-            org_rows[0],
+            org_rows[1],
             (
                 "user",
                 json!({
@@ -534,7 +540,7 @@ mod tests {
             )
         );
         assert_eq!(
-            org_rows[1],
+            org_rows[2],
             (
                 "organization",
                 json!({
@@ -545,16 +551,16 @@ mod tests {
             )
         );
         assert_eq!(
-            org_rows[2],
+            org_rows[3],
             (
                 "roles",
                 json!(["restate/OrganizationOwner"]),
                 Some("restate/OrganizationOwner".to_owned()),
             )
         );
-        assert_eq!(org_rows[3].0, "account");
-        assert_eq!(org_rows[4].0, "environment");
-        assert_eq!(org_rows[5].0, "logged_in");
+        assert_eq!(org_rows[4].0, "account");
+        assert_eq!(org_rows[5].0, "environment");
+        assert_eq!(org_rows[6].0, "logged_in");
 
         // 2. Personal user (no organization)
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -577,7 +583,8 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let personal_env = test_cloud_env(Url::parse(&format!("http://{addr}")).unwrap());
+        let personal_api_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let personal_env = test_cloud_env(personal_api_url.clone());
         let personal_identity = fetch_cloud_identity(&personal_env, "tok").await.unwrap();
         server.abort();
 
@@ -590,9 +597,19 @@ mod tests {
         );
         assert_eq!(
             personal_rows.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
-            vec!["user", "account", "environment", "logged_in"]
+            vec![
+                "api_base_url",
+                "user",
+                "account",
+                "environment",
+                "logged_in"
+            ]
         );
-        assert_eq!(personal_rows[0].2.as_deref(), Some("alice@example.com"));
+        assert_eq!(
+            personal_rows[0],
+            ("api_base_url", json!(personal_api_url.as_str()), None)
+        );
+        assert_eq!(personal_rows[1].2.as_deref(), Some("alice@example.com"));
 
         // 3. Best-effort fallback when Cloud API returns 500
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -605,7 +622,8 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        let failing_env = test_cloud_env(Url::parse(&format!("http://{addr}")).unwrap());
+        let failing_api_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let failing_env = test_cloud_env(failing_api_url.clone());
         assert!(fetch_cloud_identity(&failing_env, "tok").await.is_none());
         server.abort();
 
@@ -616,11 +634,45 @@ mod tests {
             true,
             "expires in 4 days",
         );
-        assert_eq!(fallback_rows[0].2.as_deref(), Some("pavel@restate.dev"));
+        assert_eq!(
+            fallback_rows[0],
+            ("api_base_url", json!(failing_api_url.as_str()), None)
+        );
+        assert_eq!(fallback_rows[1].2.as_deref(), Some("pavel@restate.dev"));
         assert_eq!(
             fallback_rows.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
-            vec!["user", "account", "environment", "logged_in"]
+            vec![
+                "api_base_url",
+                "user",
+                "account",
+                "environment",
+                "logged_in"
+            ]
         );
+
+        // 4. Default production API URL (unset or explicitly default) omits api_base_url
+        let mut unset_cloud = env.config.cloud.clone();
+        unset_cloud.api_base_url = None;
+        let unset_rows = build_cloud_rows(
+            &unset_cloud,
+            Some("pavel@restate.dev"),
+            Some(&identity),
+            true,
+            "expires in 4 days",
+        );
+        assert_eq!(unset_rows[0].0, "user");
+
+        let mut default_cloud = env.config.cloud.clone();
+        default_cloud.api_base_url =
+            Some(Url::parse(crate::commands::cloud::DEFAULT_API_BASE_URL).unwrap());
+        let default_rows = build_cloud_rows(
+            &default_cloud,
+            Some("pavel@restate.dev"),
+            Some(&identity),
+            true,
+            "expires in 4 days",
+        );
+        assert_eq!(default_rows[0].0, "user");
     }
 
     fn test_jwt(exp: i64) -> String {
