@@ -19,7 +19,7 @@
 //! | --- | --- | --- | --- |
 //! | [`EntryId`](crate::vqueues::EntryId) | kind + 16-byte resource remainder | 17 bytes | A resource within an externally supplied partition key |
 //! | [`BaseEntryId`] | partition key + `EntryId` | 25 bytes | The resource, without distinguishing its incarnations |
-//! | [`CanonicalEntryId`] | partition key + sequence number + `EntryId` | 33 bytes | One incarnation of the resource |
+//! | [`CanonicalEntryId`] | `BaseEntryId` + sequence number | 33 bytes | One incarnation of the resource |
 //!
 //! Use `EntryId` when the partition key is already carried by the surrounding
 //! context, such as a queue ID. `BaseEntryId` provides the same identity as the
@@ -39,7 +39,7 @@
 //! APIs that operate on base IDs therefore cannot distinguish incarnations.
 //! This projection uses [`CanonicalEntryId::to_base_entry_id`] explicitly, rather
 //! than an `AsRef`, `Borrow`, or `From` conversion that could hide the loss of
-//! identity. It reconstructs the base ID by value without allocating.
+//! identity. [`CanonicalEntryId::base`] borrows the base ID without copying.
 //! [`CanonicalEntryId::as_entry_id`] borrows the local ID, dropping the partition key too.
 //!
 //! ```
@@ -59,9 +59,9 @@
 //!
 //! The raw layouts are padding-free and byte-aligned; numeric fields are
 //! big-endian. Their ordering matches lexicographic raw-byte ordering. Canonical
-//! IDs compare partition keys, then sequences, then resource kinds and remainders,
-//! grouping creation sequences within each partition key for incarnation-owned
-//! storage. This is identity order, not queue scheduling order. These raw layouts
+//! IDs compare their base ID, then the sequence, so the incarnations of one
+//! resource are adjacent, oldest first. This is identity order, not queue
+//! scheduling order. These raw layouts
 //! are distinct from the Bilrost message encoding of `EntryId`.
 //!
 //! Raw decoding validates the layout and enum discriminants, not resource

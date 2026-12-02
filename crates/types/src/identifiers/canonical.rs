@@ -12,9 +12,7 @@ use std::fmt::{self, Display, Formatter};
 use std::num::ParseIntError;
 use std::str::FromStr;
 
-use zerocopy::{
-    ByteEq, ByteHash, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned, big_endian,
-};
+use zerocopy::{ByteEq, ByteHash, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
 use restate_sharding::PartitionKey;
 
@@ -31,12 +29,19 @@ use crate::vqueues::{EntryId, EntryKind, ParseError, Seq};
 /// or check that they are unique. Its string form is the base resource ID followed
 /// by `_` and the decimal sequence (for example, `inv_..._42`).
 ///
-/// The 33-byte raw layout is `partition key (8B) | sequence (8B) | kind (1B) | remainder (16B)`.
-/// Numeric fields are big-endian. Ordering compares these fields in layout order,
-/// matching lexicographic raw-byte order, not queue scheduling order. Placing the
-/// sequence before the resource groups creation sequences within a partition key
-/// for incarnation-owned storage. [`Self::to_base_entry_id`] reconstructs the base
-/// identity by value without allocating.
+/// The 33-byte raw layout is the [`BaseEntryId`] followed by the sequence:
+/// `partition key (8B) | kind (1B) | remainder (16B) | sequence (8B)`. Numeric
+/// fields are big-endian. Ordering compares these fields in layout order, matching
+/// lexicographic raw-byte order, not queue scheduling order.
+///
+/// The base ID is a prefix of the raw bytes, so the incarnations of one resource
+/// are adjacent in that order, by sequence: an ordered key that ends with a
+/// canonical ID finds every incarnation of a base ID with one prefix scan. Callers
+/// create an incarnation only after the previous one has finished, with a larger
+/// sequence, so the last of that range is the latest. A key that should list the
+/// newest incarnation first encodes the sequence in descending order instead.
+///
+/// [`Self::base`] borrows the base identity without copying.
 ///
 /// See the [identifier module](crate::identifiers) for the relationship between
 /// local, base, and canonical entry IDs and their validation boundaries.
@@ -55,9 +60,8 @@ use crate::vqueues::{EntryId, EntryKind, ParseError, Seq};
 )]
 #[repr(C)]
 pub struct CanonicalEntryId {
-    partition_key: big_endian::U64,
+    base: BaseEntryId,
     seq: Seq,
-    id: EntryId,
 }
 
 impl CanonicalEntryId {
@@ -67,12 +71,7 @@ impl CanonicalEntryId {
     /// Combines a resource identity and a caller-assigned incarnation sequence.
     /// Equivalent to [`BaseEntryId::canonicalize`].
     pub const fn new(base: BaseEntryId, seq: Seq) -> Self {
-        let (partition_key, id) = base.split();
-        Self {
-            partition_key: big_endian::U64::new(partition_key),
-            seq,
-            id,
-        }
+        Self { base, seq }
     }
 
     #[inline]
@@ -82,7 +81,7 @@ impl CanonicalEntryId {
 
     /// Returns the partition key component.
     pub const fn partition_key(&self) -> PartitionKey {
-        self.partition_key.get()
+        self.base.partition_key()
     }
 
     /// Returns the sequence number component.
@@ -105,20 +104,27 @@ impl CanonicalEntryId {
 
     /// Returns the entry kind component.
     pub const fn kind(&self) -> EntryKind {
-        self.id.kind()
+        self.base.kind()
     }
 
     /// Returns the entry ID without the partition key and sequence number.
     /// The returned view alone cannot distinguish partitions or incarnations.
     pub const fn as_entry_id(&self) -> &EntryId {
-        &self.id
+        self.base.as_entry_id()
+    }
+
+    /// Borrows the resource identity without the sequence number, without
+    /// copying. Use this explicitly for operations that do not distinguish
+    /// incarnations.
+    pub const fn base(&self) -> &BaseEntryId {
+        &self.base
     }
 
     /// Returns the resource identity without the sequence number.
     /// Use this explicitly for operations that do not distinguish incarnations.
-    /// Reconstructs the base ID by value without allocating or validating it.
+    /// Copies the base ID out without allocating or validating it.
     pub const fn to_base_entry_id(self) -> BaseEntryId {
-        BaseEntryId::new(self.partition_key(), self.id)
+        self.base
     }
 
     /// Returns the raw big-endian layout without copying or validating its contents.
@@ -157,12 +163,7 @@ impl Display for CanonicalEntryId {
         if self.kind() == EntryKind::Unknown {
             return f.write_str("Unknown");
         }
-        write!(
-            f,
-            "{}{ID_RESOURCE_SEPARATOR}{}",
-            self.to_base_entry_id(),
-            self.seq
-        )
+        write!(f, "{}{ID_RESOURCE_SEPARATOR}{}", self.base, self.seq)
     }
 }
 
@@ -240,8 +241,8 @@ mod tests {
 
         let mut expected = [0x11; CanonicalEntryId::RAW_BYTES_LEN];
         expected[..8].copy_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
-        expected[8..16].copy_from_slice(&0x0001_0203_0405_0607_u64.to_be_bytes());
-        expected[16] = EntryKind::Invocation as u8;
+        expected[8] = EntryKind::Invocation as u8;
+        expected[25..].copy_from_slice(&0x0001_0203_0405_0607_u64.to_be_bytes());
 
         assert_eq!(AsRef::<[u8]>::as_ref(&entry_id), expected);
         let bytes = entry_id.as_bytes();
@@ -251,15 +252,16 @@ mod tests {
         assert_eq!(decoded.as_bytes().as_ptr(), bytes.as_ptr());
 
         assert_eq!(decoded, &entry_id);
+        // The base ID and the entry ID are borrowed from the same bytes.
+        assert_eq!(decoded.base().as_bytes().as_ptr(), bytes.as_ptr());
         assert_eq!(
             decoded.as_entry_id().as_bytes().as_ptr(),
-            bytes[16..].as_ptr()
+            bytes[8..].as_ptr()
         );
-        assert_eq!(decoded.as_entry_id().as_bytes(), &bytes[16..]);
+        assert_eq!(decoded.as_entry_id().as_bytes(), &bytes[8..25]);
         let base = decoded.to_base_entry_id();
         assert_eq!(base, BaseEntryId::from(invocation_id));
-        assert_eq!(&base.as_bytes()[..8], &bytes[..8]);
-        assert_eq!(&base.as_bytes()[8..], &bytes[16..]);
+        assert_eq!(base.as_bytes(), &bytes[..25]);
         assert_eq!(base.canonicalize(decoded.seq()), *decoded);
         assert_eq!(base.to_entry_id(), EntryId::from(invocation_id));
 
@@ -272,25 +274,25 @@ mod tests {
             Err(ParseError::Length)
         ));
 
-        expected[16] = 0xff;
+        expected[8] = 0xff;
         assert!(matches!(
             CanonicalEntryId::try_from_bytes(&expected),
             Err(ParseError::MalformedId)
         ));
-        expected[16] = EntryKind::Unknown as u8;
+        expected[8] = EntryKind::Unknown as u8;
         let unknown = CanonicalEntryId::try_from_bytes(&expected).unwrap();
         assert_eq!(unknown.to_string(), "Unknown");
         assert_eq!(unknown.to_base_entry_id().to_string(), "Unknown");
 
         // Structural decoding and base projection preserve zero remainders,
         // including for the Unknown sentinel.
-        expected[17..].fill(0);
+        expected[9..25].fill(0);
         for kind in [
             EntryKind::Unknown,
             EntryKind::Invocation,
             EntryKind::StateMutation,
         ] {
-            expected[16] = kind as u8;
+            expected[8] = kind as u8;
             let decoded = CanonicalEntryId::try_from_bytes(&expected).unwrap();
             let base = decoded.to_base_entry_id();
             assert_eq!(base.kind(), kind);
@@ -300,19 +302,21 @@ mod tests {
     }
 
     #[test]
-    fn canonical_order_is_partition_then_sequence_then_resource() {
+    fn canonical_order_is_base_then_sequence() {
         let mut ids = Vec::new();
         // Nested iteration gives the expected logical order independently of Ord.
         for partition_key in [0, 1, 256, u64::MAX] {
-            for seq in [Seq::MIN, Seq::new(1), Seq::new(256), Seq::MAX] {
-                for kind in [EntryKind::Invocation, EntryKind::StateMutation] {
-                    for remainder in [[1; 16], [2; 16]] {
-                        let base = BaseEntryId::new(partition_key, EntryId::new(kind, remainder));
+            for kind in [EntryKind::Invocation, EntryKind::StateMutation] {
+                for remainder in [[1; 16], [2; 16]] {
+                    let base = BaseEntryId::new(partition_key, EntryId::new(kind, remainder));
+                    for seq in [Seq::MIN, Seq::new(1), Seq::new(256), Seq::MAX] {
                         let id = base.canonicalize(seq);
                         assert_eq!(
                             CanonicalEntryId::try_from_bytes(id.as_bytes()).unwrap(),
                             &id
                         );
+                        // A base ID's bytes prefix those of its incarnations.
+                        assert!(id.as_bytes().starts_with(base.as_bytes()));
                         ids.push(id);
                     }
                 }

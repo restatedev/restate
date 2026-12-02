@@ -417,7 +417,7 @@ where
             // acquire lock
             let lock_state = LockState {
                 acquired_at: at,
-                acquired_by: lock_table::AcquiredBy::from_entry(&id.to_base_entry_id()),
+                acquired_by: lock_table::AcquiredBy::from_entry(id.base()),
             };
 
             self.storage
