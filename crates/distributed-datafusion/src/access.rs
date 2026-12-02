@@ -79,11 +79,12 @@
 //! | **G4** index without an order | … in no order when the first key field after the lanes is a list of points, or it narrows the lanes and avoids the bulk lanes; when it covers the query, any narrower lanes |
 //! | **G5** preference | … in list order: the first rule that fits, for each entry in turn, and the order contract above |
 //! | **G6** instead of a scan | … in no order, the first entry that covers the query, when no rule chose any, nothing above the source asks for rows (no ORDER BY or LIMIT the source could serve), the source isn't a JOIN's input, and the entry walks for what the query reads ([`CompleteIndex::WALKS_INSTEAD_OF_SCAN`]): the source would otherwise scan every row |
+//! | **G7** records since a time | … an entry that opts in ([`CompleteIndex::FETCHES_SINCE_A_TIME`]), in no order, fetching each row's record, where G3 would but the index doesn't cover the query; each partition scans instead where the read spans much of the index |
 //!
 //! A table's preferences, each next to its list with its reason, adjust these
 //! rules for one entry ([`CompleteIndex`]): no keys-only read without an
-//! ordered demand (G3), and, for the stage tables listed twice, what narrows
-//! each entry and which lanes are bulk (G4).
+//! ordered demand (G3), records since a time (G7), and, for the stage tables
+//! listed twice, what narrows each entry and which lanes are bulk (G4).
 //!
 //! **Examples.**
 //!
@@ -117,6 +118,15 @@
 //!    T, G3 reads the status index's keys alone first, and so it does for
 //!    `ORDER BY id`, an order no index delivers: the plan sorts the keys
 //!    since T, fewer than a scan's rows.
+//! 5. `SELECT count(status) FROM sys_invocation_status WHERE
+//!    invoked_by_service_name = 'Edge' AND created_at >= T`: the status index
+//!    holds the status but not the caller, the creation index the caller but
+//!    not the status, so G3 reads neither. `entry_by_created/1` opts into G7:
+//!    `[entry_by_created/1]`, in no order, without a bound. It checks the
+//!    caller on each key since T, and fetches the statuses of Edge's
+//!    invocations alone. A partition where RocksDB estimates that the keys
+//!    since T take more than an eighth of the index's scans instead, before
+//!    returning anything.
 
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -186,6 +196,12 @@ pub trait CompleteIndex: 'static {
     /// Whether to read the index for its keys alone without an ordered demand
     /// (rule G3). Yes, unless the entry says otherwise.
     const COVERED_WITHOUT_DEMAND: bool = true;
+
+    /// Whether to read the index since a time where it doesn't cover the query,
+    /// fetching each row's record (rule G7). Only where the entry says so: its
+    /// reader must scan instead, on a partition where the read would fetch
+    /// more records than a scan reads at the same cost.
+    const FETCHES_SINCE_A_TIME: bool = false;
 
     /// What narrows a read of an index without an order (rule G4). Either,
     /// unless the entry says otherwise, as where a table lists an index twice.
@@ -728,6 +744,7 @@ impl LaneChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Preferences {
     pub(crate) covered_without_demand: bool,
+    pub(crate) fetches_since_a_time: bool,
     pub(crate) narrowed_by: Narrowing,
     pub(crate) walks_instead_of_scan: bool,
 }
@@ -769,6 +786,7 @@ impl Candidate {
             pinned: false,
             prefer: Preferences {
                 covered_without_demand: B::COVERED_WITHOUT_DEMAND,
+                fetches_since_a_time: B::FETCHES_SINCE_A_TIME,
                 narrowed_by: B::NARROWED_BY,
                 walks_instead_of_scan: B::WALKS_INSTEAD_OF_SCAN.pays_for(projection),
             },
@@ -817,7 +835,7 @@ pub(crate) trait AccessPolicy {
     }
 }
 
-/// Today's rules, generic over the candidates (rules G0–G6, module docs). Like
+/// Today's rules, generic over the candidates (rules G0–G7, module docs). Like
 /// the rule-based optimizer of Oracle, it judges by fixed rules on the shape of
 /// a read, such as how many lanes it keeps or whether a time is bounded from
 /// below, not by statistics; their size guesses, such as "fewer lanes than all"
@@ -862,14 +880,16 @@ impl AccessPolicy for RuleBased {
         let in_its_order = demand.is_some_and(|demand| {
             !demand.ordering.is_empty() && order.direction_for(demand).is_some()
         });
+        let since_a_time = !in_its_order
+            && candidate
+                .restriction_of(order.column)
+                .is_some_and(Restriction::bounded_below);
         served.or_else(|| {
-            (!in_its_order
-                && candidate.covered
-                && candidate.prefer.covered_without_demand
-                && candidate
-                    .restriction_of(order.column)
-                    .is_some_and(Restriction::bounded_below))
-            .then_some(IndexUse::Unordered)
+            let keys_alone = candidate.covered && candidate.prefer.covered_without_demand;
+            // G7: the records since a time, where the index doesn't cover the
+            // query and its reader scans instead of fetching most of them.
+            let records = !candidate.covered && candidate.prefer.fetches_since_a_time;
+            (since_a_time && (keys_alone || records)).then_some(IndexUse::Unordered)
         })
     }
 
@@ -1379,6 +1399,12 @@ impl IndexRead {
     /// The index's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the read delivers no order, so it reads every row it selects
+    /// unless a LIMIT stops it.
+    pub fn is_unordered(&self) -> bool {
+        self.ordering.is_empty()
     }
 
     /// Which way to read `B`, the declared index this read names: forward for

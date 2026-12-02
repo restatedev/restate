@@ -128,7 +128,7 @@ use crate::vqueue_table::{
     EntryByStatusCreatedKey, EntryByStatusTransitioned, EntryByStatusTransitionedKey,
     EntryByStatusTransitionedValueRef, EntryStatusKey, EntryTargetValueRef,
 };
-use crate::{ReadSnapshot, Result};
+use crate::{RangeEstimate, ReadSnapshot, Result};
 
 use super::read_cursor::{InvocationEntry, InvocationKeyRow, InvocationOrigin, decode_entry};
 use super::{
@@ -151,6 +151,25 @@ const LIMITS: OrderedRunsLimits = OrderedRunsLimits {
     // Runs of an hour and a service, merged one hour at a time.
     bucket_fields: 1,
 };
+
+/// A placeholder, not a measured break-even. A read that checks
+/// ([`EntryIndexRead::scan_wide_ranges`]) scans instead where its keys take
+/// more than `1 / WIDE_RANGE` of the index's.
+///
+/// Each status the read fetches costs about one block read and decompression
+/// once the statuses it touches don't fit in the block cache: a time's
+/// statuses are spread over all of the table's blocks, about 50 to a block,
+/// and a fetch of 25 of them rarely finds two in one block. On a cluster of
+/// 112M invocations in 24 partitions, where a scan read every status block
+/// once in 23 s, three days' 7.5M statuses (10% of the index's bytes, by the
+/// estimate) missed the block cache 4M times and took 28 s.
+///
+/// The estimate measures the keys the read spans, not the statuses it
+/// fetches: a condition on what the keys' values hold, such as
+/// `invoked_by_service_name = 'Edge'`, skips keys without shrinking it. So a
+/// week of a rare caller's invocations scans, as it did before, although the
+/// index would walk its keys and fetch few statuses.
+const WIDE_RANGE: u64 = 8;
 
 /// Statuses fetched per multi-get, and the window that holds their invocations.
 const WINDOW: usize = INVOCATION_STATUS_MULTI_GET_BATCH_SIZE.get();
@@ -204,6 +223,9 @@ pub enum ScanReason {
     NotComplete,
     /// Finding the runs takes more than one read allows.
     TooManyRuns,
+    /// The read spans more of the index than a read that fetches every status
+    /// in it should, by RocksDB's estimate ([`EntryIndexRead::scan_wide_ranges`]).
+    WideRange,
 }
 
 /// What one execution of an entry-index read charges and reports. The read takes
@@ -216,6 +238,9 @@ pub(crate) struct Execution {
     pub(crate) fetched: Box<dyn Fn(usize, u64) + Send>,
     /// Learns how many references the read skipped: missing or stale.
     pub(crate) skipped: Box<dyn Fn(u64) + Send>,
+    /// Learns RocksDB's estimate of the index's keys the read spans, if it
+    /// checked one ([`EntryIndexRead::scan_wide_ranges`]).
+    pub(crate) estimated: Box<dyn FnOnce(RangeEstimate) + Send>,
 }
 
 impl EntryIndexExecution {
@@ -235,7 +260,18 @@ impl EntryIndexExecution {
             chosen: Box::new(chosen),
             fetched: Box::new(fetched),
             skipped: Box::new(|_| {}),
+            estimated: Box::new(|_| {}),
         })))
+    }
+
+    /// Also tells `estimated` RocksDB's estimate of the index's keys the read
+    /// spans, for a read that checks it before it opens
+    /// ([`EntryIndexRead::scan_wide_ranges`]).
+    pub fn with_estimated(self, estimated: impl FnOnce(RangeEstimate) + Send + 'static) -> Self {
+        if let Some(execution) = self.0.lock().expect("not poisoned").as_mut() {
+            execution.estimated = Box::new(estimated);
+        }
+        self
     }
 
     /// Also tells `skipped` how many references the read skips, for a read that
@@ -307,8 +343,12 @@ pub struct EntryIndexRead {
 }
 
 enum IndexRead {
-    /// `entry_by_created/1`.
-    Created(Arc<KeySelection<EntryByCreatedKey>>),
+    /// `entry_by_created/1`, and whether to scan instead where the read spans
+    /// much of it ([`EntryIndexRead::scan_wide_ranges`]).
+    Created {
+        selection: Arc<KeySelection<EntryByCreatedKey>>,
+        scan_wide: bool,
+    },
     /// `entry_by_status_created/1`, a lane per stage and status.
     Status(StatusLanes<EntryByStatusCreatedKey>),
     /// `entry_by_status_transitioned/1`, a lane per stage and status.
@@ -319,7 +359,10 @@ impl EntryIndexRead {
     /// A read of `entry_by_created/1`.
     pub fn prepare(selection: &Selection<EntryIndex>, direction: ReadDirection) -> Result<Self> {
         Ok(Self {
-            index: IndexRead::Created(Arc::new(EntryByCreatedKey::prepare_candidates(selection)?)),
+            index: IndexRead::Created {
+                selection: Arc::new(EntryByCreatedKey::prepare_candidates(selection)?),
+                scan_wide: false,
+            },
             conditions: Arc::new(EntryConditions::created(selection)),
             direction,
         })
@@ -387,6 +430,21 @@ impl EntryIndexRead {
         })
     }
 
+    /// Makes a read of `entry_by_created/1` scan the statuses instead, before
+    /// it returns anything, on a partition where RocksDB estimates that its
+    /// keys take more than an eighth of the index's ([`WIDE_RANGE`]), such as
+    /// the invocations of the last month. For a read that fetches every status
+    /// in its range, with no LIMIT to stop it early: each status fetched
+    /// through the index costs a random read, several times what a scan pays
+    /// for one in key order. The estimate is coarse, so a range near the
+    /// threshold may go either way. A read of another index ignores this.
+    pub fn scan_wide_ranges(mut self) -> Self {
+        if let IndexRead::Created { scan_wide, .. } = &mut self.index {
+            *scan_wide = true;
+        }
+        self
+    }
+
     /// Restricts the read to invocations under the partition keys `keys`
     /// admits, such as the one key of a virtual object's invocations. An entry
     /// of another key is skipped before its status is fetched, so a page of one
@@ -403,7 +461,7 @@ impl EntryIndexRead {
     /// index is Complete.
     pub fn unusable(&self, snapshot: &ReadSnapshot) -> Result<Option<ScanReason>> {
         let definition = match self.index {
-            IndexRead::Created(_) => EntryByCreated::DEFINITION,
+            IndexRead::Created { .. } => EntryByCreated::DEFINITION,
             IndexRead::Status(_) => EntryByStatusCreated::DEFINITION,
             IndexRead::Transitioned(_) => EntryByStatusTransitioned::DEFINITION,
         };
@@ -423,7 +481,7 @@ impl EntryIndexRead {
     fn retained_bytes(&self) -> usize {
         self.conditions.retained_bytes()
             + match &self.index {
-                IndexRead::Created(selection) => selection.shared_retained_bytes(),
+                IndexRead::Created { selection, .. } => selection.shared_retained_bytes(),
                 IndexRead::Status(lanes) => lanes.retained_bytes(),
                 IndexRead::Transitioned(lanes) => lanes.retained_bytes(),
             }
@@ -917,12 +975,24 @@ impl EntryIndexCursor {
             memory,
             chosen,
             fetched,
+            estimated,
             ..
         } = execution.take()?;
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened = Self::try_open(snapshot, read, memory, hands, &mut discovered);
+        let mut estimate = None;
+        let opened = Self::try_open(
+            snapshot,
+            read,
+            memory,
+            hands,
+            &mut discovered,
+            &mut estimate,
+        );
+        if let Some(estimate) = estimate {
+            estimated(estimate);
+        }
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -964,9 +1034,20 @@ impl EntryIndexCursor {
         memory: SharedMemory,
         hands: Hands,
         discovered: &mut u64,
+        estimate: &mut Option<RangeEstimate>,
     ) -> Result<Opened> {
         if let Some(reason) = read.unusable(snapshot)? {
             return Ok(Opened::Scan(reason, 0));
+        }
+        if let IndexRead::Created {
+            selection,
+            scan_wide: true,
+        } = &read.index
+        {
+            *estimate = snapshot.approximate_range::<EntryByCreated>(selection)?;
+            if estimate.is_some_and(|estimate| estimate.wider_than(WIDE_RANGE)) {
+                return Ok(Opened::Scan(ScanReason::WideRange, 0));
+            }
         }
         // The caller's selections, their handler conditions included, and the
         // window with its keys, before the window is allocated. A keys-only
@@ -988,7 +1069,7 @@ impl EntryIndexCursor {
                 },
         )?;
         let lanes = match &read.index {
-            IndexRead::Created(selection) => {
+            IndexRead::Created { selection, .. } => {
                 let discovery = snapshot.ordered_runs_counted::<EntryByCreated>(
                     Arc::clone(selection),
                     RUN_FIELDS,
@@ -2422,5 +2503,121 @@ mod tests {
         .unwrap();
         assert_eq!(records(by_transition), (want.clone(), want.len() as u64));
         assert_eq!(memory.now(), 0, "everything is released at the end");
+    }
+
+    #[restate_core::test]
+    async fn reads_that_check_their_range_scan_where_it_spans_much_of_the_index() {
+        use std::ops::Bound::{Included, Unbounded};
+
+        use restate_types::invocation::VirtualObjectHandlerType;
+
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let mut store = manager
+            .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+            .await
+            .unwrap();
+        let mut config = Configuration::default();
+        config.common.experimental.set_indexes(true);
+        store.mark_fully_migrated_to_vqueues().await;
+        store
+            .verify_and_run_migrations(CancellationToken::new(), &config)
+            .await
+            .unwrap();
+
+        // 8192 finished invocations, flushed, so that the index's keys span
+        // several of the files' blocks.
+        const BASE: u64 = 1_744_010_000_000;
+        const COUNT: u64 = 8192;
+        let mut tx = store.transaction();
+        for n in 0..COUNT {
+            let id = InvocationId::from_parts(n * 997, InvocationUuid::from_u128(n.into()));
+            let target = InvocationTarget::virtual_object(
+                "S",
+                format!("k{n}"),
+                "h",
+                VirtualObjectHandlerType::Exclusive,
+            );
+            let created = MillisSinceEpoch::new(BASE + n);
+            let mut completed = CompletedInvocation::mock_neo();
+            completed.invocation_target = target.clone();
+            completed.timestamps = StatusTimestamps::init(created);
+            completed.creation_seq = Some(Seq::new(n));
+            let status = InvocationStatus::Completed(completed);
+            tx.put_invocation_status(&id, &status).unwrap();
+            let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+            let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &VQueueId::custom(id.partition_key(), "q"),
+                    target: &target.entry_target_ref(),
+                    origin: status.entry_origin(),
+                },
+                EntryStateRef {
+                    stage: Stage::Finished,
+                    status: Status::Succeeded,
+                    entry_key: &key,
+                    metadata: &EntryMetadata::default(),
+                    stats: &EntryStatistics::new(created, key.run_at()),
+                },
+            );
+        }
+        tx.put_state_machine_features(&PersistedFeatures {
+            vqueues: true,
+            ..Default::default()
+        })
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        store.partition_db().flush_memtables(true).await.unwrap();
+
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+        // The path a read takes, and the estimate it learned, if any.
+        let open = |read: EntryIndexRead| {
+            let path = Arc::new(Mutex::new(None));
+            let estimate = Arc::new(Mutex::new(None));
+            let execution = EntryIndexExecution::new(
+                Box::new(()),
+                {
+                    let path = Arc::clone(&path);
+                    move |chosen| *path.lock().unwrap() = Some(chosen)
+                },
+                |_, _| {},
+            )
+            .with_estimated({
+                let estimate = Arc::clone(&estimate);
+                move |found| *estimate.lock().unwrap() = Some(found)
+            });
+            drop(EntryIndexCursor::open(&snapshot, &read, &execution).unwrap());
+            let path = path.lock().unwrap().take().unwrap();
+            let estimate = estimate.lock().unwrap().take();
+            (path, estimate)
+        };
+        let since = |millis: u64| {
+            EntryIndexRead::prepare(
+                &Selection::All.and(EntryIndexClause::CreatedAt(ValuePredicate::Range {
+                    lower: Included(MillisSinceEpoch::new(millis)),
+                    upper: Unbounded,
+                })),
+                ReadDirection::Forward,
+            )
+            .unwrap()
+        };
+
+        // Since before the first invocation, the read spans the whole index.
+        let (path, estimate) = open(since(BASE).scan_wide_ranges());
+        assert_eq!(path, EntryIndexPath::Scan(ScanReason::WideRange));
+        let estimate = estimate.expect("a read that checks learns the estimate");
+        assert_eq!(estimate.range, estimate.whole);
+        assert!(estimate.whole.files > 0, "{estimate:?}");
+        // Since an hour after the last one, it spans none of it.
+        let (path, estimate) = open(since(BASE + COUNT + 3_600_000).scan_wide_ranges());
+        assert_eq!(path, EntryIndexPath::Index { runs: 0 });
+        let estimate = estimate.unwrap();
+        assert_eq!(estimate.range.total(), 0, "{estimate:?}");
+        // A read that doesn't check reads the index however much it spans.
+        let (path, estimate) = open(since(BASE));
+        assert!(matches!(path, EntryIndexPath::Index { .. }), "{path:?}");
+        assert_eq!(estimate, None);
     }
 }
