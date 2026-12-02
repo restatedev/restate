@@ -1699,6 +1699,42 @@ async fn covered_queries_read_the_entry_indexes_keys_alone() {
             config.admin.query_engine.max_index_read_share =
                 QueryEngineOptions::default().max_index_read_share;
             Configuration::set(config);
+            // Any rows of a service, with a column only the statuses hold: the
+            // filter above the source holds the LIMIT. The read takes the keys
+            // as they come, neither checking how much of the index they span,
+            // all of it here, nor collecting them to sort first.
+            let any = "SELECT id, modified_at FROM sys_invocation_status \
+                WHERE target_service_name = 'Counter' LIMIT 5";
+            assert_eq!(rows(new.as_ref(), any).await.len(), 5);
+            let read = source(any).await;
+            assert!(
+                read.contains("index=entry_by_created/1") && !read.contains("sorted_fetch="),
+                "{read}"
+            );
+            assert_eq!(
+                (
+                    metric(&read, "entry_index_reads"),
+                    metric(&read, "entry_index_scans_wide_range")
+                ),
+                (Some(1), Some(0)),
+                "{read}"
+            );
+            // The first rows since a time in an order the index doesn't
+            // deliver: the sort above the read takes every row it finds, which
+            // it fetches sorted by their keys.
+            let first = format!(
+                "SELECT id, modified_at FROM sys_invocation_status WHERE {} \
+                 ORDER BY modified_at DESC, id LIMIT 5",
+                since(200)
+            );
+            let expected = rows(old.as_ref(), &first).await;
+            assert_eq!(expected.len(), 5);
+            assert_eq!(rows(new.as_ref(), &first).await, expected, "{first}");
+            let read = source(&first).await;
+            assert!(
+                read.contains("index=entry_by_created/1") && read.contains("sorted_fetch="),
+                "{read}"
+            );
         }
         // `canonical_id` is fetched: the old status shows none.
         let expected = rows(old.as_ref(), canonical).await;

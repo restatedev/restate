@@ -1106,12 +1106,14 @@ pub(crate) struct IndexCandidate {
     #[bilrost(2)]
     pub(crate) ordering: Vec<SortedColumn>,
     /// The planning node's `max-index-read-share`, in millionths, for a read
-    /// in no order that fetches rows ([`IndexRead::max_share`]).
+    /// in no order that fetches rows, or all of the index for one for a LIMIT
+    /// in no order ([`IndexRead::max_share`]).
     #[bilrost(3)]
     pub(crate) max_share: Option<u32>,
     /// How many keys a read in no order sorts before it fetches their rows,
-    /// from the planning node's query memory; none for the index's order,
-    /// with `disable-sorted-index-fetches` ([`IndexRead::sorted_fetch`]).
+    /// from the planning node's query memory; none for the index's order, for
+    /// a LIMIT in no order, with `disable-sorted-index-fetches`
+    /// ([`IndexRead::sorted_fetch`]).
     #[bilrost(4)]
     pub(crate) sorted_fetch: Option<u32>,
 }
@@ -1273,14 +1275,21 @@ pub(crate) fn select_access_with(
             // Rows in another order would break the plan above.
             Some(_) => continue,
         };
-        // A read in no order that fetches rows checks how much of the index
-        // it spans; one of the keys alone fetches none.
-        let max_share = (ordering.is_empty() && !candidate.covered).then_some(max_share);
-        // A read in no order that fetches rows may fetch them in their own
-        // order instead; one of the keys alone fetches none.
-        let sorted_fetch = (ordering.is_empty() && !candidate.covered)
-            .then_some(sorted_fetch)
-            .flatten();
+        // A read in no order that fetches rows checks how much of the index it
+        // spans, and may fetch the rows in their own order instead, as the plan
+        // takes every row it finds. One for a LIMIT alone wants the first rows
+        // it finds, whatever it spans: the source may not see the LIMIT, which
+        // a filter above it holds. A LIMIT in an order this read doesn't
+        // deliver still takes every row, to sort. A read of the keys alone
+        // fetches none.
+        let fetches = ordering.is_empty() && !candidate.covered;
+        let first_found = demand.is_some_and(|demand| demand.ordering.is_empty());
+        let max_share = fetches.then_some(if first_found {
+            Share::ALL.millionths()
+        } else {
+            max_share
+        });
+        let sorted_fetch = (fetches && !first_found).then_some(sorted_fetch).flatten();
         candidates.push(IndexCandidate {
             index: ReString::from_static(index.identity()),
             ordering,
