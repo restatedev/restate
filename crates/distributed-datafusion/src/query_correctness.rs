@@ -423,6 +423,17 @@ const CASES: &[Case] = &[
         outcome: ExpectedOutcome::Success,
     },
     Case {
+        // Planned as a join: a worker can't decode DataFusion's physical scalar
+        // subquery in a stage it receives.
+        name: "uncorrelated-scalar-subquery",
+        sql: "SELECT scope, service_key, key FROM state \
+              WHERE service_key = (SELECT max(service_key) FROM state WHERE scope = 'tenant-a')",
+        comparison: Comparison::Bag,
+        expected_rows: 3,
+        anchor: Anchor::None,
+        outcome: ExpectedOutcome::Success,
+    },
+    Case {
         // DataFusion expands an IN list of up to three values into ORs.
         name: "scope-null-first-in-short-list",
         sql: "SELECT scope, service_name, service_key, key FROM state \
