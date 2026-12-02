@@ -23,7 +23,10 @@ use super::{CloudConfig, DEFAULT_API_BASE_URL};
 use crate::{
     build_info,
     cli_env::{CliEnv, set_saved_profile},
-    clients::cloud::{CloudClient, CloudClientInterface, types::GetUserIdentityResponse},
+    clients::{
+        ClientError,
+        cloud::{CloudClient, CloudClientInterface, types::GetUserIdentityResponse},
+    },
     commands::profile::sections::{CloudEnvironment, SyncReport, sync_cloud_profiles},
     console::choose,
     error::RestateCliError,
@@ -208,6 +211,17 @@ pub async fn run_login(State(env): State<CliEnv>, opts: &Login) -> Result<()> {
 
 const MAX_DISCOVERY_CONCURRENCY: usize = 8;
 
+fn is_skippable_discovery_error(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Api(api)
+            if matches!(
+                api.http_status_code,
+                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
+            )
+    )
+}
+
 /// Every environment of every account the user can reach.
 async fn fetch_environments(client: &CloudClient) -> Result<Vec<CloudEnvironment>> {
     let accounts = with_progress("Listing accounts...", async {
@@ -220,25 +234,28 @@ async fn fetch_environments(client: &CloudClient) -> Result<Vec<CloudEnvironment
         return Ok(Vec::new());
     }
 
-    let listed_by_account = with_progress("Listing environments...", async {
+    let account_outcomes = with_progress("Listing environments...", async {
         stream::iter(accounts)
             .map(|account| async move {
-                let listed = async {
+                let result: Result<_, ClientError> = async {
                     client
                         .list_environments(&account.account_id)
                         .await?
                         .into_body()
                         .await
-                        .map_err(anyhow::Error::from)
                 }
-                .await
-                .with_context(|| {
-                    format!(
+                .await;
+                match result {
+                    Ok(listed) => Ok(Ok((account, listed.environments))),
+                    Err(err) if is_skippable_discovery_error(&err) => Ok(Err(format!(
+                        "Skipping account {} ({}): {err}",
+                        account.name, account.account_id
+                    ))),
+                    Err(err) => Err(anyhow::Error::from(err).context(format!(
                         "Failed to list the environments of account {}",
                         account.name
-                    )
-                })?;
-                Ok::<_, anyhow::Error>((account, listed.environments))
+                    ))),
+                }
             })
             .buffered(MAX_DISCOVERY_CONCURRENCY)
             .collect::<Vec<_>>()
@@ -248,36 +265,45 @@ async fn fetch_environments(client: &CloudClient) -> Result<Vec<CloudEnvironment
     })
     .await?;
 
-    let env_targets: Vec<_> = listed_by_account
-        .into_iter()
-        .flat_map(|(account, items)| {
-            items
-                .into_iter()
-                .map(move |item| (account.account_id.clone(), account.name.clone(), item))
-        })
-        .collect();
+    let mut env_targets = Vec::new();
+    for outcome in account_outcomes {
+        match outcome {
+            Ok((account, items)) => {
+                for item in items {
+                    env_targets.push((account.account_id.clone(), account.name.clone(), item));
+                }
+            }
+            Err(warning) => c_warn!("{warning}"),
+        }
+    }
     if env_targets.is_empty() {
         return Ok(Vec::new());
     }
 
-    with_progress("Describing environments...", async {
+    let env_outcomes = with_progress("Describing environments...", async {
         stream::iter(env_targets)
             .map(|(account_id, account_name, item)| async move {
-                let environment = async {
+                let result: Result<_, ClientError> = async {
                     client
                         .describe_environment(&account_id, &item.environment_id)
                         .await?
                         .into_body()
                         .await
-                        .map_err(anyhow::Error::from)
                 }
-                .await
-                .with_context(|| format!("Failed to describe environment {}", item.name))?;
-                Ok::<_, anyhow::Error>(CloudEnvironment {
-                    account_id,
-                    account_name,
-                    environment,
-                })
+                .await;
+                match result {
+                    Ok(environment) => Ok(Ok(CloudEnvironment {
+                        account_id,
+                        account_name,
+                        environment,
+                    })),
+                    Err(err) if is_skippable_discovery_error(&err) => Ok(Err(format!(
+                        "Skipping environment {account_name}/{} ({}): {err}",
+                        item.name, item.environment_id
+                    ))),
+                    Err(err) => Err(anyhow::Error::from(err)
+                        .context(format!("Failed to describe environment {}", item.name))),
+                }
             })
             .buffered(MAX_DISCOVERY_CONCURRENCY)
             .collect::<Vec<_>>()
@@ -285,7 +311,16 @@ async fn fetch_environments(client: &CloudClient) -> Result<Vec<CloudEnvironment
             .into_iter()
             .collect::<Result<Vec<_>>>()
     })
-    .await
+    .await?;
+
+    let mut environments = Vec::with_capacity(env_outcomes.len());
+    for outcome in env_outcomes {
+        match outcome {
+            Ok(env) => environments.push(env),
+            Err(warning) => c_warn!("{warning}"),
+        }
+    }
+    Ok(environments)
 }
 
 /// Store the user's token under `[global.cloud.users.<id>]`, dropping the single token of
@@ -517,8 +552,10 @@ mod tests {
     };
     use std::time::Duration;
 
-    use axum::{Router, extract::Path, http::StatusCode, routing::post};
+    use axum::{Json, Router, extract::Path, http::StatusCode, routing::post};
+    use serde_json::{Value, json};
     use tokio::sync::Notify;
+    use url::Url;
 
     use restate_cli_util::OsEnv;
 
@@ -711,5 +748,148 @@ mod tests {
         let cleared_to_prod = resolve_login_cloud_config(&current, Some(&prod_url));
         assert_eq!(cleared_to_prod.api_base_url, None);
         assert_eq!(cleared_to_prod.client_id, None);
+    }
+
+    async fn spawn_mock_cloud_api(router: Router) -> (Url, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (Url::parse(&format!("http://{addr}")).unwrap(), handle)
+    }
+
+    fn test_cloud_client(base_url: Url) -> CloudClient {
+        let home = restate_test_util::tempdir().unwrap();
+        let mut os_env = OsEnv::default();
+        os_env.insert(CLI_CONFIG_HOME_ENV, home.path().display().to_string());
+        let mut env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
+        env.config.cloud.api_base_url = Some(base_url);
+        CloudClient::with_token(&env, "tok_test".to_owned()).unwrap()
+    }
+
+    fn describe_env_payload(id: &str, name: &str) -> Value {
+        json!({
+            "environmentId": id,
+            "region": "us-east-2",
+            "name": name,
+            "ingressBaseUrl": format!("https://{id}.env.restate.cloud:8080"),
+            "adminBaseUrl": format!("https://{id}.env.restate.cloud:9070"),
+            "proxyBaseUrl": format!("https://proxy.restate.cloud/{id}"),
+            "tunnelSrv": "tunnel.restate.cloud",
+            "signingPublicKey": "publickeyv1_test",
+        })
+    }
+
+    #[tokio::test]
+    async fn fetch_environments_skips_forbidden_and_not_found_accounts_and_environments() {
+        let router = Router::new()
+            .route(
+                "/cloud/ListAccounts",
+                post(|| async {
+                    Json(json!({
+                        "accounts": [
+                            { "accountId": "acc_ok", "name": "ok-account" },
+                            { "accountId": "acc_forbidden", "name": "forbidden-account" },
+                            { "accountId": "acc_gone", "name": "gone-account" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/cloud/{account_id}/ListEnvironments",
+                post(|Path(account_id): Path<String>| async move {
+                    match account_id.as_str() {
+                        "acc_ok" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "environments": [
+                                    { "environmentId": "env_good", "name": "good" },
+                                    { "environmentId": "env_gone", "name": "gcp4" },
+                                    { "environmentId": "env_denied", "name": "secret" }
+                                ]
+                            })),
+                        ),
+                        "acc_forbidden" => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({ "message": "Forbidden" })),
+                        ),
+                        _ => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "message": "Not found" })),
+                        ),
+                    }
+                }),
+            )
+            .route(
+                "/cloud/{account_id}/DescribeEnvironment",
+                post(
+                    |Path(_account_id): Path<String>, Json(body): Json<Value>| async move {
+                        match body["environmentId"].as_str() {
+                            Some("env_good") => (
+                                StatusCode::OK,
+                                Json(describe_env_payload("env_good", "good")),
+                            ),
+                            Some("env_denied") => (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({ "message": "Forbidden" })),
+                            ),
+                            _ => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({ "message": "Not found" })),
+                            ),
+                        }
+                    },
+                ),
+            );
+
+        let (base_url, server) = spawn_mock_cloud_api(router).await;
+        let client = test_cloud_client(base_url);
+
+        let envs = fetch_environments(&client).await.unwrap();
+        server.abort();
+
+        assert_eq!(envs.len(), 1);
+        assert_eq!(envs[0].account_id, "acc_ok");
+        assert_eq!(envs[0].environment.environment_id, "env_good");
+        assert_eq!(envs[0].environment.name, "good");
+    }
+
+    #[tokio::test]
+    async fn fetch_environments_propagates_server_and_auth_errors() {
+        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::UNAUTHORIZED] {
+            let router = Router::new()
+                .route(
+                    "/cloud/ListAccounts",
+                    post(|| async {
+                        Json(json!({
+                            "accounts": [{ "accountId": "acc_ok", "name": "ok-account" }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/cloud/{account_id}/ListEnvironments",
+                    post(|| async {
+                        Json(json!({
+                            "environments": [{ "environmentId": "env_boom", "name": "broken-env" }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/cloud/{account_id}/DescribeEnvironment",
+                    post(move || async move { (status, Json(json!({ "message": "boom" }))) }),
+                );
+
+            let (base_url, server) = spawn_mock_cloud_api(router).await;
+            let client = test_cloud_client(base_url);
+
+            let err = fetch_environments(&client)
+                .await
+                .err()
+                .expect("expected non-403/404 status to fail")
+                .to_string();
+            server.abort();
+            assert!(err.contains("broken-env"), "status={status}: {err}");
+        }
     }
 }
