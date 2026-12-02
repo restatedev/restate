@@ -152,6 +152,25 @@ const LIMITS: OrderedRunsLimits = OrderedRunsLimits {
     bucket_fields: 1,
 };
 
+/// A placeholder, not a measured break-even. A read that checks
+/// ([`EntryIndexRead::scan_wide_ranges`]) scans instead where its keys take
+/// more than `1 / WIDE_RANGE` of the index's.
+///
+/// Each status the read fetches costs about one block read and decompression
+/// once the statuses it touches don't fit in the block cache: a time's
+/// statuses are spread over all of the table's blocks, about 50 to a block,
+/// and a fetch of 25 of them rarely finds two in one block. On a cluster of
+/// 112M invocations in 24 partitions, where a scan read every status block
+/// once in 23 s, three days' 7.5M statuses (10% of the index's bytes, by the
+/// estimate) missed the block cache 4M times and took 28 s.
+///
+/// The estimate measures the keys the read spans, not the statuses it
+/// fetches: a condition on what the keys' values hold, such as
+/// `invoked_by_service_name = 'Edge'`, skips keys without shrinking it. So a
+/// week of a rare caller's invocations scans, as it did before, although the
+/// index would walk its keys and fetch few statuses.
+const WIDE_RANGE: u64 = 8;
+
 /// Statuses fetched per multi-get, and the window that holds their invocations.
 /// A placeholder, not a measured break-even. A read that checks
 /// ([`EntryIndexRead::scan_wide_ranges`]) scans instead where its keys take
