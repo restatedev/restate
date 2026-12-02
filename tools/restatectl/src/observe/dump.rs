@@ -63,7 +63,8 @@ impl Dump {
         let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         tick.tick().await;
-        let snapshot = Snapshot::fetch(connection, sql::DUMPED).await?;
+        let snapshot =
+            Snapshot::fetch(connection, &[sql::DUMPED, sql::MIGRATIONS].concat()).await?;
         let mut later = Vec::with_capacity(SAMPLES - 1);
         for _ in 1..SAMPLES {
             tick.tick().await;

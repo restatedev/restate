@@ -17,6 +17,7 @@
 
 pub mod dump;
 mod health;
+pub mod migrations;
 mod model;
 mod placement;
 pub(crate) mod sql;
@@ -254,7 +255,14 @@ impl Snapshot {
 }
 
 impl ClusterView {
-    pub async fn fetch(connection: &ConnectionInfo) -> Result<Self, ConnectionInfoError> {
-        Ok(ClusterView::build(Snapshot::fetch(connection, &[]).await?))
+    /// The view, with the SQL tables in `more_tables` read besides those it always reads, e.g.
+    /// [`sql::MIGRATIONS`].
+    pub async fn fetch_with(
+        connection: &ConnectionInfo,
+        more_tables: &[&str],
+    ) -> Result<Self, ConnectionInfoError> {
+        Ok(ClusterView::build(
+            Snapshot::fetch(connection, more_tables).await?,
+        ))
     }
 }
