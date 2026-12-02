@@ -89,6 +89,7 @@ impl PhysicalOptimizerRule for DistributedPlanRule {
 }
 
 pub(crate) fn configure(config: &mut SessionConfig, network: impl NetworkSender) {
+    library_options(config);
     config.set_extension(Arc::new(DistributedExecution {
         operator_pushdown: true,
     }));
@@ -97,6 +98,25 @@ pub(crate) fn configure(config: &mut SessionConfig, network: impl NetworkSender)
     config.set_distributed_worker_resolver(SourceOwnersOnly);
     config.set_distributed_route_task_handler(SourceOwnersOnly);
     config.set_distributed_user_codec(source::SourceCodec::default());
+}
+
+/// The DataFusion options datafusion-distributed sets on the sessions it plans
+/// (`SessionStateBuilderExt::with_distributed_planner`), which ours don't use:
+/// they plan with our own planner and place their own stage boundaries.
+///
+/// An uncorrelated scalar subquery, such as
+/// `vqueue_id = (SELECT id FROM sys_vqueue_meta ...)`, is planned as a join
+/// rather than as DataFusion's `ScalarSubqueryExec`. That node keeps the
+/// subquery's value on the coordinator, where the expressions that read it can
+/// only be decoded inside it; a stage that holds such an expression, such as a
+/// filter pushed into a partition's read, can't be sent to a worker. A join's
+/// subquery side is an ordinary input. Unlike the physical form, a subquery of
+/// more than one row then repeats the outer rows instead of failing.
+fn library_options(config: &mut SessionConfig) {
+    config
+        .options_mut()
+        .optimizer
+        .enable_physical_uncorrelated_scalar_subquery = false;
 }
 
 fn runtime_config() -> DistributedConfig {
