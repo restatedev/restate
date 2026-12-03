@@ -20,10 +20,11 @@
 //!
 //! Only filters and projections may separate the sort from the source: neither
 //! reorders rows or adds any. Everything is carried into the source's own
-//! columns, so a projection passes the demand only if every column it needs,
-//! its order's and its conditions', is a plain column of the projection's input;
-//! the projection's other columns may be anything. Anything else in between, or
-//! a sort without a fetch, demands nothing.
+//! columns. A projection passes an order only through plain columns of its
+//! input; a condition on a column it computes reads that column's definition,
+//! as for a subexpression that DataFusion computes once for a filter above. The
+//! projection's other columns may be anything. Anything else in between, or a
+//! sort without a fetch, demands nothing.
 //!
 //! A LIMIT without an ORDER BY demands any `fetch` rows that meet the
 //! conditions, in no order: an **unordered** demand, with an empty ordering.

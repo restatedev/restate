@@ -865,7 +865,7 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
         &[service(), equals("status", 3, "x")]
     ));
 
-    // A computed column, or a sort without a fetch, demands nothing.
+    // An order on a computed column, or a sort without a fetch, demands nothing.
     let source = scan();
     let computed = ProjectionExec::try_new(
         [ProjectionExpr::new(
