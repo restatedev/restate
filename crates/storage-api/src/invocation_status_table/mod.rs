@@ -172,6 +172,19 @@ impl PartitionStoreProtobufValue for InvocationStatus {
 }
 
 impl InvocationStatus {
+    /// The invocation's vqueue, if it was created in or migrated to vqueues.
+    pub fn vqueue_id(&self) -> Option<&VQueueId> {
+        match self {
+            InvocationStatus::Scheduled(metadata) => metadata.metadata.vqueue_id.as_ref(),
+            InvocationStatus::Inboxed(metadata) => metadata.metadata.vqueue_id.as_ref(),
+            InvocationStatus::Invoked(metadata)
+            | InvocationStatus::Suspended { metadata, .. }
+            | InvocationStatus::Paused(metadata) => metadata.vqueue_id.as_ref(),
+            InvocationStatus::Completed(completed) => completed.vqueue_id.as_ref(),
+            InvocationStatus::Free => None,
+        }
+    }
+
     #[inline]
     pub fn invocation_target(&self) -> Option<&InvocationTarget> {
         match self {

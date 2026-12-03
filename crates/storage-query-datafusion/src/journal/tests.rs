@@ -23,7 +23,7 @@ use restate_storage_api::Transaction;
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
 use restate_storage_api::journal_table_v2;
 use restate_types::config::Configuration;
-use restate_types::identifiers::InvocationId;
+use restate_types::identifiers::{InvocationId, WithPartitionKey};
 use restate_types::invocation::InvocationTarget;
 use restate_types::journal::enriched::{
     CallEnrichmentResult, EnrichedEntryHeader, EnrichedRawEntry,
@@ -33,6 +33,7 @@ use restate_types::journal_v2::{self, OutputCommand, OutputResult};
 use restate_types::service_protocol;
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::time::MillisSinceEpoch;
+use restate_types::vqueues::VQueueId;
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_entries() {
@@ -229,6 +230,7 @@ async fn get_blob_output_entry() {
     let blob_id = journal_table_v2::WriteJournalTable::put_journal_entry(
         &mut tx,
         &invocation_id,
+        Some(&VQueueId::new(invocation_id.partition_key(), &[0; 16])),
         0,
         &StoredRawEntry::new(
             StoredRawEntryHeader::new(MillisSinceEpoch::now()),

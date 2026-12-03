@@ -68,6 +68,7 @@ where
                 journal_table_v2::WriteJournalTable::put_journal_entry(
                     ctx.storage,
                     &self.invocation_id,
+                    self.metadata.vqueue_id.as_ref(),
                     0,
                     &StoredRawEntry::new(
                         StoredRawEntryHeader::new(ctx.record_created_at),

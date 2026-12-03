@@ -41,6 +41,7 @@ use restate_types::journal_v2::{
     CommandType, CompletionId, EntryMetadata, EntryType, NotificationId,
 };
 use restate_types::storage::StoredRawEntry;
+use restate_types::vqueues::VQueueId;
 
 use crate::TableKind::Journal;
 use crate::blob_table::{BLOB_OVERHEAD, get_blob_payload, get_blob_payload_cached_or_offload};
@@ -901,6 +902,7 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
     fn put_journal_entry(
         &mut self,
         invocation_id: &InvocationId,
+        vqueue_id: Option<&VQueueId>,
         index: u32,
         entry: &StoredRawEntry,
         related_completion_ids: &[CompletionId],
@@ -912,7 +914,8 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
             index,
             entry,
             related_completion_ids,
-            self.storage_features().is_journal_entry_blobs
+            vqueue_id.is_some()
+                && self.storage_features().is_journal_entry_blobs
                 && !self.settings().disable_journal_entry_blobs,
         )
     }
@@ -920,11 +923,17 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
     fn copy_journal_entry(
         &mut self,
         invocation_id: &InvocationId,
+        vqueue_id: Option<&VQueueId>,
         index: u32,
         entry: StoredUnhydratedRawEntry,
         related_completion_ids: &[CompletionId],
     ) -> Result<()> {
         self.assert_partition_key(invocation_id)?;
+        let entry = if vqueue_id.is_none() {
+            hydrate_journal_entry(self, entry)?.into()
+        } else {
+            entry
+        };
         let content_blob = entry.content_blob();
         put_stored_entry(self, invocation_id, index, entry, related_completion_ids)?;
         // Released when this journal is deleted

@@ -233,6 +233,18 @@ impl TestEnv {
         actions
     }
 
+    pub async fn run_invocation(&mut self, invocation_id: InvocationId) {
+        let header = self
+            .storage
+            .transaction()
+            .get_vqueue_entry_status(&BaseEntryId::from(invocation_id))
+            .await
+            .unwrap()
+            .expect("invocation has a vqueue entry");
+        self.apply(run_decision(header.vqueue_id(), *header.entry_key()))
+            .await;
+    }
+
     pub fn storage(&mut self) -> &mut PartitionStore {
         &mut self.storage
     }
@@ -1601,6 +1613,7 @@ async fn invoker_failure_retained_vqueue_status() -> TestResult {
 async fn output_entry_on_kill_and_failure() -> TestResult {
     let mut test_env = TestEnv::create_with_features(PersistedFeatures::from_iter([
         PartitionFeatureChange::EnableJournalV2,
+        PartitionFeatureChange::EnableVqueues,
         PartitionFeatureChange::EnableInvocationStatusOutputBlob,
     ]))
     .await;
@@ -1630,14 +1643,17 @@ async fn output_entry_on_kill_and_failure() -> TestResult {
             )
         };
         test_env
+            .apply(commands::InvokeCommand::test_envelope(ServiceInvocation {
+                invocation_id,
+                invocation_target: InvocationTarget::mock_service(),
+                completion_retention_duration: Duration::from_secs(120),
+                journal_retention_duration: Duration::from_secs(120),
+                ..ServiceInvocation::mock()
+            }))
+            .await;
+        test_env.run_invocation(invocation_id).await;
+        test_env
             .apply_multiple([
-                commands::InvokeCommand::test_envelope(ServiceInvocation {
-                    invocation_id,
-                    invocation_target: InvocationTarget::mock_service(),
-                    completion_retention_duration: Duration::from_secs(120),
-                    journal_retention_duration: Duration::from_secs(120),
-                    ..ServiceInvocation::mock()
-                }),
                 fixtures::pinned_deployment(invocation_id, ServiceProtocolVersion::V5),
                 end,
             ])
@@ -1679,6 +1695,7 @@ async fn output_entry_on_kill_and_failure() -> TestResult {
 
         let ResponseResultRef::Completed(CompletedResult { blob_id, status }) = response_result
         else {
+            std::assert!(kill || message != long_message);
             // Inlined in both the status and the journal
             let expected = if kill {
                 ResponseResultRef::Failure(KILLED_INVOCATION_ERROR)
@@ -1799,6 +1816,7 @@ async fn no_output_entry_on_kill_and_failure_of_unpinned_v1_journal() -> TestRes
 async fn output_blob_outlives_dropped_journal() -> TestResult {
     let mut test_env = TestEnv::create_with_features(PersistedFeatures::from_iter([
         PartitionFeatureChange::EnableJournalV2,
+        PartitionFeatureChange::EnableVqueues,
         PartitionFeatureChange::EnableInvocationStatusOutputBlob,
     ]))
     .await;
@@ -1806,14 +1824,17 @@ async fn output_blob_outlives_dropped_journal() -> TestResult {
     let invocation_id = InvocationId::mock_generate(&InvocationTarget::mock_service());
     let result = Bytes::from(vec![7; 5000]);
     test_env
+        .apply(commands::InvokeCommand::test_envelope(ServiceInvocation {
+            invocation_id,
+            invocation_target: InvocationTarget::mock_service(),
+            completion_retention_duration: Duration::from_secs(120),
+            journal_retention_duration: Duration::ZERO,
+            ..ServiceInvocation::mock()
+        }))
+        .await;
+    test_env.run_invocation(invocation_id).await;
+    test_env
         .apply_multiple([
-            commands::InvokeCommand::test_envelope(ServiceInvocation {
-                invocation_id,
-                invocation_target: InvocationTarget::mock_service(),
-                completion_retention_duration: Duration::from_secs(120),
-                journal_retention_duration: Duration::ZERO,
-                ..ServiceInvocation::mock()
-            }),
             fixtures::pinned_deployment(invocation_id, ServiceProtocolVersion::V5),
             fixtures::invoker_entry_effect(
                 invocation_id,
@@ -1856,6 +1877,65 @@ async fn output_blob_outlives_dropped_journal() -> TestResult {
         Some(ResponseResult::Success(result))
     );
 
+    test_env.shutdown().await;
+    Ok(())
+}
+
+/// The partition feature alone does not make an old invocation vqueue-backed.
+#[test(restate_core::test)]
+async fn journal_blobs_require_vqueue_membership() -> TestResult {
+    let mut features = PersistedFeatures::from_iter([
+        PartitionFeatureChange::EnableJournalV2,
+        PartitionFeatureChange::EnableInvocationStatusOutputBlob,
+    ]);
+    let mut test_env = TestEnv::create_with_features(features).await;
+    let invocation_id = InvocationId::mock_generate(&InvocationTarget::mock_service());
+    test_env
+        .apply_multiple([
+            commands::InvokeCommand::test_envelope(ServiceInvocation {
+                invocation_id,
+                invocation_target: InvocationTarget::mock_service(),
+                completion_retention_duration: Duration::from_secs(120),
+                journal_retention_duration: Duration::from_secs(120),
+                ..ServiceInvocation::mock()
+            }),
+            fixtures::pinned_deployment(invocation_id, ServiceProtocolVersion::V5),
+        ])
+        .await;
+    // Deliberately leave the invocation unmigrated while enabling the partition feature.
+    PartitionFeatureChange::EnableVqueues.apply_to(&mut features);
+    test_env.set_enabled_features(features);
+    let result = Bytes::from(vec![7; 5000]);
+    test_env
+        .apply(fixtures::invoker_entry_effect(
+            invocation_id,
+            OutputCommand {
+                result: OutputResult::Success(result.clone()),
+                name: Default::default(),
+            },
+        ))
+        .await;
+    let status = test_env
+        .storage
+        .get_invocation_status(&invocation_id)
+        .await?;
+    assert_eq!(status.vqueue_id(), None);
+    let InvocationStatus::Completed(completed) = status else {
+        panic!("expected a completed invocation");
+    };
+    assert_eq!(
+        completed.response_result,
+        ResponseResultRef::Success(result)
+    );
+    let output = journal_table_v2::ReadJournalTable::get_journal_entry(
+        &mut test_env.storage,
+        invocation_id,
+        1,
+    )
+    .await?
+    .expect("output entry");
+    assert_eq!(output.content_blob(), None);
+    std::assert!(output.try_into_inline().is_ok());
     test_env.shutdown().await;
     Ok(())
 }

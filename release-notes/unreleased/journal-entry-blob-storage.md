@@ -17,6 +17,9 @@ output itself is needed.
 
 Nothing changes without the option. With it, journals look the same in `sys_journal`.
 
+Large outputs are stored separately only for invocations using virtual queues.
+Invocations that have not yet migrated to virtual queues keep their outputs inline.
+
 Once enabled, the option cannot be turned off again, and you cannot roll back to an older Restate
 version: outputs written meanwhile can't be read by older versions. This also applies to
 partitions restored from snapshots taken with the option enabled.
