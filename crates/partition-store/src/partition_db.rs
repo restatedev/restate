@@ -671,18 +671,18 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
 }
 
 /// Retires an imported column family that is dropped before its verification finished.
-struct UnverifiedImport<'a, 'g> {
+struct UnverifiedImport<'a> {
     cell: &'a PartitionCell,
-    guard: Option<&'a mut tokio::sync::RwLockWriteGuard<'g, State>>,
+    guard: Option<&'a mut State>,
 }
 
-impl<'a, 'g> UnverifiedImport<'a, 'g> {
-    fn defuse(&mut self) -> &'a mut tokio::sync::RwLockWriteGuard<'g, State> {
+impl<'a> UnverifiedImport<'a> {
+    fn defuse(&mut self) -> &'a mut State {
         self.guard.take().expect("defused once")
     }
 }
 
-impl Drop for UnverifiedImport<'_, '_> {
+impl Drop for UnverifiedImport<'_> {
     fn drop(&mut self) {
         if let Some(guard) = self.guard.take() {
             warn!(
