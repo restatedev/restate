@@ -88,9 +88,10 @@ serving while they are built.
   processing the partition. Turning the option off does not lower the minimum or allow those
   replicas to roll back to an older version.
 - At that leader election, the partition also automatically enables
-  [retention for invocations terminated before execution](automatic-preflight-termination-retention.md)
-  and [refined VQueue lifecycle tracking](vq-lifecycle-refined.md). Both stay enabled after indexes
-  are turned off.
+  [retention for invocations terminated before execution](automatic-preflight-termination-retention.md),
+  [byte offsets](partition-byte-offsets.md) and
+  [refined VQueue lifecycle tracking](vq-lifecycle-refined.md). All three stay enabled after
+  indexes are turned off.
 
 ### Migration Guidance
 

@@ -1342,6 +1342,7 @@ mod tests {
 
     /// Both an earlier partition feature and the index registry's local version floor cause
     /// the next leader to propose the riding features, even with no other changes queued.
+    /// Byte offsets ride along with the index registry's floor.
     #[rstest]
     #[case::byte_offsets(false)]
     #[case::index_registry(true)]
@@ -1452,12 +1453,21 @@ mod tests {
             .into_typed::<VersionBarrierCommand>()
             .into_inner()
             .unwrap();
+        let expected: &[PartitionFeatureChange] = if indexes {
+            &[
+                PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
+                PartitionFeatureChange::EnableByteOffsets,
+                PartitionFeatureChange::EnableVqLifecycleRefined,
+            ]
+        } else {
+            &[
+                PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
+                PartitionFeatureChange::EnableVqLifecycleRefined,
+            ]
+        };
         assert_eq!(
             barrier.feature_changes,
-            [
-                PartitionFeatureChange::EnablePreflightInvocationTerminationRetention.id(),
-                PartitionFeatureChange::EnableVqLifecycleRefined.id(),
-            ]
+            expected.iter().map(|c| c.id()).collect::<Vec<_>>()
         );
         assert_eq!(barrier.version, *restate_types::RESTATE_VERSION_1_8_2);
         // Proposing alone must not change the local FSM. Once the barrier is applied,

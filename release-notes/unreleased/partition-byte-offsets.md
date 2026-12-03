@@ -27,7 +27,10 @@ Partition snapshots record them, as of the snapshot's applied LSN, in the same f
 `byte_offsets_base_lsn` is the same, for example to estimate how much of the log lies between
 the snapshot and the replica.
 
-To turn byte offsets on, upgrade all nodes to v1.8.2 or newer, then enable:
+At leader election, a partition turns them on automatically when its existing or proposed minimum
+Restate version is v1.8.2 or newer, for example because its elected leader has indexes enabled.
+The minimum then applies to every replica of the partition, so turning byte offsets on costs no
+further rollback. To turn them on everywhere, upgrade all nodes to v1.8.2 or newer, then enable:
 
 ```toml
 experimental-enable-byte-offsets = true
