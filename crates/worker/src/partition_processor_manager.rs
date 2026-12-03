@@ -58,7 +58,7 @@ use restate_partition_store::{DroppedPartitionStore, PartitionStoreManager};
 use restate_partition_store::{SnapshotError, SnapshotErrorKind};
 use restate_types::cluster::cluster_state::ReplayStatus;
 use restate_types::cluster::cluster_state::{BrokenReason, PartitionProcessorStatus, RunMode};
-use restate_types::config::{AutomaticSnapshots, Configuration};
+use restate_types::config::{AutomaticSnapshots, Configuration, SnapshotType};
 use restate_types::epoch::EpochMetadata;
 use restate_types::health::HealthStatus;
 use restate_types::identifiers::PartitionId;
@@ -1191,6 +1191,7 @@ where
             return;
         };
         let concurrency_limit = snapshots_options.automatic_snapshot_concurrency_limit() as usize;
+        let snapshot_type = snapshot_repository.snapshot_type();
 
         // Partitions with a status suitable for taking a snapshot without a running snapshot task
         let candidate_partitions = self
@@ -1222,7 +1223,13 @@ where
             };
             // Stop evaluating once `limit` partitions are due
             if due_partitions.len() < limit
-                && is_snapshot_due(*partition_id, triggers, latest_snapshot, status)
+                && is_snapshot_due(
+                    *partition_id,
+                    triggers,
+                    latest_snapshot,
+                    status,
+                    snapshot_type,
+                )
             {
                 due_partitions.push(*partition_id);
             }
@@ -2097,15 +2104,32 @@ enum EventKind {
 ///
 /// Expects at least one trigger to be set, as `SnapshotsOptions::automatic_snapshots`
 /// guarantees. With neither set, every partition is due.
+///
+/// Incremental snapshots are only due once the partition applied records beyond the latest
+/// snapshot: an idle partition has nothing new to deduplicate against. Full snapshots keep
+/// being taken on their interval alone, as before.
 fn is_snapshot_due(
     partition_id: PartitionId,
     triggers: AutomaticSnapshots,
     latest_snapshot: &PartitionSnapshotStatus,
     processor_status: &PartitionProcessorStatus,
+    snapshot_type: SnapshotType,
 ) -> bool {
     let applied_lsn = processor_status
         .last_applied_log_lsn
         .unwrap_or(Lsn::INVALID);
+    if matches!(snapshot_type, SnapshotType::Incremental)
+        && applied_lsn <= latest_snapshot.latest_snapshot_lsn
+    {
+        trace!(
+            ?partition_id,
+            ?applied_lsn,
+            latest_snapshot_lsn = ?latest_snapshot.latest_snapshot_lsn,
+            "Not snapshotting an idle partition in incremental mode"
+        );
+        return false;
+    }
+
     let next_snapshot_target_lsn = triggers.min_records.map(|target_delta| {
         latest_snapshot
             .latest_snapshot_lsn
@@ -2170,7 +2194,9 @@ mod tests {
     use restate_storage_api::fsm_table::{FsmPosition, ReadFsmTable};
     use restate_storage_query_api::QueryMetadata;
     use restate_types::cluster::cluster_state::PartitionProcessorStatus;
-    use restate_types::config::{AutomaticSnapshots, Configuration, ThrottlingOptions};
+    use restate_types::config::{
+        AutomaticSnapshots, Configuration, SnapshotType, ThrottlingOptions,
+    };
     use restate_types::health::HealthStatus;
     use restate_types::identifiers::PartitionId;
     use restate_types::live::Live;
@@ -2215,7 +2241,13 @@ mod tests {
                 interval,
                 min_records,
             };
-            is_snapshot_due(PartitionId::MIN, triggers, latest, &status)
+            is_snapshot_due(
+                PartitionId::MIN,
+                triggers,
+                latest,
+                &status,
+                SnapshotType::Full,
+            )
         };
 
         // Records only: due once `min_records` were applied since the snapshot, whatever its age
@@ -2228,6 +2260,41 @@ mod tests {
         assert!(!due(interval, min_records, &fresh, 1100));
         assert!(!due(interval, min_records, &old, 1099));
         assert!(due(interval, min_records, &old, 1100));
+    }
+
+    #[test]
+    fn incremental_snapshot_due_needs_new_records() {
+        let interval = Some(Duration::from_secs(3600));
+        let latest = PartitionSnapshotStatus {
+            latest_snapshot_lsn: Lsn::new(1000),
+            // Older than the interval plus its up-to-10% jitter.
+            latest_snapshot_created_at: MillisSinceEpoch::now() - Duration::from_secs(7200),
+            ..PartitionSnapshotStatus::none(LogId::new(0))
+        };
+        let due = |snapshot_type, applied_lsn| {
+            let status = PartitionProcessorStatus {
+                last_applied_log_lsn: Some(Lsn::new(applied_lsn)),
+                ..Default::default()
+            };
+            is_snapshot_due(
+                PartitionId::MIN,
+                AutomaticSnapshots {
+                    interval,
+                    min_records: None,
+                },
+                &latest,
+                &status,
+                snapshot_type,
+            )
+        };
+
+        // Full mode keeps taking an idle partition's snapshot on its interval.
+        assert!(due(SnapshotType::Full, 1000));
+        // Incremental mode has nothing new to snapshot and is not due, whatever the interval says.
+        assert!(!due(SnapshotType::Incremental, 1000));
+        assert!(!due(SnapshotType::Incremental, 999));
+        // Once the partition applied new records, the interval trigger applies again.
+        assert!(due(SnapshotType::Incremental, 1001));
     }
 
     #[test(restate_core::test)]
