@@ -167,22 +167,25 @@ pub struct TruncateOutboxCommand {
 
 bilrost_storage_encode_decode!(TruncateOutboxCommand);
 
-/// A synthetic probe. Applying it changes no state beyond the applied LSN; the leader replies to the probe RPC with the latencies it measured. The timestamps are taken on
-/// the leader and only feed the reply.
+/// A synthetic probe. Applying it changes no state beyond the applied LSN; the leader replies to
+/// the probe RPC with the latencies it measured. The timestamps are taken on the leader and only
+/// feed the reply.
 ///
 /// *Since v1.8.2*
 #[derive(Debug, Clone, bilrost::Message)]
 pub struct ProbeCommand {
     #[bilrost(1)]
     pub request_id: PartitionProcessorRpcRequestId,
-    /// When the source node sent the probe RPC, by its clock.
-    #[bilrost(2)]
-    pub rpc_sent_at: NanosSinceEpoch,
     /// When the leader received the probe RPC.
-    #[bilrost(3)]
+    #[bilrost(2)]
     pub rpc_received_at: NanosSinceEpoch,
-    /// When the leader proposed this command.
-    #[bilrost(4)]
+    /// When the leader proposed this command, read from the system clock.
+    ///
+    /// The record's own `created_at` can't stand in for it: it is stamped with
+    /// `NanosSinceEpoch::now()`, which reads the cached wall clock that is refreshed only every
+    /// 1ms. Being up to ~1ms stale, it would skew the sub-millisecond write-to-read latency the
+    /// probe measures.
+    #[bilrost(3)]
     pub proposed_at: NanosSinceEpoch,
 }
 

@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use restate_bifrost::DataRecord;
+use restate_clock::WallClock;
 use restate_types::GenerationalNodeId;
 use restate_types::identifiers::LeaderEpoch;
 use restate_types::net::partition_processor::ProbeResult;
@@ -30,7 +31,7 @@ impl ApplyPartitionCommand<ProbeCommand> for ProbeContext<'_> {
         &mut self,
         record: DataRecord<Envelope<ProbeCommand>>,
     ) -> Result<NextStep, ProcessorError> {
-        let applied_at = NanosSinceEpoch::from_system_now();
+        let applied_at = probe_now();
         let lsn = record.seq();
         let (header, probe) = record.into_inner().split()?;
 
@@ -46,7 +47,6 @@ impl ApplyPartitionCommand<ProbeCommand> for ProbeContext<'_> {
                     leader: Some(self.my_node_id),
                     leader_epoch,
                     lsn,
-                    rpc_transit_us: micros(probe.rpc_received_at.duration_since(probe.rpc_sent_at)),
                     rpc_dequeue_us: micros(probe.proposed_at.duration_since(probe.rpc_received_at)),
                     write_to_read_us: micros(applied_at.duration_since(probe.proposed_at)),
                     commit_us: 0,
@@ -69,6 +69,14 @@ pub(crate) fn micros(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// The current time to the microsecond, read from the system clock on every call. Only for
+/// probe timestamps: they measure sub-millisecond latencies, which `NanosSinceEpoch::now()`,
+/// up to ~1ms stale, would skew. Everything else uses `NanosSinceEpoch::now()`, which avoids
+/// reading the system clock on every call.
+pub(crate) fn probe_now() -> NanosSinceEpoch {
+    NanosSinceEpoch::new(WallClock::now_us() * 1_000)
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -84,16 +92,10 @@ mod tests {
     async fn apply_replies() {
         let request_id = PartitionProcessorRpcRequestId::new();
         // Fixed timestamps in the past, so the latencies they span are exact.
-        let rpc_sent_at = NanosSinceEpoch::new(
-            NanosSinceEpoch::from_system_now()
-                .as_u64()
-                .saturating_sub(10_000_000),
-        );
-        let rpc_received_at = NanosSinceEpoch::new(rpc_sent_at.as_u64() + 300_000);
+        let rpc_received_at = NanosSinceEpoch::new(probe_now().as_u64().saturating_sub(10_000_000));
         let proposed_at = NanosSinceEpoch::new(rpc_received_at.as_u64() + 200_000);
         let probe = ProbeCommand {
             request_id,
-            rpc_sent_at,
             rpc_received_at,
             proposed_at,
         };
@@ -127,7 +129,6 @@ mod tests {
         assert_eq!(*replied_to, request_id);
         assert_eq!(reply.result.leader, Some(GenerationalNodeId::new(1, 2)));
         assert_eq!(reply.result.lsn, lsn);
-        assert_eq!(reply.result.rpc_transit_us, 300);
         assert_eq!(reply.result.rpc_dequeue_us, 200);
         assert_eq!(
             reply.result.write_to_read_us,

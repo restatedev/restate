@@ -1692,11 +1692,11 @@ async fn probe() {
         assert_eq!(max_retries, 3);
         ready(ProbeOutcome {
             attempts: 2,
+            last_attempt: Duration::from_micros(150),
             result: Ok(ProbeRpcResponse::Applied(ProbeResult {
                 leader: Some(GenerationalNodeId::new(1, 1)),
                 leader_epoch: LeaderEpoch::from(4),
                 lsn: Lsn::from(10),
-                rpc_transit_us: 1,
                 rpc_dequeue_us: 2,
                 write_to_read_us: 4,
                 commit_us: 6,
@@ -1720,6 +1720,7 @@ async fn probe() {
     assert_eq!(probe.attempts, 2);
     assert_eq!(probe.processor.commit_us, 6);
     assert_eq!(probe.processor.total_us, 21);
+    assert_eq!(probe.ingress.transport_us, 150 - 21);
 
     let response = handle(
         probe_request(serde_json::json!({"partition": 999})),
@@ -1733,6 +1734,7 @@ async fn probe() {
         assert_eq!(max_retries, 0);
         ready(ProbeOutcome {
             attempts: 1,
+            last_attempt: Duration::ZERO,
             result: Err(anyhow::anyhow!("not leader").into()),
         })
         .boxed()
@@ -1754,6 +1756,7 @@ async fn probe() {
     dispatcher.expect_probe().return_once(|_, _| {
         ready(ProbeOutcome {
             attempts: 1,
+            last_attempt: Duration::ZERO,
             result: Ok(ProbeRpcResponse::Disabled),
         })
         .boxed()

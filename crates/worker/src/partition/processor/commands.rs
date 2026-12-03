@@ -19,7 +19,7 @@ mod version_barrier;
 // Re-exports
 pub use announce_leader::AnnounceLeaderContext;
 pub use probe::ProbeContext;
-pub(crate) use probe::micros;
+pub(crate) use probe::{micros, probe_now};
 pub use truncate_outbox::TruncateOutboxContext;
 pub use update_durability::UpdateDurabilityContext;
 pub use upsert_rule_book::UpsertRuleBookContext;

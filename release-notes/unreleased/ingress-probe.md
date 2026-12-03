@@ -24,9 +24,13 @@ The response names the leader that answered (`leader`, `leaderEpoch`), the log p
 (`lsn`), and how many attempts it took (`attempts`). All latencies are in microseconds:
 
 - `ingress.totalUs`: the whole probe, as the ingress measures it, retries included.
-- `processor.rpcTransitUs`: from the ingress sending the probe to the leader receiving it. It is
-  measured across two clocks, so it includes their skew, and reads 0 if the leader's clock is
-  behind.
+- `ingress.transportUs`: the time the last attempt spent getting to the leader and back. This is the
+  attempt's duration as the ingress measures it, minus `processor.totalUs`. It covers the network in
+  both directions and the work of sending and receiving the probe on both nodes, so it is an upper
+  bound on the network time. Neither duration crosses clocks, so it isn't affected by clock skew
+  between the nodes. `transportUs` plus `processor.totalUs` comes slightly short of
+  `ingress.totalUs`: the difference is the ingress's own work before and after sending the probe,
+  such as parsing the request, plus any earlier failed attempts.
 - `processor.rpcDequeueUs`: from the leader receiving the probe to its partition processor taking
   it off its queue. This includes waiting while the leader is short on memory for incoming requests.
 - `processor.writeToReadUs`: from the partition processor proposing the probe to applying it:
@@ -45,8 +49,9 @@ Errors:
 ### Impact on Users
 
 A partition accepts probes once it no longer limits rollbacks to versions older than v1.8.2. That
-is when it already requires v1.8.2, for example because it turned byte offsets on, or when it turns
-on another feature that does. Until then, probes return `503`.
+is when it already requires v1.8.2, for example because its leader has indexes enabled or you
+turned byte offsets on, or when it turns on another feature that does. Until then, probes return
+`503`.
 
 To accept probes earlier, upgrade all nodes to v1.8.2 or newer, then enable:
 

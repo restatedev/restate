@@ -17,9 +17,8 @@ use restate_types::net::partition_processor::{
     PartitionProcessorWireRpc, PauseInvocationRpcResponse, ProbeRpcResponse,
     PurgeInvocationRpcResponse, RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
 };
-use restate_types::time::NanosSinceEpoch;
 
-use crate::partition::processor::commands::micros;
+use crate::partition::processor::commands::{micros, probe_now};
 use crate::partition::rpc as partition_rpc;
 use crate::partition::state_machine::{ProbeReply, RpcReply};
 
@@ -139,7 +138,7 @@ impl FromRpcReply for ProbeRpcResponse {
         else {
             return None;
         };
-        let replied_at = NanosSinceEpoch::from_system_now();
+        let replied_at = probe_now();
         result.commit_us = micros(replied_at.duration_since(applied_at));
         result.total_us = micros(replied_at.duration_since(rpc_received_at));
         Some(Self::Applied(result))

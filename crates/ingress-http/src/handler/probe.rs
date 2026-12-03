@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode, header};
@@ -59,7 +59,20 @@ pub(super) struct ProbeResponse {
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub(super) struct IngressLatencies {
+    /// The whole probe: from the handler receiving the HTTP request to building the response,
+    /// retries and backoff included.
     pub(super) total_us: u64,
+    /// The time the last attempt spent getting to the leader and back: the attempt's duration,
+    /// from sending the RPC to receiving its reply, minus the leader's
+    /// [`ProcessorLatencies::total_us`]. It covers the network in both directions and the RPC
+    /// handling on both nodes outside what the leader measures: partition routing, connection
+    /// handling, encoding and decoding. So it is an upper bound on the network time.
+    ///
+    /// Each duration is measured on a single clock (the ingress's and the leader's), so clock
+    /// skew between the nodes doesn't enter it. It excludes the handler's own work before and
+    /// after the attempt, such as parsing the request, which is why `transport_us` plus the
+    /// leader's `total_us` falls slightly short of `total_us`.
+    pub(super) transport_us: u64,
 }
 
 /// Latencies measured by the partition processor leader, in microseconds.
@@ -67,7 +80,6 @@ pub(super) struct IngressLatencies {
 #[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ProcessorLatencies {
-    pub(super) rpc_transit_us: u64,
     pub(super) rpc_dequeue_us: u64,
     pub(super) write_to_read_us: u64,
     pub(super) commit_us: u64,
@@ -88,7 +100,6 @@ where
         if req.method() != Method::POST {
             return Err(HandlerError::MethodNotAllowed);
         }
-        let started_at = Instant::now();
 
         let body_bytes = req
             .into_body()
@@ -105,6 +116,7 @@ where
         })
         .ok_or(HandlerError::PartitionNotFound(request.partition))?;
 
+        let started_at = Instant::now();
         let probe = self.dispatcher.probe(
             Probe {
                 partition_id: request.partition,
@@ -112,7 +124,11 @@ where
             },
             request.max_retries,
         );
-        let ProbeOutcome { attempts, result } = match request.timeout {
+        let ProbeOutcome {
+            attempts,
+            last_attempt,
+            result,
+        } = match request.timeout {
             Some(timeout) => tokio::time::timeout(timeout.to_std(), probe)
                 .await
                 .map_err(|_| HandlerError::ProbeTimeout(timeout))?,
@@ -134,7 +150,6 @@ where
             leader,
             leader_epoch,
             lsn,
-            rpc_transit_us,
             rpc_dequeue_us,
             write_to_read_us,
             commit_us,
@@ -148,10 +163,10 @@ where
             lsn: lsn.into(),
             attempts,
             ingress: IngressLatencies {
-                total_us: u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                total_us: micros(started_at.elapsed()),
+                transport_us: micros(last_attempt).saturating_sub(total_us),
             },
             processor: ProcessorLatencies {
-                rpc_transit_us,
                 rpc_dequeue_us,
                 write_to_read_us,
                 commit_us,
@@ -166,4 +181,8 @@ where
             .body(Full::new(body.into()))
             .unwrap())
     }
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }

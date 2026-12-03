@@ -17,6 +17,7 @@ mod server;
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -72,6 +73,8 @@ pub enum RequestDispatcherError {
 pub struct ProbeOutcome {
     /// How many times the probe was sent.
     pub attempts: u32,
+    /// How long the last attempt took, from sending the probe to receiving its reply or error.
+    pub last_attempt: Duration,
     pub result: Result<ProbeRpcResponse, RequestDispatcherError>,
 }
 
