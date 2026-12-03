@@ -20,10 +20,11 @@
 //!
 //! Only filters and projections may separate the sort from the source: neither
 //! reorders rows or adds any. Everything is carried into the source's own
-//! columns, so a projection passes the demand only if every column it needs,
-//! its order's and its conditions', is a plain column of the projection's input;
-//! the projection's other columns may be anything. Anything else in between, or
-//! a sort without a fetch, demands nothing.
+//! columns. A projection passes an order only through plain columns of its
+//! input; a condition on a column it computes reads that column's definition,
+//! as for a subexpression that DataFusion computes once for a filter above. The
+//! projection's other columns may be anything. Anything else in between, or a
+//! sort without a fetch, demands nothing.
 //!
 //! A LIMIT without an ORDER BY demands any `fetch` rows that meet the
 //! conditions, in no order: an **unordered** demand, with an empty ordering.
@@ -210,13 +211,17 @@ fn follow(
         return Some((Arc::clone(plan), demand));
     }
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        // A computed column is no input column: a demand that needs one stops.
-        let inputs: Vec<_> = projection
-            .expr()
-            .iter()
-            .map(|expr| expr.expr.downcast_ref::<Column>().cloned())
-            .collect();
-        demand = remap(demand, |index| inputs.get(index).cloned().flatten())?;
+        // A condition on a computed column reads the column's definition, as
+        // for a subexpression that DataFusion computes once for a filter above:
+        //
+        //   FilterExec: __common_expr_1 OR stage = paused
+        //     ProjectionExec: stage = inbox AS __common_expr_1, ...
+        //
+        // An order on one stops the demand: a read's order is on its columns.
+        let inputs: Vec<_> = projection.expr().iter().map(|expr| &expr.expr).collect();
+        demand = remap(demand, |index| {
+            inputs.get(index).map(|&expr| Arc::clone(expr))
+        })?;
         return follow(projection.input(), demand);
     }
     if let Some(filter) = plan.downcast_ref::<FilterExec>() {
@@ -224,7 +229,7 @@ fn follow(
             let schema = filter.input().schema();
             demand = remap(demand, |index| {
                 let input = *projection.get(index)?;
-                Some(Column::new(schema.field(input).name(), input))
+                Some(Arc::new(Column::new(schema.field(input).name(), input)) as _)
             })?;
         }
         demand
@@ -248,21 +253,24 @@ fn follow(
     None
 }
 
-/// Rewrites every column of `demand` to the column `input` gives for its index.
-fn remap(demand: Demand, input: impl Fn(usize) -> Option<Column>) -> Option<Demand> {
-    let rewrite = |expr: &Arc<dyn PhysicalExpr>| -> Option<Arc<dyn PhysicalExpr>> {
+/// Rewrites every column of `demand` to the expression `input` gives for its
+/// index: a column for its order, any expression for its conditions.
+fn remap(demand: Demand, input: impl Fn(usize) -> Option<Arc<dyn PhysicalExpr>>) -> Option<Demand> {
+    let rewrite = |expr: &Arc<dyn PhysicalExpr>, columns: bool| -> Option<Arc<dyn PhysicalExpr>> {
         let mut unmapped = false;
         let rewritten = Arc::clone(expr)
             .transform(|expr| -> Result<_> {
-                match expr.downcast_ref::<Column>() {
-                    Some(column) => match input(column.index()) {
-                        Some(mapped) => Ok(Transformed::yes(Arc::new(mapped) as _)),
-                        None => {
-                            unmapped = true;
-                            Ok(Transformed::no(expr))
-                        }
-                    },
-                    None => Ok(Transformed::no(expr)),
+                let Some(column) = expr.downcast_ref::<Column>() else {
+                    return Ok(Transformed::no(expr));
+                };
+                match input(column.index())
+                    .filter(|mapped| !columns || mapped.downcast_ref::<Column>().is_some())
+                {
+                    Some(mapped) => Ok(Transformed::yes(mapped)),
+                    None => {
+                        unmapped = true;
+                        Ok(Transformed::no(expr))
+                    }
                 }
             })
             .ok()?
@@ -275,13 +283,17 @@ fn remap(demand: Demand, input: impl Fn(usize) -> Option<Column>) -> Option<Dema
             .iter()
             .map(|sort| {
                 Some(PhysicalSortExpr {
-                    expr: rewrite(&sort.expr)?,
+                    expr: rewrite(&sort.expr, true)?,
                     options: sort.options,
                 })
             })
             .collect::<Option<_>>()?,
         fetch: demand.fetch,
-        residual: demand.residual.iter().map(rewrite).collect::<Option<_>>()?,
+        residual: demand
+            .residual
+            .iter()
+            .map(|condition| rewrite(condition, false))
+            .collect::<Option<_>>()?,
     })
 }
 
