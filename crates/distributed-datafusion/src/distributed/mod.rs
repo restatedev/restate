@@ -34,6 +34,7 @@ mod multi_owner_tests;
 #[cfg(test)]
 mod partition_state_tests;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -192,6 +193,7 @@ fn coordinate(
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = requirements::finalize(plan, config)?;
+    let plan = drop_dead_filters(plan)?;
     // After the stages are final: the coordinator's joins send their filters to
     // the stages that read them.
     let plan = if source::dynamic_filters_enabled(config) {
@@ -205,6 +207,56 @@ fn coordinate(
         Arc::new(CoalescePartitionsExec::new(plan))
     };
     Ok(Arc::new(DistributedExec::new(plan)))
+}
+
+/// Drops from the plan's sources the dynamic filters that no operator of the plan
+/// publishes any more ([`source::retain_live_filters`]), in the coordinator's
+/// part and in every stage.
+fn drop_dead_filters(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    fn produced(plan: &Arc<dyn ExecutionPlan>, live: &mut BTreeSet<u64>) -> Result<()> {
+        plan.apply(|node| {
+            live.extend(
+                node.dynamic_expressions_produced()
+                    .iter()
+                    .filter_map(|expr| expr.expression_id()),
+            );
+            if let Some(boundary) = node.downcast_ref::<NetworkCoalesceExec>()
+                && let Stage::Local(stage) = boundary.input_stage()
+            {
+                produced(&stage.plan, live)?;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(())
+    }
+    fn retain(
+        plan: Arc<dyn ExecutionPlan>,
+        live: &BTreeSet<u64>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|node| {
+            if let Some(boundary) = node.downcast_ref::<NetworkCoalesceExec>()
+                && let Stage::Local(stage) = boundary.input_stage()
+            {
+                let input = retain(Arc::clone(&stage.plan), live)?;
+                if Arc::ptr_eq(&input, &stage.plan) {
+                    return Ok(Transformed::no(node));
+                }
+                return Ok(Transformed::yes(owner_boundary(
+                    input,
+                    stage.query_id,
+                    stage.num,
+                )?));
+            }
+            Ok(match source::retain_live_filters(node.as_ref(), live) {
+                Some(source) => Transformed::yes(source),
+                None => Transformed::no(node),
+            })
+        })
+        .map(|plan| plan.data)
+    }
+    let mut live = BTreeSet::new();
+    produced(&plan, &mut live)?;
+    retain(plan, &live)
 }
 
 fn owner_boundary(

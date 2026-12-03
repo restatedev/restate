@@ -21,6 +21,7 @@ use datafusion::common::{Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion::physical_optimizer::output_requirements::OutputRequirements;
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
@@ -132,6 +133,24 @@ fn optimize(
     .map(|plan| plan.data)
 }
 
+/// Pushes the dynamic filters of `stage`'s operators into its sources again.
+///
+/// DataFusion pushed them once, before the stages formed. Settling a stage's
+/// requirements ([`optimize`]) rebuilds its sorts, and a rebuilt Top-K gets a new
+/// filter, which no source read: it published its threshold to nobody, and its
+/// sources read every row. A filter its source took before has no publisher
+/// any more; [`super::source::retain_live_filters`] drops it once the plan is
+/// final.
+fn push_dynamic_filters(
+    stage: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if !super::source::dynamic_filters_enabled(config) {
+        return Ok(stage);
+    }
+    FilterPushdown::new_post_optimization().optimize(stage, config)
+}
+
 pub(super) fn finalize(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
@@ -145,6 +164,7 @@ pub(super) fn finalize(
                 return internal_err!("owner stage must be local during planning");
             };
             let input = optimize(Arc::clone(&stage.plan), config)?;
+            let input = push_dynamic_filters(input, config)?;
             let boundary = super::owner_boundary(input, stage.query_id, stage.num)?;
             Ok(Transformed::new(
                 Arc::new(PlanningInput::OwnerStage(boundary)) as Arc<dyn ExecutionPlan>,

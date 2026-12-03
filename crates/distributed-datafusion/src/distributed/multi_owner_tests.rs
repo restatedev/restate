@@ -1512,3 +1512,91 @@ async fn partial_aggregation_reduces_transfer_without_changing_storage_work() {
         eprintln!("m2_filter parallelism={parallelism} control={a:?} pushed={b:?}");
     }
 }
+
+/// A Top-K in an owner's stage publishes its threshold to that stage's sources,
+/// which drop the rows it would discard: planning the stages rebuilds the Top-K
+/// with a filter of its own, which must reach the sources again, and the one
+/// they took before must go. Each source reads one live filter, and the stage's
+/// partition read hands the Top-K a fraction of what its sources read.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stage_top_k_filters_reach_their_sources() {
+    let mut fixture = setup().await;
+    let records: Vec<_> = (0..4096)
+        .map(|i| ServiceId::new(None, "measurement", format!("object-{i:05}")))
+        .collect();
+    for store in &mut fixture.stores {
+        let range = store.partition_key_range();
+        let mut tx = store.transaction();
+        for service in &records {
+            if range.contains(&service.partition_key()) {
+                tx.put_user_state(service, &Bytes::from_static(b"k"), Bytes::from_static(b"v"))
+                    .unwrap();
+            }
+        }
+        tx.commit().await.unwrap();
+    }
+    let sql = "SELECT service_key FROM state ORDER BY service_key DESC LIMIT 1";
+    let metric = |line: &str, name: &str| -> u64 {
+        let (_, value) = [format!("[{name}="), format!(" {name}=")]
+            .iter()
+            .find_map(|key| line.split_once(key.as_str()))
+            .unwrap_or_else(|| panic!("{name}: {line}"));
+        let number: String = value
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let scale = match value[number.len()..].trim_start().chars().next() {
+            Some('K') => 1_000.0,
+            Some('M') => 1_000_000.0,
+            _ => 1.0,
+        };
+        (number.parse::<f64>().unwrap() * scale) as u64
+    };
+    for parallelism in [1, 48] {
+        let session = fixture
+            .engine(parallelism)
+            .create_session(SessionOptions::default())
+            .unwrap();
+        assert_sql(session.as_ref(), "top_key", sql, &[&["object-04095"]]).await;
+        let result = session
+            .execute(&format!("EXPLAIN ANALYZE {sql}"), QueryOptions {})
+            .await
+            .unwrap();
+        let batches = result.stream.try_collect::<Vec<_>>().await.unwrap();
+        let plan: String = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).flat_map(move |row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(move |column| array_value_to_string(column, row).unwrap())
+                })
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines: Vec<_> = plan.lines().collect();
+        let reads: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("PartitionReadExec"))
+            .collect();
+        assert_eq!(reads.len(), 3, "a_read_per_owner: {plan}");
+        for (at, read) in reads {
+            // The legacy state layout holds every row; the scoped one none.
+            let scan = lines[at..]
+                .iter()
+                .find(|line| line.contains("TableScanExec: table=state.legacy"))
+                .unwrap();
+            assert!(
+                scan.contains("dynamic_filters=1,"),
+                "one_live_filter: {scan}"
+            );
+            let (passed, scanned) = (metric(read, "output_rows"), metric(scan, "read_rows"));
+            assert!(
+                scanned >= 1000 && passed * 10 < scanned,
+                "the_filter_drops_rows ({parallelism} lanes): {passed} of {scanned}\n{plan}"
+            );
+        }
+    }
+}

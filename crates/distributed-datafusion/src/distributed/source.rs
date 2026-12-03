@@ -1378,6 +1378,26 @@ impl ConfigExtension for DynamicFilterDecision {
     const PREFIX: &'static str = "restate_dynamic_filters";
 }
 
+/// `plan` with only the dynamic filters that `live` names, if it's a source that
+/// reads any other: a filter whose operator a later planning step rebuilt, with
+/// a filter of its own, which it pushed again. Such a filter never changes, so
+/// it only costs its checks. `None` if `plan` keeps every filter it reads.
+pub(super) fn retain_live_filters(
+    plan: &dyn ExecutionPlan,
+    live: &BTreeSet<u64>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let source = source_plan(plan)?;
+    let is_live = |filter: &&Arc<dyn PhysicalExpr>| {
+        filter.expression_id().is_some_and(|id| live.contains(&id))
+    };
+    if source.dynamic.iter().all(|filter| is_live(&filter)) {
+        return None;
+    }
+    let mut source = source.clone();
+    source.dynamic.retain(|filter| is_live(&filter));
+    Some(source.into_plan())
+}
+
 fn source_plan(plan: &dyn ExecutionPlan) -> Option<&SourcePlan> {
     plan.downcast_ref::<TableScanExec>()
         .map(|plan| &plan.0)
