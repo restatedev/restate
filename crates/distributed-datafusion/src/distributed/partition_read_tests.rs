@@ -970,6 +970,171 @@ async fn an_abandoned_read_can_admit_after_its_query_ended() {
     );
 }
 
+/// `state`, read through its two layouts by two lanes over six partitions. Each
+/// partition merges its layouts in key order, and each lane its partitions, so
+/// a page in key order sorts nothing: the LIMIT reaches every layout's read,
+/// which stops after the page's rows. A Top-K whose order starts with the key
+/// stops reading once a row past its page reaches it, through a filter the
+/// reads can't check too; its dynamic filter, which would hide every such row,
+/// stays out of the reads. Other Top-Ks keep theirs. The rows are V1's.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layouts_merge_in_key_order() {
+    use restate_storage_api::state_table::WriteStateTable;
+    use restate_types::Scope;
+    use restate_types::identifiers::{ServiceId, WithPartitionKey};
+    use restate_types::sharding::KeyRange;
+
+    use crate::mocks::{differential_sessions_over, rows};
+
+    const PARTITIONS: u64 = 6;
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let step = u64::MAX / PARTITIONS;
+    let mut stores = Vec::new();
+    let mut partitions = Vec::new();
+    for p in 0..PARTITIONS {
+        let id = PartitionId::from(p as u16);
+        let end = if p + 1 == PARTITIONS {
+            u64::MAX
+        } else {
+            step * (p + 1) - 1
+        };
+        let partition = Partition::new(id, KeyRange::new(step * p, end));
+        stores.push(manager.open(&partition, None).await.unwrap());
+        partitions.push((id, partition));
+    }
+    // Unscoped objects in the legacy layout, scoped ones in the other, one
+    // state entry each, in the partition that owns its key.
+    let unscoped = (0..240).map(|n| ServiceId::new(None, "Counter", format!("o{n}")));
+    let scoped = (0..60).map(|n| {
+        let scope = Scope::try_non_interned(&format!("t{n}")).unwrap();
+        ServiceId::new(Some(scope), "Counter", "o")
+    });
+    let mut transactions: Vec<_> = stores.iter_mut().map(|store| store.transaction()).collect();
+    let mut total = 0;
+    for id in unscoped.chain(scoped) {
+        let owner = (id.partition_key() / step).min(PARTITIONS - 1) as usize;
+        transactions[owner]
+            .put_user_state(&id, &Bytes::from_static(b"count"), "1")
+            .unwrap();
+        total += 1;
+    }
+    for mut transaction in transactions {
+        transaction.commit().await.unwrap();
+    }
+    let [old, new] = differential_sessions_over(&manager, partitions).await;
+    let read_rows = |analyzed: &str| -> u64 {
+        analyzed
+            .lines()
+            .filter(|line| line.contains("TableScanExec"))
+            .map(|line| {
+                let (_, value) = line.split_once("read_rows=").expect(line);
+                let digits = value.find(|c: char| !c.is_ascii_digit()).unwrap();
+                value[..digits].parse::<u64>().unwrap()
+            })
+            .sum()
+    };
+    let columns = "SELECT partition_key, service_key, scope FROM state";
+    for (order, page, plan_has, rows_read) in [
+        // Key order needs no sort; each layout of each partition reads 3 rows.
+        (
+            "ORDER BY partition_key",
+            "LIMIT 3",
+            "fetch=3",
+            PARTITIONS * 3 * 2,
+        ),
+        // A Top-K stops once its rows are found; each layout of each partition
+        // reads only the few rows its buffers hold until then.
+        (
+            "ORDER BY partition_key, service_key",
+            "LIMIT 3",
+            "sort_prefix=[partition_key@0 ASC NULLS LAST]",
+            PARTITIONS * 2 * 4,
+        ),
+        // So it does through a filter that only the plan checks, which keeps
+        // about a third of the rows.
+        (
+            "WHERE length(service_key) = 3 ORDER BY partition_key, service_key",
+            "LIMIT 3",
+            "sort_prefix=[partition_key@0 ASC NULLS LAST]",
+            total / 3,
+        ),
+        // Every row, merged in key order.
+        ("ORDER BY partition_key", "", "PartitionReadExec", total),
+    ] {
+        let sql = format!("{columns} {order} {page}");
+        let plan = rows(new.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        let sorts = plan.matches("SortExec").count();
+        assert!(
+            plan.contains(plan_has)
+                && plan.matches("TableScanExec").count() == 2
+                && sorts == usize::from(plan_has.starts_with("sort_prefix"))
+                && !plan.contains("dynamic_filters"),
+            "layouts_merge_in_key_order: {sql}\n{plan}"
+        );
+        let analyzed = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert!(
+            read_rows(&analyzed) <= rows_read,
+            "reads_stop_after_the_page: {sql}\n{analyzed}"
+        );
+        let found = rows(new.as_ref(), &sql).await;
+        assert_eq!(
+            found,
+            rows(old.as_ref(), &sql).await,
+            "rows_match_v1: {sql}"
+        );
+        assert_eq!(
+            found.len() as u64,
+            if page.is_empty() { total } else { 3 },
+            "{sql}"
+        );
+    }
+    // A Top-K whose order doesn't start with the key reads every row, and its
+    // filter drops most of them in the reads: about a tenth pass, depending on
+    // how far the reads are ahead when the Top-K raises its threshold.
+    let sql = format!("{columns} ORDER BY service_key, partition_key LIMIT 3");
+    let plan = rows(new.as_ref(), &format!("EXPLAIN {sql}"))
+        .await
+        .concat()
+        .join("\n");
+    assert_eq!(
+        plan.matches("dynamic_filters=1").count(),
+        2,
+        "keeps_its_filter: {sql}\n{plan}"
+    );
+    let analyzed = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+        .await
+        .concat()
+        .join("\n");
+    let passed: u64 = analyzed
+        .lines()
+        .find(|line| line.contains("PartitionReadExec"))
+        .and_then(|line| line.split_once("output_rows="))
+        .and_then(|(_, value)| {
+            value
+                .split(|c: char| !c.is_ascii_digit())
+                .next()?
+                .parse()
+                .ok()
+        })
+        .expect(&analyzed);
+    assert!(
+        read_rows(&analyzed) == total && passed * 2 < total,
+        "the_filter_drops_rows_in_the_reads: {sql}\n{analyzed}"
+    );
+    assert_eq!(
+        rows(new.as_ref(), &sql).await,
+        rows(old.as_ref(), &sql).await,
+        "rows_match_v1: {sql}"
+    );
+}
+
 /// Two lanes over six partitions, each lane reading its three at once. An
 /// ordered page, through the entry index or in key order, merges each lane's
 /// partitions in their read order: nothing sorts, the page's LIMIT reaches

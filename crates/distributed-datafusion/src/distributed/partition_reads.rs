@@ -8,22 +8,24 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! A compact, single-partition template, run once per storage partition within
-//! that partition's admitted scope. Native operators inside the template share
-//! its TaskContext and snapshot; an index-to-primary pipeline can use the same
-//! capability for both accesses.
+//! A compact template, run once per storage partition within that partition's
+//! admitted scope. Native operators inside the template share its TaskContext
+//! and snapshot; an index-to-primary pipeline can use the same capability for
+//! both accesses. A template can have several outputs, such as a table's two
+//! layouts, which then read the same snapshot.
 //!
 //! A node reads all of its partitions of a read at once, each in a task of its
-//! own. The lanes bound the CPU parallelism of the operators above: each lane
-//! merges its partitions' rows in the template's order, or, without one,
-//! interleaves them as they come.
+//! own. The lanes bound the CPU parallelism of the operators above. Rows come
+//! together in the template's order wherever it has one: a partition merges
+//! its template's outputs, and a lane merges its partitions. Without an order,
+//! they interleave as they come.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, Statistics, exec_err, plan_err};
+use datafusion::common::{Result, Statistics, exec_err, internal_err, plan_err};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
@@ -118,23 +120,22 @@ impl PartitionReadExec {
         })
     }
 
-    /// The orders of each lane's rows: the template's own. A lane of one storage
-    /// partition keeps all of them; a lane of several merges its partitions by the
-    /// first, which then holds, as DataFusion's own merge does. So do the orders
-    /// that differ from it, or from its start, only in where NULLs go: a template
-    /// declares those only on columns that are never NULL, as a key-ordered read
-    /// does, so they're the same order of rows.
+    /// The orders of each lane's rows: the template's own, which each of its
+    /// outputs delivers. A lane of one storage partition, with a template of one
+    /// output, keeps all of them. Otherwise rows are merged, a partition's outputs
+    /// and a lane's partitions, by the first, which then holds, as DataFusion's
+    /// own merge does. So do the orders that differ from it, or from its start,
+    /// only in where NULLs go: a template declares those only on columns that are
+    /// never NULL, as a key-ordered read does, so they're the same order of rows.
     fn lane_orderings(
         input: &Arc<dyn ExecutionPlan>,
         lanes: usize,
         partitions: usize,
     ) -> Vec<LexOrdering> {
         let properties = input.properties();
-        if properties.output_partitioning().partition_count() != 1 {
-            return Vec::new();
-        }
         let orderings = properties.equivalence_properties().oeq_class();
-        let Some(first) = orderings.first().filter(|_| lanes != partitions) else {
+        let merged = lanes != partitions || properties.output_partitioning().partition_count() != 1;
+        let Some(first) = orderings.first().filter(|_| merged) else {
             return orderings.iter().cloned().collect();
         };
         let same_rows = |ordering: &&LexOrdering| {
@@ -246,7 +247,8 @@ impl PartitionReadExec {
 
     /// One storage partition's rows, at most the read's fetch of them: a fresh
     /// copy of the template run in its own task, within the partition's
-    /// admitted scope. Dropping the stream stops the task.
+    /// admitted scope, its outputs merged in the read's order if it has one.
+    /// Dropping the stream stops the task.
     fn read(
         &self,
         partition: PartitionId,
@@ -255,7 +257,8 @@ impl PartitionReadExec {
         collector: &Option<Arc<AnalyzeCollector>>,
     ) -> SendableRecordBatchStream {
         let input = Arc::clone(&self.input);
-        let remaining = self.fetch.unwrap_or(usize::MAX);
+        let (fetch, ordering) = (self.fetch, self.orderings.first().cloned());
+        let remaining = fetch.unwrap_or(usize::MAX);
         let (context, opened, collector) = (Arc::clone(context), opened.clone(), collector.clone());
         let mut output = RecordBatchReceiverStream::builder(self.schema(), 1);
         let tx = output.tx();
@@ -298,7 +301,28 @@ impl PartitionReadExec {
                 let tx = tx.clone();
                 let run = async move {
                     let mut remaining = remaining;
-                    let mut stream = execute_stream(Arc::clone(&executed), scoped_context)?;
+                    let outputs = executed
+                        .properties()
+                        .output_partitioning()
+                        .partition_count();
+                    let mut stream = match &ordering {
+                        Some(ordering) if outputs > 1 => {
+                            let streams = (0..outputs)
+                                .map(|output| executed.execute(output, Arc::clone(&scoped_context)))
+                                .collect::<Result<_>>()?;
+                            // Only the copy's operators report what it did.
+                            let metrics = BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+                            merge(
+                                streams,
+                                ordering,
+                                &scoped_context,
+                                fetch,
+                                metrics,
+                                format!("PartitionReadExec[{partition}]"),
+                            )?
+                        }
+                        _ => execute_stream(Arc::clone(&executed), scoped_context)?,
+                    };
                     let mut ended = false;
                     while remaining > 0 {
                         let Some(batch) = stream.next().await else {
@@ -356,6 +380,33 @@ impl PartitionReadExec {
         });
         output.build()
     }
+}
+
+/// `streams`, each in `ordering`, as one stream in that order, which ends once it
+/// has `fetch` rows. The batches it holds count against the query's memory pool
+/// as `consumer`'s.
+fn merge(
+    streams: Vec<SendableRecordBatchStream>,
+    ordering: &LexOrdering,
+    context: &TaskContext,
+    fetch: Option<usize>,
+    metrics: BaselineMetrics,
+    consumer: String,
+) -> Result<SendableRecordBatchStream> {
+    let Some(schema) = streams.first().map(|stream| stream.schema()) else {
+        return internal_err!("merge of no streams");
+    };
+    StreamingMergeBuilder::new()
+        .with_schema(schema)
+        .with_streams(streams)
+        .with_expressions(ordering)
+        .with_metrics(metrics)
+        .with_batch_size(context.session_config().batch_size())
+        .with_fetch(fetch)
+        .with_reservation(
+            MemoryConsumer::new(consumer).register(&context.runtime_env().memory_pool),
+        )
+        .build()
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -569,20 +620,11 @@ impl ExecutionPlan for PartitionReadExec {
         let metrics = BaselineMetrics::new(&self.metrics, lane);
         let rows = match (reads.len(), self.orderings.first()) {
             (1, _) => reads.pop().expect("one partition"),
-            // Several partitions merge by the order the lane declares.
+            // Several partitions merge by the order the lane declares. The merge
+            // ends, and drops the reads, once it has the fetch's rows.
             (_, Some(ordering)) => {
-                let reservation = MemoryConsumer::new(format!("PartitionReadExec[{lane}]"))
-                    .register(&context.runtime_env().memory_pool);
-                // Ends, and drops the reads, once it has the fetch's rows.
-                return StreamingMergeBuilder::new()
-                    .with_streams(reads)
-                    .with_schema(self.schema())
-                    .with_expressions(ordering)
-                    .with_metrics(metrics)
-                    .with_batch_size(context.session_config().batch_size())
-                    .with_fetch(self.fetch)
-                    .with_reservation(reservation)
-                    .build();
+                let consumer = format!("PartitionReadExec[lane {lane}]");
+                return merge(reads, ordering, &context, self.fetch, metrics, consumer);
             }
             (_, None) => Box::pin(RecordBatchStreamAdapter::new(
                 self.schema(),
