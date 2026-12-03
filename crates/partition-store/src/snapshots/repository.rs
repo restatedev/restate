@@ -845,8 +845,9 @@ impl SnapshotRepository {
     /// snapshots that no longer need to be retained following the metadata update.
     /// If cleanup fails, these snapshots will be orphaned until cleaned up by the sweeper.
     ///
-    /// Returns `None` if the snapshot is superseded: it is not newer than every snapshot already
-    /// in `current`, so publishing it would move the pointer backwards.
+    /// Returns `None` if the snapshot is superseded: it is older than a snapshot already in
+    /// `current`, so publishing it would move the pointer backwards. A snapshot at the same LSN is
+    /// published and refreshes the pointer.
     fn build_latest_v2(
         &self,
         snapshot: &PartitionSnapshotMetadata,
@@ -865,14 +866,6 @@ impl SnapshotRepository {
                 .iter()
                 .map(|s| s.min_applied_lsn)
                 .fold(current.min_applied_lsn, Lsn::max);
-            if snapshot.min_applied_lsn == newest_lsn {
-                // An idle partition: nothing was applied since the latest snapshot.
-                debug!(
-                    snapshot_lsn = %snapshot.min_applied_lsn,
-                    "A snapshot at this LSN is already published; not publishing a duplicate"
-                );
-                return None;
-            }
             if snapshot.min_applied_lsn < newest_lsn {
                 // Only a writer that lost its lease mid-upload can get here.
                 warn!(
@@ -2103,15 +2096,23 @@ mod tests {
         };
         let current = mock_latest_snapshot(&newest);
 
-        // Lower and equal LSNs are both abandoned.
-        for lsn in [50, 100] {
-            let mut late = mock_snapshot_metadata("/data.sst".to_owned(), "/".to_owned(), 0);
-            late.min_applied_lsn = Lsn::new(lsn);
-            assert!(
-                repository.build_latest_v2(&late, Some(&current)).is_none(),
-                "a snapshot that is not newer than latest must be abandoned"
-            );
-        }
+        // An older LSN is abandoned.
+        let mut late = mock_snapshot_metadata("/data.sst".to_owned(), "/".to_owned(), 0);
+        late.min_applied_lsn = Lsn::new(50);
+        assert!(
+            repository.build_latest_v2(&late, Some(&current)).is_none(),
+            "a snapshot older than the latest must be abandoned"
+        );
+
+        // An equal LSN is published like any newer snapshot, refreshing the pointer. This keeps
+        // an idle partition's snapshot interval from being due again on every check tick.
+        let mut equal = mock_snapshot_metadata("/data.sst".to_owned(), "/".to_owned(), 0);
+        equal.min_applied_lsn = Lsn::new(100);
+        let (latest, evicted) = repository.build_latest_v2(&equal, Some(&current)).unwrap();
+        assert_eq!(latest.snapshot_id, equal.snapshot_id);
+        assert_eq!(latest.created_at, equal.created_at);
+        assert_eq!(latest.min_applied_lsn, Lsn::new(100));
+        assert!(evicted.is_empty());
 
         // A latest.json whose top-level pointer already regressed behind its retained list (as an
         // older release could write) is judged by the newest retained snapshot.
