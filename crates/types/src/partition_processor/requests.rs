@@ -266,7 +266,6 @@ pub struct Probe {
     pub partition_id: PartitionId,
     /// Any key of the partition; routes the probe to its leader.
     pub partition_key: PartitionKey,
-    pub payload_size: u32,
 }
 
 impl WithPartitionKey for Probe {
@@ -283,7 +282,6 @@ impl PartitionProcessorRpc for Probe {
         ProbeRpcRequest {
             header,
             partition_id: self.partition_id,
-            payload_size: self.payload_size,
             sent_at: NanosSinceEpoch::from_system_now(),
         }
     }

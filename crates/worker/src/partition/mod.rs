@@ -1413,7 +1413,6 @@ where
             }
             v2::CommandKind::Probe => {
                 ProbeContext {
-                    txn,
                     my_node_id: self.node_ctx.my_node_id(),
                     action_collector,
                 }

@@ -16,7 +16,6 @@ use serde::Serialize;
 
 use restate_types::errors::{GenericError, IdDecodeError, InvocationError};
 use restate_types::identifiers::{DeploymentId, PartitionId};
-use restate_types::net::partition_processor::MAX_PROBE_PAYLOAD_SIZE;
 use restate_types::schema::invocation_target::InputValidationError;
 use restate_util_string::RestrictedValueError;
 use restate_util_time::FriendlyDuration;
@@ -126,8 +125,6 @@ pub(crate) enum HandlerError {
     BadScopeValue(RestrictedValueError),
     #[error("partition {0} not found")]
     PartitionNotFound(PartitionId),
-    #[error("probe payload size {0} exceeds the maximum of {MAX_PROBE_PAYLOAD_SIZE} bytes")]
-    ProbePayloadTooLarge(u32),
     #[error("partition {0} does not accept probes yet. You may retry the request later.")]
     ProbeDisabled(PartitionId),
     #[error("probe failed after {0} attempt(s): {1}")]
@@ -210,7 +207,6 @@ impl HandlerError {
             | HandlerError::InvalidLimitKey(_)
             | HandlerError::BadScopeValue(_)
             | HandlerError::BadRequestBody(_)
-            | HandlerError::ProbePayloadTooLarge(_)
             | HandlerError::BadPath(_) => StatusCode::BAD_REQUEST,
             HandlerError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             HandlerError::NotReady => StatusCode::from_u16(470).unwrap(),
