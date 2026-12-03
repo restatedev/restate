@@ -1019,8 +1019,8 @@ async fn limits_keep_joins_shard_local_when_the_preserved_rows_suffice() {
     // only its own execution's admissions.
     let gate = Arc::new(AdmissionGate::new("SELECT l.id, s.id"));
     let (fixture, captures) = cross_schema_fixture_with(Some(Arc::clone(&gate))).await;
-    // One lane per owner group and production-sized batches, so a lane hands over
-    // a partition's rows without waiting and stopping early is observable.
+    // One lane per owner group, which reads all of its owner's partitions at
+    // once, and production-sized batches.
     let env = environment(1, 8192).with_distributed_execution(fixture.network.clone());
     env.register_tables(UserTables::new(
         fixture.partitions.clone(),
@@ -1039,16 +1039,16 @@ async fn limits_keep_joins_shard_local_when_the_preserved_rows_suffice() {
     let among = |rows| Some(Valid::Among(rows));
     #[rustfmt::skip]
     let mut cases: Vec<LimitCase> = vec![
-        // Any 3 preserved rows give 3 rows: each owner opens at most one partition
-        // of 4, and an owner that starts after the limit is met opens none.
-        (format!("{left} LIMIT 3"), 3, among(&all_left), Some(1..=3)),
-        ("SELECT l.id, s.id FROM sys_invocation_state l RIGHT JOIN sys_invocation_status s ON l.id = s.id LIMIT 3".to_owned(), 3, None, Some(1..=3)),
-        (format!("{view} LIMIT 3"), 3, among(&all_view), Some(1..=3)),
+        // Any 3 preserved rows give 3 rows: each owner opens all of its partitions
+        // at once, each once, and an owner that starts after the limit is met
+        // opens none.
+        (format!("{left} LIMIT 3"), 3, among(&all_left), Some(1..=8)),
+        ("SELECT l.id, s.id FROM sys_invocation_state l RIGHT JOIN sys_invocation_status s ON l.id = s.id LIMIT 3".to_owned(), 3, None, Some(1..=8)),
+        (format!("{view} LIMIT 3"), 3, among(&all_view), Some(1..=8)),
         // An OFFSET needs its skipped rows too.
         (format!("{left} LIMIT 3 OFFSET 30"), 2, among(&all_left), Some(8..=8)),
-        // Inner JOINs bound no input; an owner stops once it produced 3 rows, which
-        // takes two partitions of 2.
-        (format!("{inner} LIMIT 3"), 3, among(&all_inner), Some(2..=6)),
+        // Inner JOINs bound no input; 3 rows take two partitions of 2.
+        (format!("{inner} LIMIT 3"), 3, among(&all_inner), Some(2..=8)),
         // A smaller bound on the preserved side selects rows globally.
         ("SELECT s.id, l.id FROM (SELECT id FROM sys_invocation_status LIMIT 1) s LEFT JOIN sys_invocation_state l ON s.id = l.id LIMIT 3".to_owned(), 1, among(&all_left), None),
         // So does any bound on the other side.
@@ -1174,14 +1174,14 @@ async fn limits_keep_joins_shard_local_when_the_preserved_rows_suffice() {
 /// population: partition `p` adds `p + 1` invocations that join nothing, and
 /// on even partitions one of its two joined invocations targets a service the
 /// query's filter rejects. Under EXPLAIN ANALYZE, with one lane per owner,
-/// which runs each partition's copy in turn, and with a lane per partition,
-/// each owner's stage shows exactly its own partitions' counts, every copy
-/// merged once: its scan read every status, its filter kept the qualifying
-/// ones, and its LEFT JOIN output each of those once. (A LEFT JOIN, because it
-/// reads all of its left side; an inner sort-merge join stops reading once the
-/// other side has no more rows.) Each stage is the one task its owner installed
-/// for this query, every task completes, and no metric shows as missing,
-/// partial, ambiguous or truncated.
+/// which runs all of its partitions' copies at once, and with a lane per
+/// partition, each owner's stage shows exactly its own partitions' counts,
+/// every copy merged once: its scan read every status, its filter kept the
+/// qualifying ones, and its LEFT JOIN output each of those once. (A LEFT JOIN,
+/// because it reads all of its left side; an inner sort-merge join stops
+/// reading once the other side has no more rows.) Each stage is the one task
+/// its owner installed for this query, every task completes, and no metric
+/// shows as missing, partial, ambiguous or truncated.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn operators_below_the_partition_reads_report_every_copy() {
     let (mut fixture, captures) = cross_schema_fixture().await;
@@ -1222,8 +1222,8 @@ async fn operators_below_the_partition_reads_report_every_copy() {
         counts[2] += scanned - usize::from(rejected);
     }
     assert_eq!(expected.len(), 3);
-    // One lane per owner, which runs a fresh copy for each of its partitions
-    // in turn; then a lane per partition.
+    // One lane per owner, which runs a fresh copy for each of its partitions,
+    // all at once; then a lane per partition.
     for target_partitions in [1, 4] {
         let env =
             environment(target_partitions, 1).with_distributed_execution(fixture.network.clone());

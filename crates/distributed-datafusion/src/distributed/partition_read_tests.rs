@@ -52,14 +52,14 @@ struct CaptureSource {
     gate: Option<Arc<Gate>>,
 }
 
-/// Parks the `park_at`-th requirements call, which a lane makes after checking
-/// that its consumer is still there and before it asks for a snapshot, until
-/// the test releases it, drops the release's sender, or 10 s pass. It traces
-/// which.
+/// Parks the `park_at`-th requirements call, which a partition's read makes after
+/// checking that its consumer is still there and before it asks for a snapshot,
+/// until the test releases it, drops the release's sender, or 10 s pass. It
+/// traces which.
 ///
 /// The first call waits until the `park_at`-th arrives (or 10 s pass): the
-/// first lane's query can't end before another lane has passed its check, however
-/// the lanes are scheduled.
+/// first read's query can't end before another read has passed its check, however
+/// the reads are scheduled.
 #[derive(Debug)]
 struct Gate {
     calls: AtomicUsize,
@@ -281,7 +281,7 @@ struct Admission {
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consumers() {
+async fn partition_scopes_share_layouts_and_cancel_idle_consumers() {
     RocksDbManager::init();
     let core = TestCoreEnv::create_with_single_node(1, 1).await;
     let stores = PartitionStoreManager::create(true).await.unwrap();
@@ -365,33 +365,12 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
         gate: None,
     }));
     let admissions = Arc::new(Mutex::new(Vec::<Admission>::new()));
-    // The invariant: the most snapshots of one execution live at once, by
-    // execution, at every admission, late ones included.
-    let per_execution = Arc::new(Mutex::new(HashMap::<Execution, usize>::new()));
-    // Diagnostics: the most snapshots live at once across executions, a
-    // bounded trace of what the dispatcher saw, and the live snapshots, by
-    // query and partition, whenever more than two were live.
-    let peak = Arc::new(Mutex::new(0usize));
-    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
-    let exceeded = Arc::new(Mutex::new(Vec::<String>::new()));
     let (opened, mut opened_rx) = mpsc::unbounded_channel::<Execution>();
     let stop = CancellationToken::new();
     let dispatch = tokio::spawn({
         let admissions = Arc::clone(&admissions);
-        let per_execution = Arc::clone(&per_execution);
-        let peak = Arc::clone(&peak);
-        let trace = Arc::clone(&trace);
-        let exceeded = Arc::clone(&exceeded);
         let stop = stop.clone();
         async move {
-            let started = std::time::Instant::now();
-            let event = move |text: String| {
-                let mut trace = trace.lock();
-                if trace.len() < 400 {
-                    trace.push(format!("{:>8}us {text}", started.elapsed().as_micros()));
-                }
-            };
-            let mut active = Vec::new();
             let mut admitted_reads = 0;
             loop {
                 let command = tokio::select! {
@@ -404,7 +383,6 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
                     Some(ProcessorsManagerCommand::ReadPartition(request)) => request,
                     // A barrier: it is answered after every read queued before it.
                     Some(ProcessorsManagerCommand::GetState(reply)) => {
-                        event("barrier".to_owned());
                         let _ = reply.send(Default::default());
                         continue;
                     }
@@ -416,13 +394,6 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
                 if admitted_reads > ADMISSIONS {
                     break Err(format!("more than {ADMISSIONS} admissions"));
                 }
-                let identity = format!(
-                    "p{} ts={:?} sql={:?}",
-                    u16::from(request.partition),
-                    request.metadata.query_ts,
-                    request.metadata.redacted_sql
-                );
-                event(format!("admit {identity}"));
                 let store = stores.get_partition_store(request.partition).await.unwrap();
                 assert!(
                     request.capture.storage && request.capture.invoker && request.capture.scheduler
@@ -431,38 +402,7 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
                 assert!(request.require_leader);
                 let cancel = CancellationToken::new();
                 let (read, closed) = store.query_read(cancel.clone()).unwrap();
-                active.retain_mut(
-                    |(_, live, completion): &mut (
-                        Execution,
-                        String,
-                        Pin<Box<WaitForCancellationFutureOwned>>,
-                    )| {
-                        let open = completion.as_mut().now_or_never().is_none();
-                        if !open {
-                            event(format!("closed {live}"));
-                        }
-                        open
-                    },
-                );
                 let admitted = execution(&request.metadata);
-                active.push((admitted.clone(), identity.clone(), Box::pin(read.closed())));
-                let live = active.iter().filter(|(of, ..)| *of == admitted).count();
-                {
-                    let mut per_execution = per_execution.lock();
-                    let peak = per_execution.entry(admitted.clone()).or_default();
-                    *peak = (*peak).max(live);
-                }
-                {
-                    let mut peak = peak.lock();
-                    *peak = (*peak).max(active.len());
-                }
-                if active.len() > 2 {
-                    exceeded.lock().push(format!(
-                        "{} live at the admission of {identity}: {:#?}",
-                        active.len(),
-                        active.iter().map(|(_, live, _)| live).collect::<Vec<_>>()
-                    ));
-                }
                 admissions.lock().push(Admission {
                     partition: request.partition,
                     metadata: request.metadata,
@@ -503,26 +443,18 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
     // Every execution has its own identity, though the session is the same
     // and the clock may be mocked.
     let mut executions = BTreeSet::new();
-    let bounded = |after: &str| {
-        let per_execution = per_execution.lock().clone();
-        assert!(
-            per_execution.values().all(|&live| live <= 2),
-            "parallelism_bounds_actual_snapshot_lifetimes_per_execution: after {after}: \
-             {per_execution:#?}\nglobal peak (diagnostic): {}\nexceeded: {:#?}\ntrace:\n{}",
-            *peak.lock(),
-            exceeded.lock(),
-            trace.lock().join("\n")
-        );
-    };
+    // How many partitions each query admits: reads open all of their
+    // partitions at once, each once, and a LIMIT can end its query before some
+    // are admitted.
     #[rustfmt::skip]
     let cases = [
-        ("SELECT * FROM state LIMIT 10", 10, 2),
-        ("SELECT * FROM state LIMIT 0", 0, 0),
-        ("SELECT * FROM state WHERE value_utf8 = 'wanted' LIMIT 1", 1, 24),
-        ("SELECT partition_key FROM state ORDER BY partition_key DESC LIMIT 1 OFFSET 1", 1, 24),
-        ("SELECT COUNT(*) FROM state", 1, 24),
+        ("SELECT * FROM state LIMIT 10", 10, 1..=24),
+        ("SELECT * FROM state LIMIT 0", 0, 0..=0),
+        ("SELECT * FROM state WHERE value_utf8 = 'wanted' LIMIT 1", 1, 1..=24),
+        ("SELECT partition_key FROM state ORDER BY partition_key DESC LIMIT 1 OFFSET 1", 1, 24..=24),
+        ("SELECT COUNT(*) FROM state", 1, 24..=24),
     ];
-    for (sql, expected_rows, max_scopes) in cases {
+    for (sql, expected_rows, scopes) in cases {
         let result = session.execute(sql, QueryOptions {}).await.unwrap();
         let metadata = result.metadata;
         let current = execution(&metadata);
@@ -570,13 +502,10 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
                 .unwrap();
         }
         assert!(
-            admitted.len() <= max_scopes,
-            "limit_avoids_opening_later_partitions: {sql}: {}",
+            scopes.contains(&admitted.len()),
+            "reads_admit_their_partitions: {sql}: {}",
             admitted.len()
         );
-        if max_scopes == 24 && !sql.contains("WHERE") {
-            assert_eq!(admitted.len(), 24, "full_scan_visits_all_partitions_once");
-        }
         if sql.contains("WHERE") {
             assert!(
                 admitted.iter().any(|read| u16::from(read.partition) == 23),
@@ -600,7 +529,6 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
                 .await
                 .unwrap();
         }
-        bounded(sql);
         while opened_rx.try_recv().is_ok() {}
     }
     // Keep the result alive but stop polling it. Processor cancellation must
@@ -619,21 +547,21 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
         .unwrap()
         .unwrap()
         .unwrap();
-    // Its two reads, told apart by execution from any late one; the wait is
-    // bounded as a whole.
+    // Its reads of all 24 partitions, admitted though it doesn't pull, told
+    // apart by execution from any late one; the wait is bounded as a whole.
     let by = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut seen = 0;
-    while seen < 2 {
+    while seen < 24 {
         let of = tokio::time::timeout_at(by, opened_rx.recv())
             .await
-            .expect("the idle consumer's two reads are admitted")
+            .expect("the idle consumer's reads are admitted")
             .unwrap();
         seen += usize::from(of == idle);
     }
     let (admitted, late): (Vec<_>, Vec<_>) = std::mem::take(&mut *admissions.lock())
         .into_iter()
         .partition(|read| execution(&read.metadata) == idle);
-    assert_eq!(admitted.len(), 2);
+    assert_eq!(admitted.len(), 24);
     for read in late {
         assert!(executions.contains(&execution(&read.metadata)));
         tokio::time::timeout(Duration::from_secs(5), read.closed)
@@ -670,7 +598,6 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
         error.to_string().contains("cancelled") || stopping.is_some(),
         "cancellation_is_terminal: {error}"
     );
-    bounded("the idle consumer");
     // A worker reports it as a cancelled task failure, through the wire format.
     let reply = crate::distributed::worker::task_reply(
         Err(error),
@@ -701,8 +628,8 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
         ),
     }
     // Final accounting, once nothing more is admitted: a barrier, then the
-    // dispatcher stops and is awaited, every snapshot it took since the last
-    // check closes, and the per-execution bound held to the end.
+    // dispatcher stops and is awaited, and every snapshot it took since the last
+    // check closes.
     let deadline = tokio::time::Instant::now() + FINAL;
     within(deadline, processors.get_state(), "the final barrier")
         .await
@@ -714,17 +641,17 @@ async fn partition_scopes_bound_open_reads_share_layouts_and_cancel_idle_consume
     for read in remaining {
         within(deadline, read.closed, "every snapshot closes").await;
     }
-    bounded("the end");
 }
 
-/// A lane can pass its check that the consumer is still there, then ask for
-/// its snapshot only after the query has ended: here it's held between the two
-/// while another lane satisfies the query's LIMIT, the test's barrier passes,
-/// and the next query holds its two snapshots. Its late snapshot then overlaps
-/// them: per query, at most two snapshots are live, but across queries three
-/// can be, briefly, until the abandoned lane's cancellation drops it.
+/// A partition's read can pass its check that the consumer is still there, then
+/// ask for its snapshot only after the query has ended: here it's held between
+/// the two while other reads satisfy the query's LIMIT, the test's barrier
+/// passes, and the next query holds a snapshot of each of its four partitions.
+/// The late snapshot then overlaps them: per query, at most one snapshot per
+/// partition is live, but across queries five can be, briefly, until the
+/// abandoned read's cancellation drops it.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_abandoned_lane_can_admit_after_its_query_ended() {
+async fn an_abandoned_read_can_admit_after_its_query_ended() {
     RocksDbManager::init();
     let core = TestCoreEnv::create_with_single_node(1, 1).await;
     let stores = PartitionStoreManager::create(true).await.unwrap();
@@ -761,9 +688,9 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
     let (parked, mut parked_rx) = mpsc::unbounded_channel();
     // Dropped on any failure, the sender unblocks a parked gate at once.
     let (release, released) = std::sync::mpsc::channel();
-    // Each admission asks both layouts for their requirements. The first lane
-    // waits at its first call, so the other lane makes the second and third,
-    // and is parked at the third, within its admission.
+    // Each admission asks both layouts for their requirements. The first read
+    // waits at its first call, so other reads make the second and third, and
+    // the one that makes the third is parked there, within its admission.
     let gate = Arc::new(Gate::new(3, parked, released, Arc::clone(&trace)));
     let sources = SourceRegistry::local_only(core.metadata);
     sources.register_processor_reads(processors.clone(), crate::mocks::query_io());
@@ -788,7 +715,7 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
         gate: Some(Arc::clone(&gate)),
     }));
     // The dispatcher: every snapshot it takes, kept until the test sees it
-    // close, and what was live whenever more than two were. Stopped, it
+    // close, and what was live whenever more than four were. Stopped, it
     // returns the snapshots it still saw open.
     let exceeded = Arc::new(Mutex::new(
         Vec::<(Execution, Vec<(Execution, PartitionId)>)>::new(),
@@ -864,7 +791,7 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
                     live,
                     total: active.len(),
                 });
-                if active.len() > 2 {
+                if active.len() > 4 {
                     exceeded.lock().push((
                         admitted.clone(),
                         active
@@ -905,8 +832,8 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
     let engine = DataFusionQueryEngine::from_env(env, None);
     let session = engine.create_session(SessionOptions::default()).unwrap();
 
-    // The first query's LIMIT is met by one lane; the other is held at its
-    // second admission's requirements, after its consumer check.
+    // The first query's LIMIT is met by the reads that aren't held; one is held
+    // at its admission's requirements, after its consumer check.
     let result = session
         .execute("SELECT * FROM state LIMIT 10", QueryOptions {})
         .await
@@ -925,14 +852,14 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
     assert_eq!(rows, 10);
     tokio::time::timeout(Duration::from_secs(10), parked_rx.recv())
         .await
-        .expect("a lane is held within 10 s")
-        .expect("a lane is held between its check and its admission");
+        .expect("a read is held within 10 s")
+        .expect("a read is held between its check and its admission");
     tokio::time::timeout(Duration::from_secs(10), processors.get_state())
         .await
         .unwrap()
         .unwrap();
 
-    // The next query holds two snapshots: its consumer doesn't pull.
+    // The next query holds four snapshots: its consumer doesn't pull.
     let result = session
         .execute("SELECT * FROM state", QueryOptions {})
         .await
@@ -942,15 +869,15 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
     let idle = result.stream;
     let by = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut seen = 0;
-    while seen < 2 {
+    while seen < 4 {
         let (of, _) = tokio::time::timeout_at(by, opened_rx.recv())
             .await
-            .expect("the next execution's two reads are admitted")
+            .expect("the next execution's four reads are admitted")
             .unwrap();
         seen += usize::from(of == next);
     }
 
-    // Released, the abandoned lane admits its snapshot while those two are live.
+    // Released, the abandoned read admits its snapshot while those four are live.
     release.send(()).unwrap();
     let (late, partition) = tokio::time::timeout(Duration::from_secs(10), opened_rx.recv())
         .await
@@ -968,21 +895,21 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
         panic!("one overlap: {exceeded:#?}\n{events:#?}")
     };
     assert_eq!(at, &ended);
-    assert_eq!(live.len(), 3, "{live:?}");
+    assert_eq!(live.len(), 5, "{live:?}");
     assert_eq!(
         live.iter().filter(|(of, _)| *of == next).count(),
-        2,
+        4,
         "{live:?}"
     );
-    // Per execution, at most two at every admission.
+    // Per execution, at most one per partition at every admission.
     assert!(
         !events
             .iter()
-            .any(|event| matches!(event, Event::Admitted { live, .. } if *live > 2)),
+            .any(|event| matches!(event, Event::Admitted { live, .. } if *live > 4)),
         "{events:#?}"
     );
     // The ended execution's first admission, the barrier, then the parked
-    // lane's, whose reply couldn't be sent: the lane had dropped its receiver.
+    // read's, whose reply couldn't be sent: the read had dropped its receiver.
     let barrier = events.iter().position(|event| *event == Event::Barrier);
     let first = events.iter().position(
         |event| matches!(event, Event::Admitted { execution, .. } if *execution == ended),
@@ -1021,7 +948,7 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
             .iter()
             .any(|(of, at, _)| *of == ended && *at == partition)
     );
-    assert!(taken.iter().filter(|(of, ..)| *of == next).count() >= 2);
+    assert!(taken.iter().filter(|(of, ..)| *of == next).count() >= 4);
     stop.cancel();
     let (outcome, open) = within(deadline, dispatch, "the dispatcher stops")
         .await
@@ -1038,7 +965,188 @@ async fn an_abandoned_lane_can_admit_after_its_query_ended() {
     }
     let per_execution = per_execution.lock().clone();
     assert!(
-        per_execution.values().all(|&live| live <= 2),
+        per_execution.values().all(|&live| live <= 4),
         "{per_execution:#?}"
     );
+}
+
+/// Two lanes over six partitions, each lane reading its three at once. An
+/// ordered page, through the entry index or in key order, merges each lane's
+/// partitions in their read order: nothing sorts, the page's LIMIT reaches
+/// every partition's read, and each read stops after the page's rows instead
+/// of reading its partition to the end. Without an order, the partitions'
+/// rows interleave. Either way the rows are V1's.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lanes_merge_their_partitions_and_bound_each_read() {
+    use restate_storage_api::fsm_table::WriteFsmTable;
+    use restate_storage_api::invocation_status_table::{
+        InFlightInvocationMetadata, InvocationStatus, StatusTimestamps, WriteInvocationStatusTable,
+    };
+    use restate_storage_api::vqueue_table::stats::EntryStatistics;
+    use restate_storage_api::vqueue_table::{
+        EntryContext, EntryKey, EntryMetadata, EntryStateRef, Stage, Status, WriteVQueueTable,
+    };
+    use restate_types::config::Configuration;
+    use restate_types::identifiers::{InvocationId, InvocationUuid, WithPartitionKey};
+    use restate_types::invocation::{InvocationTarget, WorkflowHandlerType};
+    use restate_types::partitions::features::PersistedFeatures;
+    use restate_types::sharding::KeyRange;
+    use restate_types::time::MillisSinceEpoch;
+    use restate_types::vqueues::{EntryId, EntryTargetExt, Seq, VQueueId};
+
+    use crate::mocks::{differential_sessions_over, rows};
+
+    const PARTITIONS: u64 = 6;
+    const PER_PARTITION: u64 = 40;
+    const BASE: u64 = 1_744_010_000_000;
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    Configuration::set(config.clone());
+    let mut partitions = Vec::new();
+    for p in 0..PARTITIONS {
+        let id = PartitionId::from(p as u16);
+        let end = if p + 1 == PARTITIONS {
+            u64::MAX
+        } else {
+            1000 * p + 999
+        };
+        let partition = Partition::new(id, KeyRange::new(1000 * p, end));
+        let mut store = manager.open(&partition, None).await.unwrap();
+        store.mark_fully_migrated_to_vqueues().await;
+        store
+            .verify_and_run_migrations(CancellationToken::new(), &config)
+            .await
+            .unwrap();
+        let mut tx = store.transaction();
+        // The partitions' creation times interleave, so that every page takes
+        // rows of several partitions.
+        for n in 0..PER_PARTITION {
+            let id = InvocationId::from_parts(1000 * p + n, InvocationUuid::from_u128(n.into()));
+            let created = MillisSinceEpoch::new(BASE + PARTITIONS * n + p);
+            let target = InvocationTarget::workflow(
+                "Promises",
+                format!("w{p}-{n}"),
+                "promise",
+                WorkflowHandlerType::Shared,
+            );
+            let mut invoked = InFlightInvocationMetadata::mock();
+            invoked.invocation_target = target.clone();
+            invoked.timestamps = StatusTimestamps::init(created);
+            invoked.creation_seq = Some(Seq::new(n + 1));
+            tx.put_invocation_status(&id, &InvocationStatus::Invoked(invoked))
+                .unwrap();
+            let unique = UniqueTimestamp::from_unix_millis_unchecked(created);
+            let key = EntryKey::new(false, unique.to_unix_millis(), n + 1, EntryId::from(id));
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &VQueueId::custom(id.partition_key(), "q"),
+                    target: &target.entry_target_ref(),
+                    origin: Default::default(),
+                },
+                EntryStateRef {
+                    stage: Stage::Running,
+                    status: Status::Started,
+                    entry_key: &key,
+                    metadata: &EntryMetadata::default(),
+                    stats: &EntryStatistics::new(unique, key.run_at()),
+                },
+            );
+        }
+        tx.put_state_machine_features(&PersistedFeatures {
+            vqueues: true,
+            ..Default::default()
+        })
+        .unwrap();
+        tx.commit().await.unwrap();
+        partitions.push((id, partition));
+    }
+    // The V2 session reads in two lanes.
+    let [old, new] = differential_sessions_over(&manager, partitions).await;
+    let total = (PARTITIONS * PER_PARTITION) as usize;
+    let metric = |line: &str, name: &str| -> u64 {
+        let (_, value) = line
+            .split_once(&format!("{name}="))
+            .unwrap_or_else(|| panic!("{name}: {line}"));
+        let digits = value
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(value.len());
+        value[..digits].parse().unwrap()
+    };
+    // Key order is `partition_key` with NULLs first, as key-ordered reads declare
+    // it.
+    for (sql, source) in [
+        (
+            "SELECT id FROM sys_invocation_status ORDER BY created_at DESC LIMIT 3",
+            "IndexScanExec",
+        ),
+        (
+            "SELECT partition_key, id FROM sys_invocation_status \
+             ORDER BY partition_key NULLS FIRST LIMIT 3",
+            "TableScanExec",
+        ),
+    ] {
+        let plan = rows(new.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert!(
+            !plan.contains("SortExec")
+                && plan
+                    .lines()
+                    .any(|line| line.contains("SortPreservingMergeExec")
+                        && line.ends_with("fetch=3"))
+                && plan.contains("PartitionReadExec: partitions=6, parallelism=2, fetch=3")
+                && plan
+                    .lines()
+                    .any(|line| line.contains(source) && line.ends_with("fetch=3")),
+            "lanes_merge_and_pass_the_limit_to_each_read: {sql}\n{plan}"
+        );
+        let analyzed = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        let read = analyzed
+            .lines()
+            .find(|line| line.contains(source))
+            .unwrap_or_else(|| panic!("{analyzed}"));
+        assert!(
+            metric(read, "read_rows") <= PARTITIONS * 3,
+            "each_read_stops_after_the_page: {sql}\n{analyzed}"
+        );
+        let page = rows(new.as_ref(), sql).await;
+        assert_eq!(page.len(), 3, "{sql}");
+        assert_eq!(page, rows(old.as_ref(), sql).await, "rows_match_v1: {sql}");
+    }
+    // Every row, merged in key order, and the newest of an index page past an
+    // OFFSET.
+    for sql in [
+        "SELECT partition_key, id FROM sys_invocation_status ORDER BY partition_key NULLS FIRST",
+        "SELECT id FROM sys_invocation_status ORDER BY created_at DESC LIMIT 4 OFFSET 7",
+        "SELECT COUNT(*) FROM sys_invocation_status",
+    ] {
+        assert_eq!(
+            rows(new.as_ref(), sql).await,
+            rows(old.as_ref(), sql).await,
+            "rows_match_v1: {sql}"
+        );
+    }
+    // Without an order, any rows, each once.
+    let all: BTreeSet<_> = rows(old.as_ref(), "SELECT id FROM sys_invocation_status")
+        .await
+        .into_iter()
+        .collect();
+    assert_eq!(all.len(), total);
+    for (sql, expected) in [
+        ("SELECT id FROM sys_invocation_status LIMIT 5", 5),
+        ("SELECT id FROM sys_invocation_status", total),
+    ] {
+        let found = rows(new.as_ref(), sql).await;
+        let unique: BTreeSet<_> = found.iter().cloned().collect();
+        assert!(
+            found.len() == expected && unique.len() == expected && unique.is_subset(&all),
+            "{sql}: {found:?}"
+        );
+    }
 }

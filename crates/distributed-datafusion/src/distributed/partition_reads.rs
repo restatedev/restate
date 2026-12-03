@@ -8,9 +8,15 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! A compact, single-partition template executed within bounded admitted scopes.
-//! Native operators inside the template share its TaskContext and snapshot; an
-//! index-to-primary pipeline can use the same capability for both accesses.
+//! A compact, single-partition template, run once per storage partition within
+//! that partition's admitted scope. Native operators inside the template share
+//! its TaskContext and snapshot; an index-to-primary pipeline can use the same
+//! capability for both accesses.
+//!
+//! A node reads all of its partitions of a read at once, each in a task of its
+//! own. The lanes bound the CPU parallelism of the operators above: each lane
+//! merges its partitions' rows in the template's order, or, without one,
+//! interleaves them as they come.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -18,6 +24,7 @@ use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, Statistics, exec_err, plan_err};
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
 use datafusion::physical_plan::execution_plan::{
@@ -28,14 +35,15 @@ use datafusion::physical_plan::filter_pushdown::{
 };
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
+use datafusion::physical_plan::sorts::streaming_merge::StreamingMergeBuilder;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
-    execute_stream,
+    DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, Partitioning,
+    PhysicalExpr, PlanProperties, execute_stream,
 };
 use futures::StreamExt;
 use tokio::time::Instant;
@@ -110,21 +118,21 @@ impl PartitionReadExec {
         })
     }
 
-    /// The order of each lane's rows: the template's own output order, when every
-    /// lane reads exactly one storage partition. The order holds within a storage
-    /// partition, not across the partitions a lane concatenates, so lanes that
-    /// concatenate keep none. The configured lanes still bound how many partitions
-    /// are read at once.
+    /// The orders of each lane's rows: the template's own. A lane of one storage
+    /// partition keeps all of them; a lane of several merges its partitions by the
+    /// first, the only one that then holds, as DataFusion's own merge does.
     fn lane_orderings(
         input: &Arc<dyn ExecutionPlan>,
         lanes: usize,
         partitions: usize,
     ) -> Vec<LexOrdering> {
         let properties = input.properties();
-        if lanes != partitions || properties.output_partitioning().partition_count() != 1 {
+        if properties.output_partitioning().partition_count() != 1 {
             return Vec::new();
         }
-        properties.equivalence_properties().oeq_class().to_vec()
+        let orderings = properties.equivalence_properties().oeq_class().iter();
+        let kept = if lanes == partitions { usize::MAX } else { 1 };
+        orderings.take(kept).cloned().collect()
     }
 
     fn properties(
@@ -222,6 +230,119 @@ impl PartitionReadExec {
         } else {
             Ok((PartitionReadContext::live(partition), None))
         }
+    }
+
+    /// One storage partition's rows, at most the read's fetch of them: a fresh
+    /// copy of the template run in its own task, within the partition's
+    /// admitted scope. Dropping the stream stops the task.
+    fn read(
+        &self,
+        partition: PartitionId,
+        context: &Arc<TaskContext>,
+        opened: &Count,
+        collector: &Option<Arc<AnalyzeCollector>>,
+    ) -> SendableRecordBatchStream {
+        let input = Arc::clone(&self.input);
+        let remaining = self.fetch.unwrap_or(usize::MAX);
+        let (context, opened, collector) = (Arc::clone(context), opened.clone(), collector.clone());
+        let mut output = RecordBatchReceiverStream::builder(self.schema(), 1);
+        let tx = output.tx();
+        output.spawn(async move {
+            let result = async {
+                if tx.is_closed() {
+                    return Ok(());
+                }
+                // Registered before any of its work: a failure or a cancellation
+                // from here on leaves it unsettled, which the report says.
+                let mut copy = collector.as_ref().map(|collector| collector.begin_copy());
+                let (scope, sample) = Self::admit(&input, partition, &context).await?;
+                opened.add(1);
+                if let (Some(collector), Some(sample)) = (&collector, sample) {
+                    collector.captured(&sample);
+                }
+                let closed = scope.snapshot.as_ref().map(|read| read.closed());
+                let cancel = scope
+                    .snapshot
+                    .as_ref()
+                    .map(|read| read.cancellation_token());
+                let _cancel_on_drop = cancel.as_ref().map(|cancel| cancel.clone().drop_guard());
+                let mut config = context.session_config().clone();
+                config.set_extension(Arc::new(scope));
+                let scoped_context = Arc::new(TaskContext::new(
+                    context.task_id(),
+                    context.session_id(),
+                    config,
+                    context.scalar_functions().clone(),
+                    context.higher_order_functions().clone(),
+                    context.aggregate_functions().clone(),
+                    context.window_functions().clone(),
+                    context.runtime_env(),
+                ));
+                let executed = crate::distributed::source::own_dynamic_filters(
+                    &input,
+                    reset_plan_states(Arc::clone(&input))?,
+                )?;
+                let template = Arc::clone(&input);
+                let tx = tx.clone();
+                let run = async move {
+                    let mut remaining = remaining;
+                    let mut stream = execute_stream(Arc::clone(&executed), scoped_context)?;
+                    let mut ended = false;
+                    while remaining > 0 {
+                        let Some(batch) = stream.next().await else {
+                            ended = true;
+                            break;
+                        };
+                        let mut batch = batch?;
+                        if batch.num_rows() > remaining {
+                            batch = batch.slice(0, remaining);
+                        }
+                        remaining -= batch.num_rows();
+                        if tx.send(Ok(batch)).await.is_err() {
+                            break;
+                        }
+                    }
+                    drop(stream);
+                    // The copy can hold its scope open, so it must not outlive
+                    // its stream: only its metrics' handles are kept.
+                    if let Some(copy) = copy.as_mut() {
+                        copy.observe(&template, &executed, ended);
+                    }
+                    Ok::<_, datafusion::common::DataFusionError>(copy)
+                };
+                let copy = if let Some(cancel) = cancel {
+                    // Poll cancellation independently of the consumer, including
+                    // while blocked sending a full output buffer. Dropping the
+                    // native subtree closes its storage batch channels.
+                    match cancel.run_until_cancelled(run).await {
+                        Some(result) if !cancel.is_cancelled() => result?,
+                        Some(_) | None => return Err(read_cancelled()),
+                    }
+                } else {
+                    run.await?
+                };
+                // Async stream completion can precede raw iterator teardown: the
+                // read ends once both the subtree and its storage jobs have
+                // released this scope.
+                drop(_cancel_on_drop);
+                if let Some(closed) = closed {
+                    closed.await;
+                }
+                // Its storage is released: merge what it did, and settle it.
+                if let Some(copy) = copy {
+                    copy.finish();
+                }
+                Ok(())
+            }
+            .await;
+            // Keep terminal errors behind batches already sent by this producer.
+            // Returning an error from the task would race the buffered channel.
+            if let Err(error) = result {
+                let _ = tx.send(Err(error)).await;
+            }
+            Ok(())
+        });
+        output.build()
     }
 }
 
@@ -356,8 +477,9 @@ impl ExecutionPlan for PartitionReadExec {
     }
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let fetch = self.fetch.into_iter().chain(fetch).min();
-        // Source bounds are safe through concatenation, but not through residuals
-        // or other native operators inside a future partition-local pipeline.
+        // Source bounds are safe through a lane's merge or interleave of its
+        // partitions, but not through residuals or other native operators inside
+        // a future partition-local pipeline.
         fn bound(
             plan: Arc<dyn ExecutionPlan>,
             fetch: Option<usize>,
@@ -413,124 +535,50 @@ impl ExecutionPlan for PartitionReadExec {
         )?))
     }
 
+    /// Lane `lane` reads storage partitions `lane`, `lane + parallelism`, …, all
+    /// at once, and returns at most the read's fetch rows of them.
     fn execute(&self, lane: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         if lane >= self.parallelism {
             return exec_err!("invalid partition read lane {lane}");
         }
-        let input = Arc::clone(&self.input);
-        let partitions = Arc::clone(&self.partitions);
-        let parallelism = self.parallelism;
-        let fetch = self.fetch;
+        if self.fetch == Some(0) {
+            return Ok(Box::pin(EmptyRecordBatchStream::new(self.schema())));
+        }
         let opened = MetricBuilder::new(&self.metrics).counter("partition_scopes", lane);
         // Only a task asked for a report collects what its copies did.
         let collector = context.session_config().get_extension::<AnalyzeCollector>();
-        let mut output = RecordBatchReceiverStream::builder(self.schema(), 1);
-        let tx = output.tx();
-        output.spawn(async move {
-            let result = async {
-                let mut remaining = fetch.unwrap_or(usize::MAX);
-                for index in (lane..partitions.len()).step_by(parallelism) {
-                    if remaining == 0 || tx.is_closed() {
-                        break;
-                    }
-                    // Registered before any of its work: a failure or a cancellation
-                    // from here on leaves it unsettled, which the report says.
-                    let mut copy = collector.as_ref().map(|collector| collector.begin_copy());
-                    let (scope, sample) = Self::admit(&input, partitions[index], &context).await?;
-                    opened.add(1);
-                    if let (Some(collector), Some(sample)) = (&collector, sample) {
-                        collector.captured(&sample);
-                    }
-                    let closed = scope.snapshot.as_ref().map(|read| read.closed());
-                    let cancel = scope
-                        .snapshot
-                        .as_ref()
-                        .map(|read| read.cancellation_token());
-                    let _cancel_on_drop = cancel.as_ref().map(|cancel| cancel.clone().drop_guard());
-                    let mut config = context.session_config().clone();
-                    config.set_extension(Arc::new(scope));
-                    let scoped_context = Arc::new(TaskContext::new(
-                        context.task_id(),
-                        context.session_id(),
-                        config,
-                        context.scalar_functions().clone(),
-                        context.higher_order_functions().clone(),
-                        context.aggregate_functions().clone(),
-                        context.window_functions().clone(),
-                        context.runtime_env(),
-                    ));
-                    let executed = crate::distributed::source::own_dynamic_filters(
-                        &input,
-                        reset_plan_states(Arc::clone(&input))?,
-                    )?;
-                    let template = Arc::clone(&input);
-                    let tx = tx.clone();
-                    let run = async move {
-                        let mut stream = execute_stream(Arc::clone(&executed), scoped_context)?;
-                        let mut ended = false;
-                        while remaining > 0 {
-                            let Some(batch) = stream.next().await else {
-                                ended = true;
-                                break;
-                            };
-                            let mut batch = batch?;
-                            if batch.num_rows() > remaining {
-                                batch = batch.slice(0, remaining);
-                            }
-                            remaining -= batch.num_rows();
-                            if tx.send(Ok(batch)).await.is_err() {
-                                remaining = 0;
-                                break;
-                            }
-                        }
-                        drop(stream);
-                        // The copy can hold its scope open, so it must not outlive
-                        // its stream: only its metrics' handles are kept.
-                        if let Some(copy) = copy.as_mut() {
-                            copy.observe(&template, &executed, ended);
-                        }
-                        Ok::<_, datafusion::common::DataFusionError>((remaining, copy))
-                    };
-                    let copy;
-                    (remaining, copy) = if let Some(cancel) = cancel {
-                        // Poll cancellation independently of the consumer, including
-                        // while blocked sending a full output buffer. Dropping the
-                        // native subtree closes its storage batch channels.
-                        match cancel.run_until_cancelled(run).await {
-                            Some(result) if !cancel.is_cancelled() => result?,
-                            Some(_) | None => return Err(read_cancelled()),
-                        }
-                    } else {
-                        run.await?
-                    };
-                    // Async stream completion can precede raw iterator teardown. A
-                    // scheduling lane does not open its next partition until both
-                    // the subtree and its storage jobs have released this scope.
-                    drop(_cancel_on_drop);
-                    if let Some(closed) = closed {
-                        closed.await;
-                    }
-                    // Its storage is released: merge what it did, and settle it.
-                    if let Some(copy) = copy {
-                        copy.finish();
-                    }
-                }
-                Ok(())
+        let mut reads: Vec<_> = self
+            .partitions
+            .iter()
+            .skip(lane)
+            .step_by(self.parallelism)
+            .map(|&partition| self.read(partition, &context, &opened, &collector))
+            .collect();
+        let metrics = BaselineMetrics::new(&self.metrics, lane);
+        let rows = match (reads.len(), self.orderings.first()) {
+            (1, _) => reads.pop().expect("one partition"),
+            // Several partitions merge by the order the lane declares.
+            (_, Some(ordering)) => {
+                let reservation = MemoryConsumer::new(format!("PartitionReadExec[{lane}]"))
+                    .register(&context.runtime_env().memory_pool);
+                // Ends, and drops the reads, once it has the fetch's rows.
+                return StreamingMergeBuilder::new()
+                    .with_streams(reads)
+                    .with_schema(self.schema())
+                    .with_expressions(ordering)
+                    .with_metrics(metrics)
+                    .with_batch_size(context.session_config().batch_size())
+                    .with_fetch(self.fetch)
+                    .with_reservation(reservation)
+                    .build();
             }
-            .await;
-            // Keep terminal errors behind batches already sent by this producer.
-            // Returning an error from the task would race the buffered channel.
-            if let Err(error) = result {
-                let _ = tx.send(Err(error)).await;
-            }
-            Ok(())
-        });
-        Ok(Box::pin(LimitStream::new(
-            Box::pin(RecordBatchStreamAdapter::new(self.schema(), output.build())),
-            0,
-            self.fetch,
-            BaselineMetrics::new(&self.metrics, lane),
-        )))
+            (_, None) => Box::pin(RecordBatchStreamAdapter::new(
+                self.schema(),
+                futures::stream::select_all(reads),
+            )),
+        };
+        // Drops the reads once it has the fetch's rows.
+        Ok(Box::pin(LimitStream::new(rows, 0, self.fetch, metrics)))
     }
 }
 

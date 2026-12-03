@@ -434,7 +434,7 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
 }
 
 /// Group each physical source by owner, retaining explicit storage partition IDs.
-/// PartitionReadExec owns admission and bounds concurrently active partition scopes.
+/// PartitionReadExec owns admission of each partition's scope.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_partition_access(
     table: ReString,

@@ -360,8 +360,8 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
     };
 
     // Partition 0 has rows, but a partition opened without gauges has none
-    // Complete: every statistics query fails. One lane reads the partitions in
-    // order, so partition 0 returns its rows first, and only the summed tables
+    // Complete: every statistics query fails. One lane reads both partitions at
+    // once, so partition 0 can return its rows first, and only the summed tables
     // hold them back.
     let untracked = Partition::new(PartitionId::from(2), KeyRange::new(10000, 14999));
     let _untracked = manager.open(&untracked, None).await.unwrap();

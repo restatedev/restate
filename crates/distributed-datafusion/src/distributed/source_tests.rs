@@ -638,37 +638,49 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
     }
 }
 
-/// A partition read keeps its template's order only when every lane reads one
-/// storage partition, within the configured lanes: an ordered read doesn't open
-/// more partitions at once. The order is the template's actual output order:
-/// remapped through a projection, gone with the ordered column. Rewrites
-/// recompute it.
+/// Every lane keeps its template's order: a lane of one storage partition keeps
+/// all of its orders, a lane that merges several keeps the first, which it
+/// merges by. The order is the template's actual output order: remapped through
+/// a projection, gone with the ordered column. Rewrites recompute it.
 #[test]
-fn partition_reads_keep_template_order_only_with_a_lane_per_partition() {
+fn partition_reads_keep_template_order_in_every_lane() {
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
     use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 
+    use crate::source_registry::{SourceOrder, SourceTerm};
+
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("created_at", DataType::Int64, false),
     ]));
-    let descriptor = SourceDescriptor {
-        table: StateTable::identity(),
-        owner: None,
-        ordering: Vec::new(),
-        limit: None,
-        orders: Vec::new(),
-        work: SourceWork::IndexScan(IndexWork {
-            work: PartitionWork::from_reads(
-                Default::default(),
-                (0..3)
-                    .map(|partition| PartitionScan {
-                        partition: PartitionId::from(partition),
-                    })
-                    .collect(),
-            ),
+    let reads = || {
+        PartitionWork::from_reads(
+            Default::default(),
+            (0..3)
+                .map(|partition| PartitionScan {
+                    partition: PartitionId::from(partition),
+                })
+                .collect(),
+        )
+    };
+    let source = |work, orders| {
+        let descriptor = SourceDescriptor {
+            table: StateTable::identity(),
+            owner: None,
+            ordering: Vec::new(),
+            limit: None,
+            orders,
+            work,
+        };
+        SourcePlan::new(descriptor, Arc::clone(&schema), None, None, None)
+            .unwrap()
+            .into_plan()
+    };
+    let index = source(
+        SourceWork::IndexScan(IndexWork {
+            work: reads(),
             bound: None,
             candidates: vec![IndexCandidate {
                 index: ReString::from_static("test_index/1"),
@@ -681,29 +693,37 @@ fn partition_reads_keep_template_order_only_with_a_lane_per_partition() {
                 sorted_fetch: None,
             }],
         }),
+        Vec::new(),
+    );
+    // A key-ordered scan that delivers two orders.
+    let order = |column: &str| SourceOrder {
+        terms: vec![SourceTerm {
+            column: column.into(),
+            function: None,
+        }],
     };
-    let source = SourcePlan::new(descriptor, Arc::clone(&schema), None, None, None)
-        .unwrap()
-        .into_plan();
+    let keys = source(
+        SourceWork::TableScan(reads()),
+        vec![order("id"), order("created_at")],
+    );
     let column = |name: &str, index| ProjectionExpr::new(Arc::new(Column::new(name, index)), name);
     let swapped: Arc<dyn ExecutionPlan> = Arc::new(
         ProjectionExec::try_new(
             [column("created_at", 1), column("id", 0)],
-            Arc::clone(&source),
+            Arc::clone(&index),
         )
         .unwrap(),
     );
     let without: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new([column("id", 0)], Arc::clone(&source)).unwrap());
-    let newest_first = SortOptions {
-        descending: true,
-        nulls_first: false,
-    };
-    for (template, parallelism, lanes, ordered_by) in [
-        (&source, 3, 3, Some(("created_at", 1))),
-        (&source, 2, 2, None),
-        (&swapped, 4, 3, Some(("created_at", 0))),
-        (&without, 3, 3, None),
+        Arc::new(ProjectionExec::try_new([column("id", 0)], Arc::clone(&index)).unwrap());
+    let newest = "created_at@1 DESC NULLS LAST";
+    for (template, parallelism, lanes, orders) in [
+        (&index, 3, 3, vec![newest]),
+        (&index, 2, 2, vec![newest]),
+        (&swapped, 4, 3, vec!["created_at@0 DESC NULLS LAST"]),
+        (&without, 3, 3, vec![]),
+        (&keys, 3, 3, vec!["id@0 ASC", "created_at@1 ASC"]),
+        (&keys, 2, 2, vec!["id@0 ASC"]),
     ] {
         let reads: Arc<dyn ExecutionPlan> = Arc::new(
             PartitionReadExec::new(vec![Arc::clone(template)], parallelism, None).unwrap(),
@@ -721,20 +741,14 @@ fn partition_reads_keep_template_order_only_with_a_lane_per_partition() {
         let rewritten = rewrite(template);
         for plan in [reads, rewritten] {
             assert_eq!(plan.properties().partitioning.partition_count(), lanes);
-            let declared = plan.properties().output_ordering().map(|ordering| {
-                ordering
-                    .iter()
-                    .map(|expr| {
-                        let column = expr.expr.downcast_ref::<Column>().unwrap();
-                        ((column.name().to_owned(), column.index()), expr.options)
-                    })
-                    .collect::<Vec<_>>()
-            });
-            assert_eq!(
-                declared,
-                ordered_by.map(|(name, index)| vec![((name.to_owned(), index), newest_first)]),
-                "parallelism {parallelism}"
-            );
+            let declared: Vec<_> = plan
+                .properties()
+                .equivalence_properties()
+                .oeq_class()
+                .iter()
+                .map(|ordering| ordering.to_string())
+                .collect();
+            assert_eq!(declared, orders, "parallelism {parallelism}");
         }
     }
 }
