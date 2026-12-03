@@ -928,6 +928,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             journal_table_v2::WriteJournalTable::put_journal_entry(
                 self.storage,
                 invocation_id,
+                pre_flight_invocation_metadata.vqueue_id.as_ref(),
                 0,
                 &StoredRawEntry::new(
                     StoredRawEntryHeader::new(self.record_created_at),
@@ -1454,6 +1455,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             journal_table_v2::WriteJournalTable::put_journal_entry(
                 self.storage,
                 invocation_id,
+                in_flight_invocation_metadata.vqueue_id.as_ref(),
                 0,
                 &stored_entry,
                 &[],

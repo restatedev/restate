@@ -137,6 +137,20 @@ where
         // - Prep a new PreFlightInvocationStatus, applying new pinned deployment and keep journal info
         // - Pass it over to the on_pre_flight_invocation function, which deals with the rest
 
+        // Resolve the destination's vqueue before copying: only vqueue-backed invocations
+        // can share blob references.
+        let qid = completed_invocation.vqueue_id.or_else(|| {
+            ctx.processor
+                .fsm()
+                .features()
+                .is_vqueues_enabled()
+                .then_some(VQueue::infer_vqueue_id_from_invocation(
+                    new_invocation_id.partition_key(),
+                    &completed_invocation.invocation_target,
+                    &completed_invocation.limit_key,
+                ))
+        });
+
         // --- Let's start copying the journal
         let mut new_journal_index = 0;
         let mut new_journal_commands = 0;
@@ -176,6 +190,7 @@ where
                     journal_table_v2::WriteJournalTable::copy_journal_entry(
                         ctx.storage,
                         &new_invocation_id,
+                        qid.as_ref(),
                         new_journal_index,
                         entry,
                         &related_completion_ids,
@@ -192,6 +207,7 @@ where
                     journal_table_v2::WriteJournalTable::copy_journal_entry(
                         ctx.storage,
                         &new_invocation_id,
+                        qid.as_ref(),
                         new_journal_index,
                         entry,
                         &[],
@@ -225,6 +241,7 @@ where
                 journal_table_v2::WriteJournalTable::copy_journal_entry(
                     ctx.storage,
                     &new_invocation_id,
+                    qid.as_ref(),
                     new_journal_index,
                     entry,
                     &[],
@@ -267,21 +284,6 @@ where
         });
 
         // Let's prep the PreFlightInvocationMetadata
-        //
-        // If the old invocation was already vqueue-enabled, we carry down the same vqueue id.
-        // if not and we are now in vqueue-enabled mode, we assign a vqueue id to it.
-        let qid = completed_invocation.vqueue_id.or_else(|| {
-            ctx.processor
-                .fsm()
-                .features()
-                .is_vqueues_enabled()
-                .then_some(VQueue::infer_vqueue_id_from_invocation(
-                    new_invocation_id.partition_key(),
-                    &completed_invocation.invocation_target,
-                    &completed_invocation.limit_key,
-                ))
-        });
-
         let random_seed = if copy_prefix_up_to_index_included > 0 {
             // We're restarting from prefix, we must retain the same random seed to ensure that decisions in the prefix that depend on the random seed are replayable (does not cause non-determinism problems).
             completed_invocation.random_seed
@@ -832,6 +834,7 @@ mod tests {
     async fn restart_shares_content_blob() {
         let mut test_env = TestEnv::create_with_features(PersistedFeatures::from_iter([
             PartitionFeatureChange::EnableJournalV2,
+            PartitionFeatureChange::EnableVqueues,
             PartitionFeatureChange::EnableInvocationStatusOutputBlob,
         ]))
         .await;
@@ -844,14 +847,17 @@ mod tests {
             name: "my-output".into(),
         };
         let _ = test_env
+            .apply(commands::InvokeCommand::test_envelope(ServiceInvocation {
+                invocation_id: original_invocation_id,
+                invocation_target: invocation_target.clone(),
+                completion_retention_duration: Duration::from_secs(120),
+                journal_retention_duration: Duration::from_secs(120),
+                ..ServiceInvocation::mock()
+            }))
+            .await;
+        test_env.run_invocation(original_invocation_id).await;
+        test_env
             .apply_multiple([
-                commands::InvokeCommand::test_envelope(ServiceInvocation {
-                    invocation_id: original_invocation_id,
-                    invocation_target: invocation_target.clone(),
-                    completion_retention_duration: Duration::from_secs(120),
-                    journal_retention_duration: Duration::from_secs(120),
-                    ..ServiceInvocation::mock()
-                }),
                 fixtures::pinned_deployment(original_invocation_id, ServiceProtocolVersion::V6),
                 fixtures::invoker_entry_effect(original_invocation_id, output.clone()),
             ])
@@ -869,7 +875,10 @@ mod tests {
             .expect("blob-backed output")
             .id;
 
-        let new_invocation_id = InvocationId::mock_generate(&invocation_target);
+        let new_invocation_id = InvocationId::from_parts(
+            original_invocation_id.partition_key(),
+            InvocationUuid::generate(&invocation_target, None),
+        );
         let _ = test_env
             .apply(commands::RestartAsNewInvocationCommand::test_envelope(
                 RestartAsNewInvocationRequest {

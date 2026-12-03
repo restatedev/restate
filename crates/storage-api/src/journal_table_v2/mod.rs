@@ -24,6 +24,7 @@ use restate_types::journal_v2::{
     CommandType, CompletionId, EntryMetadata, EntryType, NotificationId, NotificationType,
 };
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
+use restate_types::vqueues::VQueueId;
 use restate_util_bytecount::ByteCount;
 
 use crate::Result;
@@ -266,8 +267,10 @@ pub trait ReadJournalTable {
 pub trait WriteJournalTable {
     /// Related completion ids to this RawEntry, used to build the internal index.
     ///
-    /// Large contents may be stored in a blob, returned if so. The journal holds a reference to
-    /// it, released when the journal is deleted.
+    /// Large contents may be stored in a blob only when the invocation has a `vqueue_id`.
+    /// Pass the vqueue ID from the invocation metadata; `None` keeps the entry inline even when blob
+    /// storage is enabled. The journal holds a reference to the returned blob, released when
+    /// the journal is deleted.
     ///
     /// An entry must be written only once: the blob id is derived from the invocation, the index
     /// and the append time. Writing the same index again with a large content would overwrite the
@@ -277,16 +280,18 @@ pub trait WriteJournalTable {
     fn put_journal_entry(
         &mut self,
         invocation_id: &InvocationId,
+        vqueue_id: Option<&VQueueId>,
         index: EntryIndex,
         entry: &StoredRawEntry,
         related_completion_ids: &[CompletionId],
     ) -> Result<Option<BlobId>>;
 
-    /// Writes an entry read from another journal as it is. A content blob is shared with that
-    /// journal.
+    /// Writes an entry read from another journal. A content blob is shared only when the
+    /// destination invocation has a `vqueue_id`; otherwise its content is stored inline.
     fn copy_journal_entry(
         &mut self,
         invocation_id: &InvocationId,
+        vqueue_id: Option<&VQueueId>,
         index: EntryIndex,
         entry: StoredUnhydratedRawEntry,
         related_completion_ids: &[CompletionId],

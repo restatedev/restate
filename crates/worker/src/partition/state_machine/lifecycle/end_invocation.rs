@@ -472,6 +472,7 @@ where
     let blob_id = journal_table_v2::WriteJournalTable::put_journal_entry(
         ctx.storage,
         &invocation_id,
+        invocation_metadata.vqueue_id.as_ref(),
         journal_metadata.length,
         &StoredRawEntry::new(StoredRawEntryHeader::new(ctx.record_created_at), entry),
         &[],

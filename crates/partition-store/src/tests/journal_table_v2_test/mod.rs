@@ -37,6 +37,7 @@ use restate_types::journal_v2::{
 };
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::time::MillisSinceEpoch;
+use restate_types::vqueues::VQueueId;
 
 const MOCK_INVOCATION_ID_1: InvocationId =
     InvocationId::from_parts(1, InvocationUuid::from_u128(12345678900001));
@@ -106,6 +107,7 @@ fn populate_sleep_journal<T: WriteJournalTable>(txn: &mut T) {
     for i in 0..5 {
         txn.put_journal_entry(
             &MOCK_INVOCATION_ID_1,
+            None,
             i,
             &StoredRawEntry::new(
                 StoredRawEntryHeader::new(MillisSinceEpoch::now()),
@@ -118,6 +120,7 @@ fn populate_sleep_journal<T: WriteJournalTable>(txn: &mut T) {
     for i in 5..10 {
         txn.put_journal_entry(
             &MOCK_INVOCATION_ID_1,
+            None,
             i,
             &StoredRawEntry::new(
                 StoredRawEntryHeader::new(MillisSinceEpoch::now()),
@@ -264,6 +267,7 @@ async fn call_journal() {
     // Populate
     txn.put_journal_entry(
         &MOCK_INVOCATION_ID_1,
+        None,
         0,
         &StoredRawEntry::new(
             StoredRawEntryHeader::new(MillisSinceEpoch::now()),
@@ -274,6 +278,7 @@ async fn call_journal() {
     .unwrap();
     txn.put_journal_entry(
         &MOCK_INVOCATION_ID_1,
+        None,
         1,
         &StoredRawEntry::new(
             StoredRawEntryHeader::new(MillisSinceEpoch::now()),
@@ -348,14 +353,25 @@ async fn journal_entry_content_blob() {
         mock_sleep_command(1).encode::<ServiceProtocolV4Codec>(),
     );
     let copy_id = InvocationId::from_parts(1, InvocationUuid::from_u128(2));
+    let vqueue_id = VQueueId::new(1, &[0; 16]);
 
     let mut txn = rocksdb.transaction();
+    // Enabling blob storage alone is insufficient: an unmigrated invocation stays inline.
+    let legacy_id = InvocationId::from_parts(1, InvocationUuid::from_u128(4));
+    assert_eq!(
+        txn.put_journal_entry(&legacy_id, None, 0, &large, &[])
+            .unwrap(),
+        None
+    );
+    let legacy = txn.get_journal_entry(legacy_id, 0).await.unwrap().unwrap();
+    assert_eq!(legacy.try_into_inline().unwrap(), large);
+
     let blob_id = txn
-        .put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[])
+        .put_journal_entry(&MOCK_INVOCATION_ID_1, Some(&vqueue_id), 0, &large, &[])
         .unwrap()
         .expect("stored in a blob");
     assert_eq!(
-        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 1, &small, &[1])
+        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, Some(&vqueue_id), 1, &small, &[1])
             .unwrap(),
         None
     );
@@ -388,15 +404,22 @@ async fn journal_entry_content_blob() {
     );
     let call_id = InvocationId::from_parts(1, InvocationUuid::from_u128(3));
     assert_eq!(
-        txn.put_journal_entry(&call_id, 0, &large_call, &[0, 1])
+        txn.put_journal_entry(&call_id, Some(&vqueue_id), 0, &large_call, &[0, 1])
             .unwrap(),
         None
     );
     let stored_call = txn.get_journal_entry(call_id, 0).await.unwrap().unwrap();
     assert_eq!(stored_call.try_into_inline().unwrap(), large_call);
 
-    // The copy shares the blob
-    txn.copy_journal_entry(&copy_id, 0, stored, &[]).unwrap();
+    // Copying to an unmigrated invocation hydrates rather than acquiring a blob reference.
+    txn.copy_journal_entry(&legacy_id, None, 1, stored.clone(), &[])
+        .unwrap();
+    let legacy_copy = txn.get_journal_entry(legacy_id, 1).await.unwrap().unwrap();
+    assert_eq!(legacy_copy.try_into_inline().unwrap(), large);
+
+    // A vqueue-backed copy shares the blob.
+    txn.copy_journal_entry(&copy_id, Some(&vqueue_id), 0, stored, &[])
+        .unwrap();
 
     txn.commit().await.unwrap();
     drop(txn);
@@ -474,7 +497,7 @@ async fn journal_entry_content_blob() {
     set_current_config(config);
     let mut txn = rocksdb.transaction();
     assert_eq!(
-        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[])
+        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, Some(&vqueue_id), 0, &large, &[])
             .unwrap(),
         None
     );
@@ -515,7 +538,7 @@ async fn largest_accepted_entry_fits_per_invocation_memory_limit() {
     assert_eq!(entry.inner.serialized_length(), largest_message);
 
     let mut txn = rocksdb.transaction();
-    txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &entry, &[])
+    txn.put_journal_entry(&MOCK_INVOCATION_ID_1, None, 0, &entry, &[])
         .unwrap();
     txn.commit().await.unwrap();
     drop(txn);
