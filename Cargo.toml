@@ -242,7 +242,7 @@ rocksdb = { version = "0.53.0", package = "rust-rocksdb", features = [
     "jemalloc",
 ], git = "https://github.com/restatedev/rust-rocksdb", rev = "fd48cdc81008507ac9216ca40c79e84c1ec452a4" }
 rstest = "0.27.0"
-rustls = { version = "0.23.35", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.35", default-features = false, features = ["ring", "prefer-post-quantum"] }
 rustyline = { version = "18.0.1" }
 schemars = { version = "1.2", features = ["bytes1"] }
 semver = { version = "1.0", features = ["serde"] }
