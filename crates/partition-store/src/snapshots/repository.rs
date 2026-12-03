@@ -788,7 +788,28 @@ impl SnapshotRepository {
                 );
                 Ok(latest)
             }
-            _ => Err(PutSnapshotError::from(error, progress)),
+            // Only a failed precondition proves the write did not land. After a timeout or any
+            // other error the store may still commit it later, after the read above, so keep the
+            // files: the orphan sweep collects them if the pointer never lists this snapshot.
+            _ if matches!(
+                error,
+                object_store::Error::Precondition { .. }
+                    | object_store::Error::AlreadyExists { .. }
+            ) =>
+            {
+                Err(PutSnapshotError::from(error, progress))
+            }
+            _ => {
+                warn!(
+                    %error,
+                    snapshot_id = %snapshot.snapshot_id,
+                    "Snapshot pointer update failed with an unknown outcome; keeping the uploaded files"
+                );
+                Err(PutSnapshotError::from(
+                    error,
+                    SnapshotUploadProgress::with_snapshot_path(progress.snapshot_complete_path),
+                ))
+            }
         }
     }
 
@@ -1625,7 +1646,8 @@ mod tests {
 
     /// Wraps an in-memory store, counting single puts and multipart uploads and their parts. Can
     /// fail writes of `latest.json`: with [`FAIL_POINTER_AFTER_WRITE`] the write lands and then
-    /// returns an error, with [`FAIL_POINTER_WITHOUT_WRITE`] it doesn't land.
+    /// returns an error, with [`FAIL_POINTER_WITHOUT_WRITE`] it doesn't land and times out, and
+    /// with [`FAIL_POINTER_PRECONDITION`] it doesn't land and reports a failed precondition.
     #[derive(Debug, Default)]
     struct CountingStore {
         inner: InMemory,
@@ -1637,6 +1659,7 @@ mod tests {
 
     const FAIL_POINTER_AFTER_WRITE: u8 = 1;
     const FAIL_POINTER_WITHOUT_WRITE: u8 = 2;
+    const FAIL_POINTER_PRECONDITION: u8 = 3;
 
     impl std::fmt::Display for CountingStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1686,6 +1709,10 @@ mod tests {
                     self.inner.put_opts(location, payload, opts).await?;
                     Err(timeout())
                 }
+                Some(FAIL_POINTER_PRECONDITION) => Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: "version mismatch".into(),
+                }),
                 Some(_) => Err(timeout()),
                 None => self.inner.put_opts(location, payload, opts).await,
             }
@@ -2174,7 +2201,8 @@ mod tests {
     }
 
     /// A `latest.json` write can land and still return an error. The snapshot is then published,
-    /// so its files must stay; when the write did not land, they are discarded.
+    /// so its files must stay. They are discarded only when the error proves the write did not
+    /// land; after a timeout it may still land later, so they stay for the sweep.
     #[restate_core::test]
     async fn failed_pointer_write_discards_files_only_if_unpublished() -> anyhow::Result<()> {
         let _env = TestCoreEnv::create_with_single_node(1, 1).await;
@@ -2184,9 +2212,10 @@ mod tests {
             ..mock_repository(2)
         };
 
-        for (lsn, mode, published) in [
-            (100, FAIL_POINTER_AFTER_WRITE, true),
-            (200, FAIL_POINTER_WITHOUT_WRITE, false),
+        for (lsn, mode, published, kept) in [
+            (100, FAIL_POINTER_AFTER_WRITE, true, true),
+            (200, FAIL_POINTER_WITHOUT_WRITE, false, true),
+            (300, FAIL_POINTER_PRECONDITION, false, false),
         ] {
             let source_dir = tempdir()?.keep();
             tokio::fs::write(source_dir.join("data.sst"), b"snapshot-data").await?;
@@ -2218,7 +2247,7 @@ mod tests {
                     .await
                     .is_ok();
             assert_eq!(result.is_ok(), published, "put result for LSN {lsn}");
-            assert_eq!(files_kept, published, "files of the snapshot at LSN {lsn}");
+            assert_eq!(files_kept, kept, "files of the snapshot at LSN {lsn}");
             if published {
                 assert_eq!(result?.latest_snapshot_id, snapshot.snapshot_id);
             }
