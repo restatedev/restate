@@ -470,6 +470,7 @@ impl PartitionStoreManager {
 
     /// Opens a downloaded checkpoint in place, checks its applied LSN, scans its checksums, and
     /// closes it again. The staging directory is never left open.
+    #[allow(clippy::too_many_arguments)]
     async fn verify_staging_database(
         &self,
         partition: &Partition,
