@@ -486,14 +486,14 @@ pub mod v1 {
                             PreFlightInvocationArgument::Input(PreFlightInvocationInput {
                                 argument,
                                 headers,
-                                span_context: expect_or_fail!(span_context)?.try_into()?,
+                                span_context: span_context_or_empty(span_context)?,
                             })
                         } else {
                             PreFlightInvocationArgument::Journal(PreFlightInvocationJournal {
                                 journal_metadata: crate::invocation_status_table::JournalMetadata {
                                     length: journal_length,
                                     commands,
-                                    span_context: expect_or_fail!(span_context)?.try_into()?,
+                                    span_context: span_context_or_empty(span_context)?,
                                 },
                                 pinned_deployment: derive_pinned_deployment(
                                     deployment_id,
@@ -536,14 +536,14 @@ pub mod v1 {
                             PreFlightInvocationArgument::Input(PreFlightInvocationInput {
                                 argument,
                                 headers,
-                                span_context: expect_or_fail!(span_context)?.try_into()?,
+                                span_context: span_context_or_empty(span_context)?,
                             })
                         } else {
                             PreFlightInvocationArgument::Journal(PreFlightInvocationJournal {
                                 journal_metadata: crate::invocation_status_table::JournalMetadata {
                                     length: journal_length,
                                     commands,
-                                    span_context: expect_or_fail!(span_context)?.try_into()?,
+                                    span_context: span_context_or_empty(span_context)?,
                                 },
                                 pinned_deployment: derive_pinned_deployment(
                                     deployment_id,
@@ -592,7 +592,7 @@ pub mod v1 {
                                 journal_metadata: crate::invocation_status_table::JournalMetadata {
                                     length: journal_length,
                                     commands,
-                                    span_context: expect_or_fail!(span_context)?.try_into()?,
+                                    span_context: span_context_or_empty(span_context)?,
                                 },
                                 pinned_deployment: derive_pinned_deployment(
                                     deployment_id,
@@ -636,8 +636,7 @@ pub mod v1 {
                                             crate::invocation_status_table::JournalMetadata {
                                                 length: journal_length,
                                                 commands,
-                                                span_context: expect_or_fail!(span_context)?
-                                                    .try_into()?,
+                                                span_context: span_context_or_empty(span_context)?,
                                             },
                                         pinned_deployment: derive_pinned_deployment(
                                             deployment_id,
@@ -673,7 +672,7 @@ pub mod v1 {
                                 journal_metadata: crate::invocation_status_table::JournalMetadata {
                                     length: journal_length,
                                     commands,
-                                    span_context: expect_or_fail!(span_context)?.try_into()?,
+                                    span_context: span_context_or_empty(span_context)?,
                                 },
                                 pinned_deployment: derive_pinned_deployment(
                                     deployment_id,
@@ -717,7 +716,7 @@ pub mod v1 {
                                 journal_metadata: crate::invocation_status_table::JournalMetadata {
                                     length: journal_length,
                                     commands,
-                                    span_context: expect_or_fail!(span_context)?.try_into()?,
+                                    span_context: span_context_or_empty(span_context)?,
                                 },
                                 pinned_deployment: derive_pinned_deployment(
                                     deployment_id,
@@ -1734,11 +1733,7 @@ pub mod v1 {
                         .ok_or_else(|| ConversionError::missing_field("invocation_target"))?,
                 )?;
 
-                let span_context =
-                    restate_types::invocation::ServiceInvocationSpanContext::try_from(
-                        span_context
-                            .ok_or_else(|| ConversionError::missing_field("span_context"))?,
-                    )?;
+                let span_context = span_context_or_empty(span_context)?;
 
                 let response_sink = Option::<
                     restate_types::invocation::ServiceInvocationResponseSink,
@@ -2213,6 +2208,14 @@ pub mod v1 {
             }
         }
 
+        // TODO(v1.9): Stop storing empty span contexts, and the 16 zero bytes of an untraced
+        // span context's trace id, behind a partition feature that is on by default from v1.9.0,
+        // like byte offsets. Leave them out only on partitions whose version barrier is at least
+        // v1.8.2: v1.8.2 reads both as no trace (`span_context_or_empty`,
+        // `try_bytes_into_trace_id`), but earlier releases reject them, and until every worker
+        // runs v1.9.0 a cluster can still roll back to any v1.8.x. That saves 20 bytes per
+        // untraced span context in the partition store. Bifrost records encode span contexts
+        // with serde instead, which this doesn't change.
         impl From<restate_types::invocation::ServiceInvocationSpanContext> for SpanContext {
             fn from(value: restate_types::invocation::ServiceInvocationSpanContext) -> Self {
                 let (span_context, span_cause) = value.into_span_context_and_cause();
@@ -2298,19 +2301,44 @@ pub mod v1 {
             }
         }
 
+        /// Reads a stored span context, reading a missing one as no trace.
+        ///
+        /// Writers still store every span context, even an empty one. Since v1.8.2 readers accept
+        /// it missing, so writers can leave it out on partitions whose version barrier is at least
+        /// v1.8.2, where no replica can roll back to a release that requires it. See the TODO on
+        /// `From<ServiceInvocationSpanContext> for SpanContext`.
+        fn span_context_or_empty(
+            span_context: Option<SpanContext>,
+        ) -> Result<restate_types::invocation::ServiceInvocationSpanContext, ConversionError>
+        {
+            span_context.map_or_else(
+                || Ok(restate_types::invocation::ServiceInvocationSpanContext::empty()),
+                TryInto::try_into,
+            )
+        }
+
+        /// Reads a stored trace id: its 16 bytes, or no bytes for no trace.
+        ///
+        /// Writers still store [`TraceId::INVALID`] as 16 zero bytes. Since v1.8.2 readers accept
+        /// no bytes, so writers can leave them out on partitions whose version barrier is at least
+        /// v1.8.2, where no replica can roll back to a release that requires 16 bytes. See the
+        /// TODO on `From<ServiceInvocationSpanContext> for SpanContext`.
+        ///
+        /// [`TraceId::INVALID`]: opentelemetry::trace::TraceId::INVALID
         pub(super) fn try_bytes_into_trace_id(
             mut bytes: impl Buf,
         ) -> Result<opentelemetry::trace::TraceId, ConversionError> {
-            if bytes.remaining() != 16 {
-                return Err(ConversionError::InvalidData(anyhow!(
-                    "trace id pb definition needs to contain exactly 16 bytes"
-                )));
+            match bytes.remaining() {
+                0 => Ok(opentelemetry::trace::TraceId::INVALID),
+                16 => {
+                    let mut bytes_array = [0; 16];
+                    bytes.copy_to_slice(&mut bytes_array);
+                    Ok(opentelemetry::trace::TraceId::from_bytes(bytes_array))
+                }
+                len => Err(ConversionError::InvalidData(anyhow!(
+                    "trace id must be 16 bytes, or none for no trace, but has {len}"
+                ))),
             }
-
-            let mut bytes_array = [0; 16];
-            bytes.copy_to_slice(&mut bytes_array);
-
-            Ok(opentelemetry::trace::TraceId::from_bytes(bytes_array))
         }
 
         impl TryFrom<ServiceInvocationResponseSink>
@@ -2839,12 +2867,7 @@ pub mod v1 {
                                 })?,
                             )?;
 
-                        let span_context =
-                            restate_types::invocation::ServiceInvocationSpanContext::try_from(
-                                success.span_context.ok_or_else(|| {
-                                    ConversionError::missing_field("span_context")
-                                })?,
-                            )?;
+                        let span_context = span_context_or_empty(success.span_context)?;
 
                         let completion_retention_time = Some(std::time::Duration::try_from(
                             success.completion_retention_time.unwrap_or_default(),
@@ -2913,12 +2936,7 @@ pub mod v1 {
                         .invocation_target
                         .ok_or_else(|| ConversionError::missing_field("invocation_target"))?,
                 )?;
-                let span_context =
-                    restate_types::invocation::ServiceInvocationSpanContext::try_from(
-                        value
-                            .span_context
-                            .ok_or_else(|| ConversionError::missing_field("span_context"))?,
-                    )?;
+                let span_context = span_context_or_empty(value.span_context)?;
 
                 let completion_retention_time = Some(std::time::Duration::try_from(
                     value.completion_retention_time.unwrap_or_default(),
@@ -2963,12 +2981,7 @@ pub mod v1 {
                         .invocation_target
                         .ok_or_else(|| ConversionError::missing_field("invocation_target"))?,
                 )?;
-                let span_context =
-                    restate_types::invocation::ServiceInvocationSpanContext::try_from(
-                        value
-                            .span_context
-                            .ok_or_else(|| ConversionError::missing_field("span_context"))?,
-                    )?;
+                let span_context = span_context_or_empty(value.span_context)?;
 
                 let completion_retention_duration = std::time::Duration::try_from(
                     value.completion_retention_duration.unwrap_or_default(),
@@ -4672,10 +4685,12 @@ pub mod v1 {
 
             pub fn trace_id(&self) -> Result<opentelemetry::trace::TraceId, ConversionError> {
                 use ConversionError;
-                let span_context = self.span_context_lazy.as_ref();
-                let span_context = expect_or_fail!(span_context)?;
+                // A missing span context means no trace, as `span_context_or_empty` reads it.
+                let Some(span_context) = self.span_context_lazy else {
+                    return Ok(opentelemetry::trace::TraceId::INVALID);
+                };
 
-                let span_context = SpanContextLite::decode(*span_context)
+                let span_context = SpanContextLite::decode(span_context)
                     .map_err(|_| ConversionError::invalid_data_static("span_context"))?;
 
                 let trace_id = try_bytes_into_trace_id(span_context.trace_id.as_ref())
@@ -4985,6 +5000,267 @@ pub mod v1 {
                 // Safety: Storage is trusted. Data is validated on the write path.
                 f.write_str(unsafe { str::from_utf8_unchecked(self.0) })
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod no_trace_tests {
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use opentelemetry::trace::{SpanId, TraceId};
+        use prost::Message;
+        use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId};
+        use restate_types::invocation::{
+            InvocationTarget, ServiceInvocationSpanContext, Source, SpanRelationCause,
+        };
+        use restate_types::journal::enriched::CallEnrichmentResult;
+        use restate_types::journal_v2::raw::CallOrSendMetadata;
+        use restate_types::journal_v2::{NotificationId, UnresolvedFuture};
+        use restate_types::time::MillisSinceEpoch;
+
+        use crate::invocation_status_table::{
+            CompletedInvocation, InFlightInvocationMetadata, InboxedInvocation, InvocationStatus,
+            JournalMetadata, PreFlightInvocationArgument, PreFlightInvocationJournal,
+            PreFlightInvocationMetadata, ScheduledInvocation,
+        };
+
+        use super::lazy::InvocationStatusV2Lazy;
+        use super::pb_conversion::try_bytes_into_trace_id;
+        use super::{
+            BackgroundCallResolutionResult, InvocationResolutionResult, InvocationStatusV2,
+            ServiceInvocation, SpanContext, SpanRelation, entry, invocation_resolution_result,
+            span_relation,
+        };
+
+        const TRACE_ID: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+        #[test]
+        fn trace_ids_are_sixteen_bytes_or_none() {
+            assert_eq!(
+                try_bytes_into_trace_id(&TRACE_ID[..]).unwrap(),
+                TraceId::from_bytes(TRACE_ID)
+            );
+            assert_eq!(
+                try_bytes_into_trace_id(&[0; 16][..]).unwrap(),
+                TraceId::INVALID
+            );
+            assert_eq!(try_bytes_into_trace_id(&[][..]).unwrap(), TraceId::INVALID);
+
+            assert!(try_bytes_into_trace_id(&TRACE_ID[..15]).is_err());
+            assert!(try_bytes_into_trace_id(&[0; 17][..]).is_err());
+        }
+
+        /// Writers store no trace as 16 zero bytes. A span context that leaves them out
+        /// encodes to nothing and reads back as the same empty context.
+        #[test]
+        fn span_context_without_trace_id_reads_as_empty() {
+            let written = SpanContext::from(ServiceInvocationSpanContext::empty());
+            assert_eq!(written.trace_id.as_ref(), &[0; 16]);
+            assert_eq!(written.encoded_len(), 18);
+            assert_eq!(
+                ServiceInvocationSpanContext::try_from(written.clone()).unwrap(),
+                ServiceInvocationSpanContext::empty()
+            );
+
+            let without_trace_id = SpanContext {
+                trace_id: Bytes::new(),
+                ..written
+            };
+            let encoded = without_trace_id.encode_to_vec();
+            assert!(encoded.is_empty());
+            assert_eq!(
+                ServiceInvocationSpanContext::try_from(SpanContext::decode(&encoded[..]).unwrap())
+                    .unwrap(),
+                ServiceInvocationSpanContext::empty()
+            );
+        }
+
+        #[test]
+        fn linked_span_without_trace_id_reads_as_invalid() {
+            let relation = SpanRelation {
+                kind: Some(span_relation::Kind::Linked(span_relation::Linked {
+                    trace_id: Bytes::new(),
+                    span_id: 7,
+                })),
+            };
+            assert_eq!(
+                SpanRelationCause::try_from(relation).unwrap(),
+                SpanRelationCause::Linked(TraceId::INVALID, SpanId::from_bytes(7u64.to_be_bytes()))
+            );
+        }
+
+        /// Writers store every status's span context, even an empty one. A status that leaves it
+        /// out reads the same, in every variant that keeps one.
+        #[test]
+        fn status_without_span_context_reads_as_empty() {
+            let mut with_journal = PreFlightInvocationMetadata::mock();
+            with_journal.input = PreFlightInvocationArgument::Journal(PreFlightInvocationJournal {
+                journal_metadata: JournalMetadata::empty(),
+                pinned_deployment: None,
+            });
+            let now = MillisSinceEpoch::now();
+
+            for status in [
+                InvocationStatus::Scheduled(
+                    ScheduledInvocation::from_pre_flight_invocation_metadata(
+                        PreFlightInvocationMetadata::mock(),
+                        now,
+                    ),
+                ),
+                InvocationStatus::Scheduled(
+                    ScheduledInvocation::from_pre_flight_invocation_metadata(
+                        with_journal.clone(),
+                        now,
+                    ),
+                ),
+                InvocationStatus::Inboxed(InboxedInvocation::from_pre_flight_invocation_metadata(
+                    PreFlightInvocationMetadata::mock(),
+                    1,
+                    now,
+                )),
+                InvocationStatus::Inboxed(InboxedInvocation::from_pre_flight_invocation_metadata(
+                    with_journal,
+                    2,
+                    now,
+                )),
+                InvocationStatus::Invoked(InFlightInvocationMetadata::mock()),
+                InvocationStatus::Suspended {
+                    metadata: InFlightInvocationMetadata::mock(),
+                    awaiting_on: UnresolvedFuture::Single(NotificationId::for_completion(1)),
+                },
+                InvocationStatus::Paused(InFlightInvocationMetadata::mock()),
+                InvocationStatus::Completed(CompletedInvocation::mock_neo()),
+            ] {
+                let written = InvocationStatusV2::from(status.clone());
+                assert_eq!(
+                    written.span_context,
+                    Some(SpanContext::from(ServiceInvocationSpanContext::empty())),
+                    "{status:?}"
+                );
+                // Scheduled and inboxed statuses read their span context in one place for an
+                // input and another for a journal, told apart by whether the argument is stored.
+                if let InvocationStatus::Scheduled(ScheduledInvocation { metadata })
+                | InvocationStatus::Inboxed(InboxedInvocation { metadata, .. }) = &status
+                {
+                    assert_eq!(
+                        written.argument.is_some(),
+                        matches!(metadata.input, PreFlightInvocationArgument::Input(_)),
+                        "{status:?}"
+                    );
+                }
+
+                let without_span_context = InvocationStatusV2 {
+                    span_context: None,
+                    ..written.clone()
+                };
+                assert_eq!(
+                    InvocationStatus::try_from(without_span_context).unwrap(),
+                    InvocationStatus::try_from(written).unwrap(),
+                    "{status:?}"
+                );
+            }
+        }
+
+        /// The other stored messages that keep a span context read a missing one as empty too.
+        #[test]
+        fn messages_without_span_context_read_as_empty() {
+            let invocation_target = InvocationTarget::service("Greeter", "greet");
+            let invocation_id = InvocationId::generate(&invocation_target, None);
+
+            // Inbox, outbox and timer entries
+            let invocation = restate_types::invocation::ServiceInvocation::initialize(
+                invocation_id,
+                invocation_target.clone(),
+                Source::Ingress(PartitionProcessorRpcRequestId::default()),
+            );
+            let mut stored = ServiceInvocation::from(&invocation);
+            assert!(stored.span_context.is_some());
+            stored.span_context = None;
+            assert_eq!(
+                restate_types::invocation::ServiceInvocation::try_from(stored)
+                    .unwrap()
+                    .span_context,
+                ServiceInvocationSpanContext::empty()
+            );
+
+            // Journal v2 call and send commands
+            let call = CallOrSendMetadata {
+                invocation_id,
+                invocation_target,
+                span_context: ServiceInvocationSpanContext::empty(),
+                completion_retention_duration: Duration::ZERO,
+                journal_retention_duration: Duration::ZERO,
+            };
+            let mut stored = entry::CallOrSendCommandMetadata::from(call.clone());
+            assert!(stored.span_context.is_some());
+            stored.span_context = None;
+            assert_eq!(CallOrSendMetadata::try_from(stored.clone()).unwrap(), call);
+
+            // Journal v1 call entries
+            let background_call = BackgroundCallResolutionResult {
+                invocation_id: stored.invocation_id.clone(),
+                invocation_target: stored.invocation_target.clone(),
+                span_context: None,
+                completion_retention_time: None,
+            };
+            assert_eq!(
+                CallEnrichmentResult::try_from(background_call)
+                    .unwrap()
+                    .span_context,
+                ServiceInvocationSpanContext::empty()
+            );
+            let call = InvocationResolutionResult {
+                result: Some(invocation_resolution_result::Result::Success(
+                    invocation_resolution_result::Success {
+                        invocation_id: stored.invocation_id,
+                        invocation_target: stored.invocation_target,
+                        span_context: None,
+                        completion_retention_time: None,
+                    },
+                )),
+            };
+            assert_eq!(
+                Option::<CallEnrichmentResult>::try_from(call)
+                    .unwrap()
+                    .unwrap()
+                    .span_context,
+                ServiceInvocationSpanContext::empty()
+            );
+        }
+
+        /// The lazy reader behind the query tables, on encoded statuses.
+        #[test]
+        fn lazy_status_reads_a_missing_trace_as_invalid() {
+            let written = InvocationStatusV2::from(InvocationStatus::Invoked(
+                InFlightInvocationMetadata::mock(),
+            ));
+            let read_trace_id = |span_context: Option<SpanContext>| {
+                let encoded = InvocationStatusV2 {
+                    span_context,
+                    ..written.clone()
+                }
+                .encode_to_vec();
+                let mut status = InvocationStatusV2Lazy::default();
+                status.merge(&encoded).unwrap();
+                status.trace_id().unwrap()
+            };
+
+            let traced = SpanContext {
+                trace_id: Bytes::from_static(&TRACE_ID),
+                ..SpanContext::default()
+            };
+            assert_eq!(read_trace_id(Some(traced)), TraceId::from_bytes(TRACE_ID));
+            // 16 zero bytes, as written today
+            assert_eq!(
+                read_trace_id(written.span_context.clone()),
+                TraceId::INVALID
+            );
+            assert_eq!(
+                read_trace_id(Some(SpanContext::default())),
+                TraceId::INVALID
+            );
+            assert_eq!(read_trace_id(None), TraceId::INVALID);
         }
     }
 }
