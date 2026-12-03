@@ -2692,9 +2692,9 @@ mod tests {
         for (lsn, mode, published, kept) in [
             // No pointer yet, so this write is a conditional create.
             (100, FAIL_POINTER_AFTER_WRITE, true, true),
+            // From here on the pointer exists, so writes are version-matched updates.
             (200, FAIL_POINTER_WITHOUT_WRITE, false, true),
             (300, FAIL_POINTER_PRECONDITION, false, false),
-            // The pointer exists now, so this write is a version-matched update.
             (400, FAIL_POINTER_AFTER_WRITE, true, true),
         ] {
             let source_dir = tempdir()?.keep();

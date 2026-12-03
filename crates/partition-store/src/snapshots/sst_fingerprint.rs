@@ -85,8 +85,8 @@ const NO_COMPRESSION: u8 = 0;
 /// Metaindex entry pointing at the properties block.
 const PROPERTIES_BLOCK_NAME: &[u8] = b"rocksdb.properties";
 /// Fingerprint algorithms, used as the xxh3 seed so that each hashes in its own domain: keys
-/// from different algorithms cannot collide by construction, and a new algorithm (for example
-/// for a future table format) takes the next id. Never reuse or renumber an id.
+/// from different algorithms are as unlikely to collide as keys from the same one, and a new
+/// algorithm (for example for a future table format) takes the next id. Never reuse or renumber an id.
 #[derive(Clone, Copy)]
 #[repr(u64)]
 enum Algorithm {
