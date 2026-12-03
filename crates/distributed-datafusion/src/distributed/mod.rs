@@ -34,6 +34,7 @@ mod multi_owner_tests;
 #[cfg(test)]
 mod partition_state_tests;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -192,6 +193,7 @@ fn coordinate(
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = requirements::finalize(plan, config)?;
+    let plan = drop_dead_filters(plan)?;
     // After the stages are final: the coordinator's joins send their filters to
     // the stages that read them.
     let plan = if source::dynamic_filters_enabled(config) {
@@ -205,6 +207,29 @@ fn coordinate(
         Arc::new(CoalescePartitionsExec::new(plan))
     };
     Ok(Arc::new(DistributedExec::new(plan)))
+}
+
+/// Drops from the plan's sources the dynamic filters that no operator of the plan
+/// publishes any more ([`source::retain_live_filters`]), in the coordinator's
+/// part and in every stage: a boundary's stage plan is its child, so both walks
+/// reach every stage.
+fn drop_dead_filters(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut live = BTreeSet::new();
+    plan.apply(|node| {
+        live.extend(
+            node.dynamic_expressions_produced()
+                .iter()
+                .filter_map(|expr| expr.expression_id()),
+        );
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    plan.transform_up(|node| {
+        Ok(match source::retain_live_filters(node.as_ref(), &live) {
+            Some(source) => Transformed::yes(source),
+            None => Transformed::no(node),
+        })
+    })
+    .map(|plan| plan.data)
 }
 
 fn owner_boundary(

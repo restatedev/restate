@@ -877,6 +877,10 @@ impl SourcePlan {
     /// keep checking them: a source sees a dynamic filter's updates only from
     /// its next batch on, and drops nothing until it is published.
     ///
+    /// Takes each filter once: the pushdown that runs again once a stage's plan
+    /// is final offers again the filters of the operators it didn't rebuild,
+    /// such as a partial `max` aggregate's.
+    ///
     /// Takes none with `admin.query-engine.disable-dynamic-filters`: joins then
     /// attach none either, as before.
     fn accept_dynamic_filters(
@@ -888,10 +892,15 @@ impl SourcePlan {
         let enabled = dynamic_filters_enabled(options);
         let mut accepted = Vec::new();
         let mut pushed = Vec::new();
+        let held = |filters: &[Arc<dyn PhysicalExpr>], id: Option<u64>| {
+            id.is_some_and(|id| filters.iter().any(|held| held.expression_id() == Some(id)))
+        };
         for filter in filters {
             if enabled
                 && phase == FilterPushdownPhase::Post
                 && filter.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
+                && !held(&self.dynamic, filter.expression_id())
+                && !held(&accepted, filter.expression_id())
             {
                 accepted.push(reassign_expr_columns(filter, &self.schema)?);
             }
@@ -1376,6 +1385,26 @@ impl ExtensionOptions for DynamicFilterDecision {
 
 impl ConfigExtension for DynamicFilterDecision {
     const PREFIX: &'static str = "restate_dynamic_filters";
+}
+
+/// `plan` with only the dynamic filters that `live` names, if it's a source that
+/// reads any other: a filter whose operator a later planning step rebuilt, with
+/// a filter of its own, which it pushed again. Such a filter never changes, so
+/// it only costs its checks. `None` if `plan` keeps every filter it reads.
+pub(super) fn retain_live_filters(
+    plan: &dyn ExecutionPlan,
+    live: &BTreeSet<u64>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let source = source_plan(plan)?;
+    let is_live = |filter: &&Arc<dyn PhysicalExpr>| {
+        filter.expression_id().is_some_and(|id| live.contains(&id))
+    };
+    if source.dynamic.iter().all(|filter| is_live(&filter)) {
+        return None;
+    }
+    let mut source = source.clone();
+    source.dynamic.retain(|filter| is_live(&filter));
+    Some(source.into_plan())
 }
 
 fn source_plan(plan: &dyn ExecutionPlan) -> Option<&SourcePlan> {
