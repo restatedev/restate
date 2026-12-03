@@ -77,6 +77,9 @@ const BLOCK_TRAILER_LEN: u64 = 5;
 const BLOCK_BASED_MAGIC: u64 = 0x88e2_41b7_85f4_cff7;
 /// Format version of the only tables whose tail layout this module understands.
 const SUPPORTED_FORMAT_VERSION: u32 = 6;
+/// A real metaindex block holds a handful of entries, a few hundred bytes. Capping it keeps a
+/// corrupt footer from making us allocate and read up to 4 GiB before falling back.
+const MAX_METAINDEX_SIZE: u64 = 1024 * 1024;
 /// Compression type byte in a block trailer for uncompressed blocks.
 const NO_COMPRESSION: u8 = 0;
 /// Metaindex entry pointing at the properties block.
@@ -240,6 +243,11 @@ fn read_metaindex_handle(file: &File, file_size: u64) -> Result<(u64, u64), Pars
     if metaindex_size > metaindex_end {
         return Err(ParseError::Malformed(
             "metaindex block size extends past the start of the file",
+        ));
+    }
+    if metaindex_size > MAX_METAINDEX_SIZE {
+        return Err(ParseError::Malformed(
+            "metaindex block is unreasonably large",
         ));
     }
 
@@ -478,7 +486,20 @@ mod tests {
         write_sst(&older_format, &block_options, &[(b"a", b"1")])?;
         std::fs::write(&garbage, b"not an sst")?;
 
-        for path in [&older_format, &garbage] {
+        // A valid footer that claims a huge metaindex must fail before allocating it.
+        let oversized_metaindex = dir.path().join("oversized_metaindex.sst");
+        let file_size = MAX_METAINDEX_SIZE + FOOTER_LEN + BLOCK_TRAILER_LEN + 1;
+        let mut bytes = vec![0u8; usize::try_from(file_size)?];
+        let footer_start = bytes.len() - FOOTER_LEN as usize;
+        bytes[footer_start + 13..footer_start + 17]
+            .copy_from_slice(&(u32::try_from(MAX_METAINDEX_SIZE + 1)?).to_le_bytes());
+        bytes[footer_start + 41..footer_start + 45]
+            .copy_from_slice(&SUPPORTED_FORMAT_VERSION.to_le_bytes());
+        bytes[footer_start + 45..footer_start + 53]
+            .copy_from_slice(&BLOCK_BASED_MAGIC.to_le_bytes());
+        std::fs::write(&oversized_metaindex, &bytes)?;
+
+        for path in [&older_format, &garbage, &oversized_metaindex] {
             assert!(matches!(
                 fingerprint_rocksdb_layout(path),
                 Err(ParseError::Malformed(_))

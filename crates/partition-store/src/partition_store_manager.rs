@@ -138,6 +138,7 @@ struct ImportSnapshot<'a, 'g> {
     state: &'a mut tokio::sync::RwLockWriteGuard<'g, State>,
     database: PartitionStoreDb,
     target_lsn: Option<Lsn>,
+    cancellation: &'a CancellationToken,
 }
 
 impl RestoreSnapshot for ImportSnapshot<'_, '_> {
@@ -162,7 +163,12 @@ impl RestoreSnapshot for ImportSnapshot<'_, '_> {
                 }
             }
             self.cell
-                .import_cf(self.state, snapshot, self.database.clone())
+                .import_cf(
+                    self.state,
+                    snapshot,
+                    self.database.clone(),
+                    Some(self.cancellation),
+                )
                 .await
                 .map_err(GetSnapshotError::from_import)
         })
@@ -456,6 +462,7 @@ impl PartitionStoreManager {
                 state: &mut state_guard,
                 database: database.clone(),
                 target_lsn,
+                cancellation,
             };
             self.snapshots
                 .download_and_restore(
@@ -690,7 +697,9 @@ impl PartitionStoreManager {
         let database = self.open_rocksdb(partition).await?;
         let cell = self.state.get_or_default(partition);
         let mut state_guard = cell.inner.write().await;
-        let db = cell.import_cf(&mut state_guard, snapshot, database).await?;
+        let db = cell
+            .import_cf(&mut state_guard, snapshot, database, None)
+            .await?;
         Ok(PartitionStore::from(db))
     }
 
