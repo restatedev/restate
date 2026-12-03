@@ -48,13 +48,14 @@ jobs:
         run: cargo hakari manage-deps --dry-run
   build-and-test:
     name: Build and test (${{ matrix.os }})
-    # The cache volume forks from the tag's last committed state and is committed back
-    # when the job succeeds (last write wins), so PRs get their own tag and can't
-    # overwrite main's. Bump `v1` to start from an empty volume.
+    # Every run forks the cache volume from its last committed state, but only main
+    # commits back (when the job succeeds). PRs and other branches start from main's
+    # cache and their changes are discarded. Bump `v1` to start from an empty volume.
     runs-on:
       - ${{ matrix.os }}-with-cache
       - nscloud-cache-size-100gb
-      - nscloud-cache-tag-restate-rust-v1-${{ github.event_name == 'pull_request' && 'pr' || github.ref == 'refs/heads/main' && 'main' || 'other' }}
+      - nscloud-cache-tag-restate-rust-v1
+      - ${{ github.ref == 'refs/heads/main' && 'nscloud-cache-allow-commit-from-main' || 'nscloud-cache-exp-do-not-commit' }}
     permissions:
       contents: read
       packages: read
@@ -85,8 +86,11 @@ jobs:
         with:
           cache: rust
 
+      - name: Prune Rust target
+        uses: $/.github/actions/prune-rust-target
+
       - name: Disk usage after cache restore
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
       - name: Install cargo-hakari
         uses: taiki-e/install-action@v2.88.0
@@ -120,7 +124,7 @@ jobs:
           CARGO_BUILD_WARNINGS: deny
 
       - name: Disk usage after lint
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
       - name: Run test
         run: just test
@@ -131,7 +135,7 @@ jobs:
 
       - name: Disk usage after test
         if: always()
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
       - name: Run doctest
         run: just doctest
@@ -153,7 +157,7 @@ jobs:
 
       - name: Disk usage before cache save
         if: always()
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
   docker:
     name: Create docker image
@@ -172,6 +176,23 @@ jobs:
       features: metadata-api
       # faster-linking profile for PRs; main and release builds keep `release` (and its image tags)
       profile: ${{ github.event_name == 'pull_request' && 'release-lite' || 'release' }}
+
+  docker-pr-cache:
+    name: Warm PR docker build cache
+    # The docker build cache is per cargo profile and only main commits it, and main's
+    # `docker` job above builds `release`. This builds the PR configuration on main so PR
+    # builds start from it. The inputs must match the PR build of the `docker` job above,
+    # or the cache keys won't match.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      cacheOnly: true
+      platforms: linux/amd64
+      features: metadata-api
+      profile: release-lite
 
   sdk-java:
     name: Run SDK-Java integration tests
@@ -313,9 +334,7 @@ jobs:
       actions: read
     needs: docker
     steps:
-      ### Get the Restate container image from the Namespace registry
-      - name: Log into the Namespace registry
-        uses: namespacelabs/nscloud-setup@v0.0.12
+      ### Get the Restate container image from the Namespace registry (runners are already logged in)
       - name: Install restate snapshot
         env:
           IMAGE: ${{ needs.docker.outputs.namespaceImage }}
@@ -346,9 +365,7 @@ jobs:
       actions: read
     needs: docker
     steps:
-      ### Get the Restate container image from the Namespace registry
-      - name: Log into the Namespace registry
-        uses: namespacelabs/nscloud-setup@v0.0.12
+      ### Get the Restate container image from the Namespace registry (runners are already logged in)
       - name: Install restate snapshot
         env:
           IMAGE: ${{ needs.docker.outputs.namespaceImage }}
@@ -386,9 +403,7 @@ jobs:
       actions: read
     needs: docker
     steps:
-      ### Get the Restate container image from the Namespace registry
-      - name: Log into the Namespace registry
-        uses: namespacelabs/nscloud-setup@v0.0.12
+      ### Get the Restate container image from the Namespace registry (runners are already logged in)
       - name: Install restate snapshot
         env:
           IMAGE: ${{ needs.docker.outputs.namespaceImage }}

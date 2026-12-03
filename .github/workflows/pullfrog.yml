@@ -40,6 +40,8 @@ jobs:
         uses: namespacelabs/nscloud-cache-action@v1.7.0
         with:
           cache: rust
+      - name: Prune Rust target
+        uses: $/.github/actions/prune-rust-target
       - name: Install protoc
         uses: $/.github/actions/install-protoc
       - name: Install nextest

@@ -135,6 +135,7 @@ Triggered on: PRs, pushes to `main`, `release/*`, and `hotfix/*` branches, and a
 | `workspace-hack-check` | nscloud-ubuntu-24.04-amd64-4x16 | Verifies `cargo-hakari` workspace-hack is up to date |
 | `build-and-test` | nscloud-ubuntu-24.04-amd64-16x64 | Runs `just verify` (lint + test + doctest) and checks that `cli/src/commands/sql_tables.rs` is up to date |
 | `docker` | nscloud-ubuntu-24.04-amd64-16x64 | Builds Docker image, uploads as tarball artifact and pushes it to the Namespace registry |
+| `docker-pr-cache` | nscloud-ubuntu-24.04-amd64-16x64 | On `main` only: builds the PR configuration (`release-lite`, amd64, `metadata-api`) without exporting it, so PR docker builds start from a warm cache |
 
 **Integration Tests** (run after docker build):
 
@@ -214,8 +215,9 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 - `pushToDockerHub`: Push to Docker Hub in addition to GHCR
 - `profile`: Select which Cargo profile to build
 - `runnerSize`: Select a `16x` or `32x` runner; `auto` uses `32x` for Parca builds and `16x` otherwise
+- `cacheOnly`: Build without exporting the image, to warm the build cache of the given profile
 
-`pushToNamespaceRegistry` can only be set through `workflow_call`. `workflow_dispatch` is at GitHub's 10-input limit.
+`pushToNamespaceRegistry` and `cacheOnly` can only be set through `workflow_call`. `workflow_dispatch` is at GitHub's 10-input limit.
 
 **Image tags** (non-`release` profiles prefix each tag with `<profile>-`):
 - Branch builds are tagged with the branch name (`/` becomes `-`). The tag moves with every rebuild of that branch.
@@ -223,9 +225,10 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 - Any other git tag becomes the image tag as is. Use this for a custom build that must stay identifiable: push a tag and dispatch the workflow on it, e.g. `gh workflow run docker.yml --ref my-build.2` publishes `restate:my-build.2`. Such tags must not start with `v` (no image tag would be produced) and must not contain `X.Y.Z`, because that would trigger `release.yml`.
 
 **Build optimizations:**
-- Builds run on Namespace remote builders (native amd64 and arm64), configured by `namespacelabs/nscloud-setup-buildx-action`
-- The builders keep their layer cache and the Dockerfile's `sccache` cache mount (`/var/cache/sccache`) between builds, so nothing is imported or exported by the workflow
-- PRs build with `release-lite`
+- Builds run on a BuildKit builder inside the runner (`nscloud-in-runner-builder`), not on Namespace's shared Remote Builders. Every build in the workspace, PRs included, can write to the Remote Builders' cache, so a PR could plant artifacts that a later `main` or release build picks up
+- The builder keeps its layer cache and the Dockerfile's `sccache` cache mount (`/var/cache/sccache`) in the job's cache volume, one per repository and Cargo profile (`nscloud-cache-tag-<repo>-docker-<profile>-v1`). Only `main` commits it back, so release and `main` builds only reuse what `main` built
+- The Dockerfile cross-compiles the binaries on the build platform, so a multi-platform build only emulates (QEMU) the arm64 runtime stage's package installs
+- PRs build with `release-lite`. Main's `docker` job builds `release`, so `docker-pr-cache` warms the `release-lite` cache on `main`
 
 ### Release Workflow (`release.yml`)
 
@@ -336,9 +339,10 @@ Most CI jobs use [Namespace](https://namespace.so/) runners instead of GitHub-ho
 - Appending `-with-cache` attaches a cache volume. `nscloud-cache-size-<n>gb` sets its size and `nscloud-cache-tag-<tag>` selects which volume. A job forks the volume's last committed state and commits it back when it succeeds; the last write wins
 
 **Cache integration:**
-- `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from the cache volume. `build-and-test` uses separate volumes for PRs, `main` and other branches, so PRs can't overwrite the `main` cache
-- Docker builds run on Namespace remote builders, which keep their layer and cache-mount caches
-- The Namespace registry (nscr.io) is used to pass the CI image to the e2e jobs. Runners are already logged in; `namespacelabs/nscloud-setup` returns the registry address
+- `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from the cache volume. `build-and-test` uses one volume for all runs, but only `main` commits to it (`nscloud-cache-allow-commit-from-main`). PRs and other branches start from `main`'s cache and run with `nscloud-cache-exp-do-not-commit`, so their changes are discarded
+- `.github/actions/prune-rust-target` empties `target/` when the Rust toolchain changed since the last build. Nothing else prunes the volume, and a volume that outgrows its size is not cloned for the next job, which then starts empty
+- Docker builds (`docker.yml`, `docker-tools.yml`) run on the runner's own builder, whose layer and cache-mount caches live in a cache volume that only `main` commits; see [Docker Build Workflow](#docker-build-workflow-dockeryml)
+- The Namespace registry (nscr.io) is used to pass the CI image to the e2e jobs. Runners are already logged in, and `$NSC_CONTAINER_REGISTRY` holds the registry address. CI images (`restate:ci-<run_id>`) don't expire unless an expiry policy is set on the repository (`nsc registry policy set`)
 
 ## Analytics and Observability
 
