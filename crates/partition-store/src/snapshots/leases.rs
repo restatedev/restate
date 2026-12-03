@@ -146,6 +146,12 @@ impl SnapshotLeaseValue {
         clock.recent() >= self.expires_at
     }
 
+    /// Whether a holder could still do work under this lease: the same check as the holder's
+    /// `is_valid`, which stops `LEASE_SAFETY_MARGIN` before `expires_at`.
+    fn has_work_time(&self, clock: &impl Clock) -> bool {
+        clock.recent() + LEASE_SAFETY_MARGIN < self.expires_at
+    }
+
     fn with_version(mut self, version: Version) -> Self {
         self.version = version;
         self
@@ -858,7 +864,7 @@ impl<C: Clock + Clone + Send + Sync + 'static> SnapshotLeaseManager<C> {
             }
             Some(existing_lease)
                 if existing_lease.lease_id == lease_id
-                    && !existing_lease.is_expired(&self.clock) =>
+                    && existing_lease.has_work_time(&self.clock) =>
             {
                 debug!(lease_id = %new_lease_id, "Acquired snapshot lease (earlier attempt)");
                 let version = existing_lease.version;
@@ -873,7 +879,9 @@ impl<C: Clock + Clone + Send + Sync + 'static> SnapshotLeaseManager<C> {
                 ))
             }
             Some(existing_lease) => {
-                if existing_lease.is_expired(&self.clock) {
+                // Our own earlier attempt with too little time left is refreshed rather than
+                // adopted, so the caller never gets a lease that is already past its deadline.
+                if existing_lease.is_expired(&self.clock) || existing_lease.lease_id == lease_id {
                     let written_version = existing_lease.version.next();
                     let lease_to_write = new_lease.with_version(written_version);
                     self.metadata_store_client
@@ -1146,9 +1154,20 @@ mod tests {
             .expect("an expired earlier attempt can be taken over");
         assert!(guard.is_valid());
 
-        let stored: SnapshotLeaseValue = client.get(key).await.unwrap().unwrap();
+        let stored: SnapshotLeaseValue = client.get(key.clone()).await.unwrap().unwrap();
         assert_eq!(stored.lease_id, lease_id);
         assert!(!stored.is_expired(&clock));
+
+        // Inside the safety margin it is not expired yet, but a holder could do no work under it:
+        // the retry refreshes it instead of adopting it.
+        clock.advance(LEASE_DURATION - LEASE_SAFETY_MARGIN / 2);
+        let guard = manager
+            .try_acquire(PartitionId::MIN, lease_id)
+            .await
+            .expect("our own lease inside the margin can be refreshed");
+        assert!(guard.is_valid());
+        let refreshed: SnapshotLeaseValue = client.get(key).await.unwrap().unwrap();
+        assert!(refreshed.version > stored.version);
     }
 
     #[restate_core::test]
