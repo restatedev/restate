@@ -54,7 +54,13 @@ snapshots keep the existing format, so older nodes can still restore from them.
 Once a partition has published its first incremental snapshot, do not downgrade the cluster below
 this version and expect restores from that snapshot to work. If you need to downgrade, first set
 `experimental-snapshot-type = "full"`, then wait until every incremental snapshot has aged out of
-`num-retained` before rolling back.
+`num-retained` before rolling back. In full mode a snapshot is taken even when the partition has
+applied nothing since its last one, so with an interval trigger idle partitions age out on their
+own; with only a record-count trigger, take a manual snapshot of each idle partition
+`num-retained` times. Full mode doesn't clean up the shared `ssts/` directory: once a partition's
+incremental snapshots have aged out, you can delete its `ssts/` directory.
+
+`experimental-snapshot-type` takes effect after a restart.
 
 ### Migration Guidance
 
