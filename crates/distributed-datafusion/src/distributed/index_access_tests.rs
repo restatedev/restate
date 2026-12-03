@@ -322,8 +322,8 @@ async fn stage_index_access_matches_scans_across_windows_and_owners() {
 /// - one holds a service with more handlers than one read merges: it scans
 ///   for that service.
 ///
-/// With one lane per partition the owners merge their partitions; with fewer
-/// lanes they concatenate them and the plan sorts.
+/// The owners merge their partitions, in one lane or in a lane per partition,
+/// and nothing sorts.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
     use restate_storage_api::fsm_table::WriteFsmTable;
@@ -603,12 +603,11 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
             );
         }
         // The plainest page, the only one whose LIMIT reaches the index read
-        // itself, with a lane per partition: a condition of its own keeps the
-        // LIMIT above the read, as fewer lanes than partitions do, with a sort
-        // above them. The partitions that scan hold more of their rows than the
-        // page, in another order than their creation, and keep the right ones
-        // only once sorted. Newest first, past the probes, which only the
-        // partitions that scan can find.
+        // itself, however many lanes: a condition of its own keeps the LIMIT
+        // above the read, with a sort above it. The partitions that scan hold
+        // more of their rows than the page, in another order than their
+        // creation, and keep the right ones only once sorted. Newest first, past
+        // the probes, which only the partitions that scan can find.
         let plain = "SELECT id, created_at FROM sys_invocation_status \
                      ORDER BY created_at DESC LIMIT 50";
         let (rows, accesses) = run(plain).await;
@@ -617,11 +616,10 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
             .await
             .concat()
             .join("\n");
-        assert_eq!(
+        assert!(
             plan.lines().any(|line| line.contains("IndexScanExec")
                 && line.contains("fallback_fetch=50")
                 && line.ends_with("fetch=50")),
-            parallelism == 4,
             "{plan}"
         );
         assert_eq!(
@@ -695,15 +693,13 @@ async fn workflow_page_reads_the_entry_index_across_partitions_and_owners() {
             .await
             .concat()
             .join("\n");
-        // One lane per partition: owners and the coordinator merge, nothing sorts.
-        // Fewer lanes concatenate partitions, and the plan sorts.
+        // Lanes, owners and the coordinator merge, nothing sorts.
         assert!(
             plan.contains(INDEX) && plan.contains("fallback_fetch=51"),
             "{plan}"
         );
-        assert_eq!(
+        assert!(
             !plan.contains("SortExec"),
-            parallelism == 4,
             "parallelism {parallelism}: {plan}"
         );
     }

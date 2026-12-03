@@ -86,8 +86,8 @@
 //! row of the preserved side yields output on its own. A bound of at least `n + k`
 //! on the preserved input therefore still leaves enough rows when it applies per
 //! shard. DataFusion adds exactly that bound, and the limit itself stays above all
-//! shards. Each scheduling lane of a shard-local group stops opening partitions
-//! once it produced `n + k` rows:
+//! shards. Each scheduling lane of a shard-local group, which reads all of its
+//! partitions at once, stops them once it produced `n + k` rows:
 //!
 //! ```text
 //! SELECT … FROM status s LEFT JOIN state l ON s.id = l.id LIMIT 3
@@ -672,9 +672,9 @@ fn group(
 /// admits once each partition where the JOIN can produce rows
 /// ([`producing_partitions`]). Each side reads its scans' partitions among those
 /// on that owner: one scan's, or each scan's of a union. With `needed`, each of its
-/// scheduling lanes stops opening partitions once it produced that many rows, so
-/// several lanes may each produce them; the enclosing limit stays above and bounds
-/// the result. `None` keeps ordinary execution.
+/// scheduling lanes, which reads all of its partitions at once, stops them once it
+/// produced that many rows, so several lanes may each produce them; the enclosing
+/// limit stays above and bounds the result. `None` keeps ordinary execution.
 fn group_partitions(
     plan: &Arc<dyn ExecutionPlan>,
     join: &HashJoinExec,

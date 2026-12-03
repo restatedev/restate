@@ -2225,8 +2225,8 @@ async fn status_follows_the_entry() {
 /// Two partitions behind the workflow page, read in one lane or in two. One
 /// hasn't migrated to vqueues: it scans and keeps only the newest of its 61
 /// matches that the query may need, 51 (55 with `OFFSET 45`). The other reads
-/// the index, emitting its 30 candidates. With one lane the plan sorts what the
-/// lane concatenates; either way the page is the newest of both partitions.
+/// the index, emitting its 30 candidates. One lane merges both partitions as two
+/// lanes do, and nothing sorts: the page is the newest of both partitions.
 ///
 /// The migrated partition also holds one virtual object's page: its newest
 /// invocations, read through its service's run, fetch only the statuses of its
@@ -2343,7 +2343,7 @@ async fn partitions_sharing_a_lane_bound_their_fallback() {
             .concat()
             .join("\n");
         assert!(plan.contains("fallback_fetch=51"), "{plan}");
-        assert_eq!(plan.contains("SortExec:"), parallelism == 1, "{plan}");
+        assert!(!plan.contains("SortExec:"), "{plan}");
         assert_eq!(rows(session.as_ref(), exact).await, newest[..51]);
         assert_eq!(rows(session.as_ref(), &offset).await, newest[45..55]);
         for (sql, kept) in [(exact.to_owned(), 51), (offset.clone(), 55)] {

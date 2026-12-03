@@ -81,7 +81,7 @@ async fn analyze_shows_what_each_owner_did() {
     // Below 1,000 rows per owner, so that counts display exactly.
     let held = write_states(&mut fixture, 900).await;
     assert_eq!(held.len(), 3);
-    // One lane per owner: every owner reads two or three partitions in turn,
+    // One lane per owner: every owner reads two or three partitions at once,
     // each with a fresh copy of the plan below its partition reads.
     let session = fixture
         .engine_with_pushdown(1, 128, true)
@@ -178,7 +178,7 @@ async fn analyze_shows_what_each_owner_did() {
             Some(partitions.to_string()),
             "{text}"
         );
-        // Its one lane captured each partition in turn, each timed once.
+        // Its one lane captured each of its partitions, each timed once.
         assert_eq!(
             metric(stage[0], "captures"),
             Some(partitions.to_string()),
