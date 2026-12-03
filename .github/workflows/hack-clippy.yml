@@ -15,6 +15,8 @@ jobs:
       - ${{ matrix.os }}-with-cache
       - nscloud-cache-size-100gb
       - nscloud-cache-tag-restate-hack-clippy-v1
+      # Only scheduled runs (on main) exist today; this keeps it that way if triggers are added
+      - nscloud-cache-allow-commit-from-main
     permissions:
       contents: read
       packages: read
@@ -39,6 +41,9 @@ jobs:
         uses: namespacelabs/nscloud-cache-action@v1.7.0
         with:
           cache: rust
+
+      - name: Prune Rust target
+        uses: $/.github/actions/prune-rust-target
 
       - name: Install cargo-hakari and cargo-hack
         uses: taiki-e/install-action@v2.88.0

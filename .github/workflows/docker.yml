@@ -57,6 +57,11 @@ on:
         required: false
         default: false
         type: boolean
+      cacheOnly:
+        description: "build without exporting the image, to warm the build cache of the given profile (only builds on main keep it)"
+        required: false
+        default: false
+        type: boolean
     outputs:
       namespaceImage:
         description: "Namespace registry reference of the image (pull it with `docker pull`), or empty"
@@ -127,10 +132,25 @@ jobs:
     permissions:
       contents: read
       packages: write
-    runs-on: ${{ inputs.runnerSize == '32x' && 'nscloud-ubuntu-24.04-amd64-32x128' || inputs.runnerSize == '16x' && 'nscloud-ubuntu-24.04-amd64-16x64' || inputs.parca && 'nscloud-ubuntu-24.04-amd64-32x128' || 'nscloud-ubuntu-24.04-amd64-16x64' }}
+    # Builds run on a BuildKit builder inside the runner (`nscloud-in-runner-builder`), not on
+    # Namespace's shared Remote Builders, whose cache every build in the workspace (PRs
+    # included) can write to. The builder keeps its layer cache and the Dockerfile's sccache
+    # cache mount in the job's cache volume, one per repository and cargo profile. Every run
+    # forks the volume, but only main commits it back (when the job succeeds), so release
+    # and main builds only reuse what main built. Bump `v1` to start from an empty volume.
+    runs-on:
+      - ${{ format('{0}-with-cache-with-builders', inputs.runnerSize == '32x' && 'nscloud-ubuntu-24.04-amd64-32x128' || inputs.runnerSize == '16x' && 'nscloud-ubuntu-24.04-amd64-16x64' || inputs.parca && 'nscloud-ubuntu-24.04-amd64-32x128' || 'nscloud-ubuntu-24.04-amd64-16x64') }}
+      - nscloud-in-runner-builder
+      - nscloud-cache-size-100gb
+      # Scheduled runs have no `github.event.repository`
+      - nscloud-cache-tag-${{ github.event.repository.name || github.repository_id }}-docker-${{ inputs.profile }}-v1
+      - ${{ github.ref == 'refs/heads/main' && 'nscloud-cache-allow-commit-from-main' || 'nscloud-cache-exp-do-not-commit' }}
     timeout-minutes: ${{ inputs.parca && 140 || 70 }}
     outputs:
       namespaceImage: ${{ steps.namespace-image.outputs.ref }}
+    env:
+      # on main, always build both platforms (unless only warming the cache), otherwise use platform input
+      PLATFORMS: ${{ github.ref == 'refs/heads/main' && !inputs.cacheOnly && 'linux/arm64,linux/amd64' || (inputs.platforms || 'linux/arm64,linux/amd64') }}
 
     steps:
       - name: Checkout repository
@@ -146,15 +166,14 @@ jobs:
         if: ${{ hashFiles('.config/hakari.toml') != '' }}
         run: cargo hakari disable
 
-      - name: Set up Namespace
-        id: nscloud
-        uses: namespacelabs/nscloud-setup@v0.0.12
-
-      # Builds run on Namespace's remote builders (native amd64 and arm64). Their layer cache
-      # and the Dockerfile's sccache cache mount persist between builds, so nothing is
-      # imported or exported here.
-      - name: Set up Docker Buildx
-        uses: namespacelabs/nscloud-setup-buildx-action@v0.0.23
+      # The runner's builder is already configured; docker/setup-buildx-action would replace it.
+      # The Dockerfile cross-compiles the binaries, so only the arm64 runtime stage's few RUN
+      # steps need emulation.
+      - name: Set up QEMU
+        if: ${{ contains(env.PLATFORMS, 'arm64') }}
+        uses: docker/setup-qemu-action@v4.4.0
+        with:
+          platforms: arm64
 
       - name: Log into GitHub container registry
         uses: docker/login-action@v3.7.0
@@ -276,20 +295,21 @@ jobs:
       - name: Compute Namespace registry image
         id: namespace-image
         if: ${{ inputs.pushToNamespaceRegistry }}
-        run: echo "ref=${{ steps.nscloud.outputs.registry-address }}/${IMAGE_NAME}:ci-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+        # Namespace runners set NSC_CONTAINER_REGISTRY and are already logged into it
+        run: echo "ref=${NSC_CONTAINER_REGISTRY}/${IMAGE_NAME}:ci-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
 
-      - name: Build${{(inputs.uploadImageAsTarball == '' || github.ref == 'refs/heads/main') && ' and push ' || ' '}}Docker image
+      - name: Build${{ !inputs.cacheOnly && (inputs.uploadImageAsTarball == '' || github.ref == 'refs/heads/main') && ' and push ' || ' '}}Docker image
         id: build
         uses: docker/build-push-action@v6.19.2
         with:
           context: .
           file: "docker/Dockerfile"
-          # push if we aren't uploading as a tarball, or if this is main'
-          tags: ${{ steps.meta.outputs.tags }}
-          # push if we aren't uploading as a tarball, or if this is main
+          tags: ${{ !inputs.cacheOnly && steps.meta.outputs.tags || '' }}
+          # push if we aren't uploading as a tarball, or if this is main; cache-only builds export nothing
           outputs: |
-            ${{ (inputs.uploadImageAsTarball == '' || github.ref == 'refs/heads/main') && 'type=registry' || '' }}
-            ${{ inputs.uploadImageAsTarball != '' && 'type=oci,dest=restate.tar' || '' }}
+            ${{ inputs.cacheOnly && 'type=cacheonly' || '' }}
+            ${{ !inputs.cacheOnly && (inputs.uploadImageAsTarball == '' || github.ref == 'refs/heads/main') && 'type=registry' || '' }}
+            ${{ !inputs.cacheOnly && inputs.uploadImageAsTarball != '' && 'type=oci,dest=restate.tar' || '' }}
             ${{ steps.namespace-image.outputs.ref && format('type=image,name={0},push=true', steps.namespace-image.outputs.ref) || '' }}
           labels: |
             ${{ steps.meta.outputs.labels }}
@@ -297,14 +317,14 @@ jobs:
           # also annotate the multi-platform index so the version is readable
           # without pulling a per-platform manifest
           annotations: |
-            index:org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
-            manifest:org.opencontainers.image.version=${{ steps.image-version.outputs.version }}
+            ${{ !inputs.cacheOnly && format('index:org.opencontainers.image.version={0}', steps.image-version.outputs.version) || '' }}
+            ${{ !inputs.cacheOnly && format('manifest:org.opencontainers.image.version={0}', steps.image-version.outputs.version) || '' }}
           # build-push-action doesn't add its default provenance on Namespace's builders, and
           # buildx's fallback (inline-only) is dropped by the oci exporter, which then writes a
           # single-platform manifest that can't carry the index annotation above. Set it explicitly.
-          provenance: mode=max
-          # on main, always push both platforms, otherwise use platform input
-          platforms: ${{ github.ref == 'refs/heads/main' && 'linux/arm64,linux/amd64' || (inputs.platforms || 'linux/arm64,linux/amd64') }}
+          # Cache-only builds have no image to attach it to.
+          provenance: ${{ !inputs.cacheOnly && 'mode=max' || 'false' }}
+          platforms: ${{ env.PLATFORMS }}
           build-args: |
             CARGO_PROFILE=${{ inputs.profile }}
             BUILD_INDIVIDUALLY=${{ inputs.buildIndividually }}
@@ -329,7 +349,7 @@ jobs:
           context: .
           file: "docker/Dockerfile"
           target: debug-symbols
-          platforms: ${{ github.ref == 'refs/heads/main' && 'linux/arm64,linux/amd64' || (inputs.platforms || 'linux/arm64,linux/amd64') }}
+          platforms: ${{ env.PLATFORMS }}
           outputs: type=local,dest=./debug-symbols
           build-args: |
             CARGO_PROFILE=${{ inputs.profile }}
