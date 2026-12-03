@@ -45,6 +45,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionConfig;
 use datafusion_distributed::{
@@ -193,7 +194,7 @@ fn coordinate(
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = requirements::finalize(plan, config)?;
-    let plan = drop_dead_filters(plan)?;
+    let plan = prune_source_filters(plan)?;
     // After the stages are final: the coordinator's joins send their filters to
     // the stages that read them.
     let plan = if source::dynamic_filters_enabled(config) {
@@ -209,17 +210,24 @@ fn coordinate(
     Ok(Arc::new(DistributedExec::new(plan)))
 }
 
-/// Drops from the plan's sources the dynamic filters that no operator of the plan
-/// publishes any more ([`source::retain_live_filters`]), in the coordinator's
-/// part and in every stage.
-fn drop_dead_filters(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+/// Drops from the plan's sources, in the coordinator's part and in every stage,
+/// the dynamic filters that do them no good ([`source::retain_live_filters`]):
+/// - A filter that no operator of the plan publishes any more, because a later
+///   planning step rebuilt its operator: it never changes.
+/// - The filter of a Top-K that stops early ([`stops_early`]). The Top-K stops
+///   once a row past its page reaches it, through whatever filters or joins lie
+///   between, and its filter would hide every such row: each read would go on to
+///   its end instead.
+fn prune_source_filters(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     fn produced(plan: &Arc<dyn ExecutionPlan>, live: &mut BTreeSet<u64>) -> Result<()> {
         plan.apply(|node| {
-            live.extend(
-                node.dynamic_expressions_produced()
-                    .iter()
-                    .filter_map(|expr| expr.expression_id()),
-            );
+            if !stops_early(node.as_ref()) {
+                live.extend(
+                    node.dynamic_expressions_produced()
+                        .iter()
+                        .filter_map(|expr| expr.expression_id()),
+                );
+            }
             if let Some(boundary) = node.downcast_ref::<NetworkCoalesceExec>()
                 && let Stage::Local(stage) = boundary.input_stage()
             {
@@ -257,6 +265,48 @@ fn drop_dead_filters(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPl
     let mut live = BTreeSet::new();
     produced(&plan, &mut live)?;
     retain(plan, &live)
+}
+
+/// Whether `plan` is a Top-K that DataFusion stops early: its input comes in an
+/// order that starts as its own does (the sort's `sort_prefix`), so once a row
+/// past its page arrives, no later row can make the page.
+///
+/// ```text
+/// SortExec: TopK(fetch=3), expr=[partition_key ASC, service_key ASC], sort_prefix=[partition_key ASC]
+///   PartitionReadExec   <- rows in partition_key order
+/// ```
+fn stops_early(plan: &dyn ExecutionPlan) -> bool {
+    plan.downcast_ref::<SortExec>().is_some_and(|sort| {
+        sort.fetch().is_some()
+            && sort
+                .input()
+                .equivalence_properties()
+                .extract_common_sort_prefix(sort.expr().clone())
+                .is_ok_and(|(prefix, _)| !prefix.is_empty())
+    })
+}
+
+/// [`prune_source_filters`] once DataFusion has pushed the filters, for plans
+/// without stages; a plan with stages prunes again once its stages are final.
+#[derive(Debug)]
+pub(crate) struct PruneSourceFilters;
+
+impl PhysicalOptimizerRule for PruneSourceFilters {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        prune_source_filters(plan)
+    }
+
+    fn name(&self) -> &str {
+        "restate_prune_source_filters"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
 }
 
 fn owner_boundary(

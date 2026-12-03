@@ -377,6 +377,7 @@ impl DataFusionEnv {
         }
         // After the rules that create filters, before distribution ships them.
         physical_rules.push(Arc::new(FilterBatchSize));
+        physical_rules.push(Arc::new(crate::distributed::PruneSourceFilters));
         // Conditions on a one-branch CASE, unfolded right after DataFusion
         // pushes filters down, so its next pass pushes them to the reads.
         let mut logical_rules = Optimizer::new().rules;

@@ -1517,7 +1517,9 @@ async fn partial_aggregation_reduces_transfer_without_changing_storage_work() {
 /// which drop the rows it would discard: planning the stages rebuilds the Top-K
 /// with a filter of its own, which must reach the sources again, and the one
 /// they took before must go. Each source reads one live filter, and the stage's
-/// partition read hands the Top-K a fraction of what its sources read.
+/// partition read hands the Top-K a fraction of what its sources read. A Top-K
+/// whose order starts with the reads' stops early instead, so its stage's
+/// sources take no filter, which would hide the rows it stops on.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stage_top_k_filters_reach_their_sources() {
     let mut fixture = setup().await;
@@ -1598,5 +1600,39 @@ async fn stage_top_k_filters_reach_their_sources() {
                 "the_filter_drops_rows ({parallelism} lanes): {passed} of {scanned}\n{plan}"
             );
         }
+    }
+    let first = records
+        .iter()
+        .map(|service| (service.partition_key(), service.key.to_string()))
+        .min()
+        .unwrap()
+        .1;
+    let in_key_order = "SELECT service_key FROM state ORDER BY partition_key, service_key LIMIT 1";
+    for parallelism in [1, 48] {
+        let session = fixture
+            .engine(parallelism)
+            .create_session(SessionOptions::default())
+            .unwrap();
+        assert_sql(
+            session.as_ref(),
+            "first_key",
+            in_key_order,
+            &[&[first.as_str()]],
+        )
+        .await;
+        let result = session
+            .execute(&format!("EXPLAIN {in_key_order}"), QueryOptions {})
+            .await
+            .unwrap();
+        let batches = result.stream.try_collect::<Vec<_>>().await.unwrap();
+        let plan = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+            .unwrap()
+            .to_string();
+        assert!(
+            plan.matches("sort_prefix=[partition_key").count() >= 3
+                && plan.matches("TableScanExec").count() >= 3
+                && !plan.contains("dynamic_filters"),
+            "an_early_stopping_top_k_keeps_its_filter_out ({parallelism} lanes):\n{plan}"
+        );
     }
 }

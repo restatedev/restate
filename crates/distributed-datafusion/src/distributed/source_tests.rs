@@ -638,11 +638,12 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
     }
 }
 
-/// Every lane keeps its template's order: a lane of one storage partition keeps
-/// all of its orders, a lane that merges several keeps the first, which it
-/// merges by, and its copy with NULLs last on a column that is never NULL. The
-/// order is the template's actual output order: remapped through a projection,
-/// gone with the ordered column. Rewrites recompute it.
+/// Every lane keeps its template's order: a lane of one storage partition, with
+/// a template of one output, keeps all of its orders; a lane that merges several
+/// partitions, or a partition's layouts, keeps the first, which it merges by,
+/// and its copy with NULLs last on a column that is never NULL. The order is the
+/// template's actual output order: remapped through a projection, gone with the
+/// ordered column. Rewrites recompute it.
 #[test]
 fn partition_reads_keep_template_order_in_every_lane() {
     use datafusion::arrow::datatypes::{DataType, Field};
@@ -709,6 +710,8 @@ fn partition_reads_keep_template_order_in_every_lane() {
         SourceWork::TableScan(reads()),
         vec![order("id", true), order("created_at", false)],
     );
+    // A table read through two layouts.
+    let layouts = UnionExec::try_new(vec![Arc::clone(&keys), Arc::clone(&keys)]).unwrap();
     let column = |name: &str, index| ProjectionExpr::new(Arc::new(Column::new(name, index)), name);
     let swapped: Arc<dyn ExecutionPlan> = Arc::new(
         ProjectionExec::try_new(
@@ -732,6 +735,8 @@ fn partition_reads_keep_template_order_in_every_lane() {
             vec!["id@0 ASC", "id@0 ASC NULLS LAST", "created_at@1 ASC"],
         ),
         (&keys, 2, 2, vec!["id@0 ASC", "id@0 ASC NULLS LAST"]),
+        // A partition merges its layouts by the first order, whatever the lanes.
+        (&layouts, 3, 3, vec!["id@0 ASC", "id@0 ASC NULLS LAST"]),
     ] {
         let reads: Arc<dyn ExecutionPlan> = Arc::new(
             PartitionReadExec::new(vec![Arc::clone(template)], parallelism, None).unwrap(),
