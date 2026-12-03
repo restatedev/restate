@@ -10,7 +10,7 @@ The sweep runs at most once a day per partition, after a successful snapshot. It
 
 ### Impact on Users
 
-- **When it runs**: the sweep runs whenever `experimental-snapshot-type` is `incremental`, and never for full snapshots, which delete the files of a failed upload right away. There is no separate option for it.
+- **When it runs**: the sweep runs whenever `experimental-snapshot-type` is `incremental`, and never for full snapshots, which delete the files of a failed upload right away. Rare leftovers of full snapshots, such as files whose delete failed, are not collected, as before. There is no separate option for it.
 - **Cost**: about one LIST request per partition per day, plus one more LIST for each orphaned snapshot directory it removes, and delete requests for orphaned files (up to 1,000 files per request on stores with bulk deletes, such as S3).
 - **Retention**: the sweep keeps everything referenced by the snapshots retained under `num-retained`.
 - **Abandoned multipart uploads** are not visible to the sweep. Configure a lifecycle rule on the bucket to abort incomplete multipart uploads.
