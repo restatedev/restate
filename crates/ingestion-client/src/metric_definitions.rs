@@ -10,76 +10,70 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, OnceLock},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
-use metrics::{Gauge, Histogram, Unit, describe_gauge, describe_histogram, gauge, histogram};
+use metrics::{Counter, Gauge, Unit, counter, describe_counter, describe_gauge, gauge};
 
-use restate_types::{
-    identifiers::PartitionId, net::ingest::ResponseStatus, time::MillisSinceEpoch,
-};
+use restate_types::{identifiers::PartitionId, net::ingest::ResponseStatus};
 
-pub const INGESTION_CLIENT_PERMIT_WAIT_DURATION: &str =
-    "restate.ingestion_client.permit_wait_duration.seconds";
-pub const INGESTION_CLIENT_RESPONSE_LATENCY: &str =
-    "restate.ingestion_client.response_latency.seconds";
-pub const INGESTION_CLIENT_BATCH_SIZE: &str = "restate.ingestion_client.batch_size.bytes";
-pub const INGESTION_CLIENT_BATCH_RECORDS: &str = "restate.ingestion_client.batch_records.count";
 pub const INGESTION_CLIENT_MEMORY_BUDGET: &str = "restate.ingestion_client.memory_budget.bytes";
+pub const INGESTION_CLIENT_PERMIT_WAITERS: &str = "restate.ingestion_client.permit_waiters";
+pub const INGESTION_CLIENT_PERMIT_WAIT: &str = "restate.ingestion_client.permit_wait_micros.total";
 pub const INGESTION_CLIENT_MEMORY_BUDGET_IN_USE: &str =
     "restate.ingestion_client.memory_budget_in_use.bytes";
-pub const INGESTION_CLIENT_LAST_CAUGHT_UP_TIMESTAMP_SECONDS: &str =
-    "restate.ingestion_client.last_caught_up_timestamp_seconds";
+pub const INGESTION_CLIENT_ACKED_RECORDS: &str = "restate.ingestion_client.acked_records.total";
+pub const INGESTION_CLIENT_RPCS: &str = "restate.ingestion_client.rpcs.total";
+pub const INGESTION_CLIENT_RPC_DURATION: &str = "restate.ingestion_client.rpc_micros.total";
 
 pub const CLIENT_LABEL: &str = "client";
 pub const PARTITION_ID_LABEL: &str = "partition_id";
 pub const OUTCOME_LABEL: &str = "outcome";
 
 pub(crate) fn describe_metrics() {
-    describe_histogram!(
-        INGESTION_CLIENT_PERMIT_WAIT_DURATION,
-        Unit::Seconds,
-        "Time an ingest request waited to acquire memory-budget permits"
-    );
-    describe_histogram!(
-        INGESTION_CLIENT_RESPONSE_LATENCY,
-        Unit::Seconds,
-        "Round-trip time of an ingest batch RPC to the target partition, by outcome"
-    );
-    describe_histogram!(
-        INGESTION_CLIENT_BATCH_SIZE,
-        Unit::Bytes,
-        "Estimated size in bytes of ingest batches sent to partitions"
-    );
-    describe_histogram!(
-        INGESTION_CLIENT_BATCH_RECORDS,
-        Unit::Count,
-        "Number of records in ingest batches sent to partitions"
-    );
     describe_gauge!(
         INGESTION_CLIENT_MEMORY_BUDGET,
         Unit::Bytes,
         "Memory budget for in-flight records of an ingestion client"
     );
     describe_gauge!(
+        INGESTION_CLIENT_PERMIT_WAITERS,
+        Unit::Count,
+        "Ingest requests currently blocked waiting for memory budget"
+    );
+    describe_counter!(
+        INGESTION_CLIENT_PERMIT_WAIT,
+        Unit::Microseconds,
+        "Accumulated time ingest requests spent blocked waiting for memory budget, added when a wait ends"
+    );
+    describe_gauge!(
         INGESTION_CLIENT_MEMORY_BUDGET_IN_USE,
         Unit::Bytes,
         "Bytes of the memory budget held by in-flight records, per target partition"
     );
-    describe_gauge!(
-        INGESTION_CLIENT_LAST_CAUGHT_UP_TIMESTAMP_SECONDS,
-        Unit::Seconds,
-        "Unix timestamp at which the target partition last had no unacknowledged batch outstanding. Alert if it falls behind while budget is in use for that partition"
+    describe_counter!(
+        INGESTION_CLIENT_ACKED_RECORDS,
+        Unit::Count,
+        "Records acknowledged by the target partition"
+    );
+    describe_counter!(
+        INGESTION_CLIENT_RPCS,
+        Unit::Count,
+        "Ingest batch RPCs sent to the target partition, by outcome"
+    );
+    describe_counter!(
+        INGESTION_CLIENT_RPC_DURATION,
+        Unit::Microseconds,
+        "Accumulated round-trip time of ingest batch RPCs to the target partition, by outcome"
     );
 }
 
 /// Metrics shared by all users and sessions of a single ingestion client.
 pub(crate) struct ClientMetrics {
     pub name: &'static str,
-    pub permit_wait: Histogram,
-    pub batch_size: Histogram,
-    pub batch_records: Histogram,
+    permit_waiters: Gauge,
+    permit_wait: Counter,
 }
 
 impl ClientMetrics {
@@ -88,90 +82,102 @@ impl ClientMetrics {
             .set(memory_budget.get() as f64);
         Self {
             name,
-            permit_wait: histogram!(INGESTION_CLIENT_PERMIT_WAIT_DURATION, CLIENT_LABEL => name),
-            batch_size: histogram!(INGESTION_CLIENT_BATCH_SIZE, CLIENT_LABEL => name),
-            batch_records: histogram!(INGESTION_CLIENT_BATCH_RECORDS, CLIENT_LABEL => name),
+            permit_waiters: gauge!(INGESTION_CLIENT_PERMIT_WAITERS, CLIENT_LABEL => name),
+            permit_wait: counter!(INGESTION_CLIENT_PERMIT_WAIT, CLIENT_LABEL => name),
         }
     }
 }
 
+/// Tracks an ingest request blocked on the memory budget. It counts as a waiter until dropped,
+/// at which point its wait time is added to the accumulated wait. Dropping covers both a granted
+/// permit and a cancelled wait, so the waiters gauge can't leak.
+pub(crate) struct PermitWait {
+    since: Instant,
+    metrics: Arc<ClientMetrics>,
+}
+
+impl PermitWait {
+    pub fn new(metrics: Arc<ClientMetrics>) -> Self {
+        metrics.permit_waiters.increment(1);
+        Self {
+            // Monotonic, so a wall-clock step can't record a bogus wait.
+            since: Instant::now(),
+            metrics,
+        }
+    }
+}
+
+impl Drop for PermitWait {
+    fn drop(&mut self) {
+        self.metrics.permit_waiters.decrement(1);
+        self.metrics.permit_wait.increment(
+            self.since
+                .elapsed()
+                .as_micros()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        );
+    }
+}
+
+/// Count and accumulated duration of ingest RPCs with one outcome.
+struct RpcMetrics {
+    count: Counter,
+    duration: Counter,
+}
+
+impl RpcMetrics {
+    fn new(client: &'static str, partition: &str, outcome: &'static str) -> Self {
+        let labels = [
+            (CLIENT_LABEL, client.to_owned()),
+            (PARTITION_ID_LABEL, partition.to_owned()),
+            (OUTCOME_LABEL, outcome.to_owned()),
+        ];
+        Self {
+            count: counter!(INGESTION_CLIENT_RPCS, &labels),
+            duration: counter!(INGESTION_CLIENT_RPC_DURATION, &labels),
+        }
+    }
+
+    fn record(&self, elapsed: Duration) {
+        self.count.increment(1);
+        self.duration
+            .increment(elapsed.as_micros().try_into().unwrap_or(u64::MAX));
+    }
+}
+
 /// Per partition session metric handles.
-///
-/// The `ack` latency handle is resolved when the session starts. Failure outcomes are rare, and
-/// the Prometheus exporter renders every registered histogram even without samples, so their
-/// handles are only registered the first time that outcome is observed.
 pub(crate) struct SessionMetrics {
-    pub client: Arc<ClientMetrics>,
     pub budget_in_use: Gauge,
-    last_caught_up: Gauge,
-    partition: String,
-    ack: Histogram,
-    not_leader: OnceLock<Histogram>,
-    internal: OnceLock<Histogram>,
-    unknown: OnceLock<Histogram>,
-    rpc_error: OnceLock<Histogram>,
+    pub acked_records: Counter,
+    ack: RpcMetrics,
+    error: RpcMetrics,
 }
 
 impl SessionMetrics {
-    pub fn new(client: Arc<ClientMetrics>, partition: PartitionId) -> Self {
+    pub fn new(client: &ClientMetrics, partition: PartitionId) -> Self {
         let partition = partition.to_string();
-        let ack = response_latency(client.name, partition.clone(), "ack");
-        let budget_in_use = gauge!(
-            INGESTION_CLIENT_MEMORY_BUDGET_IN_USE,
-            CLIENT_LABEL => client.name,
-            PARTITION_ID_LABEL => partition.clone(),
-        );
-        let last_caught_up = gauge!(
-            INGESTION_CLIENT_LAST_CAUGHT_UP_TIMESTAMP_SECONDS,
-            CLIENT_LABEL => client.name,
-            PARTITION_ID_LABEL => partition.clone(),
-        );
-        let metrics = Self {
-            client,
-            budget_in_use,
-            last_caught_up,
-            partition,
-            ack,
-            not_leader: OnceLock::new(),
-            internal: OnceLock::new(),
-            unknown: OnceLock::new(),
-            rpc_error: OnceLock::new(),
-        };
-        metrics.mark_caught_up();
-        metrics
+        Self {
+            budget_in_use: gauge!(
+                INGESTION_CLIENT_MEMORY_BUDGET_IN_USE,
+                CLIENT_LABEL => client.name,
+                PARTITION_ID_LABEL => partition.clone(),
+            ),
+            acked_records: counter!(
+                INGESTION_CLIENT_ACKED_RECORDS,
+                CLIENT_LABEL => client.name,
+                PARTITION_ID_LABEL => partition.clone(),
+            ),
+            ack: RpcMetrics::new(client.name, &partition, "ack"),
+            error: RpcMetrics::new(client.name, &partition, "error"),
+        }
     }
 
-    /// Sets the last-caught-up timestamp to now. Called whenever a new batch is pulled (in
-    /// sequential mode that means everything before it was acked), and once when the session
-    /// starts so a session that never sends anything ages from its start rather than from 1970.
-    /// Replays of an unacked batch don't call it, so the timestamp keeps aging while stuck.
-    pub fn mark_caught_up(&self) {
-        // Wall clock on purpose: this is a timestamp compared against Prometheus `time()`.
-        self.last_caught_up
-            .set(MillisSinceEpoch::now().as_u64() as f64 / 1000.0);
+    /// Records an ingest RPC under the outcome of its `reply`: `ack`, or `error` for anything else.
+    pub fn record_response<E>(&self, reply: &Result<ResponseStatus, E>, elapsed: Duration) {
+        match reply {
+            Ok(ResponseStatus::Ack) => self.ack.record(elapsed),
+            _ => self.error.record(elapsed),
+        }
     }
-
-    /// Records the latency of an ingest RPC under the outcome of its `reply`.
-    pub fn record_response<E>(&self, reply: &Result<ResponseStatus, E>, latency: Duration) {
-        let (handle, outcome) = match reply {
-            Ok(ResponseStatus::Ack) => return self.ack.record(latency),
-            Ok(ResponseStatus::NotLeader { .. }) => (&self.not_leader, "not_leader"),
-            Ok(ResponseStatus::Internal { .. }) => (&self.internal, "internal"),
-            Ok(ResponseStatus::Unknown) => (&self.unknown, "unknown"),
-            Err(_) => (&self.rpc_error, "rpc_error"),
-        };
-
-        handle
-            .get_or_init(|| response_latency(self.client.name, self.partition.clone(), outcome))
-            .record(latency);
-    }
-}
-
-fn response_latency(client: &'static str, partition: String, outcome: &'static str) -> Histogram {
-    histogram!(
-        INGESTION_CLIENT_RESPONSE_LATENCY,
-        CLIENT_LABEL => client,
-        PARTITION_ID_LABEL => partition,
-        OUTCOME_LABEL => outcome,
-    )
 }
