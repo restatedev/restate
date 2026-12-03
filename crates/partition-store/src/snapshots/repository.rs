@@ -445,6 +445,11 @@ impl UniqueSnapshotKey {
 }
 
 impl SnapshotRepository {
+    /// The snapshot type this repository writes, read from the configuration at startup.
+    pub fn snapshot_type(&self) -> restate_types::config::SnapshotType {
+        self.snapshot_type
+    }
+
     /// Creates a writable repository with a default metadata-backed lease manager
     pub async fn new_from_config(
         snapshots_options: &SnapshotsOptions,
@@ -876,8 +881,16 @@ impl SnapshotRepository {
 
         let mut progress = SnapshotUploadProgress::with_snapshot_path(snapshot_prefix);
 
-        self.upload_snapshot(snapshot, local_snapshot_path, &mut progress)
-            .await?;
+        let Some(upload_result) = lease_guard
+            .run_under_lease(self.upload_snapshot(snapshot, local_snapshot_path, &mut progress))
+            .await
+        else {
+            return Err(PutSnapshotError::from(
+                anyhow::anyhow!("lease lost while uploading the snapshot"),
+                progress,
+            ));
+        };
+        upload_result?;
 
         let latest_path = self.latest_snapshot_pointer_path(snapshot.partition_id);
         let maybe_stored = self
@@ -1089,8 +1102,11 @@ impl SnapshotRepository {
     /// If cleanup fails, these snapshots will be orphaned until cleaned up by the sweeper.
     ///
     /// Returns `None` if the snapshot is superseded: it is older than a snapshot already in
-    /// `current`, so publishing it would move the pointer backwards. A snapshot at the same LSN is
-    /// published and refreshes the pointer.
+    /// `current`, so publishing it would move the pointer backwards. In full mode a snapshot at
+    /// the same LSN is published and refreshes the pointer. In incremental mode equal LSNs are
+    /// refused too, so an idle partition's duplicate snapshots do not evict older fallback
+    /// snapshots; full mode still publishes them, which lets a switch back to full age incremental
+    /// snapshots out.
     fn build_latest_v2(
         &self,
         snapshot: &PartitionSnapshotMetadata,
@@ -1109,7 +1125,20 @@ impl SnapshotRepository {
                 .iter()
                 .map(|s| s.min_applied_lsn)
                 .fold(current.min_applied_lsn, Lsn::max);
-            if snapshot.min_applied_lsn < newest_lsn {
+            let superseded = match self.snapshot_type {
+                restate_types::config::SnapshotType::Full => snapshot.min_applied_lsn < newest_lsn,
+                restate_types::config::SnapshotType::Incremental => {
+                    snapshot.min_applied_lsn <= newest_lsn
+                }
+            };
+            if superseded && snapshot.min_applied_lsn == newest_lsn {
+                debug!(
+                    snapshot_lsn = %snapshot.min_applied_lsn,
+                    "A snapshot at this LSN is already published; not publishing a duplicate"
+                );
+                return None;
+            }
+            if superseded {
                 // Only a writer that lost its lease mid-upload can get here.
                 warn!(
                     snapshot_id = %snapshot.snapshot_id,
@@ -1922,7 +1951,9 @@ async fn put_snapshot_object(
         Ok(r) => Ok(r),
         Err(err) => {
             debug!("Aborting failed multipart upload");
-            upload.abort().await?;
+            if let Err(abort_err) = upload.abort().await {
+                warn!(error = %abort_err, "Failed to abort multipart upload");
+            }
             Err(err)
         }
     }
@@ -2567,6 +2598,25 @@ mod tests {
         assert_eq!(latest.created_at, equal.created_at);
         assert_eq!(latest.min_applied_lsn, Lsn::new(100));
         assert!(evicted.is_empty());
+
+        // Incremental mode refuses an equal LSN instead, so an idle partition's duplicate
+        // snapshots cannot evict the older snapshots a restore may fall back to.
+        let mut incremental = mock_repository(2);
+        incremental.snapshot_type = restate_types::config::SnapshotType::Incremental;
+        assert!(
+            incremental
+                .build_latest_v2(&equal, Some(&current))
+                .is_none(),
+            "incremental mode must refuse an equal LSN"
+        );
+        let mut newer_incremental =
+            mock_snapshot_metadata("/data.sst".to_owned(), "/".to_owned(), 0);
+        newer_incremental.min_applied_lsn = Lsn::new(150);
+        let (latest, _) = incremental
+            .build_latest_v2(&newer_incremental, Some(&current))
+            .expect("incremental mode publishes a newer LSN");
+        assert_eq!(latest.snapshot_id, newer_incremental.snapshot_id);
+        assert_eq!(latest.min_applied_lsn, Lsn::new(150));
 
         // A latest.json whose top-level pointer already regressed behind its retained list (as an
         // older release could write) is judged by the newest retained snapshot.

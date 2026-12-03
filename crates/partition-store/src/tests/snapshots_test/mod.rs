@@ -31,8 +31,8 @@ use restate_types::{GenerationalNodeId, SemanticRestateVersion};
 
 use crate::fsm_table::{put_fsm_position, put_storage_features_json};
 use crate::migrations::MigrationError;
-use crate::partition_store::StorageRead;
 use crate::partition_store::StorageAccess;
+use crate::partition_store::StorageRead;
 use crate::snapshots::{
     LocalPartitionSnapshot, PartitionSnapshotMetadata, SnapshotDir, SnapshotFormatVersion,
     SnapshotLeaseGuard, SnapshotRepository,
@@ -682,6 +682,34 @@ async fn restore_falls_back_to_older_snapshot_when_import_is_rejected() -> anyho
     assert_eq!(column_families, expected);
     // Nor did any download leave its staging directory behind.
     assert!(std::fs::read_dir(&staging_dir)?.next().is_none());
+
+    // A crash or a cancelled verification leaves the import marker behind. The next open must
+    // discard the local column family and restore the snapshot again, even though the local store
+    // has applied more records than the snapshot.
+    let mut txn = restored.transaction();
+    set_position(&mut txn, Lsn::new(400))?;
+    txn.commit().await?;
+    drop(txn);
+    restored.partition_db().flush_memtables(true).await?;
+    let marker = crate::partition_db::import_marker_path(
+        restored.partition_db().rocksdb(),
+        &partition.cf_name(),
+    );
+    std::fs::write(&marker, b"left behind")?;
+    drop(restored);
+
+    manager.close_partition_store(partition_id).await;
+
+    let mut restored = manager.open(&partition, None).await?;
+    assert_eq!(
+        restored.get_applied_lsn().await?,
+        Some(POSITION.applied_lsn),
+        "the marker forced a restore instead of using the newer local store"
+    );
+    assert!(
+        std::fs::metadata(&marker).is_err(),
+        "a successful verification removes the marker"
+    );
 
     Ok(())
 }

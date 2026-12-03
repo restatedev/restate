@@ -8,8 +8,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::fs::File;
+use std::io::Write;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,10 +23,11 @@ use rocksdb::{
 };
 use tokio::sync::{RwLock as AsyncRwLock, watch};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
 
 use restate_core::ShutdownError;
-use restate_core::io::{AdmissionClosed, Gate, IdleTracker, IoExecutor, IoOp};
+use restate_core::io::{AdmissionClosed, Cancelled, Gate, IdleTracker, IoExecutor, IoOp};
 use restate_rocksdb::configuration::{CfConfigurator, DbConfigurator};
 use restate_rocksdb::reads::ColumnFamilies;
 use restate_rocksdb::{
@@ -615,6 +619,53 @@ pub struct DroppedPartitionStore {
     pub disk_usage: Option<u64>,
 }
 
+/// Path of the durable marker that records an import whose column family has not been verified
+/// yet. It lives in the database directory and is named after the column family, so a crash or a
+/// cancelled restore leaves a marker that the next open finds.
+pub(crate) fn import_marker_path(rocksdb: &Arc<RocksDb>, cf_name: &CfName) -> PathBuf {
+    rocksdb
+        .inner()
+        .path()
+        .join(format!(".snapshot-import-{cf_name}"))
+}
+
+fn import_marker_exists(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            warn!(%error, marker = %path.display(), "Could not check snapshot import marker");
+            // Be conservative: an unreadable marker may still mean an unverified import.
+            true
+        }
+    }
+}
+
+fn create_import_marker(path: &Path) -> std::io::Result<()> {
+    let mut marker = File::create(path)?;
+    marker.write_all(b"snapshot import in progress")?;
+    marker.sync_all()?;
+    sync_parent_dir(path)
+}
+
+fn remove_import_marker(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => sync_parent_dir(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "snapshot import marker has no parent directory",
+        )
+    })?;
+    File::open(parent)?.sync_all()
+}
+
 pub(crate) struct PartitionCell {
     meta: Arc<Partition>,
     executor: IdleTracker<SinglePoolExecutor>,
@@ -678,6 +729,30 @@ impl PartitionCell {
         database: &PartitionStoreDb,
     ) {
         debug_assert!(guard.is_unknown());
+
+        // A marker means an import may have committed a column family that was never verified.
+        // Drop it and report the store as missing, so a restore runs again instead of using it.
+        let marker = import_marker_path(&database.rocksdb, &self.meta.cf_name());
+        if import_marker_exists(&marker) {
+            warn!(
+                partition_id = %self.meta.partition_id,
+                cf_name = %self.meta.cf_name(),
+                marker = %marker.display(),
+                "Found an unverified snapshot import; discarding the local column family"
+            );
+            if let Err(error) = self.drop_stale_cf(guard, &database.rocksdb).await {
+                error!(
+                    partition_id = %self.meta.partition_id,
+                    cf_name = %self.meta.cf_name(),
+                    %error,
+                    "Could not drop the unverified column family; the restore drops it again \
+                     before importing"
+                );
+            }
+            self.set_cf_missing(guard).await;
+            return;
+        }
+
         match PartitionDb::new(
             self.meta.clone(),
             self.archived_lsn.clone(),
@@ -708,6 +783,16 @@ impl PartitionCell {
         // might happen if a previous provision/import created the CF and then failed
         // before the cell state was updated. See https://github.com/restatedev/restate/issues/4534
         self.drop_stale_cf(guard, rocksdb).await?;
+        // A marker left by a failed import refers to a column family that no longer exists.
+        let marker = import_marker_path(rocksdb, &self.meta.cf_name());
+        if let Err(error) = remove_import_marker(&marker) {
+            warn!(
+                partition_id = %self.meta.partition_id,
+                marker = %marker.display(),
+                %error,
+                "Could not remove a stale snapshot import marker"
+            );
+        }
         let cf_name = self.meta.cf_name();
         debug!("Creating new column family {}", cf_name);
         self.start_open(
@@ -727,6 +812,7 @@ impl PartitionCell {
         guard: &mut tokio::sync::RwLockWriteGuard<'_, State>,
         snapshot: LocalPartitionSnapshot,
         database: PartitionStoreDb,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<PartitionDb, RocksError> {
         // Sanity check
         if snapshot.key_range.start() > self.meta.key_range.start()
@@ -744,10 +830,17 @@ impl PartitionCell {
         import_metadata.set_db_comparator_name(snapshot.db_comparator_name.as_str());
         import_metadata.set_files(&snapshot.files)?;
 
+        let rocksdb = &database.rocksdb;
+
+        // The import commits the column family to RocksDB's MANIFEST before verification scans
+        // it. Record that durably first, so a crash or a dropped restore leaves a marker that
+        // makes the next open restore from the snapshot again.
+        let marker = import_marker_path(rocksdb, &self.meta.cf_name());
+        create_import_marker(&marker)?;
+
         // Validation failures leave the current store intact. Once replacement
         // starts, reset its watch even if dropping or importing the CF fails.
         self.drop_cf(guard).await?;
-        let rocksdb = &database.rocksdb;
 
         info!(
             snapshot_applied_lsn = %snapshot.min_applied_lsn,
@@ -780,7 +873,8 @@ impl PartitionCell {
         // data block to compute the file's bounds, so corruption in the middle of a file would go
         // unnoticed until the partition reads it. Verify every block now, before the partition goes
         // live; a snapshot that fails verification is dropped and treated like a failed import.
-        if let Err(error) = Self::verify_cf_checksums(rocksdb, &self.executor, self.cf_name()).await
+        if let Err(error) =
+            Self::verify_cf_checksums(rocksdb, &self.executor, self.cf_name(), cancellation).await
         {
             error!(
                 cf_name = %self.cf_name(),
@@ -789,6 +883,16 @@ impl PartitionCell {
             );
             self.drop_cf(guard).await?;
             return Err(error);
+        }
+        if let Err(error) = remove_import_marker(&marker) {
+            // The column family is verified, so using it is safe. Leaving the marker makes the
+            // next open restore again, which is wasteful but never exposes unverified data.
+            warn!(
+                cf_name = %self.cf_name(),
+                marker = %marker.display(),
+                %error,
+                "Could not remove snapshot import marker"
+            );
         }
         Ok(guard.db().expect("adopted column family").clone())
     }
@@ -801,12 +905,23 @@ impl PartitionCell {
         rocksdb: Arc<RocksDb>,
         executor: &impl IoExecutor,
         cf_name: CfName,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<(), RocksError> {
-        let task = rocksdb.prepare(
+        // The operation's gate observes the database shutting down. The restore's own
+        // cancellation is checked as well, so a caller that gave up stops the scan early.
+        let restore_cancellation = cancellation.cloned();
+        let task = StorageOp::with_context_cancellable_async(
+            &rocksdb,
+            rocksdb.gate(),
             StorageTaskKind::VerifyColumnFamily,
-            move |rocksdb| -> Result<(), RocksError> {
+            async move |rocksdb: &Arc<RocksDb>, cancelled: Cancelled| -> Result<(), RocksError> {
                 let started = std::time::Instant::now();
-                Self::verify_cf_blocks(rocksdb.inner(), &cf_name)?;
+                Self::verify_cf_blocks(
+                    rocksdb.inner(),
+                    &cf_name,
+                    &cancelled,
+                    restore_cancellation.as_ref(),
+                )?;
                 debug!(
                     cf_name = %cf_name,
                     elapsed = ?started.elapsed(),
@@ -825,8 +940,19 @@ impl PartitionCell {
     /// Reads every key of `cf_name`, which makes RocksDB verify each block it reads against its
     /// checksum. [Checksums] are verified on read, so the first corrupt block fails the scan.
     ///
+    /// Stops at a key boundary when the database shuts down or the restore is cancelled. That is
+    /// reported as a shutdown, not as corruption, so the snapshot is not discarded as defective.
+    ///
     /// [Checksums]: rocksdb::ReadOptions::set_verify_checksums
-    fn verify_cf_blocks(rocksdb: &RocksAccess, cf_name: &CfName) -> Result<(), RocksError> {
+    fn verify_cf_blocks(
+        rocksdb: &RocksAccess,
+        cf_name: &CfName,
+        cancelled: &Cancelled,
+        restore_cancellation: Option<&CancellationToken>,
+    ) -> Result<(), RocksError> {
+        /// Check often enough to stop promptly, rarely enough not to dominate the scan.
+        const CANCEL_CHECK_INTERVAL: u32 = 4096;
+
         let cf = rocksdb
             .cf_handle(cf_name.as_ref())
             .ok_or_else(|| RocksError::UnknownColumnFamily(cf_name.clone().into()))?;
@@ -836,7 +962,17 @@ impl PartitionCell {
         opts.fill_cache(false);
         let mut iterator = rocksdb.as_raw_db().raw_iterator_cf_opt(&cf, opts);
         iterator.seek_to_first();
+        let mut keys_until_check = CANCEL_CHECK_INTERVAL;
         while iterator.valid() {
+            keys_until_check -= 1;
+            if keys_until_check == 0 {
+                keys_until_check = CANCEL_CHECK_INTERVAL;
+                if cancelled.is_cancelled()
+                    || restore_cancellation.is_some_and(CancellationToken::is_cancelled)
+                {
+                    return Err(RocksError::Shutdown(ShutdownError));
+                }
+            }
             iterator.next();
         }
         iterator.status()?;

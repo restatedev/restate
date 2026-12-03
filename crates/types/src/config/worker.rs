@@ -1610,6 +1610,8 @@ pub struct SnapshotsOptions {
     ///
     /// Incremental mode reduces network and storage usage for frequent snapshots.
     ///
+    /// Changes take effect after a restart.
+    ///
     /// Default: `Full`
     ///
     /// Since v1.8.2
