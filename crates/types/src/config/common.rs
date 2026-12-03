@@ -1124,6 +1124,15 @@ experimental! {
 
     /// Apply completion and journal retention when terminating a preflight invocation.
     ///
+    /// Also enabled automatically when a partition's existing or proposed minimum Restate
+    /// version is v1.7.8 or newer. Once enabled, it stays enabled even if this option is removed.
+    ///
+    /// Automatic enablement happens at leader election and depends on the elected replica's
+    /// storage history. Stores initialized empty on v1.8.0 or newer already qualify, as do
+    /// stores with indexes enabled. Upgrading an existing store alone need not enable it.
+    /// For a uniform rollout, enable this option on every worker and restart the workers so
+    /// each partition elects a leader with it enabled. All workers must run v1.7.8 or newer.
+    ///
     /// Since v1.7.8
     preflight_invocation_termination_retention,
 
@@ -1220,7 +1229,7 @@ experimental! {
     /// `backing-off`, and an invocation's entry enters Finished at the invocation's completion
     /// time instead of the completing record's time. A partition turns this on when it next
     /// elects a leader with this option enabled. Any leader turns it on regardless of this option
-    /// once the partition requires v1.8.2 anyway, for example for byte offsets, and leaders
+    /// once the partition requires v1.8.2 anyway, for example for byte offsets or indexes, and leaders
     /// running v1.9.0 or newer once every worker node in the cluster runs v1.9.0 or newer.
     ///
     /// Only enable once all nodes run v1.8.2 or newer. Once a partition has enabled it, it stays
@@ -1295,8 +1304,8 @@ experimental! {
     ///   backfills the entries that existed before in the background;
     ///   `restate.cluster.registry` shows each one's progress. Turning the option
     ///   off drops all of them when each partition next starts, and turning it on
-    ///   again builds them from scratch. Invocation and VQueue entry data are never
-    ///   affected.
+    ///   again builds them from scratch. Dropping or rebuilding indexes does not delete
+    ///   invocations or VQueue entries.
     /// - **On a query coordinator**, the V2 planner reads the entry indexes where
     ///   they are complete, unless `admin.query-engine.disable-index-reads` is set,
     ///   and both engines show the statistics tables (`sys_service_stats`,
@@ -1304,9 +1313,16 @@ experimental! {
     ///   until the statistics are complete on every partition. Only new query
     ///   sessions see a change.
     ///
-    /// Enabling this option raises the partition's minimum Restate version to
-    /// v1.8.2. That stays after the option is turned off: a node that has ever run
-    /// with it cannot be rolled back to an older version.
+    /// Only enable once all workers run v1.8.2 or newer. Enabling this option raises each local
+    /// partition store's minimum Restate version to v1.8.2. When that worker next leads a
+    /// partition, the minimum applies to all replicas of that partition, including workers
+    /// where this option is off. Older replicas cannot continue processing that partition.
+    /// The minimum remains after the option is turned off, so those replicas cannot be rolled
+    /// back to an older version.
+    ///
+    /// Leader election also automatically enables preflight invocation termination retention
+    /// and refined VQueue lifecycle tracking for that partition. These remain enabled after
+    /// this option is turned off.
     ///
     /// Since v1.8.2
     indexes,
