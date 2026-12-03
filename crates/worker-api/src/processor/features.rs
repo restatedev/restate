@@ -292,16 +292,30 @@ mod tests {
         ] {
             assert_eq!(riding, [EnablePreflightInvocationTerminationRetention]);
         }
-        // An earlier barrier, this barrier's changes, or this barrier's own version.
+        // An earlier barrier, this barrier's changes, or this barrier's own version. Byte offsets
+        // ride along too, unless they are enabled or queued already.
         for riding in [
             with_byte_offsets.riding_along(&[], None),
             defaults.riding_along(&[EnableByteOffsets], None),
+        ] {
+            assert_eq!(
+                riding,
+                [
+                    EnablePreflightInvocationTerminationRetention,
+                    EnableVqLifecycleRefined
+                ]
+            );
+        }
+        for riding in [
+            features(&[EnableVqueues, EnableInvocationStatusOutputBlob]).riding_along(&[], None),
+            defaults.riding_along(&[EnableInvocationStatusOutputBlob], None),
             defaults.riding_along(&[], Some(&RESTATE_VERSION_1_8_2)),
         ] {
             assert_eq!(
                 riding,
                 [
                     EnablePreflightInvocationTerminationRetention,
+                    EnableByteOffsets,
                     EnableVqLifecycleRefined
                 ]
             );
@@ -312,6 +326,18 @@ mod tests {
                 .riding_along(
                     &[
                         EnablePreflightInvocationTerminationRetention,
+                        EnableVqLifecycleRefined
+                    ],
+                    None
+                )
+                .is_empty()
+        );
+        assert!(
+            defaults
+                .riding_along(
+                    &[
+                        EnablePreflightInvocationTerminationRetention,
+                        EnableByteOffsets,
                         EnableVqLifecycleRefined
                     ],
                     None
