@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use bytestring::ByteString;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -54,6 +55,11 @@ pub const LEASE_SAFETY_MARGIN: Duration = Duration::from_mins(1);
 /// expiry to ensure smooth operations, but ideally long enough that most operations complete before
 /// we have to renew.
 pub const LEASE_RENEWAL_INTERVAL: Duration = Duration::from_mins(2);
+
+/// A release retries transient errors for about 8 s in total, long enough to ride out a brief
+/// metadata-store leader change. Past that, the lease simply expires.
+const RELEASE_MAX_ATTEMPTS: u32 = 6;
+const RELEASE_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Outcome of `SnapshotLeaseGuard::start_renewal_task`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +232,12 @@ impl<C: Clock + Clone + Send + Sync + 'static> SnapshotLeaseGuard<C> {
         loop {
             let time_until_deadline = self.remaining_operation_time();
 
-            if time_until_deadline.is_zero() && !self.is_valid() {
+            if time_until_deadline.is_zero() {
+                if self.is_valid() {
+                    // Renewal extended the lease between the two reads; recompute the deadline
+                    // so the select always has an enabled sleep arm.
+                    continue;
+                }
                 warn!(lease = %self, "Snapshot lease lost (deadline expired), task was canceled");
                 return None;
             }
@@ -348,6 +359,80 @@ mod inner {
     use std::ops::Add;
 
     use super::*;
+
+    async fn release_lease_once(
+        client: &MetadataStoreClient,
+        key: &ByteString,
+        cached_version: Version,
+        lease_id: Ulid,
+        holder: GenerationalNodeId,
+    ) -> Result<(), LeaseError> {
+        // Prefer the stored version: a renewal of ours may have been committed even though it
+        // returned an error. Leave a lease that is no longer ours alone.
+        let version = match client.get::<SnapshotLeaseValue>(key.clone()).await {
+            Ok(Some(stored)) if stored.lease_id == lease_id => stored.version,
+            Ok(_) => {
+                debug!(%lease_id, "Lease already released or taken over");
+                return Ok(());
+            }
+            Err(err) => {
+                debug!(%lease_id, %err, "Failed to read lease; releasing with cached version");
+                cached_version
+            }
+        };
+
+        let expired = SnapshotLeaseValue::expired(holder, lease_id, version);
+        client
+            .put(key.clone(), &expired, Precondition::MatchesVersion(version))
+            .await?;
+        debug!(%lease_id, "Lease released via Drop");
+        Ok(())
+    }
+
+    async fn release_lease(
+        client: MetadataStoreClient,
+        partition_id: PartitionId,
+        cached_version: Version,
+        lease_id: Ulid,
+        holder: GenerationalNodeId,
+    ) {
+        let key = snapshot_lease_key(partition_id);
+
+        for attempt in 1..=RELEASE_MAX_ATTEMPTS {
+            match release_lease_once(&client, &key, cached_version, lease_id, holder).await {
+                Ok(()) => return,
+                Err(LeaseError::MetadataWrite(WriteError::FailedPrecondition(_))) => {
+                    debug!(
+                        %partition_id,
+                        %lease_id,
+                        %holder,
+                        "Lease release via Drop failed: version mismatch (lease was likely taken over)"
+                    );
+                    return;
+                }
+                Err(err) if err.retryable() && attempt < RELEASE_MAX_ATTEMPTS => {
+                    debug!(
+                        %partition_id,
+                        %lease_id,
+                        attempt,
+                        %err,
+                        "Lease release via Drop failed, retrying"
+                    );
+                    tokio::time::sleep(RELEASE_RETRY_BACKOFF * 2u32.pow(attempt - 1)).await;
+                }
+                Err(err) => {
+                    warn!(
+                        %partition_id,
+                        %lease_id,
+                        %holder,
+                        %err,
+                        "Lease release via Drop failed"
+                    );
+                    return;
+                }
+            }
+        }
+    }
 
     pub struct MetadataBackedLeaseGuard<C: Clock + Clone + Send + Sync + 'static = WallClock> {
         pub(super) partition_id: PartitionId,
@@ -572,47 +657,37 @@ mod inner {
             let lease_id = self.lease_id;
             let holder = self.holder;
 
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let key = snapshot_lease_key(partition_id);
-                    // Prefer the stored version: a renewal of ours may have been committed even
-                    // though it returned an error. Leave a lease that is no longer ours alone.
-                    let version = match client.get::<SnapshotLeaseValue>(key.clone()).await {
-                        Ok(Some(stored)) if stored.lease_id == lease_id => stored.version,
-                        Ok(_) => {
-                            debug!(%partition_id, %lease_id, "Lease already released or taken over");
-                            return;
-                        }
-                        Err(_) => version,
-                    };
-                    let expired = SnapshotLeaseValue::expired(holder, lease_id, version);
-
-                    match client
-                        .put(key, &expired, Precondition::MatchesVersion(version))
-                        .await
-                    {
-                        Ok(()) => {
-                            debug!(%partition_id, %lease_id, "Lease released via Drop");
-                        }
-                        Err(WriteError::FailedPrecondition(_)) => {
-                            debug!(
-                                %partition_id,
-                                %lease_id,
-                                %holder,
-                                "Lease release via Drop failed: version mismatch (lease was likely taken over)"
-                            );
-                        }
-                        Err(err) => {
-                            warn!(
-                                %partition_id,
-                                %lease_id,
-                                %holder,
-                                %err,
-                                "Lease release via Drop failed"
-                            );
-                        }
+            // The release must outlive the caller, so use an unmanaged task when available and
+            // fall back to a plain tokio task outside a task center.
+            if let Some(task_center) = TaskCenter::try_current() {
+                match task_center.spawn_unmanaged(
+                    TaskKind::Disposable,
+                    "snapshot-lease-release",
+                    release_lease(client.clone(), partition_id, version, lease_id, holder),
+                ) {
+                    Ok(_) => {
+                        debug!(
+                            partition_id = %partition_id,
+                            "Snapshot lease dropped, spawned async release"
+                        );
+                        return;
                     }
-                });
+                    Err(err) => debug!(
+                        partition_id = %partition_id,
+                        %err,
+                        "Cannot spawn lease release in the task center, falling back to tokio"
+                    ),
+                }
+            }
+
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(release_lease(
+                    client,
+                    partition_id,
+                    version,
+                    lease_id,
+                    holder,
+                ));
                 debug!(
                     partition_id = %partition_id,
                     "Snapshot lease dropped, spawned async release"
@@ -781,7 +856,10 @@ impl<C: Clock + Clone + Send + Sync + 'static> SnapshotLeaseManager<C> {
                     ),
                 ))
             }
-            Some(existing_lease) if existing_lease.lease_id == lease_id => {
+            Some(existing_lease)
+                if existing_lease.lease_id == lease_id
+                    && !existing_lease.is_expired(&self.clock) =>
+            {
                 debug!(lease_id = %new_lease_id, "Acquired snapshot lease (earlier attempt)");
                 let version = existing_lease.version;
                 Ok(SnapshotLeaseGuard::Lease(
@@ -1041,6 +1119,36 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(released, "lease should be released on drop");
+    }
+
+    #[restate_core::test]
+    async fn lease_acquire_refreshes_an_expired_earlier_attempt() {
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let clock = MockClock::new();
+        let client = env.metadata_store_client.clone();
+        let n1 = GenerationalNodeId::new(1, 1);
+        let manager = SnapshotLeaseManager::new_with_clock(client.clone(), n1, clock.clone());
+        let key = snapshot_lease_key(PartitionId::MIN);
+
+        let lease_id = Ulid::generate();
+        let committed = SnapshotLeaseValue::new(n1, lease_id, &clock);
+        client
+            .put(key.clone(), &committed, Precondition::DoesNotExist)
+            .await
+            .unwrap();
+
+        clock.advance(LEASE_DURATION + Duration::from_millis(1));
+
+        // A retry must not adopt the expired value it finds under its own lease id.
+        let guard = manager
+            .try_acquire(PartitionId::MIN, lease_id)
+            .await
+            .expect("an expired earlier attempt can be taken over");
+        assert!(guard.is_valid());
+
+        let stored: SnapshotLeaseValue = client.get(key).await.unwrap().unwrap();
+        assert_eq!(stored.lease_id, lease_id);
+        assert!(!stored.is_expired(&clock));
     }
 
     #[restate_core::test]
