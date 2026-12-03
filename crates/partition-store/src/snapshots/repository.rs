@@ -112,8 +112,8 @@ pub struct SnapshotRepository {
     upload_single_put_threshold: u64,
     snapshot_type: restate_types::config::SnapshotType,
     orphan_cleanup: bool,
-    /// When the orphan sweep last ran for each partition on this node.
-    last_orphan_scan: Arc<parking_lot::Mutex<HashMap<PartitionId, std::time::Instant>>>,
+    /// When the orphan sweep is next due for each partition on this node.
+    next_orphan_scan: Arc<parking_lot::Mutex<HashMap<PartitionId, std::time::Instant>>>,
     lease_provider: Option<LeaseProvider>,
     #[cfg(any(test, feature = "test-util"))]
     enable_cleanup: bool,
@@ -578,12 +578,13 @@ impl SnapshotRepository {
             upload_single_put_threshold: snapshots_options.upload_single_put_threshold(),
             snapshot_type: snapshots_options.experimental_snapshot_type,
             // The sweep is the only collector of leftovers in the shared `ssts/` prefix, so it runs
-            // whenever snapshots are incremental. Full snapshots discard failed uploads inline.
+            // whenever snapshots are incremental. Full snapshots discard most failed uploads right
+            // away; their rare leftovers, such as files whose delete failed, are not collected.
             orphan_cleanup: matches!(
                 snapshots_options.experimental_snapshot_type,
                 restate_types::config::SnapshotType::Incremental
             ),
-            last_orphan_scan: Default::default(),
+            next_orphan_scan: Default::default(),
             #[cfg(any(test, feature = "test-util"))]
             enable_cleanup: snapshots_options.enable_cleanup,
             lease_provider,
@@ -1280,20 +1281,17 @@ impl SnapshotRepository {
             return false;
         }
 
-        let mut scans = self.last_orphan_scan.lock();
-        let last = scans.entry(partition_id).or_insert_with(|| {
+        let now = std::time::Instant::now();
+        let mut scans = self.next_orphan_scan.lock();
+        let next = scans.entry(partition_id).or_insert_with(|| {
             // Spread the first sweep of every partition across the interval after a restart
             // instead of having all partitions sweep at once.
-            let offset = Duration::from_millis(
+            now + Duration::from_millis(
                 1 + restate_util_random::pseudo_random()
                     % (ORPHAN_SCAN_INTERVAL.as_millis() as u64 - 1),
-            );
-            // On a host up for less than the offset the subtraction underflows; the first sweep
-            // then just waits one interval.
-            let now = std::time::Instant::now();
-            now.checked_sub(offset).unwrap_or(now)
+            )
         });
-        last.elapsed() >= ORPHAN_SCAN_INTERVAL
+        now >= *next
     }
 
     /// Returns whether the orphan sweep is due, and if so records it as started now.
@@ -1301,9 +1299,10 @@ impl SnapshotRepository {
         if !self.orphan_scan_due(partition_id) {
             return false;
         }
-        self.last_orphan_scan
-            .lock()
-            .insert(partition_id, std::time::Instant::now());
+        self.next_orphan_scan.lock().insert(
+            partition_id,
+            std::time::Instant::now() + ORPHAN_SCAN_INTERVAL,
+        );
         true
     }
 
@@ -3165,10 +3164,10 @@ mod tests {
             !repository.orphan_scan_due(p0),
             "first sweep is spread across the interval"
         );
-        assert!(repository.last_orphan_scan.lock().contains_key(&p0));
+        assert!(repository.next_orphan_scan.lock().contains_key(&p0));
 
-        let earlier = std::time::Instant::now() - super::ORPHAN_SCAN_INTERVAL;
-        repository.last_orphan_scan.lock().insert(p0, earlier);
+        let due_now = std::time::Instant::now();
+        repository.next_orphan_scan.lock().insert(p0, due_now);
         assert!(repository.claim_orphan_scan(p0));
         assert!(!repository.orphan_scan_due(p0) && !repository.claim_orphan_scan(p0));
 
@@ -3176,7 +3175,7 @@ mod tests {
             !repository.claim_orphan_scan(p1),
             "partitions are tracked separately and their first sweep is scheduled"
         );
-        repository.last_orphan_scan.lock().insert(p1, earlier);
+        repository.next_orphan_scan.lock().insert(p1, due_now);
         assert!(repository.claim_orphan_scan(p1));
     }
 
@@ -3191,7 +3190,7 @@ mod tests {
             upload_single_put_threshold: SnapshotsOptions::default().upload_single_put_threshold(),
             snapshot_type: restate_types::config::SnapshotType::default(),
             orphan_cleanup: false,
-            last_orphan_scan: Default::default(),
+            next_orphan_scan: Default::default(),
             lease_provider: None,
             enable_cleanup: false,
         }
