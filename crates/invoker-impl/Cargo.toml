@@ -36,7 +36,6 @@ codederror = { workspace = true }
 chrono = { workspace = true }
 derive_more = { workspace = true, features = ["debug"] }
 futures = { workspace = true }
-gardal = { workspace = true , features = ["async"]}
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
@@ -59,6 +58,7 @@ restate-service-protocol = { workspace = true }
 restate-test-util = { workspace = true }
 restate-types = { workspace = true }
 
+gardal = { workspace = true, features = ["tokio"] }
 googletest = { workspace = true }
 test-log = { workspace = true }
 tokio-util = { workspace = true }
