@@ -34,7 +34,7 @@ use restate_storage_api::vqueue_table::{EntryKey, EntryMetadata};
 use restate_types::vqueues::EntryKind;
 use restate_types::{LockName, Scope};
 use restate_util_string::ReString;
-use restate_worker_api::invoker::SuspendIdleTarget;
+use restate_worker_api::invoker::{SuspensionDemand, SuspensionResource};
 use restate_worker_api::resources::{ResourceManagerUpdate, UserPermitKind};
 use restate_worker_api::{ResourceKind, UserLimitCounterEntry};
 
@@ -51,9 +51,14 @@ use crate::GlobalTokenBucket;
 // A set of queues waiting on a resource
 type Waiters = VecDeque<VQueueHandle>;
 
-/// Receives requests to eagerly suspend a waiting invocation that holds a resource a queue
-/// is blocked on. Typically forwards them to the partition's invoker.
-pub type EagerSuspensionSink = Box<dyn FnMut(SuspendIdleTarget) + Send + Sync>;
+struct EagerSuspension {
+    /// The suspensions needed by the queues in the wait-list of each resource, shared with the
+    /// invoker.
+    demand: SuspensionDemand,
+    /// Called with the resource whose wait-list a queue joined. Typically tells the partition's
+    /// invoker to check the demand.
+    on_waiter_joined: Box<dyn FnMut(SuspensionResource)>,
+}
 
 pub struct ResourceManager {
     // Resources
@@ -67,9 +72,9 @@ pub struct ResourceManager {
     // We need to keep this alive to:
     // - Keep the receiver alive even if we don't have any resource permits handed out
     tx: mpsc::UnboundedSender<ResourceManagerUpdate>,
-    /// If set, queues that block on a resource held by invocations ask for one waiting
-    /// holder to be suspended eagerly.
-    eager_suspension_sink: Option<EagerSuspensionSink>,
+    /// If set, waiting invocations that hold a resource queues are blocked on are suspended
+    /// eagerly.
+    eager_suspension: Option<EagerSuspension>,
 }
 
 pub(super) enum AcquireOutcome {
@@ -97,28 +102,68 @@ impl ResourceManager {
             locks,
             rx,
             tx: _tx,
-            eager_suspension_sink: None,
+            eager_suspension: None,
         })
     }
 
-    /// Enables eager suspension requests, see [`EagerSuspensionSink`].
-    pub fn with_eager_suspension_sink(mut self, sink: EagerSuspensionSink) -> Self {
-        self.eager_suspension_sink = Some(sink);
+    /// Enables eager suspension: `demand` is kept up to date with the queues blocked on each
+    /// resource, and `on_waiter_joined` is called when a queue gets blocked on one.
+    pub fn with_eager_suspension(
+        mut self,
+        demand: SuspensionDemand,
+        on_waiter_joined: Box<dyn FnMut(SuspensionResource)>,
+    ) -> Self {
+        self.eager_suspension = Some(EagerSuspension {
+            demand,
+            on_waiter_joined,
+        });
         self
     }
 
-    /// Asks for a waiting invocation holding `resource` to be suspended, if eager suspension
-    /// is enabled and suspending an invocation releases `resource`.
-    pub(super) fn request_eager_suspension(&mut self, resource: &ResourceKind) {
-        if let Some(sink) = &mut self.eager_suspension_sink
-            && let Some(target) = SuspendIdleTarget::from_blocked(resource)
+    /// Must be called after a queue joined the wait-list of `resource`.
+    pub(super) fn waiter_joined(&mut self, resource: &ResourceKind) {
+        if let Some(resource) = self.update_suspension_demand(resource)
+            && let Some(eager_suspension) = &mut self.eager_suspension
         {
-            trace!(
-                ?target,
-                "Requesting eager suspension of a waiting invocation"
-            );
-            sink(target);
+            trace!(?resource, "A queue needs an eager suspension");
+            (eager_suspension.on_waiter_joined)(resource);
         }
+    }
+
+    /// Must be called after a queue left the wait-list of `resource`, so that no invocation
+    /// is suspended for a queue that no longer waits.
+    fn waiter_left(&mut self, resource: &ResourceKind) {
+        self.update_suspension_demand(resource);
+    }
+
+    /// Updates the number of queues waiting for `resource`, if suspending an invocation
+    /// releases it. Returns the suspension resource in that case.
+    fn update_suspension_demand(&mut self, resource: &ResourceKind) -> Option<SuspensionResource> {
+        let eager_suspension = self.eager_suspension.as_ref()?;
+        let resource = SuspensionResource::from_blocked(resource)?;
+        let waiters = match &resource {
+            SuspensionResource::InvokerConcurrency => self.invoker_concurrency.num_waiters(),
+            SuspensionResource::LimitKeyConcurrency { scope, limit_key } => {
+                self.user_limiter.num_waiters(scope, limit_key)
+            }
+        };
+        eager_suspension.demand.set_waiters(&resource, waiters);
+        Some(resource)
+    }
+
+    /// Wakes up queues whose resource may have become available.
+    /// returns true if queues were woken up
+    fn wake_up_queues(
+        &mut self,
+        eligible: &mut EligibilityTracker,
+        queues: impl IntoIterator<Item = VQueueHandle>,
+    ) -> bool {
+        queues.into_iter().fold(false, |woken, queue| {
+            if let Some(resource) = eligible.find_blocking_resource(queue) {
+                self.waiter_left(resource);
+            }
+            woken | eligible.wake_up_queue(queue)
+        })
     }
 
     /// Forward a batch of rule-book updates to the resource manager's
@@ -164,6 +209,7 @@ impl ResourceManager {
                     .remove_from_waiters(handle, scope, limit_key, *blocked_level);
             }
         }
+        self.waiter_left(blocked_resource);
     }
 
     /// returns true if queues were woken up
@@ -205,7 +251,7 @@ impl ResourceManager {
             match resource {
                 UserPermitKind::LimitKeyConcurrency(scope, limit_key) => {
                     let woken = self.user_limiter.release_concurrency(&scope, &limit_key);
-                    wake_up |= eligible.wake_up_queues(woken);
+                    wake_up |= self.wake_up_queues(eligible, woken);
                 }
             }
         }
@@ -339,14 +385,14 @@ impl ResourceManager {
                             UserPermitKind::LimitKeyConcurrency(scope, limit_key) => {
                                 let woken =
                                     self.user_limiter.release_concurrency(&scope, &limit_key);
-                                eligible.wake_up_queues(woken);
+                                self.wake_up_queues(eligible, woken);
                             }
                         }
                     }
                 }
                 ResourceManagerUpdate::RulesUpdated(updates) => {
                     let woken = self.user_limiter.apply_rule_updates(updates);
-                    eligible.wake_up_queues(woken);
+                    self.wake_up_queues(eligible, woken);
                 }
             }
         }
@@ -357,7 +403,7 @@ impl ResourceManager {
             tracing::trace!(
                 "waking up vqueue {queue:?} because invoker concurrency permit was acquired"
             );
-            eligible.wake_up_queue(queue);
+            self.wake_up_queues(eligible, [queue]);
         }
 
         if let Poll::Ready(Some(queue)) = self.invoker_throttling.poll_head(cx) {

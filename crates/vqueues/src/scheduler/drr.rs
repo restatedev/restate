@@ -1383,7 +1383,8 @@ mod tests {
         );
 
         // Use a spawned task to exercise a fresh, bounded Tokio cooperative budget.
-        tokio::spawn(async move {
+        let local = tokio::task::LocalSet::new();
+        local.spawn_local(async move {
             tokio::task::yield_now().await;
             let was_woken = Arc::new(AtomicBool::new(false));
             let waker = Waker::from(Arc::new(TestWaker(Arc::clone(&was_woken))));
@@ -1443,14 +1444,13 @@ mod tests {
                     .count(),
                 NUM_QUEUES - CAPACITY
             );
-        })
-        .await
-        .unwrap();
+        });
+        local.await;
     }
 
     #[restate_core::test]
-    async fn blocked_heads_request_eager_suspension_once() {
-        use restate_worker_api::invoker::SuspendIdleTarget;
+    async fn blocked_heads_ask_for_eager_suspension() {
+        use restate_worker_api::invoker::{SuspensionDemand, SuspensionResource};
 
         const NUM_QUEUES: usize = 4;
         let mut rocksdb = storage_test_environment().await;
@@ -1466,24 +1466,26 @@ mod tests {
         let mut capacity = Concurrency::new(NonZeroUsize::new(1));
         let _held = capacity.acquire().await;
 
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink_requests = Arc::clone(&requests);
+        let demand = SuspensionDemand::default();
+        let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let joined = Arc::clone(&checks);
         let db = rocksdb.partition_db();
         let mut scheduler = DRRScheduler::new(
             NonZeroU16::new(100).unwrap(),
             NonZeroU16::new(100).unwrap(),
             create_resource_manager(db, capacity)
                 .await
-                .with_eager_suspension_sink(Box::new(move |target| {
-                    sink_requests.lock().unwrap().push(target)
-                })),
+                .with_eager_suspension(
+                    demand.clone(),
+                    Box::new(move |resource| joined.lock().unwrap().push(resource)),
+                ),
             db.clone(),
             cache.view(),
             RefillMode::Blocking,
         );
 
-        // Poll until every queue is parked. Polls and wake-ups after the first block of a head
-        // must not repeat the request.
+        // Poll until every queue is parked. The invoker is told once when a queue joins the
+        // wait-list, not on later polls.
         for _ in 0..10 {
             assert!(
                 poll_scheduler(Pin::new(&mut scheduler), cache.view()).is_pending(),
@@ -1500,8 +1502,12 @@ mod tests {
             NUM_QUEUES
         );
         assert_eq!(
-            *requests.lock().unwrap(),
-            vec![SuspendIdleTarget::InvokerConcurrency; NUM_QUEUES]
+            *checks.lock().unwrap(),
+            vec![SuspensionResource::InvokerConcurrency; NUM_QUEUES]
+        );
+        assert_eq!(
+            demand.suspensions_needed(&SuspensionResource::InvokerConcurrency),
+            NUM_QUEUES
         );
     }
 

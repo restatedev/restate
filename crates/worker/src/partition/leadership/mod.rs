@@ -746,6 +746,7 @@ where
                 )?;
 
             let invoker_handle = invoker.handle();
+            let suspension_demand = invoker.suspension_demand();
 
             // Register the direct invoker-status handle so DataFusion reads bypass
             // the partition processor's main select! loop. The guard is moved into
@@ -795,9 +796,10 @@ where
                 } else {
                     RefillMode::Blocking
                 };
-                // Blocked queues ask this partition's invoker to suspend a waiting invocation
-                // that holds the permit they need. The invoker ignores these requests while
-                // eager suspension is disabled in its live configuration.
+                // This partition's invoker suspends waiting invocations that hold a permit
+                // queues are blocked on: it reads how many suspensions they need, and is
+                // told when one gets blocked. It suspends nothing while eager suspension is
+                // disabled in its live configuration.
                 let mut invoker_handle = invoker_handle.clone();
                 let resource_manager = ResourceManager::create(
                     partition_store.partition_db().clone(),
@@ -807,11 +809,14 @@ where
                     node_ctx.invoker_capacity.initial_invocation_memory,
                 )
                 .await?
-                .with_eager_suspension_sink(Box::new(move |target| {
-                    // The invoker only stops when leadership ends, and the scheduler goes away
-                    // with it.
-                    let _ = invoker_handle.suspend_idle(target);
-                }));
+                .with_eager_suspension(
+                    suspension_demand,
+                    Box::new(move |resource| {
+                        // The invoker only stops when leadership ends, and the scheduler goes
+                        // away with it.
+                        let _ = invoker_handle.check_suspension_demand(resource);
+                    }),
+                );
                 SchedulerService::create(
                     resource_manager,
                     partition_store.partition_db().clone(),

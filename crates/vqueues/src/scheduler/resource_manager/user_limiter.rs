@@ -279,6 +279,23 @@ impl UserLimiter {
             .remove_from_waiters(handle, scope, limit_key, blocked_level);
     }
 
+    /// The number of vqueues in the waiter list of the trie node addressed by `limit_key`:
+    /// the scope node for [`LimitKey::None`], otherwise its level 1 or level 2 node.
+    pub(super) fn num_waiters(&self, scope: &Scope, limit_key: &LimitKey<ReString>) -> usize {
+        let Some(scope_node) = self.state.scopes.get(scope) else {
+            return 0;
+        };
+        match limit_key {
+            LimitKey::None => scope_node.waiters.len(),
+            LimitKey::L1(l1) => scope_node.l1.get(l1).map_or(0, |node| node.waiters.len()),
+            LimitKey::L2(l1, l2) => scope_node
+                .l1
+                .get(l1)
+                .and_then(|node| node.l2.get(l2))
+                .map_or(0, |leaf| leaf.waiters.len()),
+        }
+    }
+
     /// Applies a batch of rule updates (add, remove, or update) in order and returns
     /// the union of vqueues that need re-evaluation.
     ///

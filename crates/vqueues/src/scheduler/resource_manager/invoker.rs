@@ -33,6 +33,11 @@ impl InvokerConcurrencyLimiter {
         }
     }
 
+    /// The number of queues waiting for a permit. A notified queue has its permit reserved.
+    pub(super) fn num_waiters(&self) -> usize {
+        self.waiters.len()
+    }
+
     pub fn remove_from_waiters(&mut self, vqueue: VQueueHandle) {
         if self.cancel_notification(vqueue) {
             return;
