@@ -8,6 +8,10 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use restate_errors::NotRunningError;
 use restate_limiter::Level;
 use restate_types::identifiers::{EntryIndex, InvocationId};
@@ -20,23 +24,23 @@ use restate_util_string::ReString;
 use crate::ResourceKind;
 use crate::resources::ReservedResources;
 
-/// The resource a blocked vqueue is waiting for, used to ask the invoker to eagerly suspend
-/// one waiting invocation that holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SuspendIdleTarget {
+/// A resource blocked vqueues wait for, that the invoker frees by eagerly suspending a waiting
+/// invocation that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SuspensionResource {
     /// The node-wide invoker concurrency limit. Any invocation of this partition frees it.
     InvokerConcurrency,
     /// A scope/limit-key concurrency rule. Only invocations whose limit-key permit lies
     /// under `limit_key` (in `scope`) free it. `limit_key` is already truncated to the
     /// level at which the waiter is blocked.
-    LimitKey {
+    LimitKeyConcurrency {
         scope: Scope,
         limit_key: LimitKey<ReString>,
     },
 }
 
-impl SuspendIdleTarget {
-    /// Maps the resource a queue is blocked on to a suspension target. Returns `None` for
+impl SuspensionResource {
+    /// Maps the resource a queue is blocked on to a suspension resource. Returns `None` for
     /// resources that suspending an invocation does not release (locks are held across
     /// suspensions) or that are not tied to an invocation (throttling, memory).
     pub fn from_blocked(resource: &ResourceKind) -> Option<Self> {
@@ -53,7 +57,7 @@ impl SuspendIdleTarget {
                     Level::Level1 => LimitKey::L1(limit_key.level1()?.clone()),
                     Level::Level2 => limit_key.clone(),
                 };
-                Some(Self::LimitKey {
+                Some(Self::LimitKeyConcurrency {
                     scope: scope.clone(),
                     limit_key,
                 })
@@ -62,6 +66,110 @@ impl SuspendIdleTarget {
             | ResourceKind::InvokerThrottling { .. }
             | ResourceKind::InvokerMemory
             | ResourceKind::DeploymentConcurrency => None,
+        }
+    }
+}
+
+/// The eager suspensions that blocked vqueues need, per [`SuspensionResource`].
+///
+/// A vqueue needs one suspension each time it joins the wait-list of a resource, until an
+/// invocation that holds the resource is told to suspend or the vqueue leaves the wait-list.
+/// A partition's scheduler records the joins and leaves, and the partition's invoker records
+/// the suspensions it starts and when they end. Both run on the partition processor's runtime,
+/// so they share it without synchronization.
+///
+/// Nothing pairs a vqueue with a suspension, there are only counts. When a vqueue leaves, the
+/// ones that still wait are assumed to get the permits of the suspensions in progress first.
+/// Three things stay imprecise, and all err on the side of suspending:
+/// - A suspension only counts as in progress under a resource if vqueues waited for that
+///   resource when it started. One invocation more than needed may then be suspended.
+/// - A suspension stops counting when its attempt ends, which is before the scheduler handles
+///   the permit it released. If another vqueue leaves the wait-list in between, one invocation
+///   more than needed may be suspended.
+/// - The permit a suspension releases may go to a vqueue that is not in the wait-list. The
+///   vqueue the suspension was started for then needs another one, which it gets when it joins
+///   the wait-list again.
+#[derive(Debug, Clone, Default)]
+pub struct SuspensionDemand(Rc<RefCell<HashMap<SuspensionResource, ResourceDemand>>>);
+
+#[derive(Debug)]
+struct ResourceDemand {
+    /// The vqueues in the wait-list of the resource.
+    waiters: usize,
+    /// How many suspensions the invoker still has to start for them. Never more than
+    /// `waiters`.
+    suspensions_needed: usize,
+    /// The suspensions the invoker started whose attempt has not ended yet. Each of them
+    /// serves one waiter once its permit is released. Only used to cap `suspensions_needed`,
+    /// which never goes up because a suspension ended.
+    suspensions_in_progress: usize,
+}
+
+impl SuspensionDemand {
+    /// Sets the number of vqueues in the wait-list of `resource`. Each vqueue that joined it
+    /// needs a suspension. After a vqueue left it, no more suspensions are needed than vqueues
+    /// still wait without a suspension in progress to serve them.
+    pub fn set_waiters(&self, resource: &SuspensionResource, waiters: usize) {
+        let mut demands = self.0.borrow_mut();
+        if waiters == 0 {
+            demands.remove(resource);
+        } else if let Some(demand) = demands.get_mut(resource) {
+            if waiters > demand.waiters {
+                demand.suspensions_needed += waiters - demand.waiters;
+            } else {
+                demand.suspensions_needed = demand
+                    .suspensions_needed
+                    .min(waiters.saturating_sub(demand.suspensions_in_progress));
+            }
+            demand.waiters = waiters;
+        } else {
+            demands.insert(
+                resource.clone(),
+                ResourceDemand {
+                    waiters,
+                    suspensions_needed: waiters,
+                    suspensions_in_progress: 0,
+                },
+            );
+        }
+    }
+
+    /// The number of suspensions the vqueues blocked on `resource` still need.
+    pub fn suspensions_needed(&self, resource: &SuspensionResource) -> usize {
+        self.0
+            .borrow()
+            .get(resource)
+            .map_or(0, |demand| demand.suspensions_needed)
+    }
+
+    /// Whether a vqueue is blocked on any resource.
+    pub fn has_waiters(&self) -> bool {
+        !self.0.borrow().is_empty()
+    }
+
+    /// An invocation that holds `resource` was told to suspend: one suspension less is needed,
+    /// and one more is in progress until [`Self::suspension_ended`] is called for its attempt.
+    pub fn suspension_started(&self, resource: &SuspensionResource) {
+        if let Some(demand) = self.0.borrow_mut().get_mut(resource) {
+            demand.suspensions_needed = demand.suspensions_needed.saturating_sub(1);
+            demand.suspensions_in_progress += 1;
+        }
+    }
+
+    /// The attempt of a suspension in progress ended, whether or not it released `resource`.
+    pub fn suspension_ended(&self, resource: &SuspensionResource) {
+        if let Some(demand) = self.0.borrow_mut().get_mut(resource) {
+            demand.suspensions_in_progress = demand.suspensions_in_progress.saturating_sub(1);
+        }
+    }
+
+    /// A suspension ended without releasing `resource`: it is needed again, unless every vqueue
+    /// that still waits has a suspension in progress to serve it.
+    pub fn suspension_failed(&self, resource: &SuspensionResource) {
+        if let Some(demand) = self.0.borrow_mut().get_mut(resource)
+            && demand.suspensions_needed + demand.suspensions_in_progress < demand.waiters
+        {
+            demand.suspensions_needed += 1;
         }
     }
 }
@@ -103,8 +211,15 @@ pub trait InvokerHandle {
     /// task.
     fn abort_invocation(&mut self, invocation_id: InvocationId) -> Result<(), NotRunningError>;
 
-    /// Asks the invoker to suspend one in-flight invocation that is waiting on an await point
-    /// and holds `target`, as if its inactivity timeout had fired. Best effort: nothing
-    /// happens if no such invocation exists.
-    fn suspend_idle(&mut self, target: SuspendIdleTarget) -> Result<(), NotRunningError>;
+    /// Tells the invoker that a vqueue got blocked on `resource`. For each suspension the
+    /// vqueues blocked on it need (see [`SuspensionDemand`]), the invoker suspends one
+    /// in-flight invocation that is waiting on an await point and holds `resource`, as if its
+    /// inactivity timeout had fired.
+    ///
+    /// What it cannot serve now is served when an invocation reaches an await point, as long
+    /// as the vqueues are still blocked.
+    fn check_suspension_demand(
+        &mut self,
+        resource: SuspensionResource,
+    ) -> Result<(), NotRunningError>;
 }

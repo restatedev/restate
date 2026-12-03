@@ -14,12 +14,11 @@ use tokio::sync::mpsc;
 use tracing::trace;
 
 use restate_platform::hash::HashMap;
+use restate_types::LimitKey;
 use restate_types::identifiers::InvocationId;
 use restate_types::sharding::KeyRange;
-use restate_types::{LimitKey, Scope};
-use restate_util_string::ReString;
 use restate_worker_api::invoker::{
-    FencedEffect, SuspendIdleTarget, invocation_reader::InvocationReader,
+    FencedEffect, SuspensionDemand, SuspensionResource, invocation_reader::InvocationReader,
 };
 
 use crate::InvocationStateMachine;
@@ -57,6 +56,12 @@ where
             _partition_key_range: partition_key_range,
             storage_reader,
         }
+    }
+
+    /// The suspensions needed by the queues blocked on each resource, that the scheduler must
+    /// keep up to date for invocations to be suspended eagerly.
+    pub(super) fn suspension_demand(&self) -> SuspensionDemand {
+        self.suspendable.demand.clone()
     }
 
     #[inline]
@@ -124,7 +129,8 @@ where
     ) -> Option<(&mpsc::Sender<FencedEffect>, &SR, InvocationStateMachine)> {
         let ism = self.invocation_state_machines.remove(invocation_id)?;
         if let Some(seq) = ism.suspendable_seq() {
-            self.suspendable.remove(&ism, seq, *invocation_id);
+            self.suspendable
+                .remove(&suspension_resources(&ism), seq, *invocation_id);
         }
         Some((&self.output_tx, &self.storage_reader, ism))
     }
@@ -140,33 +146,55 @@ where
         if let Some(old) = self.invocation_state_machines.remove(&id)
             && let Some(seq) = old.suspendable_seq()
         {
-            self.suspendable.remove(&old, seq, id);
+            self.suspendable
+                .remove(&suspension_resources(&old), seq, id);
         }
         if let Some(seq) = ism.suspendable_seq() {
-            self.suspendable.insert(&ism, seq, id);
+            self.suspendable
+                .insert(&suspension_resources(&ism), seq, id);
         }
         self.invocation_state_machines.insert(id, ism);
     }
 
     /// Marks the invocation as suspendable, after the SDK reported that user code is blocked on
-    /// an await point. Returns `true` if the invocation is (still) marked.
-    pub(super) fn mark_suspendable(&mut self, invocation_id: &InvocationId) -> bool {
+    /// an await point. If a queue blocked on a resource the invocation holds needs a
+    /// suspension, the invocation is told to suspend right away instead.
+    pub(super) fn mark_suspendable(
+        &mut self,
+        invocation_id: &InvocationId,
+    ) -> MarkSuspendableOutcome {
         let Some(ism) = self.invocation_state_machines.get_mut(invocation_id) else {
-            return false;
+            return MarkSuspendableOutcome::NotEligible;
         };
         let previous_seq = ism.suspendable_seq();
         let Some(seq) = ism.try_mark_suspendable(self.suspendable.next_seq) else {
-            debug_assert!(
-                previous_seq.is_none(),
-                "a marked invocation must stay eligible"
-            );
-            return false;
+            // Not eligible (anymore), e.g. its task stopped reading notifications.
+            if let Some(seq) = ism.clear_suspendable_mark() {
+                self.suspendable
+                    .remove(&suspension_resources(ism), seq, *invocation_id);
+            }
+            return MarkSuspendableOutcome::NotEligible;
         };
+        if previous_seq.is_some() && !self.suspendable.demand.has_waiters() {
+            // Still marked and no queue is blocked: nothing changes.
+            return MarkSuspendableOutcome::Marked;
+        }
+        let resources = suspension_resources(ism);
+        if self.suspendable.needs_suspension(&resources) {
+            if previous_seq.is_some() {
+                self.suspendable.remove(&resources, seq, *invocation_id);
+            }
+            return if self.suspendable.suspend(ism, resources) {
+                MarkSuspendableOutcome::SuspensionRequested
+            } else {
+                MarkSuspendableOutcome::NotEligible
+            };
+        }
         if previous_seq.is_none() {
             self.suspendable.next_seq += 1;
-            self.suspendable.insert(ism, seq, *invocation_id);
+            self.suspendable.insert(&resources, seq, *invocation_id);
         }
-        true
+        MarkSuspendableOutcome::Marked
     }
 
     /// Clears the suspendable mark of the invocation, e.g. because the SDK made progress.
@@ -174,109 +202,195 @@ where
         if let Some(ism) = self.invocation_state_machines.get_mut(invocation_id)
             && let Some(seq) = ism.clear_suspendable_mark()
         {
-            self.suspendable.remove(ism, seq, *invocation_id);
+            self.suspendable
+                .remove(&suspension_resources(ism), seq, *invocation_id);
         }
     }
 
-    /// Picks the invocation that has been marked suspendable for the longest time among those whose
-    /// suspension releases `target`, and closes its notification channel so that it suspends.
-    pub(super) fn eager_suspend(&mut self, target: &SuspendIdleTarget) -> Option<InvocationId> {
-        let key = SuspendableKey::from_target(target);
+    /// Whether the current attempt of the invocation was told to suspend eagerly.
+    pub(super) fn requested_eager_suspension(&self, invocation_id: &InvocationId) -> bool {
+        self.invocation_state_machines
+            .get(invocation_id)
+            .is_some_and(|ism| ism.requested_eager_suspension())
+    }
+
+    /// The invocation was told to suspend eagerly but its attempt failed, so its suspension is
+    /// not in progress anymore. If it is still registered, it keeps its permit: the suspension
+    /// is needed again under each resource it holds. Returns those resources.
+    pub(super) fn restore_suspension_demand(
+        &self,
+        invocation_id: &InvocationId,
+    ) -> SuspensionResources {
+        let resources = self
+            .invocation_state_machines
+            .get(invocation_id)
+            .map_or_else(Default::default, suspension_resources);
+        for resource in resources.iter().flatten() {
+            self.suspendable.demand.suspension_failed(resource);
+        }
+        resources
+    }
+
+    /// If a queue blocked on `resource` needs a suspension, picks the invocation that has been
+    /// marked suspendable for the longest time among those whose suspension releases
+    /// `resource`, and closes its notification channel so that it suspends.
+    pub(super) fn eager_suspend(&mut self, resource: &SuspensionResource) -> Option<InvocationId> {
         loop {
-            let (seq, invocation_id) = self.suspendable.first(&key)?;
+            if self.suspendable.demand.suspensions_needed(resource) == 0 {
+                return None;
+            }
+            let (seq, invocation_id) = self.suspendable.first(resource)?;
             let ism = self
                 .invocation_state_machines
                 .get_mut(&invocation_id)
                 .filter(|ism| ism.suspendable_seq() == Some(seq));
             debug_assert!(ism.is_some(), "stale entry in the suspendable index");
             let Some(ism) = ism else {
-                self.suspendable.remove_from(&key, seq, invocation_id);
+                self.suspendable.remove_from(resource, seq, invocation_id);
                 continue;
             };
-            ism.clear_suspendable_mark();
-            self.suspendable.remove(ism, seq, invocation_id);
-            let suspended = ism.notify_eager_suspend();
-            debug_assert!(suspended, "a marked invocation must have an open channel");
-            if suspended {
+            let resources = suspension_resources(ism);
+            self.suspendable.remove(&resources, seq, invocation_id);
+            if self.suspendable.suspend(ism, resources) {
                 return Some(invocation_id);
             }
         }
     }
 }
 
-/// Key under which suspendable invocations are indexed, see [`SuspendableIndex`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum SuspendableKey {
-    /// Every invocation of this invoker holds a node invoker concurrency slot.
-    Node,
-    /// Invocations whose limit-key permit lies in this scope, under this limit-key prefix.
-    Limit(Scope, LimitKey<ReString>),
+/// What [`InvocationStateMachineManager::mark_suspendable`] did with an invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MarkSuspendableOutcome {
+    /// The invocation is marked suspendable.
+    Marked,
+    /// A blocked queue needed a suspension: the invocation was told to suspend.
+    SuspensionRequested,
+    /// The invocation cannot be suspended eagerly now.
+    NotEligible,
 }
 
-impl SuspendableKey {
-    fn from_target(target: &SuspendIdleTarget) -> Self {
-        match target {
-            SuspendIdleTarget::InvokerConcurrency => Self::Node,
-            SuspendIdleTarget::LimitKey { scope, limit_key } => {
-                Self::Limit(scope.clone(), limit_key.clone())
-            }
-        }
-    }
+pub(super) type SuspensionResources = [Option<SuspensionResource>; 4];
 
-    /// The keys an invocation is indexed under: the node key, plus one key per prefix of its
-    /// limit-key permit, because releasing a permit frees capacity on every level of its path.
-    fn for_invocation(ism: &InvocationStateMachine) -> [Option<Self>; 4] {
-        let mut keys = [Some(Self::Node), None, None, None];
-        if let Some((scope, limit_key)) = ism.limit_key_permit() {
-            keys[1] = Some(Self::Limit(scope.clone(), LimitKey::None));
-            if let Some(l1) = limit_key.level1() {
-                keys[2] = Some(Self::Limit(scope.clone(), LimitKey::L1(l1.clone())));
-            }
-            if limit_key.level2().is_some() {
-                keys[3] = Some(Self::Limit(scope.clone(), limit_key.clone()));
-            }
+/// An eager suspension the invoker started. It counts as in progress under each of its
+/// resources until the attempt that holds this is dropped.
+pub(super) struct SuspensionInProgress {
+    demand: SuspensionDemand,
+    resources: SuspensionResources,
+}
+
+impl SuspensionInProgress {
+    fn start(demand: SuspensionDemand, resources: SuspensionResources) -> Self {
+        for resource in resources.iter().flatten() {
+            demand.suspension_started(resource);
         }
-        keys
+        Self { demand, resources }
     }
 }
 
-/// Index of the invocations marked suspendable, ordered by the time they were
-/// marked (oldest first) under each [`SuspendableKey`].
+impl Drop for SuspensionInProgress {
+    fn drop(&mut self) {
+        for resource in self.resources.iter().flatten() {
+            self.demand.suspension_ended(resource);
+        }
+    }
+}
+
+/// The resources that suspending an invocation frees capacity for: the node slot, plus one
+/// resource per prefix of its limit-key permit, because releasing a permit frees capacity on
+/// every level of its path.
+fn suspension_resources(ism: &InvocationStateMachine) -> SuspensionResources {
+    let mut resources = [
+        Some(SuspensionResource::InvokerConcurrency),
+        None,
+        None,
+        None,
+    ];
+    if let Some((scope, limit_key)) = ism.limit_key_permit() {
+        let resource = |limit_key| {
+            Some(SuspensionResource::LimitKeyConcurrency {
+                scope: scope.clone(),
+                limit_key,
+            })
+        };
+        resources[1] = resource(LimitKey::None);
+        if let Some(l1) = limit_key.level1() {
+            resources[2] = resource(LimitKey::L1(l1.clone()));
+        }
+        if limit_key.level2().is_some() {
+            resources[3] = resource(limit_key.clone());
+        }
+    }
+    resources
+}
+
+/// Index of the invocations marked suspendable, ordered by the time they were marked (oldest
+/// first) under each of their [`suspension_resources`].
 #[derive(Debug, Default)]
 struct SuspendableIndex {
     next_seq: u64,
-    sets: HashMap<SuspendableKey, BTreeSet<(u64, InvocationId)>>,
+    sets: HashMap<SuspensionResource, BTreeSet<(u64, InvocationId)>>,
+    /// Per resource, the suspensions needed by the queues blocked on it.
+    demand: SuspensionDemand,
 }
 
 impl SuspendableIndex {
-    fn insert(&mut self, ism: &InvocationStateMachine, seq: u64, invocation_id: InvocationId) {
-        for key in SuspendableKey::for_invocation(ism).into_iter().flatten() {
-            self.sets
-                .entry(key)
-                .or_default()
-                .insert((seq, invocation_id));
-        }
+    /// Tells an invocation that is not in the marked sets (anymore) to suspend. Its suspension
+    /// counts under each of its `resources`, as releasing its permits frees capacity on all of
+    /// them. Returns `false` if its task no longer reads notifications.
+    fn suspend(
+        &mut self,
+        ism: &mut InvocationStateMachine,
+        resources: SuspensionResources,
+    ) -> bool {
+        ism.clear_suspendable_mark();
+        ism.notify_eager_suspend(|| SuspensionInProgress::start(self.demand.clone(), resources))
     }
 
-    fn remove(&mut self, ism: &InvocationStateMachine, seq: u64, invocation_id: InvocationId) {
-        for key in SuspendableKey::for_invocation(ism).into_iter().flatten() {
-            self.remove_from(&key, seq, invocation_id);
-        }
+    /// Whether a queue blocked on one of `resources` needs a suspension.
+    fn needs_suspension(&self, resources: &SuspensionResources) -> bool {
+        self.demand.has_waiters()
+            && resources
+                .iter()
+                .flatten()
+                .any(|resource| self.demand.suspensions_needed(resource) > 0)
     }
 
-    fn remove_from(&mut self, key: &SuspendableKey, seq: u64, invocation_id: InvocationId) {
-        if let Some(set) = self.sets.get_mut(key) {
-            set.remove(&(seq, invocation_id));
-            if set.is_empty() {
-                self.sets.remove(key);
+    fn insert(&mut self, resources: &SuspensionResources, seq: u64, invocation_id: InvocationId) {
+        for resource in resources.iter().flatten() {
+            if let Some(set) = self.sets.get_mut(resource) {
+                set.insert((seq, invocation_id));
+            } else {
+                self.sets
+                    .insert(resource.clone(), BTreeSet::from([(seq, invocation_id)]));
             }
         }
     }
 
-    fn first(&self, key: &SuspendableKey) -> Option<(u64, InvocationId)> {
-        self.sets.get(key)?.first().copied()
+    fn remove(&mut self, resources: &SuspensionResources, seq: u64, invocation_id: InvocationId) {
+        for resource in resources.iter().flatten() {
+            self.remove_from(resource, seq, invocation_id);
+        }
     }
 
+    fn remove_from(
+        &mut self,
+        resource: &SuspensionResource,
+        seq: u64,
+        invocation_id: InvocationId,
+    ) {
+        if let Some(set) = self.sets.get_mut(resource) {
+            set.remove(&(seq, invocation_id));
+            if set.is_empty() {
+                self.sets.remove(resource);
+            }
+        }
+    }
+
+    fn first(&self, resource: &SuspensionResource) -> Option<(u64, InvocationId)> {
+        self.sets.get(resource)?.first().copied()
+    }
+
+    /// Forgets every invocation.
     fn clear(&mut self) {
         self.sets.clear();
     }

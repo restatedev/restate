@@ -18,7 +18,7 @@ use restate_types::journal_v2::{CommandIndex, NotificationId};
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
-use restate_worker_api::invoker::{InvocationStatusReport, SuspendIdleTarget};
+use restate_worker_api::invoker::{InvocationStatusReport, SuspensionResource};
 use restate_worker_api::resources::ReservedResources;
 
 // -- Input messages
@@ -61,8 +61,8 @@ pub(crate) enum InputCommand {
     /// Command used to clean up internal state when a partition leader is going away
     AbortAll,
 
-    /// Suspend one waiting invocation that holds the given resource.
-    SuspendIdle(SuspendIdleTarget),
+    /// A vqueue got blocked on the given resource: suspend waiting invocations that hold it.
+    CheckSuspensionDemand(SuspensionResource),
 }
 
 // -- Handles implementations. This is just glue code between the Input<Command> and the interfaces
@@ -142,9 +142,12 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
             .map_err(|_| NotRunningError)
     }
 
-    fn suspend_idle(&mut self, target: SuspendIdleTarget) -> Result<(), NotRunningError> {
+    fn check_suspension_demand(
+        &mut self,
+        resource: SuspensionResource,
+    ) -> Result<(), NotRunningError> {
         self.input
-            .send(InputCommand::SuspendIdle(target))
+            .send(InputCommand::CheckSuspensionDemand(resource))
             .map_err(|_| NotRunningError)
     }
 }

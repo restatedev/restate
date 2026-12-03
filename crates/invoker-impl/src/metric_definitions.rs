@@ -25,8 +25,9 @@ pub const TASK_OP_SUSPENDED: &str = "suspended";
 pub const TASK_OP_FAILED: &str = "failed";
 pub const TASK_OP_COMPLETED: &str = "completed";
 
-pub const EAGER_SUSPENSION_SUSPENDED: &str = "suspended";
-pub const EAGER_SUSPENSION_NO_CANDIDATE: &str = "no_candidate";
+pub const EAGER_SUSPENSION_QUEUE_BLOCKED: &str = "queue_blocked";
+pub const EAGER_SUSPENSION_INVOCATION_AWAITING: &str = "invocation_awaiting";
+pub const EAGER_SUSPENSION_PREVIOUS_FAILED: &str = "previous_suspension_failed";
 
 pub(crate) fn describe_metrics() {
     describe_counter!(
@@ -56,7 +57,7 @@ pub(crate) fn describe_metrics() {
     describe_counter!(
         INVOKER_EAGER_SUSPENSION,
         Unit::Count,
-        "Requests to suspend a waiting invocation because a queue is blocked on its permit, by outcome"
+        "Waiting invocations suspended because a queue is blocked on their permit, by trigger: a queue got blocked (queue_blocked), the invocation reported an await (invocation_awaiting), or an earlier eager suspension failed (previous_suspension_failed)"
     );
 
     describe_counter!(
