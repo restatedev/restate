@@ -203,7 +203,7 @@ dependencies:
         repo_id: 228054692
     'enricomi/publish-unit-test-result-action@v2':
         ref: 'v2'
-        commit: 'sha1-7622c5bf3d112a72ab4fa3951c2aa5723d8ab92d'
+        commit: 'sha1-da5b7be67623cd59bbbd1a0ce4f022050a55605f'
         owner_id: 44700269
         repo_id: 290227969
     'extractions/setup-crate@4993624604c307fbca528d28a3c8b60fa5ecc859':
@@ -245,7 +245,7 @@ dependencies:
         repo_id: 691172646
     'restatedev/e2e@main':
         ref: 'main'
-        commit: 'sha1-4eabbf8b79e776906a2323fe62ab580faaeb5e0f'
+        commit: 'sha1-a2a7b9feaf46b5f58950dbf9a1b65041a1837a7b'
         owner_id: 97341811
         repo_id: 489007488
         uses:
