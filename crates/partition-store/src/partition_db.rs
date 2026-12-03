@@ -666,6 +666,30 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
+/// Retires an imported column family that is dropped before its verification finished.
+struct UnverifiedImport<'a, 'g> {
+    cell: &'a PartitionCell,
+    guard: Option<&'a mut tokio::sync::RwLockWriteGuard<'g, State>>,
+}
+
+impl<'a, 'g> UnverifiedImport<'a, 'g> {
+    fn defuse(&mut self) -> &'a mut tokio::sync::RwLockWriteGuard<'g, State> {
+        self.guard.take().expect("defused once")
+    }
+}
+
+impl Drop for UnverifiedImport<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            warn!(
+                cf_name = %self.cell.cf_name(),
+                "Snapshot import abandoned before verification; retiring its column family"
+            );
+            self.cell.start_drop_cf(guard);
+        }
+    }
+}
+
 pub(crate) struct PartitionCell {
     meta: Arc<Partition>,
     executor: IdleTracker<SinglePoolExecutor>,
@@ -868,6 +892,13 @@ impl PartitionCell {
             },
         );
         guard.finish_open().await??;
+        // The cell is open now, but its data is not verified yet. If this future is dropped before
+        // verification finishes, retire the column family, so that a later open in this process
+        // restores again instead of finding the unverified store open.
+        let mut unverified = UnverifiedImport {
+            cell: self,
+            guard: Some(guard),
+        };
 
         // The import only opens each SST's footer and metadata blocks, and reads the first and last
         // data block to compute the file's bounds, so corruption in the middle of a file would go
@@ -881,9 +912,11 @@ impl PartitionCell {
                 %error,
                 "The imported snapshot failed checksum verification; dropping its column family"
             );
+            let guard = unverified.defuse();
             self.drop_cf(guard).await?;
             return Err(error);
         }
+        let guard = unverified.defuse();
         if let Err(error) = remove_import_marker(&marker) {
             // The column family is verified, so using it is safe. Leaving the marker makes the
             // next open restore again, which is wasteful but never exposes unverified data.
