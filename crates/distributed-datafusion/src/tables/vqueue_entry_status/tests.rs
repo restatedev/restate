@@ -867,6 +867,14 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
             "{select} WHERE stage IN ('finished', 'running') \
              ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
         ),
+        // A stage named twice, which DataFusion computes once, in a projection
+        // under the filter, as the UI's list of waiting entries asks: the
+        // conditions read through it.
+        format!(
+            "{select} WHERE stage IN ('finished', 'running') \
+             AND ((stage = 'finished' AND status IN ('failed', 'killed')) OR stage = 'running') \
+             ORDER BY transitioned_at DESC NULLS LAST LIMIT 5"
+        ),
         // Alternatives of a stage and a status: each one's lanes, Finished's
         // and (inbox, new), merged, though their union restricts neither
         // column.

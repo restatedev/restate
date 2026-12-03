@@ -766,10 +766,11 @@ fn partition_reads_keep_template_order_in_every_lane() {
     }
 }
 
-/// A bounded sort's demand reaches its scan through filters and column-only
-/// projections, in the scan's columns, with every filter's conditions. A scan
-/// that the plan reaches twice gets no demand, whether its other consumer reads
-/// every row or other rows first.
+/// A bounded sort's demand reaches its scan through filters and projections,
+/// in the scan's columns, with every filter's conditions. A condition on a
+/// computed column reads its definition; an order on one stops the demand. A
+/// scan that the plan reaches twice gets no demand, whether its other consumer
+/// reads every row or other rows first.
 #[test]
 fn demands_follow_one_consumer_through_filters_and_projections() {
     use datafusion::arrow::datatypes::{DataType, Field};
@@ -882,6 +883,33 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
     assert!(Demands::of(&plan).on(source.as_ref()).is_none());
     let plan = newest(column("created_at", 1), None, Arc::clone(&source));
     assert!(Demands::of(&plan).on(source.as_ref()).is_none());
+
+    // A condition on a computed column, as DataFusion computes a condition the
+    // filter names twice once, below it: the scan gets its definition.
+    let source = scan();
+    let common = ProjectionExec::try_new(
+        [
+            ProjectionExpr::new(service(), "__common_expr_1"),
+            ProjectionExpr::new(column("created_at", 1), "created_at"),
+        ],
+        Arc::clone(&source),
+    )
+    .unwrap();
+    let plan = newest(
+        column("created_at", 1),
+        Some(7),
+        filter(column("__common_expr_1", 0), Arc::new(common)),
+    );
+    let demands = Demands::of(&plan);
+    let demand = demands.on(source.as_ref()).unwrap();
+    assert_eq!(
+        demand.ordering,
+        [PhysicalSortExpr {
+            expr: column("created_at", 1),
+            options: newest_first,
+        }]
+    );
+    assert!(physical_exprs_bag_equal(&demand.residual, &[service()]));
 
     // One scan under two consumers: an unbounded one, or another bound. Two
     // scans are each their consumer's.
