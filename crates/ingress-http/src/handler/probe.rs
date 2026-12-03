@@ -18,9 +18,7 @@ use serde::{Deserialize, Serialize};
 use restate_core::Metadata;
 use restate_types::errors::GenericError;
 use restate_types::identifiers::{LeaderEpoch, PartitionId};
-use restate_types::net::partition_processor::{
-    MAX_PROBE_PAYLOAD_SIZE, ProbeResult, ProbeRpcResponse,
-};
+use restate_types::net::partition_processor::{ProbeResult, ProbeRpcResponse};
 use restate_types::partition_processor::requests::Probe;
 use restate_util_time::FriendlyDuration;
 
@@ -37,8 +35,6 @@ struct ProbeRequest {
     max_retries: u32,
     /// The deadline for all attempts together.
     timeout: Option<FriendlyDuration>,
-    #[serde(default)]
-    payload_size: u32,
 }
 
 fn default_max_retries() -> u32 {
@@ -102,9 +98,6 @@ where
             .to_bytes();
         let request: ProbeRequest =
             serde_json::from_slice(&body_bytes).map_err(HandlerError::BadRequestBody)?;
-        if request.payload_size > MAX_PROBE_PAYLOAD_SIZE {
-            return Err(HandlerError::ProbePayloadTooLarge(request.payload_size));
-        }
         let partition_key = Metadata::with_current(|m| {
             m.partition_table_ref()
                 .get(&request.partition)
@@ -116,7 +109,6 @@ where
             Probe {
                 partition_id: request.partition,
                 partition_key,
-                payload_size: request.payload_size,
             },
             request.max_retries,
         );

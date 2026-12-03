@@ -111,8 +111,8 @@ pub enum PartitionFeatureChange {
     ///
     /// *Since v1.8.2*
     RetireJournalV1 = 11,
-    /// Accept synthetic probes: the leader proposes a probe command whose apply writes a payload
-    /// to the partition store and replies with the latencies it measured.
+    /// Accept synthetic probes: the leader proposes a probe command, applies it and replies with
+    /// the latencies it measured.
     ///
     /// *Since v1.8.2*
     EnableProbe = 12,

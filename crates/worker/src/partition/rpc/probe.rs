@@ -10,9 +10,7 @@
 
 use tokio::time::Instant;
 
-use restate_types::net::partition_processor::{
-    MAX_PROBE_PAYLOAD_SIZE, ProbeRpcRequest, ProbeRpcResponse,
-};
+use restate_types::net::partition_processor::{ProbeRpcRequest, ProbeRpcResponse};
 use restate_types::time::NanosSinceEpoch;
 use restate_wal_protocol::v2::commands::ProbeCommand;
 
@@ -25,7 +23,6 @@ pub(crate) fn decide(
     ProbeRpcRequest {
         header,
         partition_id: probed_partition,
-        payload_size,
         sent_at,
     }: ProbeRpcRequest,
     is_leader: bool,
@@ -39,11 +36,6 @@ pub(crate) fn decide(
     if probed_partition != partition_id {
         return Decision::Reply(Err(PartitionProcessorRpcError::Internal(format!(
             "probe for partition {probed_partition} reached partition {partition_id}"
-        ))));
-    }
-    if payload_size > MAX_PROBE_PAYLOAD_SIZE {
-        return Decision::Reply(Err(PartitionProcessorRpcError::Internal(format!(
-            "probe payload size {payload_size} exceeds the maximum of {MAX_PROBE_PAYLOAD_SIZE}"
         ))));
     }
     if !probe_enabled {
@@ -62,7 +54,6 @@ pub(crate) fn decide(
                     .saturating_sub(received_at.elapsed().as_nanos() as u64),
             ),
             proposed_at,
-            payload_size,
         },
         ReplyOn::Apply { request_id },
     ))
@@ -81,17 +72,16 @@ mod tests {
         let partition_id = PartitionId::from(3);
         let request_id = PartitionProcessorRpcRequestId::new();
         let sent_at = NanosSinceEpoch::from_system_now();
-        let request = |partition_id, payload_size| ProbeRpcRequest {
+        let request = |partition_id| ProbeRpcRequest {
             header: PartitionProcessorRpcRequestHeader::new(request_id),
             partition_id,
-            payload_size,
             sent_at,
         };
         let received_at = Instant::now();
 
         assert_matches!(
             decide(
-                request(partition_id, 10),
+                request(partition_id),
                 false,
                 partition_id,
                 true,
@@ -101,7 +91,7 @@ mod tests {
         );
         assert_matches!(
             decide(
-                request(PartitionId::from(4), 10),
+                request(PartitionId::from(4)),
                 true,
                 partition_id,
                 true,
@@ -111,17 +101,7 @@ mod tests {
         );
         assert_matches!(
             decide(
-                request(partition_id, MAX_PROBE_PAYLOAD_SIZE + 1),
-                true,
-                partition_id,
-                true,
-                received_at
-            ),
-            Decision::Reply(Err(PartitionProcessorRpcError::Internal(_)))
-        );
-        assert_matches!(
-            decide(
-                request(partition_id, 10),
+                request(partition_id),
                 true,
                 partition_id,
                 false,
@@ -130,18 +110,12 @@ mod tests {
             Decision::Reply(Ok(ProbeRpcResponse::Disabled))
         );
 
-        let (keys, probe, reply_on) = decide(
-            request(partition_id, 10),
-            true,
-            partition_id,
-            true,
-            received_at,
-        )
-        .extract_as_rpc_proposal::<ProbeCommand>();
+        let (keys, probe, reply_on) =
+            decide(request(partition_id), true, partition_id, true, received_at)
+                .extract_as_rpc_proposal::<ProbeCommand>();
         assert_matches!(keys, Keys::None);
         assert_matches!(reply_on, ReplyOn::Apply { request_id: id } if id == request_id);
         assert_eq!(probe.request_id, request_id);
-        assert_eq!(probe.payload_size, 10);
         assert!(probe.rpc_sent_at <= probe.rpc_received_at);
         assert!(probe.rpc_received_at <= probe.proposed_at);
     }

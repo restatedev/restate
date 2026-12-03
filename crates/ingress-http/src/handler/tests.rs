@@ -52,9 +52,7 @@ use restate_types::invocation::{
 use restate_types::live::Live;
 use restate_types::logs::Lsn;
 use restate_types::net::address::SocketAddress;
-use restate_types::net::partition_processor::{
-    MAX_PROBE_PAYLOAD_SIZE, ProbeResult, ProbeRpcResponse,
-};
+use restate_types::net::partition_processor::{ProbeResult, ProbeRpcResponse};
 use restate_types::schema::invocation_target::{
     InputContentType, InputRules, InputValidationRule, InvocationTargetMetadata,
     OutputContentTypeRule, OutputRules,
@@ -1691,7 +1689,6 @@ async fn probe() {
     let mut dispatcher = MockRequestDispatcher::new();
     dispatcher.expect_probe().return_once(|probe, max_retries| {
         assert_eq!(probe.partition_id, PartitionId::from(2));
-        assert_eq!(probe.payload_size, 128);
         assert_eq!(max_retries, 3);
         ready(ProbeOutcome {
             attempts: 2,
@@ -1709,7 +1706,7 @@ async fn probe() {
         .boxed()
     });
     let response = handle(
-        probe_request(serde_json::json!({"partition": 2, "payloadSize": 128})),
+        probe_request(serde_json::json!({"partition": 2})),
         dispatcher,
     )
     .await;
@@ -1724,16 +1721,12 @@ async fn probe() {
     assert_eq!(probe.processor.commit_us, 6);
     assert_eq!(probe.processor.total_us, 21);
 
-    for (body, status) in [
-        (
-            serde_json::json!({"partition": 2, "payloadSize": MAX_PROBE_PAYLOAD_SIZE + 1}),
-            StatusCode::BAD_REQUEST,
-        ),
-        (serde_json::json!({"partition": 999}), StatusCode::NOT_FOUND),
-    ] {
-        let response = handle(probe_request(body), MockRequestDispatcher::new()).await;
-        assert_eq!(response.status(), status);
-    }
+    let response = handle(
+        probe_request(serde_json::json!({"partition": 999})),
+        MockRequestDispatcher::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     let mut dispatcher = MockRequestDispatcher::new();
     dispatcher.expect_probe().return_once(|_, max_retries| {

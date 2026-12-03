@@ -167,8 +167,7 @@ pub struct TruncateOutboxCommand {
 
 bilrost_storage_encode_decode!(TruncateOutboxCommand);
 
-/// A synthetic probe. Applying it writes `payload_size` bytes to the partition store, and the
-/// leader replies to the probe RPC with the latencies it measured. The timestamps are taken on
+/// A synthetic probe. Applying it changes no state beyond the applied LSN; the leader replies to the probe RPC with the latencies it measured. The timestamps are taken on
 /// the leader and only feed the reply.
 ///
 /// *Since v1.8.2*
@@ -185,8 +184,6 @@ pub struct ProbeCommand {
     /// When the leader proposed this command.
     #[bilrost(4)]
     pub proposed_at: NanosSinceEpoch,
-    #[bilrost(5)]
-    pub payload_size: u32,
 }
 
 bilrost_storage_encode_decode!(ProbeCommand);

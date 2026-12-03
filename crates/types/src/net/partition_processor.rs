@@ -1180,12 +1180,8 @@ pub enum PartitionProcessorRpcResponse {
     PauseInvocation(PauseInvocationRpcResponse),
 }
 
-/// The largest payload a probe writes to the partition store, in bytes.
-pub const MAX_PROBE_PAYLOAD_SIZE: u32 = 64 * 1024;
-
-/// A synthetic probe: the leader proposes a probe command, applies it by writing `payload_size`
-/// bytes to its partition store, and replies with the latencies it measured once the write
-/// committed.
+/// A synthetic probe: the leader proposes a probe command, applies it, and replies with the
+/// latencies it measured once the apply committed.
 ///
 /// *Since v1.8.2*
 #[derive(Debug, Clone, bilrost::Message)]
@@ -1195,11 +1191,9 @@ pub struct ProbeRpcRequest {
     /// The partition the probe targets. A processor of another partition rejects it.
     #[bilrost(tag(2))]
     pub partition_id: PartitionId,
-    #[bilrost(tag(3))]
-    pub payload_size: u32,
     /// When the source node sent the probe, to the microsecond by its clock. More exact than
     /// the header's `sent_at`, which has a resolution of 1ms.
-    #[bilrost(tag(4))]
+    #[bilrost(tag(3))]
     pub sent_at: NanosSinceEpoch,
 }
 bilrost_wire_codec!(ProbeRpcRequest);
@@ -1239,10 +1233,9 @@ pub struct ProbeResult {
     /// writing it to the log and reading it back.
     #[bilrost(tag(6))]
     pub write_to_read_us: u64,
-    /// From the probe command being applied to the reply. Writing its payload only buffers it in
-    /// the transaction, so this is mostly committing the transaction, which also applies the
-    /// records after the probe in the same batch and holds their writes, and handing over the
-    /// reply.
+    /// From the probe command being applied to the reply: mostly committing the transaction,
+    /// which also applies the records after the probe in the same batch and holds their writes,
+    /// and handing over the reply.
     #[bilrost(tag(7))]
     pub commit_us: u64,
     /// From the leader receiving the RPC to the reply.
