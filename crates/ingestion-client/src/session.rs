@@ -183,25 +183,11 @@ struct IngestionBatch {
 }
 
 impl IngestionBatch {
-    /// Builds a new batch and records its size metrics. Replays of the same batch are not
-    /// recorded again.
-    fn new(batch: Vec<(RecordCommitResolver, IngestRecord)>, metrics: &ClientMetrics) -> Self {
-        let mut resolvers = Vec::with_capacity(batch.len());
-        let mut records = Vec::with_capacity(batch.len());
-        let mut size = 0;
-        for (resolver, record) in batch {
-            size += record.estimate_size();
-            resolvers.push(resolver);
-            records.push(record);
-        }
+    fn new(batch: impl IntoIterator<Item = (RecordCommitResolver, IngestRecord)>) -> Self {
+        let (resolvers, records): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let records: Arc<[IngestRecord]> = Arc::from(records);
 
-        metrics.batch_records.record(records.len() as f64);
-        metrics.batch_size.record(size as f64);
-
-        Self {
-            records: Arc::from(records),
-            resolvers,
-        }
+        Self { records, resolvers }
     }
 
     /// Marks every tracked record in the batch as committed.
@@ -496,13 +482,8 @@ where
         );
 
         // prepend a possible in_flight batch to make sure that this is being sent first!
-        // Only new batches mark the partition as caught up; a replayed in-flight batch doesn't.
-        let metrics = &self.metrics;
         let mut batch_stream =
-            stream::iter(self.in_flight.take()).chain((&mut chunked).map(|batch| {
-                metrics.mark_caught_up();
-                IngestionBatch::new(batch, &metrics.client)
-            }));
+            stream::iter(self.in_flight.take()).chain((&mut chunked).map(IngestionBatch::new));
 
         while let Some(batch) = batch_stream.next().await {
             let records = Arc::clone(&batch.records);
@@ -530,6 +511,9 @@ where
 
             match reply {
                 Ok(ResponseStatus::Ack) => {
+                    self.metrics
+                        .acked_records
+                        .increment(batch.records.len() as u64);
                     batch.committed();
                     made_progress = true;
                 }
@@ -607,7 +591,7 @@ where
             self.partition_routing.clone(),
             id,
             self.opts.clone(),
-            SessionMetrics::new(Arc::clone(&self.metrics), id),
+            SessionMetrics::new(&self.metrics, id),
         );
 
         let handle = session.handle();

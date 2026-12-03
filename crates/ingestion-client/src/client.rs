@@ -8,10 +8,10 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::{marker::PhantomData, num::NonZeroUsize, sync::Arc, task::Poll, time::Instant};
+use std::{marker::PhantomData, num::NonZeroUsize, sync::Arc, task::Poll};
 
 use bytes::BytesMut;
-use futures::{FutureExt, future::BoxFuture, ready};
+use futures::{FutureExt, future::BoxFuture};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use restate_core::{
@@ -29,7 +29,7 @@ use restate_types::{
 
 use crate::{
     Ingestion, RecordCommit, SessionOptions,
-    metric_definitions::{ClientMetrics, describe_metrics},
+    metric_definitions::{ClientMetrics, PermitWait, describe_metrics},
     session::{SessionHandle, SessionManager},
 };
 
@@ -161,7 +161,7 @@ where
 
         let acquire = self.permits.clone().acquire_many_owned(budget as u32);
 
-        IngestFuture::awaiting_permits(record, handle, acquire, self.metrics.clone())
+        IngestFuture::awaiting_permits(record, handle, acquire, Arc::clone(&self.metrics))
     }
 }
 
@@ -175,9 +175,9 @@ enum IngestFutureState {
         record: Option<IngestRecord>,
         handle: SessionHandle,
         acquire: BoxFuture<'static, Result<OwnedSemaphorePermit, AcquireError>>,
-        // Set on first poll so time spent before the caller awaits the future is not counted.
-        // Monotonic, so a wall-clock step can't record a bogus wait into an alerting metric.
-        started_at: Option<Instant>,
+        // Set only once acquiring the permit actually blocks, so the fast path stays free of
+        // metric updates. Dropped with the state, which also covers a cancelled wait.
+        wait: Option<PermitWait>,
         metrics: Arc<ClientMetrics>,
     },
     Done,
@@ -213,7 +213,7 @@ impl IngestFuture {
                 record: Some(record),
                 handle,
                 acquire: acquire.boxed(),
-                started_at: None,
+                wait: None,
                 metrics,
             },
         }
@@ -234,13 +234,15 @@ impl Future for IngestFuture {
                 record,
                 handle,
                 acquire,
-                started_at,
+                wait,
                 metrics,
             } => {
-                let started_at = *started_at.get_or_insert_with(Instant::now);
-                let output = match ready!(acquire.as_mut().poll(cx)) {
+                let Poll::Ready(acquired) = acquire.as_mut().poll(cx) else {
+                    wait.get_or_insert_with(|| PermitWait::new(Arc::clone(metrics)));
+                    return Poll::Pending;
+                };
+                let output = match acquired {
                     Ok(permit) => {
-                        metrics.permit_wait.record(started_at.elapsed());
                         let record = record.take().unwrap();
                         handle
                             .ingest(permit, record)
