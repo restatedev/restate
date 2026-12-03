@@ -907,11 +907,18 @@ impl PartitionCell {
         if let Err(error) =
             Self::verify_cf_checksums(rocksdb, &self.executor, self.cf_name(), cancellation).await
         {
-            error!(
-                cf_name = %self.cf_name(),
-                %error,
-                "The imported snapshot failed checksum verification; dropping its column family"
-            );
+            if matches!(error, RocksError::Shutdown(_)) {
+                info!(
+                    cf_name = %self.cf_name(),
+                    "Verification of the imported snapshot was stopped; dropping its column family"
+                );
+            } else {
+                error!(
+                    cf_name = %self.cf_name(),
+                    %error,
+                    "The imported snapshot failed checksum verification; dropping its column family"
+                );
+            }
             let guard = unverified.defuse();
             self.drop_cf(guard).await?;
             return Err(error);

@@ -75,13 +75,13 @@ pub(crate) fn describe_metrics() {
     describe_histogram!(
         SNAPSHOT_DOWNLOAD_DURATION,
         Unit::Seconds,
-        "Duration of partition snapshot download operations"
+        "Duration of partition snapshot restores: download, import and checksum verification"
     );
 
     describe_counter!(
         SNAPSHOT_DOWNLOAD_FAILED,
         Unit::Count,
-        "Number of failed partition snapshot download operations"
+        "Number of failed partition snapshot restores, in download, import or verification"
     );
 
     describe_gauge!(

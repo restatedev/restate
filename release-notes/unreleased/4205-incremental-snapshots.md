@@ -57,8 +57,10 @@ this version and expect restores from that snapshot to work. If you need to down
 `num-retained` before rolling back. In full mode a snapshot is taken even when the partition has
 applied nothing since its last one, so with an interval trigger idle partitions age out on their
 own; with only a record-count trigger, take a manual snapshot of each idle partition
-`num-retained` times. Full mode doesn't clean up the shared `ssts/` directory: once a partition's
-incremental snapshots have aged out, you can delete its `ssts/` directory.
+`num-retained` times. Evicting an incremental snapshot deletes its shared SSTs that no retained snapshot uses, in
+either mode, but full mode doesn't sweep: objects left in `ssts/` by failed incremental uploads
+stay. Once no node runs in incremental mode and a partition's incremental snapshots have aged
+out, everything left in its `ssts/` directory is unused and can be deleted.
 
 `experimental-snapshot-type` takes effect after a restart.
 
