@@ -498,3 +498,18 @@ impl fmt::Display for FormatHyperError<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tls_tests {
+    use super::TLS_CLIENT_CONFIG;
+
+    /// A rustls client sends a key share only for its first group, so this decides whether calls
+    /// to deployments and through Restate Cloud tunnels use post-quantum key exchange.
+    #[test]
+    fn tls_client_offers_hybrid_ml_kem_first() {
+        assert_eq!(
+            TLS_CLIENT_CONFIG.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+}
