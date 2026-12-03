@@ -3920,6 +3920,8 @@ mod backfill_tests {
         drop((driver, db, store));
         let restored = LocalPartitionSnapshot {
             base_dir: SnapshotDir::new(snapshots.path().into()),
+            version: snapshot.version,
+            whole_db_files: snapshot.whole_db_files.clone(),
             log_id: LogId::from(partition.partition_id),
             min_applied_lsn: snapshot.min_applied_lsn,
             db_comparator_name: snapshot.db_comparator_name.clone(),
