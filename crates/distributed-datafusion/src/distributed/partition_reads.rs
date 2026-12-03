@@ -120,7 +120,10 @@ impl PartitionReadExec {
 
     /// The orders of each lane's rows: the template's own. A lane of one storage
     /// partition keeps all of them; a lane of several merges its partitions by the
-    /// first, the only one that then holds, as DataFusion's own merge does.
+    /// first, which then holds, as DataFusion's own merge does. So do the orders
+    /// that differ from it, or from its start, only in where NULLs go: a template
+    /// declares those only on columns that are never NULL, as a key-ordered read
+    /// does, so they're the same order of rows.
     fn lane_orderings(
         input: &Arc<dyn ExecutionPlan>,
         lanes: usize,
@@ -130,9 +133,18 @@ impl PartitionReadExec {
         if properties.output_partitioning().partition_count() != 1 {
             return Vec::new();
         }
-        let orderings = properties.equivalence_properties().oeq_class().iter();
-        let kept = if lanes == partitions { usize::MAX } else { 1 };
-        orderings.take(kept).cloned().collect()
+        let orderings = properties.equivalence_properties().oeq_class();
+        let Some(first) = orderings.first().filter(|_| lanes != partitions) else {
+            return orderings.iter().cloned().collect();
+        };
+        let same_rows = |ordering: &&LexOrdering| {
+            ordering.len() <= first.len()
+                && ordering.iter().zip(first.iter()).all(|(sort, merged)| {
+                    sort.expr.eq(&merged.expr)
+                        && sort.options.descending == merged.options.descending
+                })
+        };
+        orderings.iter().filter(same_rows).cloned().collect()
     }
 
     fn properties(

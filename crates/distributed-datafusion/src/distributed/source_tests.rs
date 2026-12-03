@@ -640,8 +640,9 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
 
 /// Every lane keeps its template's order: a lane of one storage partition keeps
 /// all of its orders, a lane that merges several keeps the first, which it
-/// merges by. The order is the template's actual output order: remapped through
-/// a projection, gone with the ordered column. Rewrites recompute it.
+/// merges by, and its copy with NULLs last on a column that is never NULL. The
+/// order is the template's actual output order: remapped through a projection,
+/// gone with the ordered column. Rewrites recompute it.
 #[test]
 fn partition_reads_keep_template_order_in_every_lane() {
     use datafusion::arrow::datatypes::{DataType, Field};
@@ -695,16 +696,18 @@ fn partition_reads_keep_template_order_in_every_lane() {
         }),
         Vec::new(),
     );
-    // A key-ordered scan that delivers two orders.
-    let order = |column: &str| SourceOrder {
+    // A key-ordered scan that delivers two orders, the first on a column that is
+    // never NULL.
+    let order = |column: &str, never_null| SourceOrder {
         terms: vec![SourceTerm {
             column: column.into(),
             function: None,
+            never_null,
         }],
     };
     let keys = source(
         SourceWork::TableScan(reads()),
-        vec![order("id"), order("created_at")],
+        vec![order("id", true), order("created_at", false)],
     );
     let column = |name: &str, index| ProjectionExpr::new(Arc::new(Column::new(name, index)), name);
     let swapped: Arc<dyn ExecutionPlan> = Arc::new(
@@ -722,8 +725,13 @@ fn partition_reads_keep_template_order_in_every_lane() {
         (&index, 2, 2, vec![newest]),
         (&swapped, 4, 3, vec!["created_at@0 DESC NULLS LAST"]),
         (&without, 3, 3, vec![]),
-        (&keys, 3, 3, vec!["id@0 ASC", "created_at@1 ASC"]),
-        (&keys, 2, 2, vec!["id@0 ASC"]),
+        (
+            &keys,
+            3,
+            3,
+            vec!["id@0 ASC", "id@0 ASC NULLS LAST", "created_at@1 ASC"],
+        ),
+        (&keys, 2, 2, vec!["id@0 ASC", "id@0 ASC NULLS LAST"]),
     ] {
         let reads: Arc<dyn ExecutionPlan> = Arc::new(
             PartitionReadExec::new(vec![Arc::clone(template)], parallelism, None).unwrap(),
@@ -1147,6 +1155,9 @@ async fn partition_reads_filter_before_emitting_only_without_a_fetch() {
 /// A key-ordered read declares each order of its source up to the first term it
 /// doesn't project or whose function it doesn't know, an order of several terms
 /// as one ordering; workers that predate orders get the first of plain columns.
+/// An order that starts with columns that are never NULL is also declared with
+/// NULLs last on them, up to its first function; one on a column that can be
+/// NULL isn't.
 #[test]
 fn key_ordered_reads_declare_their_orders() {
     use datafusion::arrow::datatypes::{DataType, Field};
@@ -1156,6 +1167,7 @@ fn key_ordered_reads_declare_their_orders() {
     let term = |column: &str, function: Option<&str>| SourceTerm {
         column: column.into(),
         function: function.map(Into::into),
+        never_null: column != "name",
     };
     let orders = SourceOrders(vec![
         SourceOrder {
@@ -1167,6 +1179,9 @@ fn key_ordered_reads_declare_their_orders() {
         SourceOrder {
             terms: vec![term("id", Some("unknown")), term("index", None)],
         },
+        SourceOrder {
+            terms: vec![term("name", None)],
+        },
     ]);
     let field = |name: &str| match name {
         "partition_key" => Field::new(name, DataType::UInt64, false),
@@ -1177,21 +1192,33 @@ fn key_ordered_reads_declare_their_orders() {
         (
             &["partition_key", "id", "index"][..],
             vec![
-                vec!["partition_key@0"],
-                vec!["invocation_id(id@1)", "index@2"],
+                vec!["partition_key@0 ASC"],
+                vec!["partition_key@0 ASC NULLS LAST"],
+                vec!["invocation_id(id@1) ASC", "index@2 ASC"],
             ],
         ),
         (
             &["id", "partition_key"],
-            vec![vec!["partition_key@1"], vec!["invocation_id(id@0)"]],
+            vec![
+                vec!["partition_key@1 ASC"],
+                vec!["partition_key@1 ASC NULLS LAST"],
+                vec!["invocation_id(id@0) ASC"],
+            ],
         ),
-        (&["index", "partition_key"], vec![vec!["partition_key@1"]]),
+        (
+            &["name", "partition_key"],
+            vec![
+                vec!["partition_key@1 ASC"],
+                vec!["partition_key@1 ASC NULLS LAST"],
+                vec!["name@0 ASC"],
+            ],
+        ),
         (&["index"], vec![]),
     ] {
         let schema = Schema::new(columns.iter().map(|name| field(name)).collect::<Vec<_>>());
         let orderings: Vec<Vec<String>> = key_orderings(&orders, &schema)
             .iter()
-            .map(|ordering| ordering.iter().map(|sort| sort.expr.to_string()).collect())
+            .map(|ordering| ordering.iter().map(ToString::to_string).collect())
             .collect();
         assert_eq!(orderings, declared, "{columns:?}");
     }

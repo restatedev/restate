@@ -1074,12 +1074,17 @@ async fn lanes_merge_their_partitions_and_bound_each_read() {
             .unwrap_or(value.len());
         value[..digits].parse().unwrap()
     };
-    // Key order is `partition_key` with NULLs first, as key-ordered reads declare
-    // it.
+    // `partition_key` is never NULL, so key order holds wherever a query puts
+    // NULLs.
     for (sql, source) in [
         (
             "SELECT id FROM sys_invocation_status ORDER BY created_at DESC LIMIT 3",
             "IndexScanExec",
+        ),
+        (
+            "SELECT partition_key, id FROM sys_invocation_status \
+             ORDER BY partition_key LIMIT 3",
+            "TableScanExec",
         ),
         (
             "SELECT partition_key, id FROM sys_invocation_status \
@@ -1122,7 +1127,7 @@ async fn lanes_merge_their_partitions_and_bound_each_read() {
     // Every row, merged in key order, and the newest of an index page past an
     // OFFSET.
     for sql in [
-        "SELECT partition_key, id FROM sys_invocation_status ORDER BY partition_key NULLS FIRST",
+        "SELECT partition_key, id FROM sys_invocation_status ORDER BY partition_key",
         "SELECT id FROM sys_invocation_status ORDER BY created_at DESC LIMIT 4 OFFSET 7",
         "SELECT COUNT(*) FROM sys_invocation_status",
     ] {
