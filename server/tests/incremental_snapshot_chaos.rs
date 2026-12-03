@@ -58,7 +58,60 @@ struct SnapshotMetadata {
     file_keys: std::collections::BTreeMap<String, String>,
 }
 
-fn corrupt_latest_snapshot(snapshots_dir: &Path, partition_id: u32) -> anyhow::Result<bool> {
+/// How the chaos test damages an SST that only the latest snapshot references.
+#[derive(Clone, Copy, Debug)]
+enum Corruption {
+    /// Remove the object, as a lost or deleted object would be.
+    Delete,
+    /// Flip bytes in the middle of the object. Its size stays the same and so does its
+    /// fingerprint, a hash of the file's tail, so neither the restore's size check nor upload
+    /// deduplication can tell the object apart from a valid one; only the block checksums
+    /// verified during the restore reveal the damage.
+    Overwrite,
+}
+
+const CORRUPTIONS: [Corruption; 2] = [Corruption::Delete, Corruption::Overwrite];
+
+impl Corruption {
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Damages the SST at `path`, or leaves it alone if it is too small to overwrite safely.
+    fn apply(self, path: &Path) -> anyhow::Result<bool> {
+        match self {
+            Corruption::Delete => std::fs::remove_file(path)?,
+            Corruption::Overwrite => {
+                let mut bytes = std::fs::read(path)?;
+                // Stay in the second quarter, clear of the tail the fingerprint hashes: a damaged
+                // footer or properties block would make this a different, or unreadable, SST rather
+                // than one that only fails RocksDB's block checksums.
+                let region = bytes.len() / 4;
+                if region == 0 {
+                    return Ok(false);
+                }
+                for byte in &mut bytes[region..2 * region] {
+                    *byte = !*byte;
+                }
+                std::fs::write(path, &bytes)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Corruption::Delete => "deleting",
+            Corruption::Overwrite => "overwriting bytes of",
+        }
+    }
+}
+
+fn corrupt_latest_snapshot(
+    snapshots_dir: &Path,
+    partition_id: u32,
+    corruption: Corruption,
+) -> anyhow::Result<bool> {
     let partition_dir = snapshots_dir.join(partition_id.to_string());
     let latest_json = partition_dir.join("latest.json");
 
@@ -94,9 +147,16 @@ fn corrupt_latest_snapshot(snapshots_dir: &Path, partition_id: u32) -> anyhow::R
         return Ok(false);
     }
 
-    let sst_to_delete = partition_dir.join(exclusive_ssts[0]);
-    std::fs::remove_file(&sst_to_delete)?;
-    info!("Corrupted latest snapshot by deleting: {:?}", sst_to_delete);
+    let sst = partition_dir.join(exclusive_ssts[0]);
+    if !corruption.apply(&sst)? {
+        return Ok(false);
+    }
+    info!(
+        "Corrupted latest snapshot of partition {} by {} {:?}",
+        partition_id,
+        corruption.describe(),
+        sst
+    );
 
     Ok(true)
 }
@@ -324,12 +384,18 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
     let num_nodes = cluster.nodes.len();
     let mut invocation_counter = 0u64;
     let mut iteration = 0u64;
-    // Corruptions that the restarted node had to recover from, and fallback restores seen.
-    let mut exercised_corruptions = 0usize;
+    // Corruptions that the restarted node had to recover from, per mode, and fallback restores
+    // seen. The modes alternate so both a missing and a mutated SST are exercised.
+    let mut corruptions_by_mode = [0usize; CORRUPTIONS.len()];
     let mut fallback_restores = 0usize;
     let mut success_rx = success_rx.clone();
 
-    while chaos_start.elapsed() < chaos_duration {
+    // Past the configured duration, keep going until both corruption modes ran, bounded so an
+    // environment that cannot produce exclusive SSTs still ends the test.
+    let max_chaos_duration = chaos_duration * 2;
+    while chaos_start.elapsed() < chaos_duration
+        || (corruptions_by_mode.contains(&0) && chaos_start.elapsed() < max_chaos_duration)
+    {
         info!("Chaos iteration {}", iteration);
 
         for i in 0..10u64 {
@@ -383,7 +449,7 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
             })
             .await;
 
-        let mut corrupted = false;
+        let mut corruption = None;
         if let Ok(response) = snapshot_result {
             info!(
                 "Snapshot created for partition {} at LSN {}",
@@ -392,9 +458,11 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
             );
 
             if iteration >= 2 && iteration.is_multiple_of(2) {
-                match corrupt_latest_snapshot(snapshots_dir.path(), partition_id) {
+                let attempted = corruptions_by_mode.iter().sum::<usize>();
+                let mode = CORRUPTIONS[attempted % CORRUPTIONS.len()];
+                match corrupt_latest_snapshot(snapshots_dir.path(), partition_id, mode) {
                     Ok(true) => {
-                        corrupted = true;
+                        corruption = Some(mode);
                         info!(
                             "Corrupted latest snapshot for partition {}, fallback should be used",
                             partition_id
@@ -417,7 +485,7 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
         // restore has to fall back past the corrupted snapshot.
         let mut node_to_restart = (iteration as usize) % num_nodes;
         let mut expect_fallback = false;
-        if corrupted {
+        if let Some(mode) = corruption {
             match nodes_hosting_partition(&mut client, partition_id).await {
                 Ok(hosts) => {
                     if let Some(idx) = cluster.nodes.iter().position(|n| {
@@ -427,7 +495,7 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
                             .is_some_and(|id| hosts.contains(&u32::from(id)))
                     }) {
                         node_to_restart = idx;
-                        exercised_corruptions += 1;
+                        corruptions_by_mode[mode.index()] += 1;
                         expect_fallback = true;
                     }
                 }
@@ -539,7 +607,11 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
         info!("Partition {} converged", partition_id);
     }
 
-    info!("Corruptions exercised: {exercised_corruptions}, fallback restores: {fallback_restores}");
+    let exercised_corruptions: usize = corruptions_by_mode.iter().sum();
+    info!(
+        "Corruptions exercised: {} ({:?}), fallback restores: {fallback_restores}",
+        exercised_corruptions, corruptions_by_mode
+    );
     if exercised_corruptions > 0 {
         assert!(
             fallback_restores > 0,
