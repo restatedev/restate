@@ -11,12 +11,12 @@
 mod append_invocation;
 mod append_invocation_response;
 mod append_signal;
+pub(crate) mod canary;
 mod cancel_invocation;
 mod get_invocation_output;
 mod get_invocation_status;
 mod kill_invocation;
 mod pause_invocation;
-pub(crate) mod probe;
 mod purge_invocation;
 mod purge_journal;
 mod restart_as_new_invocation;

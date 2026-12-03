@@ -78,7 +78,7 @@ use crate::net::{
     define_rpc, define_service,
 };
 use crate::partition_processor::client::WireResponseError;
-use crate::time::{MillisSinceEpoch, NanosSinceEpoch};
+use crate::time::MillisSinceEpoch;
 
 mod dto;
 
@@ -1180,66 +1180,61 @@ pub enum PartitionProcessorRpcResponse {
     PauseInvocation(PauseInvocationRpcResponse),
 }
 
-/// A synthetic probe: the leader proposes a probe command, applies it, and replies with the
+/// A synthetic canary: the leader proposes a canary command, applies it, and replies with the
 /// latencies it measured once the apply committed.
 ///
 /// *Since v1.8.2*
 #[derive(Debug, Clone, bilrost::Message)]
-pub struct ProbeRpcRequest {
+pub struct CanaryRpcRequest {
     #[bilrost(tag(1))]
     pub header: PartitionProcessorRpcRequestHeader,
-    /// The partition the probe targets. A processor of another partition rejects it.
+    /// The partition the canary targets. A processor of another partition rejects it.
     #[bilrost(tag(2))]
     pub partition_id: PartitionId,
-    /// When the source node sent the probe, to the microsecond by its clock. More exact than
-    /// the header's `sent_at`, which has a resolution of 1ms.
-    #[bilrost(tag(3))]
-    pub sent_at: NanosSinceEpoch,
 }
-bilrost_wire_codec!(ProbeRpcRequest);
+bilrost_wire_codec!(CanaryRpcRequest);
 
 #[derive(Debug, Clone, bilrost::Oneof, bilrost::Message)]
-pub enum ProbeRpcResponse {
+pub enum CanaryRpcResponse {
     #[bilrost(empty)]
     Unknown,
     #[bilrost(tag(1), message)]
-    Applied(ProbeResult),
-    /// The partition doesn't accept probes yet.
+    Applied(CanaryResult),
+    /// The partition doesn't accept canaries yet.
     #[bilrost(tag(2), message)]
     Disabled,
 }
 
-/// The latencies a probe measured on the partition processor leader, in microseconds. All but
-/// `rpc_transit_us` are measured by the leader's clock.
+/// The latencies a canary measured on the partition processor leader, in microseconds.
+///
+/// They are read from the leader's cached wall clock, which is refreshed every 1ms, so each is
+/// accurate to about ±1ms. They stay in microseconds so that the leader can switch to a more
+/// precise clock later without changing them.
 #[derive(Debug, Clone, bilrost::Message)]
-pub struct ProbeResult {
-    /// The leader that applied the probe.
+pub struct CanaryResult {
+    /// The leader that applied the canary.
     #[bilrost(tag(1))]
     pub leader: Option<GenerationalNodeId>,
     #[bilrost(tag(2))]
     pub leader_epoch: LeaderEpoch,
-    /// The LSN of the probe command.
+    /// The LSN of the canary command.
     #[bilrost(tag(3))]
     pub lsn: Lsn,
-    /// From the source node sending the RPC to the leader's node receiving it. Measured across
-    /// two clocks, so it includes their skew; it reads 0 if the leader's clock is behind.
-    #[bilrost(tag(4))]
-    pub rpc_transit_us: u64,
     /// From the leader's node receiving the RPC to its processor taking it off its queue: waiting
     /// for memory to admit the RPC, then for the processor's loop to dequeue it.
-    #[bilrost(tag(5))]
+    #[bilrost(tag(4))]
     pub rpc_dequeue_us: u64,
-    /// From the leader proposing the probe to applying it: handing it to the self-proposer,
+    /// From the leader proposing the canary to applying it: handing it to the self-proposer,
     /// writing it to the log and reading it back.
-    #[bilrost(tag(6))]
+    #[bilrost(tag(5))]
     pub write_to_read_us: u64,
-    /// From the probe command being applied to the reply: mostly committing the transaction,
-    /// which also applies the records after the probe in the same batch and holds their writes,
+    /// From the canary command being applied to the reply: mostly committing the transaction,
+    /// which also applies the records after the canary in the same batch and holds their writes,
     /// and handing over the reply.
-    #[bilrost(tag(7))]
+    #[bilrost(tag(6))]
     pub commit_us: u64,
     /// From the leader receiving the RPC to the reply.
-    #[bilrost(tag(8))]
+    #[bilrost(tag(7))]
     pub total_us: u64,
 }
 
@@ -1285,5 +1280,5 @@ define_partition_processor_rpcs! {
     RestartAsNewInvocationRpcRequest => RestartAsNewInvocationRpcResponse,
     ResumeInvocationRpcRequest => ResumeInvocationRpcResponse,
     PauseInvocationRpcRequest => PauseInvocationRpcResponse,
-    ProbeRpcRequest => ProbeRpcResponse,
+    CanaryRpcRequest => CanaryRpcResponse,
 }

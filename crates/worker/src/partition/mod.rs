@@ -77,10 +77,10 @@ use restate_types::net::ingest::{
 };
 use restate_types::net::partition_processor::{
     AppendInvocationResponseRpcRequest, AppendInvocationRpcRequest, AppendSignalRpcRequest,
-    CancelInvocationRpcRequest, GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest,
-    KillInvocationRpcRequest, PartitionLeaderService, PartitionProcessorRpcError,
-    PartitionProcessorRpcRequest, PartitionProcessorWireRpc, PauseInvocationRpcRequest,
-    ProbeRpcRequest, PurgeInvocationRpcRequest, PurgeJournalRpcRequest,
+    CanaryRpcRequest, CancelInvocationRpcRequest, GetInvocationOutputRpcRequest,
+    GetInvocationStatusRpcRequest, KillInvocationRpcRequest, PartitionLeaderService,
+    PartitionProcessorRpcError, PartitionProcessorRpcRequest, PartitionProcessorWireRpc,
+    PauseInvocationRpcRequest, PurgeInvocationRpcRequest, PurgeJournalRpcRequest,
     RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
 };
 use restate_types::partitions::{PartitionFeatureChange, REQUIRED_PARTITION_FEATURES};
@@ -104,7 +104,7 @@ use restate_worker_api::{
 
 use self::leadership::{CommitCallback, FromRpcReply, RpcProposalSender};
 use self::processor::commands::{
-    AnnounceLeaderContext, ApplyPartitionCommand, NextStep, ProbeContext, TruncateOutboxContext,
+    AnnounceLeaderContext, ApplyPartitionCommand, CanaryContext, NextStep, TruncateOutboxContext,
     UpdateDurabilityContext, UpsertRuleBookContext, UpsertSchemaContext, VersionBarrierContext,
 };
 use self::processor::required_features::CommandCheck;
@@ -954,24 +954,24 @@ where
         }
     }
 
-    fn on_probe_request(
+    fn on_canary_request(
         &mut self,
         msg: Incoming<RawSvcRpc<PartitionLeaderService>>,
         rpc_proposal_sender: RpcProposalSender,
     ) {
-        let msg = msg.into_typed::<ProbeRpcRequest>();
+        let msg = msg.into_typed::<CanaryRpcRequest>();
         let received_at = msg.received_at();
         let (response_tx, body, lease) = msg.split_with_reservation();
-        match rpc::probe::decide(
+        match rpc::canary::decide(
             body,
             self.leadership_state.is_leader(),
             self.leadership_state.partition_id(),
-            self.ctx.fsm().features().is_probe_enabled(),
+            self.ctx.fsm().features().is_canary_enabled(),
             received_at,
         ) {
             rpc::Decision::Propose(proposal) => rpc_proposal_sender
-                .send_rpc_proposal::<ProbeRpcRequest>(proposal, response_tx, lease, received_at),
-            rpc::Decision::Reply(reply) => response_tx.send(ProbeRpcRequest::wrap_response(reply)),
+                .send_rpc_proposal::<CanaryRpcRequest>(proposal, response_tx, lease, received_at),
+            rpc::Decision::Reply(reply) => response_tx.send(CanaryRpcRequest::wrap_response(reply)),
         }
     }
 
@@ -1117,8 +1117,8 @@ where
                 )
                 .await;
             }
-            ServiceMessage::Rpc(msg) if msg.msg_type() == ProbeRpcRequest::TYPE => {
-                self.on_probe_request(msg, rpc_proposal_sender);
+            ServiceMessage::Rpc(msg) if msg.msg_type() == CanaryRpcRequest::TYPE => {
+                self.on_canary_request(msg, rpc_proposal_sender);
             }
             ServiceMessage::Rpc(msg) if msg.msg_type() == ReceivedIngestRequest::TYPE => {
                 self.on_pp_ingest_request(msg.into_typed(), rpc_proposal_sender);
@@ -1411,8 +1411,8 @@ where
                 .apply(record.map(v2::Envelope::into_typed))
                 .await
             }
-            v2::CommandKind::Probe => {
-                ProbeContext {
+            v2::CommandKind::Canary => {
+                CanaryContext {
                     my_node_id: self.node_ctx.my_node_id(),
                     action_collector,
                 }

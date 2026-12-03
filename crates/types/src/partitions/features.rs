@@ -111,11 +111,11 @@ pub enum PartitionFeatureChange {
     ///
     /// *Since v1.8.2*
     RetireJournalV1 = 11,
-    /// Accept synthetic probes: the leader proposes a probe command, applies it and replies with
+    /// Accept synthetic canaries: the leader proposes a canary command, applies it and replies with
     /// the latencies it measured.
     ///
     /// *Since v1.8.2*
-    EnableProbe = 12,
+    EnableCanary = 12,
 }
 
 /// The partition features this server requires. Each one retires logic this server no longer
@@ -152,7 +152,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => &RESTATE_VERSION_1_8_2,
             Self::EnableInvocationStatusOutputBlob => &RESTATE_VERSION_1_8_2,
             Self::RetireJournalV1 => &RESTATE_VERSION_1_8_2,
-            Self::EnableProbe => &RESTATE_VERSION_1_8_2,
+            Self::EnableCanary => &RESTATE_VERSION_1_8_2,
         }
     }
 
@@ -166,7 +166,7 @@ impl PartitionFeatureChange {
             Self::EnablePreflightInvocationTerminationRetention
             | Self::EnableByteOffsets
             | Self::EnableVqLifecycleRefined
-            | Self::EnableProbe => true,
+            | Self::EnableCanary => true,
             // These still need their own enablement decision.
             Self::EnableJournalV2
             | Self::EnableVqueues
@@ -199,7 +199,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => "vq_lifecycle_refined",
             Self::EnableInvocationStatusOutputBlob => "invocation_status_output_blob",
             Self::RetireJournalV1 => "journal_v1_retired",
-            Self::EnableProbe => "probe",
+            Self::EnableCanary => "canary",
         }
     }
 
@@ -243,7 +243,7 @@ impl PartitionFeatureChange {
                 !std::mem::replace(&mut features.invocation_status_output_blob, true)
             }
             Self::RetireJournalV1 => !std::mem::replace(&mut features.journal_v1_retired, true),
-            Self::EnableProbe => !std::mem::replace(&mut features.probe, true),
+            Self::EnableCanary => !std::mem::replace(&mut features.canary, true),
         }
     }
 }
@@ -340,11 +340,11 @@ pub struct PersistedFeatures {
     /// *Since v1.8.2*
     #[bilrost(tag(11))]
     pub journal_v1_retired: bool,
-    /// The partition accepts synthetic probes.
+    /// The partition accepts synthetic canaries.
     ///
     /// *Since v1.8.2*
     #[bilrost(tag(12))]
-    pub probe: bool,
+    pub canary: bool,
 }
 
 impl PersistedFeatures {
@@ -371,7 +371,7 @@ impl PersistedFeatures {
                 self.invocation_status_output_blob
             }
             PartitionFeatureChange::RetireJournalV1 => self.journal_v1_retired,
-            PartitionFeatureChange::EnableProbe => self.probe,
+            PartitionFeatureChange::EnableCanary => self.canary,
         }
     }
 

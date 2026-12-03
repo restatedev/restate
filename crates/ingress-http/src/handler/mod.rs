@@ -9,12 +9,12 @@
 // by the Apache License, Version 2.0.
 
 mod awakeables;
+mod canary;
 pub(crate) mod error;
 mod health;
 mod invocation;
 mod lookup;
 mod path_parsing;
-mod probe;
 mod responses;
 mod service_handler;
 #[cfg(test)]
@@ -77,8 +77,8 @@ enum RequestType {
     StatusByTarget,
     /// `POST /restate/lookup`
     Lookup,
-    /// `POST /restate/probe`
-    Probe,
+    /// `POST /restate/canary`
+    Canary,
 }
 
 #[derive(Clone)]
@@ -170,7 +170,7 @@ where
                 RequestType::OutputByTarget => this.handle_output_by_target(req).await,
                 RequestType::StatusByTarget => this.handle_status_by_target(req).await,
                 RequestType::Lookup => this.handle_lookup(req).await,
-                RequestType::Probe => this.handle_probe(req).await,
+                RequestType::Canary => this.handle_canary(req).await,
             }
         }
         .map(|r| Ok::<_, Infallible>(r.unwrap_or_else(|e| e.into_response())))

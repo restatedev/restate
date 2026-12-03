@@ -10,44 +10,46 @@
 
 use tokio::time::Instant;
 
-use restate_types::net::partition_processor::{ProbeRpcRequest, ProbeRpcResponse};
+use restate_types::net::partition_processor::{CanaryRpcRequest, CanaryRpcResponse};
 use restate_types::time::NanosSinceEpoch;
-use restate_wal_protocol::v2::commands::ProbeCommand;
+use restate_wal_protocol::v2::commands::CanaryCommand;
 
 use super::*;
+use crate::partition::processor::commands::canary_now;
 
-/// Decides how the processor of `partition_id` answers a probe that its node received at
-/// `received_at`. Only the leader of the probed partition accepts it, once the partition has
-/// enabled probes.
+/// Decides how the processor of `partition_id` answers a canary that its node received at
+/// `received_at`. Only the leader of the targeted partition accepts it, once the partition has
+/// enabled canaries.
 pub(crate) fn decide(
-    ProbeRpcRequest {
+    CanaryRpcRequest {
         header,
-        partition_id: probed_partition,
-        sent_at,
-    }: ProbeRpcRequest,
+        partition_id: canary_partition,
+    }: CanaryRpcRequest,
     is_leader: bool,
     partition_id: PartitionId,
-    probe_enabled: bool,
+    canary_enabled: bool,
     received_at: Instant,
-) -> Decision<ProbeRpcResponse> {
+) -> Decision<CanaryRpcResponse> {
     if !is_leader {
         return Decision::Reply(Err(PartitionProcessorRpcError::NotLeader(partition_id)));
     }
-    if probed_partition != partition_id {
+    if canary_partition != partition_id {
         return Decision::Reply(Err(PartitionProcessorRpcError::Internal(format!(
-            "probe for partition {probed_partition} reached partition {partition_id}"
+            "canary for partition {canary_partition} reached partition {partition_id}"
         ))));
     }
-    if !probe_enabled {
-        return Decision::Reply(Ok(ProbeRpcResponse::Disabled));
+    if !canary_enabled {
+        return Decision::Reply(Ok(CanaryRpcResponse::Disabled));
     }
 
-    let proposed_at = NanosSinceEpoch::from_system_now();
+    let proposed_at = canary_now();
     let request_id = header.request_id;
     Decision::Propose(RpcProposal::new(
-        ProbeCommand {
+        CanaryCommand {
             request_id,
-            rpc_sent_at: sent_at,
+            // `received_at` is a monotonic `Instant`, taken by the message router as the RPC
+            // arrived, and has no wall-clock value to carry in the command. So we step back from
+            // `proposed_at` by the time elapsed since then.
             rpc_received_at: NanosSinceEpoch::new(
                 proposed_at
                     .as_u64()
@@ -65,17 +67,15 @@ mod tests {
 
     use super::*;
 
-    /// Only the leader of the probed partition proposes a probe, and only once probes are
+    /// Only the leader of the targeted partition proposes a canary, and only once canaries are
     /// enabled; the command carries the request and the leader's timestamps.
     #[test]
-    fn proposes_probe_only_on_enabled_leader_of_probed_partition() {
+    fn proposes_canary_only_on_enabled_leader_of_canary_partition() {
         let partition_id = PartitionId::from(3);
         let request_id = PartitionProcessorRpcRequestId::new();
-        let sent_at = NanosSinceEpoch::from_system_now();
-        let request = |partition_id| ProbeRpcRequest {
+        let request = |partition_id| CanaryRpcRequest {
             header: PartitionProcessorRpcRequestHeader::new(request_id),
             partition_id,
-            sent_at,
         };
         let received_at = Instant::now();
 
@@ -107,16 +107,15 @@ mod tests {
                 false,
                 received_at
             ),
-            Decision::Reply(Ok(ProbeRpcResponse::Disabled))
+            Decision::Reply(Ok(CanaryRpcResponse::Disabled))
         );
 
-        let (keys, probe, reply_on) =
+        let (keys, canary, reply_on) =
             decide(request(partition_id), true, partition_id, true, received_at)
-                .extract_as_rpc_proposal::<ProbeCommand>();
+                .extract_as_rpc_proposal::<CanaryCommand>();
         assert_matches!(keys, Keys::None);
         assert_matches!(reply_on, ReplyOn::Apply { request_id: id } if id == request_id);
-        assert_eq!(probe.request_id, request_id);
-        assert!(probe.rpc_sent_at <= probe.rpc_received_at);
-        assert!(probe.rpc_received_at <= probe.proposed_at);
+        assert_eq!(canary.request_id, request_id);
+        assert!(canary.rpc_received_at <= canary.proposed_at);
     }
 }

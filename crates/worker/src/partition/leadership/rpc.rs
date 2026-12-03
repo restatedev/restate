@@ -12,16 +12,15 @@ use restate_core::network::{ErasedReciprocal, Oneshot, Reciprocal};
 use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId};
 use restate_types::net::partition_processor::{
     AppendInvocationResponseRpcResponse, AppendInvocationRpcResponse, AppendSignalRpcResponse,
-    CancelInvocationRpcResponse, GetInvocationOutputRpcResponse, GetInvocationStatusRpcResponse,
-    KillInvocationRpcResponse, PartitionProcessorRpcError, PartitionProcessorRpcResponse,
-    PartitionProcessorWireRpc, PauseInvocationRpcResponse, ProbeRpcResponse,
+    CanaryRpcResponse, CancelInvocationRpcResponse, GetInvocationOutputRpcResponse,
+    GetInvocationStatusRpcResponse, KillInvocationRpcResponse, PartitionProcessorRpcError,
+    PartitionProcessorRpcResponse, PartitionProcessorWireRpc, PauseInvocationRpcResponse,
     PurgeInvocationRpcResponse, RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
 };
-use restate_types::time::NanosSinceEpoch;
 
-use crate::partition::processor::commands::micros;
+use crate::partition::processor::commands::{canary_now, micros};
 use crate::partition::rpc as partition_rpc;
-use crate::partition::state_machine::{ProbeReply, RpcReply};
+use crate::partition::state_machine::{CanaryReply, RpcReply};
 
 /// Builds an rpc's successful response from a state machine reply.
 ///
@@ -47,7 +46,7 @@ impl FromRpcReply for PartitionProcessorRpcResponse {
             RpcReply::RestartAsNewInvocation(response) => {
                 Self::RestartAsNewInvocation(response.into())
             }
-            RpcReply::Probe(_) => return None,
+            RpcReply::Canary(_) => return None,
         })
     }
 }
@@ -127,11 +126,11 @@ impl FromRpcReply for PauseInvocationRpcResponse {
     }
 }
 
-/// The leader replies once the transaction that applied the probe committed, so the reply
+/// The leader replies once the transaction that applied the canary committed, so the reply
 /// completes the latencies up to now.
-impl FromRpcReply for ProbeRpcResponse {
+impl FromRpcReply for CanaryRpcResponse {
     fn from_rpc_reply(reply: RpcReply) -> Option<Self> {
-        let RpcReply::Probe(ProbeReply {
+        let RpcReply::Canary(CanaryReply {
             mut result,
             rpc_received_at,
             applied_at,
@@ -139,7 +138,7 @@ impl FromRpcReply for ProbeRpcResponse {
         else {
             return None;
         };
-        let replied_at = NanosSinceEpoch::from_system_now();
+        let replied_at = canary_now();
         result.commit_us = micros(replied_at.duration_since(applied_at));
         result.total_us = micros(replied_at.duration_since(rpc_received_at));
         Some(Self::Applied(result))

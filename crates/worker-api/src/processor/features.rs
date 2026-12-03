@@ -93,11 +93,11 @@ pub trait PartitionFeatures {
         self.has_feature(PartitionFeatureChange::EnableVqLifecycleRefined)
     }
 
-    /// Whether the partition accepts synthetic probes.
+    /// Whether the partition accepts synthetic canaries.
     ///
     /// *Since v1.8.2*
-    fn is_probe_enabled(&self) -> bool {
-        self.has_feature(PartitionFeatureChange::EnableProbe)
+    fn is_canary_enabled(&self) -> bool {
+        self.has_feature(PartitionFeatureChange::EnableCanary)
     }
 
     /// The newest Restate version the enabled changes require. Changes are enabled only by
@@ -310,7 +310,7 @@ mod tests {
                 [
                     EnablePreflightInvocationTerminationRetention,
                     EnableVqLifecycleRefined,
-                    EnableProbe
+                    EnableCanary
                 ]
             );
         }
@@ -325,7 +325,7 @@ mod tests {
                     EnablePreflightInvocationTerminationRetention,
                     EnableByteOffsets,
                     EnableVqLifecycleRefined,
-                    EnableProbe
+                    EnableCanary
                 ]
             );
         }
@@ -336,7 +336,7 @@ mod tests {
                     &[
                         EnablePreflightInvocationTerminationRetention,
                         EnableVqLifecycleRefined,
-                        EnableProbe
+                        EnableCanary
                     ],
                     None
                 )
@@ -349,7 +349,7 @@ mod tests {
                         EnablePreflightInvocationTerminationRetention,
                         EnableByteOffsets,
                         EnableVqLifecycleRefined,
-                        EnableProbe
+                        EnableCanary
                     ],
                     None
                 )
@@ -359,7 +359,7 @@ mod tests {
             EnableByteOffsets,
             EnablePreflightInvocationTerminationRetention,
             EnableVqLifecycleRefined,
-            EnableProbe,
+            EnableCanary,
         ]);
         assert!(enabled.riding_along(&[], None).is_empty());
     }

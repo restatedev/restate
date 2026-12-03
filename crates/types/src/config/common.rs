@@ -1263,9 +1263,9 @@ experimental! {
     /// Since v1.8.2
     retire_journal_v1,
 
-    /// # Accept synthetic probes
+    /// # Accept synthetic canaries
     ///
-    /// When enabled, partitions accept the probes sent through the ingress `/restate/probe`
+    /// When enabled, partitions accept the canaries sent through the ingress `/restate/canary`
     /// endpoint. A partition turns this on when it next elects a leader with this option enabled.
     /// Any leader turns it on regardless of this option once the partition requires v1.8.2
     /// anyway, for example for byte offsets.
@@ -1276,7 +1276,7 @@ experimental! {
     /// Once enabled, you **cannot** roll back to a Restate-server version older than v1.8.2.
     ///
     /// Since v1.8.2
-    probe,
+    canary,
 
     /// # Evenly spaced partition-key buckets for unscoped services
     ///

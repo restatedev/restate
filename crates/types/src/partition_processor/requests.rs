@@ -32,15 +32,13 @@ use crate::net::RpcRequest;
 use crate::net::partition_processor::{
     AppendInvocationReplyOn, AppendInvocationResponseRpcRequest,
     AppendInvocationResponseRpcResponse, AppendInvocationRpcRequest, AppendSignalRpcRequest,
-    AppendSignalRpcResponse, CancelInvocationRpcRequest, GetInvocationOutputResponseMode,
-    GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest, KillInvocationRpcRequest,
-    PartitionProcessorRpcError, PartitionProcessorRpcRequestHeader,
+    AppendSignalRpcResponse, CanaryRpcRequest, CanaryRpcResponse, CancelInvocationRpcRequest,
+    GetInvocationOutputResponseMode, GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest,
+    KillInvocationRpcRequest, PartitionProcessorRpcError, PartitionProcessorRpcRequestHeader,
     PartitionProcessorRpcRequestInner, PartitionProcessorRpcResponse, PauseInvocationRpcRequest,
-    ProbeRpcRequest, ProbeRpcResponse, PurgeInvocationRpcRequest, PurgeJournalRpcRequest,
-    RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
+    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, RestartAsNewInvocationRpcRequest,
+    ResumeInvocationRpcRequest,
 };
-
-use crate::time::NanosSinceEpoch;
 
 use super::client::{PartitionProcessorRpc, WireResponseError};
 
@@ -258,31 +256,30 @@ impl PartitionProcessorRpc for GetInvocationOutput {
     }
 }
 
-/// Probe the leader of a partition. Only sent as a dedicated message.
+/// A canary for the leader of a partition. Only sent as a dedicated message.
 ///
 /// *Since v1.8.2*
 #[derive(Debug, Clone)]
-pub struct Probe {
+pub struct Canary {
     pub partition_id: PartitionId,
-    /// Any key of the partition; routes the probe to its leader.
+    /// Any key of the partition; routes the canary to its leader.
     pub partition_key: PartitionKey,
 }
 
-impl WithPartitionKey for Probe {
+impl WithPartitionKey for Canary {
     fn partition_key(&self) -> PartitionKey {
         self.partition_key
     }
 }
 
-impl PartitionProcessorRpc for Probe {
-    type Response = ProbeRpcResponse;
-    type Wire = ProbeRpcRequest;
+impl PartitionProcessorRpc for Canary {
+    type Response = CanaryRpcResponse;
+    type Wire = CanaryRpcRequest;
 
     fn into_wire(self, header: PartitionProcessorRpcRequestHeader) -> Self::Wire {
-        ProbeRpcRequest {
+        CanaryRpcRequest {
             header,
             partition_id: self.partition_id,
-            sent_at: NanosSinceEpoch::from_system_now(),
         }
     }
 }

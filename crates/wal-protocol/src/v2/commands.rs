@@ -167,28 +167,30 @@ pub struct TruncateOutboxCommand {
 
 bilrost_storage_encode_decode!(TruncateOutboxCommand);
 
-/// A synthetic probe. Applying it changes no state beyond the applied LSN; the leader replies to the probe RPC with the latencies it measured. The timestamps are taken on
-/// the leader and only feed the reply.
+/// A synthetic canary. Applying it changes no state beyond the applied LSN; the leader replies to
+/// the canary RPC with the latencies it measured. The timestamps are taken on the leader and only
+/// feed the reply.
 ///
 /// *Since v1.8.2*
 #[derive(Debug, Clone, bilrost::Message)]
-pub struct ProbeCommand {
+pub struct CanaryCommand {
     #[bilrost(1)]
     pub request_id: PartitionProcessorRpcRequestId,
-    /// When the source node sent the probe RPC, by its clock.
+    /// When the leader received the canary RPC.
     #[bilrost(2)]
-    pub rpc_sent_at: NanosSinceEpoch,
-    /// When the leader received the probe RPC.
-    #[bilrost(3)]
     pub rpc_received_at: NanosSinceEpoch,
-    /// When the leader proposed this command.
-    #[bilrost(4)]
+    /// When the leader's processor decided to propose this command.
+    ///
+    /// The record's own `created_at` can't stand in for it: it is stamped only once the leader's
+    /// self-proposer enqueues the record, so it would leave handing the canary to the
+    /// self-proposer out of the write-to-read latency.
+    #[bilrost(3)]
     pub proposed_at: NanosSinceEpoch,
 }
 
-bilrost_storage_encode_decode!(ProbeCommand);
+bilrost_storage_encode_decode!(CanaryCommand);
 
-impl HasRecordKeys for ProbeCommand {
+impl HasRecordKeys for CanaryCommand {
     fn record_keys(&self) -> Keys {
         Keys::None
     }
@@ -573,6 +575,6 @@ command! {
 }
 
 command! {
-    @kind=CommandKind::Probe,
-    @command=ProbeCommand
+    @kind=CommandKind::Canary,
+    @command=CanaryCommand
 }

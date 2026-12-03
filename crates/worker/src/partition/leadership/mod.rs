@@ -657,10 +657,10 @@ where
 
             // Also rides along once the partition requires v1.8.2 anyway; the option enables it
             // on its own.
-            if config.common.experimental.is_probe_enabled()
-                && !processor.fsm().features().is_probe_enabled()
+            if config.common.experimental.is_canary_enabled()
+                && !processor.fsm().features().is_canary_enabled()
             {
-                feature_changes.push(PartitionFeatureChange::EnableProbe);
+                feature_changes.push(PartitionFeatureChange::EnableCanary);
             }
 
             // Piggyback on the existing or proposed minimum, including a local storage feature
@@ -1473,13 +1473,13 @@ mod tests {
                 PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
                 PartitionFeatureChange::EnableByteOffsets,
                 PartitionFeatureChange::EnableVqLifecycleRefined,
-                PartitionFeatureChange::EnableProbe,
+                PartitionFeatureChange::EnableCanary,
             ]
         } else {
             &[
                 PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
                 PartitionFeatureChange::EnableVqLifecycleRefined,
-                PartitionFeatureChange::EnableProbe,
+                PartitionFeatureChange::EnableCanary,
             ]
         };
         assert_eq!(
@@ -1552,7 +1552,7 @@ mod tests {
                 vq_lifecycle_refined: true,
                 invocation_status_output_blob: true,
                 journal_v1_retired: true,
-                probe: true,
+                canary: true,
             },
         );
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();
