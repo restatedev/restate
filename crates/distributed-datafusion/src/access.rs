@@ -497,7 +497,7 @@ fn rebuilt<V: ViewBinding, R: ViewReader<V>>() -> Vec<PrimaryColumnOf<V>> {
 
 /// Whether `column` can hold NULL: its native type takes a NULL literal, which
 /// only an `Option` does ([`SelectionValue`]).
-fn takes_null<S: SelectionSchema>(column: S::Column) -> bool {
+pub(crate) fn takes_null<S: SelectionSchema>(column: S::Column) -> bool {
     struct Null;
     impl ValuePredicateBuilder for Null {
         fn build<V: SelectionValue>(self) -> Option<ValuePredicate<V>> {

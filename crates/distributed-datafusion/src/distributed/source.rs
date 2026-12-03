@@ -244,6 +244,7 @@ impl SourceDescriptor {
             let terms = self.ordering.iter().map(|column| SourceTerm {
                 column: column.clone(),
                 function: None,
+                never_null: false,
             });
             return SourceOrders(vec![SourceOrder {
                 terms: terms.collect(),
@@ -1229,6 +1230,12 @@ fn filtered(
 /// emits it, for a JOIN that merges on it, and otherwise on the function of the ID
 /// where the read projects the ID. Never both: an order that ties neither, such as
 /// the key field's then the function's, would make a merge evaluate the function.
+///
+/// Keys sort NULL first. Where an order starts with columns that are never NULL,
+/// it's also declared with NULLs last on them, right after itself: the same rows
+/// in the same order, as a plain `ORDER BY partition_key`, which puts NULLs last,
+/// spells it. That copy ends before the order's first function, which SQL can't
+/// name; a JOIN, which merges on it, asks for NULLs first.
 fn key_orderings(orders: &SourceOrders, schema: &Schema) -> Vec<Vec<PhysicalSortExpr>> {
     let ordering = |order: &SourceOrder, key_fields: bool| -> Vec<PhysicalSortExpr> {
         order
@@ -1250,22 +1257,42 @@ fn key_orderings(orders: &SourceOrders, schema: &Schema) -> Vec<Vec<PhysicalSort
             })
             .collect()
     };
-    orders
-        .0
-        .iter()
-        .map(|order| {
-            let key_fields = order.terms.iter().any(|term| {
-                term.function
-                    .as_deref()
-                    .and_then(OrderFunction::from_name)
-                    .is_some_and(|function| {
-                        schema.index_of(&function.key_field(&term.column)).is_ok()
-                    })
-            });
-            ordering(order, key_fields)
-        })
-        .filter(|ordering| !ordering.is_empty())
-        .collect()
+    let nulls_last = |order: &SourceOrder, ordering: &[PhysicalSortExpr]| {
+        let columns = order
+            .terms
+            .iter()
+            .take_while(|term| term.function.is_none());
+        let copy: Vec<_> = columns
+            .zip(ordering)
+            .map(|(term, sort)| PhysicalSortExpr {
+                expr: Arc::clone(&sort.expr),
+                options: SortOptions {
+                    nulls_first: !term.never_null,
+                    ..sort.options
+                },
+            })
+            .collect();
+        copy.iter()
+            .any(|sort| !sort.options.nulls_first)
+            .then_some(copy)
+    };
+    let mut orderings = Vec::new();
+    for order in &orders.0 {
+        let key_fields = order.terms.iter().any(|term| {
+            term.function
+                .as_deref()
+                .and_then(OrderFunction::from_name)
+                .is_some_and(|function| schema.index_of(&function.key_field(&term.column)).is_ok())
+        });
+        let ordering = ordering(order, key_fields);
+        if ordering.is_empty() {
+            continue;
+        }
+        let copy = nulls_last(order, &ordering);
+        orderings.push(ordering);
+        orderings.extend(copy);
+    }
+    orderings
 }
 
 /// Sorts the `rows` that match `predicate` with the query's memory pool. The

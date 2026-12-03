@@ -30,7 +30,7 @@ use restate_util_string::ReString;
 use restate_worker_api::ProcessorsManagerHandle;
 
 use crate::QuerySource;
-use crate::access::{DeclaredIndex, PinnedKeys, SelectPrimary};
+use crate::access::{DeclaredIndex, PinnedKeys, SelectPrimary, takes_null};
 use crate::placement::PartitionPlacement;
 use crate::sharding::PartitionSource;
 use crate::table_providers::{Scan, ScanPartition};
@@ -414,6 +414,10 @@ pub(crate) struct SourceTerm {
     pub(crate) column: String,
     #[bilrost(2)]
     pub(crate) function: Option<String>,
+    /// Whether a column term's column is never NULL, so that the order holds
+    /// wherever a query puts NULLs.
+    #[bilrost(3)]
+    pub(crate) never_null: bool,
 }
 
 /// `T::ORDERS` on `T`'s SQL columns. A column term must name one of them, and a
@@ -438,6 +442,8 @@ fn orders<T: PartitionSource>() -> SourceOrders {
             SourceTerm {
                 column: column.to_owned(),
                 function: None,
+                never_null: T::Schema::column_from_sql(column)
+                    .is_some_and(|column| !takes_null::<T::Schema>(column)),
             }
         }
         OrderTerm::Function(function) => {
@@ -453,6 +459,7 @@ fn orders<T: PartitionSource>() -> SourceOrders {
             SourceTerm {
                 column: name.to_owned(),
                 function: Some(function.name().to_owned()),
+                never_null: false,
             }
         }
     };
