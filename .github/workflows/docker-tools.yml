@@ -23,14 +23,10 @@ jobs:
     permissions:
       contents: read
       packages: write
-    # Builds on the runner's own builder, whose layer cache and sccache cache mount live in
-    # the job's cache volume. Only main commits it back; see docker.yml.
-    runs-on:
-      - nscloud-ubuntu-24.04-amd64-16x64-with-cache-with-builders
-      - nscloud-in-runner-builder
-      - nscloud-cache-size-100gb
-      - nscloud-cache-tag-restate-docker-tools-v1
-      - ${{ github.ref == 'refs/heads/main' && 'nscloud-cache-allow-commit-from-main' || 'nscloud-cache-exp-do-not-commit' }}
+    # Builds on the runner's own builder, whose caches live in the restate-docker profile's
+    # cache volume, shared with docker.yml's `release` builds (the tools reuse their sccache
+    # entries). Only main commits it back; see docker.yml.
+    runs-on: namespace-profile-restate-docker
     timeout-minutes: 70
 
     steps:
@@ -42,6 +38,14 @@ jobs:
         uses: taiki-e/install-action@v2.88.0
         with:
           tool: cargo-hakari
+
+      # `cargo hakari disable` resolves the workspace, which downloads every crate (~1 GB)
+      - name: Cache cargo registry
+        uses: namespacelabs/nscloud-cache-action@v1.7.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
 
       - name: Disable hakari
         if: ${{ hashFiles('.config/hakari.toml') != '' }}

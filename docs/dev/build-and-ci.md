@@ -133,9 +133,9 @@ Triggered on: PRs, pushes to `main`, `release/*`, and `hotfix/*` branches, and a
 | Job | Runner | Purpose |
 |-----|--------|---------|
 | `workspace-hack-check` | nscloud-ubuntu-24.04-amd64-4x16 | Verifies `cargo-hakari` workspace-hack is up to date |
-| `build-and-test` | nscloud-ubuntu-24.04-amd64-16x64 | Runs `just verify` (lint + test + doctest) and checks that `cli/src/commands/sql_tables.rs` is up to date |
-| `docker` | nscloud-ubuntu-24.04-amd64-16x64 | Builds Docker image, uploads as tarball artifact and pushes it to the Namespace registry |
-| `docker-pr-cache` | nscloud-ubuntu-24.04-amd64-16x64 | On `main` only: builds the PR configuration (`release-lite`, amd64, `metadata-api`) without exporting it, so PR docker builds start from a warm cache |
+| `build-and-test` | namespace-profile-restate-ci (16x64) | Runs `just verify` (lint + test + doctest) and checks that `cli/src/commands/sql_tables.rs` is up to date |
+| `docker` | namespace-profile-restate-docker / -release-lite (16x64) | Builds Docker image, uploads as tarball artifact and pushes it to the Namespace registry |
+| `docker-pr-cache` | namespace-profile-restate-docker-release-lite (16x64) | On `main` only: builds the PR configuration (`release-lite`, amd64, `metadata-api`) without exporting it, so PR docker builds start from a warm cache |
 
 **Integration Tests** (run after docker build):
 
@@ -225,8 +225,12 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 - Any other git tag becomes the image tag as is. Use this for a custom build that must stay identifiable: push a tag and dispatch the workflow on it, e.g. `gh workflow run docker.yml --ref my-build.2` publishes `restate:my-build.2`. Such tags must not start with `v` (no image tag would be produced) and must not contain `X.Y.Z`, because that would trigger `release.yml`.
 
 **Build optimizations:**
-- Builds run on a BuildKit builder inside the runner (`nscloud-in-runner-builder`), not on Namespace's shared Remote Builders. Every build in the workspace, PRs included, can write to the Remote Builders' cache, so a PR could plant artifacts that a later `main` or release build picks up
-- The builder keeps its layer cache and the Dockerfile's `sccache` cache mount (`/var/cache/sccache`) in the job's cache volume, one per repository and Cargo profile (`nscloud-cache-tag-<repo>-docker-<profile>-v1`). Only `main` commits it back, so release and `main` builds only reuse what `main` built
+- Builds run on a BuildKit builder inside the runner, not on Namespace's shared Remote Builders. Every build in the workspace, PRs included, can write to the Remote Builders' cache, so a PR could plant artifacts that a later `main` or release build picks up
+- The builder keeps its layer cache and the Dockerfile's `sccache` cache mount (`/var/cache/sccache`) in the cache volume of the job's Namespace runner profile, one volume per profile and repository. The profiles only let `main` commit, so release and `main` builds only reuse what `main` built:
+  - `restate-docker` (16x64): `release` and other Cargo profiles; `docker-tools.yml` shares it
+  - `restate-docker-release-lite` (16x64): PR builds, warmed on `main` by `docker-pr-cache`. A separate volume keeps it from overwriting the `release` builds' commits, since both run on every `main` push
+  - `restate-docker-32x` (32x128): Parca (release) builds and `runnerSize: 32x`. Nothing builds these on `main`, so they start cold
+- `~/.cargo/registry` and `~/.cargo/git` come from the same volume, because `cargo hakari disable` resolves the workspace and downloads every crate
 - The Dockerfile cross-compiles the binaries on the build platform, so a multi-platform build only emulates (QEMU) the arm64 runtime stage's package installs
 - PRs build with `release-lite`. Main's `docker` job builds `release`, so `docker-pr-cache` warms the `release-lite` cache on `main`
 
@@ -330,18 +334,19 @@ The Helm chart (`charts/restate-helm/`) is published to GHCR as an OCI artifact.
 
 ## Namespace Runners
 
-Most CI jobs use [Namespace](https://namespace.so/) runners instead of GitHub-hosted runners. Jobs select a machine shape directly by label, so no runner profiles need to be configured in the Namespace dashboard:
+Most CI jobs use [Namespace](https://namespace.so/) runners instead of GitHub-hosted runners. Most jobs select a machine shape directly by label. Jobs whose caches feed `main` and release builds use runner profiles (`namespace-profile-<name>`) configured in the Namespace workspace: `restate-ci`, `restate-docker`, `restate-docker-release-lite` and `restate-docker-32x`. Each has a 100 GB cache volume with protected branches set to `main`. Inspect them with `nsc github profile list -o json`.
 
 **Runner naming:**
 - `nscloud-ubuntu-24.04-amd64-<cpu>x<mem>`: Linux x64, e.g. `16x64` is 16 vCPUs and 64 GB
 - `nscloud-ubuntu-24.04-arm64-<cpu>x<mem>`: Linux ARM64
 - `nscloud-macos-sequoia-arm64-6x14`: macOS ARM64
 - Appending `-with-cache` attaches a cache volume. `nscloud-cache-size-<n>gb` sets its size and `nscloud-cache-tag-<tag>` selects which volume. A job forks the volume's last committed state and commits it back when it succeeds; the last write wins
+- Labels come from the workflow file, which a pull request can change, so commit restrictions set by label (`nscloud-cache-allow-commit-from-<branch>`) only guard against mistakes. A profile's protected branches are enforced by Namespace, and a label job can't reach a profile's volume even by naming its tag
 
 **Cache integration:**
-- `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from the cache volume. `build-and-test` uses one volume for all runs, but only `main` commits to it (`nscloud-cache-allow-commit-from-main`). PRs and other branches start from `main`'s cache and run with `nscloud-cache-exp-do-not-commit`, so their changes are discarded
+- `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from the cache volume. `build-and-test` uses the `restate-ci` profile's volume, which only `main` commits. PRs and other branches start from `main`'s cache and their changes are discarded
 - `.github/actions/prune-rust-target` empties `target/` when the Rust toolchain changed since the last build. Nothing else prunes the volume, and a volume that outgrows its size is not cloned for the next job, which then starts empty
-- Docker builds (`docker.yml`, `docker-tools.yml`) run on the runner's own builder, whose layer and cache-mount caches live in a cache volume that only `main` commits; see [Docker Build Workflow](#docker-build-workflow-dockeryml)
+- Docker builds (`docker.yml`, `docker-tools.yml`) run on the runner's own builder, whose layer and cache-mount caches live in a profile cache volume that only `main` commits; see [Docker Build Workflow](#docker-build-workflow-dockeryml)
 - The Namespace registry (nscr.io) is used to pass the CI image to the e2e jobs. Runners are already logged in, and `$NSC_CONTAINER_REGISTRY` holds the registry address. CI images (`restate:ci-<run_id>`) don't expire unless an expiry policy is set on the repository (`nsc registry policy set`)
 
 ## Analytics and Observability

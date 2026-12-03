@@ -48,14 +48,10 @@ jobs:
         run: cargo hakari manage-deps --dry-run
   build-and-test:
     name: Build and test (${{ matrix.os }})
-    # Every run forks the cache volume from its last committed state, but only main
-    # commits back (when the job succeeds). PRs and other branches start from main's
-    # cache and their changes are discarded. Bump `v1` to start from an empty volume.
-    runs-on:
-      - ${{ matrix.os }}-with-cache
-      - nscloud-cache-size-100gb
-      - nscloud-cache-tag-restate-rust-v1
-      - ${{ github.ref == 'refs/heads/main' && 'nscloud-cache-allow-commit-from-main' || 'nscloud-cache-exp-do-not-commit' }}
+    # The Namespace runner profile (16x64) attaches a cache volume. Every run forks its last
+    # committed state, but the profile only lets main commit back (when the job succeeds).
+    # That rule lives in the profile, so a workflow change can't lift it.
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       packages: read
@@ -63,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [nscloud-ubuntu-24.04-amd64-16x64]
+        os: [namespace-profile-restate-ci]
     env:
       RUST_BACKTRACE: full
     steps:

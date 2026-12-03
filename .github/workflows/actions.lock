@@ -39,6 +39,7 @@ workflows:
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
         - 'docker/setup-qemu-action@v4.4.0'
+        - 'namespacelabs/nscloud-cache-action@v1.7.0'
         - 'taiki-e/install-action@v2.88.0'
     '.github/workflows/docker.yml':
         - 'actions/checkout@v4.4.0'
@@ -47,6 +48,7 @@ workflows:
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
         - 'docker/setup-qemu-action@v4.4.0'
+        - 'namespacelabs/nscloud-cache-action@v1.7.0'
         - 'taiki-e/install-action@v2.88.0'
     '.github/workflows/hack-clippy.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'

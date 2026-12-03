@@ -132,19 +132,18 @@ jobs:
     permissions:
       contents: read
       packages: write
-    # Builds run on a BuildKit builder inside the runner (`nscloud-in-runner-builder`), not on
-    # Namespace's shared Remote Builders, whose cache every build in the workspace (PRs
-    # included) can write to. The builder keeps its layer cache and the Dockerfile's sccache
-    # cache mount in the job's cache volume, one per repository and cargo profile. Every run
-    # forks the volume, but only main commits it back (when the job succeeds), so release
-    # and main builds only reuse what main built. Bump `v1` to start from an empty volume.
-    runs-on:
-      - ${{ format('{0}-with-cache-with-builders', inputs.runnerSize == '32x' && 'nscloud-ubuntu-24.04-amd64-32x128' || inputs.runnerSize == '16x' && 'nscloud-ubuntu-24.04-amd64-16x64' || inputs.parca && 'nscloud-ubuntu-24.04-amd64-32x128' || 'nscloud-ubuntu-24.04-amd64-16x64') }}
-      - nscloud-in-runner-builder
-      - nscloud-cache-size-100gb
-      # Scheduled runs have no `github.event.repository`
-      - nscloud-cache-tag-${{ github.event.repository.name || github.repository_id }}-docker-${{ inputs.profile }}-v1
-      - ${{ github.ref == 'refs/heads/main' && 'nscloud-cache-allow-commit-from-main' || 'nscloud-cache-exp-do-not-commit' }}
+    # Builds run on a BuildKit builder inside the runner, not on Namespace's shared Remote
+    # Builders, whose cache every build in the workspace (PRs included) can write to. The
+    # Namespace runner profile keeps the builder's layer cache and the Dockerfile's sccache
+    # cache mount in its cache volume (one per profile and repository). Every run forks the
+    # volume, but the profile only lets main commit back (when the job succeeds), so main
+    # and release builds only reuse what main built. The profiles:
+    # - restate-docker (16x64): `release` and other cargo profiles
+    # - restate-docker-release-lite (16x64): PR builds; main's `docker-pr-cache` job warms it.
+    #   A separate volume keeps it from overwriting the `release` builds' commits.
+    # - restate-docker-32x (32x128): Parca (release) builds and `runnerSize: 32x`. Nothing
+    #   builds these on main, so they start cold.
+    runs-on: ${{ (inputs.runnerSize == '32x' || (inputs.runnerSize != '16x' && inputs.parca)) && 'namespace-profile-restate-docker-32x' || inputs.profile == 'release-lite' && 'namespace-profile-restate-docker-release-lite' || 'namespace-profile-restate-docker' }}
     timeout-minutes: ${{ inputs.parca && 140 || 70 }}
     outputs:
       namespaceImage: ${{ steps.namespace-image.outputs.ref }}
@@ -161,6 +160,15 @@ jobs:
         uses: taiki-e/install-action@v2.88.0
         with:
           tool: cargo-hakari
+
+      # `cargo hakari disable` resolves the workspace, which downloads every crate (~1 GB)
+      - name: Cache cargo registry
+        if: ${{ hashFiles('.config/hakari.toml') != '' }}
+        uses: namespacelabs/nscloud-cache-action@v1.7.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
 
       - name: Disable hakari
         if: ${{ hashFiles('.config/hakari.toml') != '' }}
