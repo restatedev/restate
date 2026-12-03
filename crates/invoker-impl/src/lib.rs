@@ -60,7 +60,8 @@ use restate_util_time::DurationExt;
 use restate_worker_api::invoker::capacity::TokenBucket;
 use restate_worker_api::invoker::invocation_reader::InvocationReader;
 use restate_worker_api::invoker::{
-    Effect, EffectKind, FencedEffect, InvocationStatusReport, SuspendIdleTarget, YieldReason,
+    Effect, EffectKind, FencedEffect, InvocationStatusReport, SuspensionDemand, SuspensionResource,
+    YieldReason,
 };
 
 use crate::error::InvocationMemoryExhausted;
@@ -72,14 +73,15 @@ use crate::invocation_state_machine::OnTaskError;
 use crate::invocation_task::InvocationTask;
 use crate::invocation_task::{InvocationTaskOutput, InvocationTaskOutputInner};
 use crate::metric_definitions::{
-    EAGER_SUSPENSION_NO_CANDIDATE, EAGER_SUSPENSION_SUSPENDED, INVOKER_EAGER_SUSPENSION,
-    INVOKER_ENQUEUE, INVOKER_INVOCATION_TASKS, TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED,
+    EAGER_SUSPENSION_INVOCATION_AWAITING, EAGER_SUSPENSION_PREVIOUS_FAILED,
+    EAGER_SUSPENSION_QUEUE_BLOCKED, INVOKER_EAGER_SUSPENSION, INVOKER_ENQUEUE,
+    INVOKER_INVOCATION_TASKS, TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED,
     TASK_OP_SUSPENDED,
 };
 use crate::status_store::InvocationStatusStore;
 
 use self::input_command::VQueueInvokeCommand;
-use self::state_machine_manager::InvocationStateMachineManager;
+use self::state_machine_manager::{InvocationStateMachineManager, MarkSuspendableOutcome};
 pub use input_command::ChannelStatusReader;
 pub use input_command::InvokerHandle;
 use restate_types::LimitKey;
@@ -257,6 +259,17 @@ pub struct Service<StorageReader, Schemas> {
 }
 
 impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
+    /// The suspensions needed by the vqueues blocked on each resource, that the partition's
+    /// scheduler must keep up to date for this invoker to suspend waiting invocations eagerly.
+    pub fn suspension_demand(&self) -> SuspensionDemand
+    where
+        StorageReader: InvocationReader + Clone + Send + Sync + 'static,
+    {
+        self.inner
+            .invocation_state_machine_manager
+            .suspension_demand()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         invoker_id: impl Into<InvokerId>,
@@ -453,8 +466,8 @@ where
                     InputCommand::StoredCommandAck { invocation_id, command_index } => {
                         self.handle_stored_command_ack(options, invocation_id, command_index);
                     }
-                    InputCommand::SuspendIdle(target) => {
-                        self.handle_suspend_idle(options, target);
+                    InputCommand::CheckSuspensionDemand(resource) => {
+                        self.handle_suspension_demand(options, &resource, EAGER_SUSPENSION_QUEUE_BLOCKED);
                     }
                 }
             },
@@ -506,7 +519,13 @@ where
                         self.handle_invocation_task_closed(invocation_id, received_at).await
                     },
                     InvocationTaskOutputInner::Failed(e, returned_budget) => {
-                        self.handle_invocation_task_failed(invocation_id, e, returned_budget, received_at).await
+                        let requested_eager_suspension = self
+                            .invocation_state_machine_manager
+                            .requested_eager_suspension(&invocation_id);
+                        self.handle_invocation_task_failed(invocation_id, e, returned_budget, received_at).await;
+                        if requested_eager_suspension {
+                            self.handle_failed_eager_suspension(options, &invocation_id);
+                        }
                     },
                     InvocationTaskOutputInner::NewCommand { command, command_index, requested_ack } => {
                         self.handle_new_command(
@@ -885,44 +904,72 @@ where
         // inactivity timeout, unless the service or handler opted out of eager suspension.
         // A report that says otherwise outdates an earlier one.
         if suspendable && !options.disable_eager_suspension {
-            self.invocation_state_machine_manager
-                .mark_suspendable(&invocation_id);
+            // Suspensions that blocked queues still need are served now.
+            if self
+                .invocation_state_machine_manager
+                .mark_suspendable(&invocation_id)
+                == MarkSuspendableOutcome::SuspensionRequested
+            {
+                self.on_eager_suspension(&invocation_id, EAGER_SUSPENSION_INVOCATION_AWAITING);
+            }
         } else {
             self.invocation_state_machine_manager
                 .clear_suspendable(&invocation_id);
         }
     }
 
-    /// A vqueue is blocked on `target`: suspend the invocation that has been waiting the
-    /// longest among those whose suspension releases it. The released permit reaches the
-    /// scheduler through the usual permit release path.
-    #[instrument(level = "trace", skip_all, fields(?target))]
-    fn handle_suspend_idle(
+    /// For each suspension that the vqueues blocked on `resource` need, suspend the invocation
+    /// that has been waiting the longest among those whose suspension releases `resource`. The
+    /// released permits reach the scheduler through the usual permit release path.
+    ///
+    /// If fewer invocations can be suspended now, those that start waiting later are suspended
+    /// in [`Self::handle_awaiting_on`], as long as vqueues are still blocked.
+    #[instrument(level = "trace", skip_all, fields(?resource, trigger))]
+    fn handle_suspension_demand(
         &mut self,
         options: &InvokerOptions,
-        target: SuspendIdleTarget,
-    ) -> Option<InvocationId> {
+        resource: &SuspensionResource,
+        trigger: &'static str,
+    ) {
         if options.disable_eager_suspension {
-            return None;
+            return;
         }
-        let suspended = self.invocation_state_machine_manager.eager_suspend(&target);
+        while let Some(invocation_id) = self
+            .invocation_state_machine_manager
+            .eager_suspend(resource)
+        {
+            self.on_eager_suspension(&invocation_id, trigger);
+        }
+    }
+
+    /// An attempt that was told to suspend eagerly failed instead. If the invocation is still
+    /// registered, it waits to be retried and keeps its permit: the vqueues waiting for the
+    /// permit need another suspension.
+    fn handle_failed_eager_suspension(
+        &mut self,
+        options: &InvokerOptions,
+        invocation_id: &InvocationId,
+    ) {
+        let resources = self
+            .invocation_state_machine_manager
+            .restore_suspension_demand(invocation_id);
+        for resource in resources.iter().flatten() {
+            self.handle_suspension_demand(options, resource, EAGER_SUSPENSION_PREVIOUS_FAILED);
+        }
+    }
+
+    fn on_eager_suspension(&self, invocation_id: &InvocationId, trigger: &'static str) {
         counter!(
             INVOKER_EAGER_SUSPENSION,
-            "outcome" => if suspended.is_some() {
-                EAGER_SUSPENSION_SUSPENDED
-            } else {
-                EAGER_SUSPENSION_NO_CANDIDATE
-            },
+            "trigger" => trigger,
             "partition_id" => self.invoker_id_label.clone()
         )
         .increment(1);
-        if let Some(invocation_id) = &suspended {
-            debug!(
-                restate.invocation.id = %invocation_id,
-                "Suspending waiting invocation eagerly, a queue is blocked on its permit"
-            );
-        }
-        suspended
+        debug!(
+            restate.invocation.id = %invocation_id,
+            trigger,
+            "Suspending waiting invocation eagerly, a queue is blocked on its permit"
+        );
     }
 
     #[instrument(
@@ -1854,6 +1901,12 @@ mod tests {
             self.invocation_state_machine_manager
                 .resolve_invocation(invocation_id)
                 .is_some_and(|(_, ism)| ism.suspendable_seq().is_some())
+        }
+
+        /// Helper for tests: checks if an invocation was told to suspend eagerly.
+        fn requested_eager_suspension(&self, invocation_id: &InvocationId) -> bool {
+            self.invocation_state_machine_manager
+                .requested_eager_suspension(invocation_id)
         }
 
         /// Helper for tests: checks if an invocation's ISM is in WaitingRetry state.
@@ -3091,6 +3144,10 @@ mod tests {
         let (_, _status_tx, _effects_rx, mut service_inner) =
             ServiceInner::mock(runner, MockSchemas::default(), EmptyStorageReader);
 
+        let demand = service_inner
+            .invocation_state_machine_manager
+            .suspension_demand();
+
         let scope = Scope::try_non_interned("tenants").unwrap();
         let mut start = |invocation_id: InvocationId, limit_key: Option<&str>| {
             let (permit, limit_key) = match limit_key {
@@ -3156,28 +3213,30 @@ mod tests {
         service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
         assert!(service_inner.is_suspendable(&unscoped));
 
-        // A limit-key target only matches holders under the blocked prefix.
-        let t1 = SuspendIdleTarget::LimitKey {
+        // A queue blocked on a limit key is only served by holders under the blocked prefix.
+        // It keeps needing a suspension while none of them waits, and gets it once one does.
+        let t1 = SuspensionResource::LimitKeyConcurrency {
             scope: scope.clone(),
             limit_key: "t1".parse().unwrap(),
         };
-        assert_eq!(
-            service_inner.handle_suspend_idle(&options, t1.clone()),
-            None
-        );
+        demand.set_waiters(&t1, 1);
+        service_inner.handle_suspension_demand(&options, &t1, EAGER_SUSPENSION_QUEUE_BLOCKED);
+        assert!(service_inner.is_suspendable(&unscoped));
+        assert!(service_inner.is_suspendable(&tenant2));
         service_inner.handle_awaiting_on(&options, tenant1, awaiting(1), true);
-        assert_eq!(
-            service_inner.handle_suspend_idle(&options, t1.clone()),
-            Some(tenant1)
-        );
+        assert!(service_inner.requested_eager_suspension(&tenant1));
         assert!(!service_inner.is_suspendable(&tenant1));
-        assert_eq!(service_inner.handle_suspend_idle(&options, t1), None);
 
-        // A node slot target picks the invocation marked the longest ago.
-        assert_eq!(
-            service_inner.handle_suspend_idle(&options, SuspendIdleTarget::InvokerConcurrency),
-            Some(tenant2)
-        );
+        // A queue that blocks on a node slot needs a suspension of its own: the invocation
+        // marked the longest ago is suspended. Asking again suspends nothing, as a queue needs
+        // one suspension only.
+        let node = SuspensionResource::InvokerConcurrency;
+        demand.set_waiters(&node, 1);
+        service_inner.handle_suspension_demand(&options, &node, EAGER_SUSPENSION_QUEUE_BLOCKED);
+        assert!(service_inner.requested_eager_suspension(&tenant2));
+        assert_eq!(demand.suspensions_needed(&node), 0);
+        service_inner.handle_suspension_demand(&options, &node, EAGER_SUSPENSION_QUEUE_BLOCKED);
+        assert!(service_inner.is_suspendable(&unscoped));
 
         // The suspended invocations get their notification channel closed, as with the
         // inactivity timeout.
@@ -3212,10 +3271,10 @@ mod tests {
                 tokio::time::Instant::now(),
             )
             .await;
-        assert_eq!(
-            service_inner.handle_suspend_idle(&options, SuspendIdleTarget::InvokerConcurrency),
-            None
-        );
+        demand.set_waiters(&node, 2);
+        service_inner.handle_suspension_demand(&options, &node, EAGER_SUSPENSION_QUEUE_BLOCKED);
+        assert!(!service_inner.requested_eager_suspension(&unscoped));
+        assert_eq!(demand.suspensions_needed(&node), 1);
 
         // With eager suspension disabled, AwaitingOn marks nothing and invocations marked
         // before stay running.
@@ -3223,12 +3282,22 @@ mod tests {
         disabled.disable_eager_suspension = true;
         service_inner.handle_awaiting_on(&disabled, unscoped, awaiting(1), true);
         assert!(!service_inner.is_suspendable(&unscoped));
+        demand.set_waiters(&node, 0);
         service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
-        assert_eq!(
-            service_inner.handle_suspend_idle(&disabled, SuspendIdleTarget::InvokerConcurrency),
-            None
-        );
+        demand.set_waiters(&node, 3);
+        service_inner.handle_suspension_demand(&disabled, &node, EAGER_SUSPENSION_QUEUE_BLOCKED);
         assert!(service_inner.is_suspendable(&unscoped));
         assert!(closed_rx.try_recv().is_err());
+
+        // Once enabled again, the next report of an await point serves the queues still blocked.
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        assert!(service_inner.requested_eager_suspension(&unscoped));
+        assert_eq!(demand.suspensions_needed(&node), 2);
+        // After a queue stops waiting, the suspension in progress serves one of those that
+        // still wait.
+        demand.set_waiters(&node, 2);
+        assert_eq!(demand.suspensions_needed(&node), 1);
+        demand.set_waiters(&node, 1);
+        assert_eq!(demand.suspensions_needed(&node), 0);
     }
 }

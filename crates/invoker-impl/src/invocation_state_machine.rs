@@ -25,6 +25,7 @@ use restate_types::vqueues::VQueueId;
 use restate_worker_api::resources::ReservedResources;
 
 use crate::error::RequestedErrorBehavior;
+use crate::state_machine_manager::SuspensionInProgress;
 
 use super::*;
 
@@ -195,6 +196,11 @@ enum AttemptState<K: TimerKey> {
         // Set while the SDK reports (via AwaitingOnMessage) that user code is blocked on an
         // await point, so the invocation can be suspended eagerly. See [`SuspendableMark`].
         suspendable_mark: Option<SuspendableMark>,
+        // Set once the attempt was told to suspend eagerly. The suspension counts as in progress
+        // until the attempt ends. If it fails instead and keeps its permit for a retry, the
+        // queues waiting for the permit need another suspension.
+        // Boxed to keep the state machine small: few attempts ever get one.
+        requested_eager_suspension: Option<Box<SuspensionInProgress>>,
     },
 
     WaitingRetry {
@@ -301,6 +307,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             using_deployment: None,
             should_notify_pinned_deployment: false,
             suspendable_mark: None,
+            requested_eager_suspension: None,
         };
     }
 
@@ -702,7 +709,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     /// completion it proposed is still waiting for its ack.
     pub(super) fn try_mark_suspendable(&mut self, seq: u64) -> Option<u64> {
         let AttemptState::InFlight {
-            notifications_tx: Some(_),
+            notifications_tx: Some(notifications_tx),
             run_completion_proposals_to_ack,
             suspendable_mark,
             ..
@@ -710,7 +717,8 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         else {
             return None;
         };
-        if !run_completion_proposals_to_ack.is_empty() {
+        // The task closes its end of the channel when it stops reading notifications.
+        if notifications_tx.is_closed() || !run_completion_proposals_to_ack.is_empty() {
             return None;
         }
         let seq = suspendable_mark.as_ref().map_or(seq, |mark| mark.seq);
@@ -739,6 +747,17 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         }
     }
 
+    /// Whether the attempt was told to suspend eagerly and is still in flight.
+    pub(super) fn requested_eager_suspension(&self) -> bool {
+        matches!(
+            &self.invocation_state,
+            AttemptState::InFlight {
+                requested_eager_suspension: Some(_),
+                ..
+            }
+        )
+    }
+
     /// The scope/limit-key permit this invocation holds, used to find invocations that release
     /// a given limit-key concurrency rule when suspended.
     pub(super) fn limit_key_permit(&self) -> Option<(&Scope, &LimitKey<ReString>)> {
@@ -750,15 +769,21 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     /// [`Self::notify_pause`], the invocation is suspended, not paused.
     ///
     /// Returns `false` if the attempt is not in flight or its channel is already closed.
-    pub(super) fn notify_eager_suspend(&mut self) -> bool {
+    /// Otherwise `started` is called, and what it returns is kept until the attempt ends.
+    pub(super) fn notify_eager_suspend(
+        &mut self,
+        started: impl FnOnce() -> SuspensionInProgress,
+    ) -> bool {
         match &mut self.invocation_state {
             AttemptState::InFlight {
                 notifications_tx,
                 suspendable_mark,
+                requested_eager_suspension,
                 ..
-            } if notifications_tx.is_some() => {
+            } if notifications_tx.as_ref().is_some_and(|tx| !tx.is_closed()) => {
                 *notifications_tx = None;
                 *suspendable_mark = None;
+                *requested_eager_suspension = Some(Box::new(started()));
                 true
             }
             _ => false,

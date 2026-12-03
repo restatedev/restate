@@ -153,9 +153,9 @@ impl InvokerHandle for MockInvokerHandle {
         Ok(())
     }
 
-    fn suspend_idle(
+    fn check_suspension_demand(
         &mut self,
-        _target: restate_worker_api::invoker::SuspendIdleTarget,
+        _resource: restate_worker_api::invoker::SuspensionResource,
     ) -> Result<(), NotRunningError> {
         Ok(())
     }
