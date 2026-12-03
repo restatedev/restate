@@ -1276,12 +1276,24 @@ impl SnapshotRepository {
     }
 
     fn orphan_scan_due(&self, partition_id: PartitionId) -> bool {
-        self.orphan_cleanup
-            && self
-                .last_orphan_scan
-                .lock()
-                .get(&partition_id)
-                .is_none_or(|last| last.elapsed() >= ORPHAN_SCAN_INTERVAL)
+        if !self.orphan_cleanup {
+            return false;
+        }
+
+        let mut scans = self.last_orphan_scan.lock();
+        let last = scans.entry(partition_id).or_insert_with(|| {
+            // Spread the first sweep of every partition across the interval after a restart
+            // instead of having all partitions sweep at once.
+            let offset = Duration::from_millis(
+                1 + restate_util_random::pseudo_random()
+                    % (ORPHAN_SCAN_INTERVAL.as_millis() as u64 - 1),
+            );
+            // On a host up for less than the offset the subtraction underflows; the first sweep
+            // then just waits one interval.
+            let now = std::time::Instant::now();
+            now.checked_sub(offset).unwrap_or(now)
+        });
+        last.elapsed() >= ORPHAN_SCAN_INTERVAL
     }
 
     /// Returns whether the orphan sweep is due, and if so records it as started now.
@@ -1367,6 +1379,17 @@ impl SnapshotRepository {
             .await
             .context("Cannot proceed with cleanup; aborting to prevent potential data loss")?;
 
+        // Cleanup only runs after latest.json has been published, so an empty retained set means
+        // the read was inconsistent. Do not delete evicted snapshots' SSTs without knowing which
+        // SSTs the retained snapshots still reference.
+        if retained_snapshots.is_empty() {
+            warn!(
+                %partition_id,
+                "No retained snapshots found after publish; skipping evicted snapshot cleanup"
+            );
+            return Ok(());
+        }
+
         let referenced_sst_keys = self
             .build_referenced_sst_keys(partition_id, &retained_snapshots)
             .await?;
@@ -1391,12 +1414,8 @@ impl SnapshotRepository {
             .await;
         }
 
-        // The sweep only runs after latest.json has been published, so an empty retained set
-        // means the read was inconsistent; do not treat every shared SST as orphaned.
-        if lease_guard.is_valid()
-            && !retained_snapshots.is_empty()
-            && self.claim_orphan_scan(partition_id)
-        {
+        // The retained set is known and non-empty here; sweep anything it does not reference.
+        if lease_guard.is_valid() && self.claim_orphan_scan(partition_id) {
             use crate::metric_definitions::{
                 SNAPSHOT_ORPHAN_FILES_DELETED, SNAPSHOT_ORPHAN_SCAN_FAILED,
                 SNAPSHOT_ORPHAN_SCAN_TOTAL,
@@ -1416,11 +1435,15 @@ impl SnapshotRepository {
                 .await
             {
                 Ok(orphans) if !orphans.ssts.is_empty() || !orphans.snapshots.is_empty() => {
-                    let (deleted_ssts, deleted_dirs) = self
+                    let (deleted_ssts, deleted_dirs, failed) = self
                         .cleanup_orphaned_files(partition_id, orphans, lease_guard)
                         .await;
                     metrics::counter!(SNAPSHOT_ORPHAN_FILES_DELETED)
                         .increment((deleted_ssts + deleted_dirs) as u64);
+                    if failed {
+                        warn!(%partition_id, "Failed to delete some orphaned files");
+                        metrics::counter!(SNAPSHOT_ORPHAN_SCAN_FAILED).increment(1);
+                    }
                 }
                 Ok(_) => {
                     debug!(%partition_id, "No orphaned files found during scan");
@@ -1554,12 +1577,13 @@ impl SnapshotRepository {
         // If we deleted metadata while SSTs remain, subsequent retries would see
         // NotFound for metadata.json and return Ok(()), leaving orphaned SSTs.
         if files_gone {
-            let (_, metadata_gone) = self
-                .delete_under_lease(vec![metadata_path.clone()], lease_guard)
-                .await;
-            if !metadata_gone {
-                warn!(%metadata_path, "Failed to delete snapshot metadata");
-                any_failed = true;
+            // metadata.json belongs only to this snapshot, so deleting it needs no leased fence.
+            match self.object_store.delete(&metadata_path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(err) => {
+                    warn!(%metadata_path, %err, "Failed to delete snapshot metadata");
+                    any_failed = true;
+                }
             }
         }
 
@@ -1932,7 +1956,7 @@ impl SnapshotRepository {
                 scan.shared_sst_files.insert(meta.location, last_modified);
             } else if sweep_patterns::is_snapshot_file(object_path)
                 && let Some(dir_name) =
-                    sweep_patterns::extract_snapshot_prefix(path_str).map(String::from)
+                    sweep_patterns::extract_snapshot_prefix(object_path).map(String::from)
             {
                 scan.snapshot_prefixes
                     .entry(dir_name)
@@ -2078,8 +2102,9 @@ impl SnapshotRepository {
         partition_id: PartitionId,
         orphans: OrphanedPaths,
         lease_guard: &Arc<SnapshotLeaseGuard>,
-    ) -> (usize, usize) {
-        let (deleted_ssts, _) = self.delete_under_lease(orphans.ssts, lease_guard).await;
+    ) -> (usize, usize, bool) {
+        let (deleted_ssts, ssts_gone) = self.delete_under_lease(orphans.ssts, lease_guard).await;
+        let mut failed = !ssts_gone;
 
         let partition_prefix = self.partition_snapshots_prefix(partition_id);
         let partition_prefix_str = format!("{}/", partition_prefix.as_ref());
@@ -2087,6 +2112,7 @@ impl SnapshotRepository {
         for snapshot_prefix in orphans.snapshots {
             if !lease_guard.is_valid() {
                 debug!(%partition_id, "Lease expired during orphan cleanup, aborting");
+                failed = true;
                 break;
             }
 
@@ -2110,13 +2136,17 @@ impl SnapshotRepository {
                 Ok(files) => files,
                 Err(err) => {
                     warn!(%snapshot_prefix, %err, "Failed to list files in orphaned snapshot prefix");
+                    failed = true;
                     continue;
                 }
             };
 
-            if let (_, true) = self.delete_under_lease(files, lease_guard).await {
+            let (_, files_gone) = self.delete_under_lease(files, lease_guard).await;
+            if files_gone {
                 debug!(%snapshot_prefix, "Deleted orphaned snapshot directory");
                 deleted_snapshots += 1;
+            } else {
+                failed = true;
             }
         }
 
@@ -2129,7 +2159,7 @@ impl SnapshotRepository {
             );
         }
 
-        (deleted_ssts, deleted_snapshots)
+        (deleted_ssts, deleted_snapshots, failed)
     }
 }
 
@@ -3129,17 +3159,25 @@ mod tests {
         );
 
         repository.orphan_cleanup = true;
-        assert!(repository.orphan_scan_due(p0));
-        assert!(repository.claim_orphan_scan(p0));
-        assert!(!repository.orphan_scan_due(p0) && !repository.claim_orphan_scan(p0));
+        // The first observation schedules a random point within the interval rather than sweeping
+        // immediately, so that partitions do not all sweep at once after a restart.
         assert!(
-            repository.claim_orphan_scan(p1),
-            "partitions are tracked separately"
+            !repository.orphan_scan_due(p0),
+            "first sweep is spread across the interval"
         );
+        assert!(repository.last_orphan_scan.lock().contains_key(&p0));
 
         let earlier = std::time::Instant::now() - super::ORPHAN_SCAN_INTERVAL;
         repository.last_orphan_scan.lock().insert(p0, earlier);
         assert!(repository.claim_orphan_scan(p0));
+        assert!(!repository.orphan_scan_due(p0) && !repository.claim_orphan_scan(p0));
+
+        assert!(
+            !repository.claim_orphan_scan(p1),
+            "partitions are tracked separately and their first sweep is scheduled"
+        );
+        repository.last_orphan_scan.lock().insert(p1, earlier);
+        assert!(repository.claim_orphan_scan(p1));
     }
 
     fn mock_repository(num_retained: u8) -> SnapshotRepository {
@@ -3783,10 +3821,11 @@ mod tests {
         Ok(())
     }
 
-    /// If a retained snapshot's metadata cannot be read (missing or unparseable), cleanup cannot
-    /// tell which shared SSTs are live and must delete nothing.
+    /// If the retained state cannot be read (missing or unparseable metadata, or a missing
+    /// latest.json that reads as an empty retained set), cleanup cannot tell which shared SSTs
+    /// are live and must delete nothing.
     #[restate_core::test]
-    async fn cleanup_aborts_if_retained_metadata_unreadable() -> anyhow::Result<()> {
+    async fn cleanup_aborts_if_retained_state_unreadable() -> anyhow::Result<()> {
         let _env = TestCoreEnv::create_with_single_node(1, 1).await;
         let repository = mock_repository(1);
         let store = &repository.object_store;
@@ -3860,6 +3899,27 @@ mod tests {
         cleanup().await?;
         assert!(store.head(&sst).await.is_ok());
         assert!(store.head(&evicted_metadata).await.is_err());
+
+        // A missing latest.json after a publish reads as an empty retained set; eviction must not
+        // delete the evicted snapshot's files against it.
+        store
+            .put(
+                &evicted_metadata,
+                PutPayload::from(serde_json::to_vec(&evicted)?),
+            )
+            .await?;
+        store
+            .delete(&repository.latest_snapshot_pointer_path(PartitionId::MIN))
+            .await?;
+        cleanup().await?;
+        assert!(
+            store.head(&sst).await.is_ok(),
+            "shared SST survives an empty retained set"
+        );
+        assert!(
+            store.head(&evicted_metadata).await.is_ok(),
+            "evicted metadata survives an empty retained set"
+        );
 
         Ok(())
     }
@@ -4106,6 +4166,69 @@ mod tests {
         Ok(())
     }
 
+    /// A repository prefix that looks like a snapshot directory must not hide the partition's real
+    /// snapshot directories from the sweep.
+    #[restate_core::test]
+    async fn scan_uses_partition_relative_snapshot_prefix() -> anyhow::Result<()> {
+        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let mut repository = mock_repository(1);
+        repository.prefix = ObjectPath::from("backups/lsn_00000000000000000001-snap_1abc");
+        let store = &repository.object_store;
+        let partition = repository.partition_snapshots_prefix(PartitionId::MIN);
+
+        let retained_dir = "lsn_00000000000000000100-snap_1abc123DEF456ghi789";
+        let orphan_dir = "lsn_00000000000000000200-snap_1xyz789ABC456def123";
+        let retained_ref = SnapshotReference {
+            snapshot_id: SnapshotId::new(),
+            min_applied_lsn: Lsn::new(100),
+            created_at: jiff::Timestamp::now(),
+            path: retained_dir.to_owned(),
+            node_id: None,
+            compatibility: None,
+            data_size_in_bytes: None,
+            byte_offsets_base_lsn: None,
+            log_byte_offset: None,
+        };
+
+        for dir in [retained_dir, orphan_dir] {
+            let dir = partition.clone().join(dir);
+            store
+                .put(
+                    &dir.clone().join("metadata.json"),
+                    PutPayload::from_static(b"{}"),
+                )
+                .await?;
+            store
+                .put(&dir.join("000001.sst"), PutPayload::from_static(b"data"))
+                .await?;
+        }
+
+        // Ensure the objects are strictly older than the zero `min_age` threshold.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let scan = repository.scan_partition_files(PartitionId::MIN).await?;
+        let scanned_dirs: HashSet<_> = scan.snapshot_prefixes.into_keys().collect();
+        let expected_dirs: HashSet<_> =
+            HashSet::from_iter([retained_dir.to_owned(), orphan_dir.to_owned()]);
+        assert_eq!(
+            scanned_dirs, expected_dirs,
+            "the base prefix must not be treated as a snapshot directory"
+        );
+
+        let orphans = repository
+            .find_orphaned_files(
+                PartitionId::MIN,
+                std::slice::from_ref(&retained_ref),
+                Duration::ZERO,
+                &HashSet::default(),
+            )
+            .await?;
+        assert_eq!(orphans.snapshots, vec![orphan_dir.to_owned()]);
+        assert!(orphans.ssts.is_empty());
+
+        Ok(())
+    }
+
     /// The sweep deletes only unreferenced shared SSTs and the snapshot files of unretained
     /// snapshot directories, leaving retained snapshots, referenced SSTs and unrecognised files
     /// untouched, including those inside an unretained snapshot directory.
@@ -4188,14 +4311,14 @@ mod tests {
         assert_eq!(orphans.ssts, vec![orphaned_sst.clone()]);
         assert_eq!(orphans.snapshots, vec![unretained_dir.to_owned()]);
 
-        let (deleted_ssts, deleted_snapshots) = repository
+        let (deleted_ssts, deleted_snapshots, failed) = repository
             .cleanup_orphaned_files(
                 PartitionId::MIN,
                 orphans,
                 &Arc::new(SnapshotLeaseGuard::noop()),
             )
             .await;
-        assert_eq!((deleted_ssts, deleted_snapshots), (1, 1));
+        assert_eq!((deleted_ssts, deleted_snapshots, failed), (1, 1, false));
 
         // Only the orphaned SST and the unretained snapshot directory are gone.
         for deleted in [
