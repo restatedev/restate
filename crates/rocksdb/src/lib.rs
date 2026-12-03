@@ -722,6 +722,7 @@ impl RocksDb {
     /// the database-level files, and flushes the memtables.
     ///
     /// The operation counts in `gate`, which must be inside this database.
+    #[allow(clippy::type_complexity)]
     pub fn prepare_create_checkpoint<'a, 'b>(
         self: &'b Arc<Self>,
         gate: &'a Arc<Gate>,
