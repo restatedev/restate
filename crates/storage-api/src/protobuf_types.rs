@@ -2298,19 +2298,28 @@ pub mod v1 {
             }
         }
 
+        /// Reads a stored trace id: its 16 bytes, or no bytes for no trace.
+        ///
+        /// Writers still store [`TraceId::INVALID`] as 16 zero bytes, which every release reads.
+        /// Reading an empty trace id as invalid lets a later release stop writing them once no
+        /// replica can run a release that requires exactly 16 bytes.
+        ///
+        /// [`TraceId::INVALID`]: opentelemetry::trace::TraceId::INVALID
         pub(super) fn try_bytes_into_trace_id(
             mut bytes: impl Buf,
         ) -> Result<opentelemetry::trace::TraceId, ConversionError> {
-            if bytes.remaining() != 16 {
-                return Err(ConversionError::InvalidData(anyhow!(
-                    "trace id pb definition needs to contain exactly 16 bytes"
-                )));
+            match bytes.remaining() {
+                0 => Ok(opentelemetry::trace::TraceId::INVALID),
+                16 => {
+                    let mut bytes_array = [0; 16];
+                    bytes.copy_to_slice(&mut bytes_array);
+                    Ok(opentelemetry::trace::TraceId::from_bytes(bytes_array))
+                }
+                len => Err(ConversionError::InvalidData(anyhow!(
+                    "trace id pb definition needs to contain 16 bytes, or none for no trace, \
+                     but it contains {len}"
+                ))),
             }
-
-            let mut bytes_array = [0; 16];
-            bytes.copy_to_slice(&mut bytes_array);
-
-            Ok(opentelemetry::trace::TraceId::from_bytes(bytes_array))
         }
 
         impl TryFrom<ServiceInvocationResponseSink>
@@ -4985,6 +4994,97 @@ pub mod v1 {
                 // Safety: Storage is trusted. Data is validated on the write path.
                 f.write_str(unsafe { str::from_utf8_unchecked(self.0) })
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod trace_id_tests {
+        use bytes::Bytes;
+        use opentelemetry::trace::{SpanId, TraceId};
+        use prost::Message;
+        use restate_types::invocation::{ServiceInvocationSpanContext, SpanRelationCause};
+
+        use super::lazy::InvocationStatusV2Lazy;
+        use super::pb_conversion::try_bytes_into_trace_id;
+        use super::{SpanContext, SpanRelation, span_relation};
+
+        const TRACE_ID: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+        #[test]
+        fn trace_ids_are_sixteen_bytes_or_none() {
+            assert_eq!(
+                try_bytes_into_trace_id(&TRACE_ID[..]).unwrap(),
+                TraceId::from_bytes(TRACE_ID)
+            );
+            assert_eq!(
+                try_bytes_into_trace_id(&[0; 16][..]).unwrap(),
+                TraceId::INVALID
+            );
+            assert_eq!(try_bytes_into_trace_id(&[][..]).unwrap(), TraceId::INVALID);
+
+            assert!(try_bytes_into_trace_id(&TRACE_ID[..15]).is_err());
+            assert!(try_bytes_into_trace_id(&[0; 17][..]).is_err());
+        }
+
+        /// Writers store no trace as 16 zero bytes. A span context that leaves them out
+        /// encodes to nothing and reads back as the same empty context.
+        #[test]
+        fn span_context_without_trace_id_reads_as_empty() {
+            let written = SpanContext::from(ServiceInvocationSpanContext::empty());
+            assert_eq!(written.trace_id.as_ref(), &[0; 16]);
+            assert_eq!(written.encoded_len(), 18);
+            assert_eq!(
+                ServiceInvocationSpanContext::try_from(written.clone()).unwrap(),
+                ServiceInvocationSpanContext::empty()
+            );
+
+            let without_trace_id = SpanContext {
+                trace_id: Bytes::new(),
+                ..written
+            };
+            let encoded = without_trace_id.encode_to_vec();
+            assert!(encoded.is_empty());
+            assert_eq!(
+                ServiceInvocationSpanContext::try_from(SpanContext::decode(&encoded[..]).unwrap())
+                    .unwrap(),
+                ServiceInvocationSpanContext::empty()
+            );
+        }
+
+        #[test]
+        fn linked_span_without_trace_id_reads_as_invalid() {
+            let relation = SpanRelation {
+                kind: Some(span_relation::Kind::Linked(span_relation::Linked {
+                    trace_id: Bytes::new(),
+                    span_id: 7,
+                })),
+            };
+            assert_eq!(
+                SpanRelationCause::try_from(relation).unwrap(),
+                SpanRelationCause::Linked(TraceId::INVALID, SpanId::from_bytes(7u64.to_be_bytes()))
+            );
+        }
+
+        #[test]
+        fn lazy_status_reads_a_missing_trace_id_as_invalid() {
+            let with_trace_id = SpanContext {
+                trace_id: Bytes::from_static(&TRACE_ID),
+                ..SpanContext::default()
+            }
+            .encode_to_vec();
+            let status = InvocationStatusV2Lazy {
+                span_context_lazy: Some(&with_trace_id),
+                ..Default::default()
+            };
+            assert_eq!(status.trace_id().unwrap(), TraceId::from_bytes(TRACE_ID));
+
+            let without_trace_id = SpanContext::default().encode_to_vec();
+            assert!(without_trace_id.is_empty());
+            let status = InvocationStatusV2Lazy {
+                span_context_lazy: Some(&without_trace_id),
+                ..Default::default()
+            };
+            assert_eq!(status.trace_id().unwrap(), TraceId::INVALID);
         }
     }
 }

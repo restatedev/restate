@@ -391,6 +391,8 @@ message ServiceInvocationResponseSink {
 }
 
 message SpanContext {
+  // 16 bytes, or none for no trace. Readers accept no bytes since v1.8.2;
+  // writers still store no trace as 16 zero bytes.
   bytes trace_id = 1;
   uint64 span_id = 2;
   uint32 trace_flags = 3;
@@ -399,12 +401,14 @@ message SpanContext {
   optional SpanRelation span_relation = 6;
 }
 
+// Reads only the trace id of a stored SpanContext.
 message SpanContextLite { bytes trace_id = 1; }
 
 message SpanRelation {
   message Parent { uint64 span_id = 1; }
 
   message Linked {
+    // Same encoding as SpanContext.trace_id.
     bytes trace_id = 1;
     uint64 span_id = 2;
   }
