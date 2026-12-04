@@ -26,7 +26,9 @@ use restate_metadata_store::{MetadataStoreClient, ReadError, retry_on_retryable_
 use restate_types::config::Configuration;
 use restate_types::live::Live;
 use restate_types::metadata::GlobalMetadata;
-use restate_types::net::metadata::{Extraction, GetMetadataRequest, MetadataContainer};
+use restate_types::net::metadata::{
+    Extraction, GetMetadataRequest, MetadataContainer, MetadataKind,
+};
 use restate_types::retries::RetryPolicy;
 use restate_types::{GenerationalNodeId, Version};
 use restate_util_time::DurationExt;
@@ -58,6 +60,8 @@ pub struct GlobalMetadataUpdateTask<T> {
     last_update: Instant,
     /// The time we last fetched metadata from metadata store
     last_metadata_store_fetch: Instant,
+    /// The last version whose size the schema size gauge reports
+    size_reported_for: Version,
     /// external metadata writes/updates come through this channel.
     /// often used to push updates coming from peers (network) or manually
     /// acquired metadata changes.
@@ -112,6 +116,7 @@ where
             metadata_store_client,
             last_update: Instant::now(),
             last_metadata_store_fetch: Instant::now(),
+            size_reported_for: Version::INVALID,
             writes_rx,
             write_watch,
             next_fetch_interval,
@@ -148,12 +153,16 @@ where
                 }
                 Some(res) = OptionFuture::from(in_flight_metadata_store_fetch.as_mut()) => {
                     match res {
-                        Ok(value) => {
+                        Ok(Some(value)) => {
                             let version = (&value as &Arc<T>).version();
                             debug!(kind = %T::KIND, %version, "Received metadata from metadata store");
                             if let Err(err) = self.update_internal(value) {
                                 error!("Metadata store fetch: {err}");
                             }
+                            self.last_metadata_store_fetch = Instant::now();
+                        }
+                        Ok(None) => {
+                            trace!(kind = %T::KIND, "Metadata store has no newer version");
                             self.last_metadata_store_fetch = Instant::now();
                         }
                         Err(e) => {
@@ -179,7 +188,7 @@ where
 
     fn tick(
         &mut self,
-        in_flight_metadata_store_fetch: &mut Option<TaskHandle<Arc<T>>>,
+        in_flight_metadata_store_fetch: &mut Option<TaskHandle<Option<Arc<T>>>>,
         latest_observed: &VersionInformation,
     ) {
         let config = self.config.live_load();
@@ -275,10 +284,18 @@ where
             // Report the combined reason of the fetch as a string in the log line
             let reason = reasons.iter().flatten().join("|");
             let client = self.metadata_store_client.clone();
+            // An idle check only needs the value if the metadata store has a newer version, or to
+            // report the size of a schema this node built in memory. Decoding a large value, such as
+            // the schema of a cluster with many deployments, can take seconds.
+            let size_unreported =
+                T::KIND == MetadataKind::Schema && self.size_reported_for < current_version;
+            let skip_unless_newer_than =
+                (!is_first_run && !is_new_version_anticipated && !size_unreported)
+                    .then_some(current_version);
             if let Ok(handle) = TaskCenter::spawn_unmanaged(
                 TaskKind::MetadataBackgroundSync,
                 format!("{}-metadata-store-get", T::KIND),
-                update_from_metadata_store(client),
+                update_from_metadata_store(client, skip_unless_newer_than),
             ) {
                 debug!(kind = %T::KIND,
                         last_update = ?self.last_update.elapsed(),
@@ -345,6 +362,7 @@ where
             && let Some(size) = schema.uncompressed_size()
         {
             gauge!(SCHEMA_SIZE_BYTES).set(size as f64);
+            self.size_reported_for = new_value.version();
         }
 
         if new_value.version() > current_value.version() {
@@ -375,7 +393,19 @@ where
     }
 }
 
-async fn update_from_metadata_store<T: GlobalMetadata>(client: MetadataStoreClient) -> Arc<T> {
+/// Returns `None` without fetching the value if `skip_unless_newer_than` is set and the metadata
+/// store has no newer version.
+async fn update_from_metadata_store<T: GlobalMetadata>(
+    client: MetadataStoreClient,
+    skip_unless_newer_than: Option<Version>,
+) -> Option<Arc<T>> {
+    if let Some(current_version) = skip_unless_newer_than
+        && let Ok(Some(version)) = client.get_version(ByteString::from_static(T::KEY)).await
+        && version <= current_version
+    {
+        return None;
+    }
+
     // When fetching from metadata store, we don't give up until we get a value. If the value is
     // not set yet, we continue retrying until we observe a value.
     //
@@ -401,7 +431,7 @@ async fn update_from_metadata_store<T: GlobalMetadata>(client: MetadataStoreClie
         .await
         .map_err(|e| e.into_inner())
         {
-            Ok(value) => return value,
+            Ok(value) => return Some(value),
             Err(err) => {
                 debug!("Failed to fetch metadata from metadata store: {err}");
                 let dur = retry_iter.next().expect("infinite retry");
@@ -467,3 +497,183 @@ async fn update_from_peer<T: GlobalMetadata + Extraction<Output = T>>(
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("metadata store does not have a value for this key yet")]
 struct EmptyValue;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytestring::ByteString;
+
+    use restate_metadata_store::{
+        MetadataStore, MetadataStoreClient, ProvisionedMetadataStore, ReadError, WriteError,
+    };
+    use restate_types::Version;
+    use restate_types::metadata::{Precondition, VersionedValue};
+    use restate_types::metadata_store::keys::{PARTITION_TABLE_KEY, SCHEMA_INFORMATION_KEY};
+    use restate_types::partition_table::PartitionTable;
+    use restate_types::schema::Schema;
+
+    use crate::{
+        MetadataBuilder, MetadataKind, MetadataManager, TaskCenterBuilder, TaskCenterFutureExt,
+        spawn_metadata_manager,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum Read {
+        Value,
+        Version,
+    }
+
+    #[derive(Default)]
+    struct Reads(Mutex<HashMap<(ByteString, Read), usize>>);
+
+    impl Reads {
+        fn record(&self, key: &ByteString, read: Read) {
+            *self
+                .0
+                .lock()
+                .unwrap()
+                .entry((key.clone(), read))
+                .or_default() += 1;
+        }
+
+        fn count(&self, key: &ByteString, read: Read) -> usize {
+            self.0
+                .lock()
+                .unwrap()
+                .get(&(key.clone(), read))
+                .copied()
+                .unwrap_or_default()
+        }
+    }
+
+    struct CountingStore {
+        inner: Arc<dyn MetadataStore + Send + Sync>,
+        reads: Arc<Reads>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProvisionedMetadataStore for CountingStore {
+        async fn get(&self, key: ByteString) -> Result<Option<VersionedValue>, ReadError> {
+            self.reads.record(&key, Read::Value);
+            self.inner.get(key).await
+        }
+
+        async fn get_version(&self, key: ByteString) -> Result<Option<Version>, ReadError> {
+            self.reads.record(&key, Read::Version);
+            self.inner.get_version(key).await
+        }
+
+        async fn put(
+            &self,
+            key: ByteString,
+            value: VersionedValue,
+            precondition: Precondition,
+        ) -> Result<(), WriteError> {
+            self.inner.put(key, value, precondition).await
+        }
+
+        async fn delete(
+            &self,
+            key: ByteString,
+            precondition: Precondition,
+        ) -> Result<(), WriteError> {
+            self.inner.delete(key, precondition).await
+        }
+    }
+
+    // `restate_core::test` would run the body in the task center of the `restate_core` dev-dependency,
+    // a separate copy of this crate.
+    #[test]
+    fn idle_check_fetches_only_what_it_needs() -> googletest::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()?;
+        let tc = TaskCenterBuilder::default()
+            .default_runtime_handle(rt.handle().clone())
+            .pause_time(true)
+            .build()?;
+        let result = rt.block_on(idle_check().in_tc(&tc.to_handle()));
+        rt.block_on(tc.into_handle().shutdown_for_test());
+        result
+    }
+
+    async fn idle_check() -> googletest::Result<()> {
+        let reads = Arc::new(Reads::default());
+        let store = MetadataStoreClient::new(
+            CountingStore {
+                inner: MetadataStoreClient::new_in_memory().inner(),
+                reads: Arc::clone(&reads),
+            },
+            None,
+        );
+        let mut table = PartitionTable::with_equally_sized_partitions(Version::MIN, 4);
+        store
+            .put(
+                PARTITION_TABLE_KEY.clone(),
+                &table,
+                Precondition::DoesNotExist,
+            )
+            .await?;
+        let mut schema = Schema::initial();
+        store
+            .put(
+                SCHEMA_INFORMATION_KEY.clone(),
+                &schema,
+                Precondition::DoesNotExist,
+            )
+            .await?;
+
+        let builder = MetadataBuilder::default();
+        let metadata = builder.to_metadata();
+        let manager = MetadataManager::new(builder, store.clone());
+        let writer = manager.writer();
+        spawn_metadata_manager(manager)?;
+        metadata
+            .wait_for_version(MetadataKind::PartitionTable, Version::MIN)
+            .await?;
+        metadata
+            .wait_for_version(MetadataKind::Schema, Version::MIN)
+            .await?;
+
+        // Several idle checks pass without a change.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(reads.count(&PARTITION_TABLE_KEY, Read::Value), 1);
+        assert!(reads.count(&PARTITION_TABLE_KEY, Read::Version) >= 4);
+        assert_eq!(reads.count(&SCHEMA_INFORMATION_KEY, Read::Value), 1);
+
+        // A change that no peer announced is fetched by the next idle check.
+        table.increment_version();
+        store
+            .put(
+                PARTITION_TABLE_KEY.clone(),
+                &table,
+                Precondition::MatchesVersion(Version::MIN),
+            )
+            .await?;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            metadata.wait_for_version(MetadataKind::PartitionTable, table.version()),
+        )
+        .await??;
+        assert_eq!(reads.count(&PARTITION_TABLE_KEY, Read::Value), 2);
+
+        // A schema this node wrote has no size until an idle check reads it back, once.
+        schema.touch();
+        store
+            .put(
+                SCHEMA_INFORMATION_KEY.clone(),
+                &schema,
+                Precondition::MatchesVersion(Version::MIN),
+            )
+            .await?;
+        writer.update(Arc::new(schema)).await?;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(reads.count(&SCHEMA_INFORMATION_KEY, Read::Value), 2);
+
+        Ok(())
+    }
+}
