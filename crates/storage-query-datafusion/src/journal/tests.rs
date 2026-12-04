@@ -235,6 +235,7 @@ async fn get_blob_output_entry() {
             raw_entry,
         ),
         &[],
+        true,
     )
     .unwrap();
     assert!(blob_id.is_some());

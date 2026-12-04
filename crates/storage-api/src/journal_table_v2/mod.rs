@@ -266,8 +266,9 @@ pub trait ReadJournalTable {
 pub trait WriteJournalTable {
     /// Related completion ids to this RawEntry, used to build the internal index.
     ///
-    /// Large contents may be stored in a blob, returned if so. The journal holds a reference to
-    /// it, released when the journal is deleted.
+    /// With `allow_blob`, large contents may be stored in a blob, returned if so; without it, the
+    /// content stays in the entry. The journal holds a reference to the blob, released when the
+    /// journal is deleted.
     ///
     /// An entry must be written only once: the blob id is derived from the invocation, the index
     /// and the append time. Writing the same index again with a large content would overwrite the
@@ -280,6 +281,7 @@ pub trait WriteJournalTable {
         index: EntryIndex,
         entry: &StoredRawEntry,
         related_completion_ids: &[CompletionId],
+        allow_blob: bool,
     ) -> Result<Option<BlobId>>;
 
     /// Writes an entry read from another journal as it is. A content blob is shared with that

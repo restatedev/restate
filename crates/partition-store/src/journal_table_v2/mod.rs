@@ -904,6 +904,7 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
         index: u32,
         entry: &StoredRawEntry,
         related_completion_ids: &[CompletionId],
+        allow_blob: bool,
     ) -> Result<Option<BlobId>> {
         self.assert_partition_key(invocation_id)?;
         put_journal_entry(
@@ -912,7 +913,8 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
             index,
             entry,
             related_completion_ids,
-            self.storage_features().is_journal_entry_blobs
+            allow_blob
+                && self.storage_features().is_journal_entry_blobs
                 && !self.settings().disable_journal_entry_blobs,
         )
     }
