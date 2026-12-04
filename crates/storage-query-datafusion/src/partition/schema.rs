@@ -53,5 +53,15 @@ define_table!(
 
         /// Current known metadata version
         partition_table_version: DataType::UInt32,
+
+        /// The restore that the partition starts from, if the cluster was restored from the
+        /// partition snapshots of another cluster. The same for all partitions of a restore.
+        restore_id: DataType::Utf8,
+
+        /// The snapshot repository of the cluster that the partition was restored from
+        restore_source: DataType::Utf8,
+
+        /// The snapshot of that repository that the partition starts from
+        restore_snapshot_id: DataType::Utf8,
     )
 );

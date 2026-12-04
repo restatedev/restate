@@ -45,6 +45,7 @@ use crate::snapshots::{
     CommitFenceRequest, LocalPartitionSnapshot, PartitionSnapshotStatus, SnapshotRepository,
     Snapshots,
 };
+use crate::start_progress::{StartPhase, StartProgress};
 use crate::{BuildError, OpenError, PartitionStore, SnapshotErrorKind};
 
 const PARTITION_CF_PREFIX: &str = "data-";
@@ -350,8 +351,14 @@ impl PartitionStoreManager {
         partition: &Partition,
         target_lsn: Option<Lsn>,
     ) -> Result<PartitionStore, OpenError> {
-        self.open_cancellable(partition, target_lsn, &[], &CancellationToken::new())
-            .await
+        self.open_cancellable(
+            partition,
+            target_lsn,
+            &[],
+            &CancellationToken::new(),
+            &StartProgress::default(),
+        )
+        .await
     }
 
     /// Like [`Self::open`], but aborts an in-progress snapshot download and returns
@@ -367,6 +374,9 @@ impl PartitionStoreManager {
     /// local store without it is replaced, a snapshot of the cluster's own repository must have
     /// it, and without either the pinned snapshot is imported and prepared. Such a partition
     /// never gets an empty store.
+    ///
+    /// `progress` learns when a snapshot is downloaded and imported, and how far the download
+    /// is.
     #[instrument(level = "error", skip_all, fields(partition_id = %partition.partition_id, cf_name = %partition.cf_name()))]
     pub async fn open_cancellable(
         &self,
@@ -374,7 +384,9 @@ impl PartitionStoreManager {
         target_lsn: Option<Lsn>,
         required_features: &[PartitionFeatureChange],
         cancellation: &CancellationToken,
+        progress: &StartProgress,
     ) -> Result<PartitionStore, OpenError> {
+        progress.enter(StartPhase::OpeningStore);
         let database = self.open_rocksdb(partition).await?;
 
         // If we already have the partition locally and it meets the fast-forward target and has the
@@ -447,6 +459,7 @@ impl PartitionStoreManager {
                 target_lsn,
                 snapshot_features,
                 cancellation,
+                progress,
             )
             .await;
         if snapshot_result.is_err() && cancellation.is_cancelled() {
@@ -467,6 +480,7 @@ impl PartitionStoreManager {
         match (snapshot_result, target_lsn) {
             (Ok(Some(snapshot)), None) => {
                 info!("Found partition snapshot, restoring it");
+                progress.enter(StartPhase::ImportingSnapshot);
                 let db = cell.import_cf(&mut state_guard, snapshot, database).await?;
                 check_descends_from(PartitionStore::from(db), restore)
             }
@@ -479,6 +493,7 @@ impl PartitionStoreManager {
                     %fast_forward_lsn,
                     "Found snapshot with LSN >= target LSN, dropping local partition store state",
                 );
+                progress.enter(StartPhase::ImportingSnapshot);
                 let db = cell.import_cf(&mut state_guard, snapshot, database).await?;
                 check_descends_from(PartitionStore::from(db), restore)
             }
@@ -497,11 +512,17 @@ impl PartitionStoreManager {
                     "Restoring the partition from its pinned snapshot"
                 );
                 let snapshot = self
-                    .download_pinned_snapshot(partition.partition_id, restore, cancellation)
+                    .download_pinned_snapshot(
+                        partition.partition_id,
+                        restore,
+                        cancellation,
+                        progress,
+                    )
                     .await;
                 if snapshot.is_err() && cancellation.is_cancelled() {
                     return Err(OpenError::Cancelled);
                 }
+                progress.enter(StartPhase::ImportingSnapshot);
                 let db = cell
                     .import_cf(&mut state_guard, snapshot?, database)
                     .await?;
@@ -561,6 +582,7 @@ impl PartitionStoreManager {
         partition_id: PartitionId,
         restore: &RestorePoint,
         cancellation: &CancellationToken,
+        progress: &StartProgress,
     ) -> anyhow::Result<LocalPartitionSnapshot> {
         let repository = {
             let mut source = self.restore_source.lock().await;
@@ -583,7 +605,7 @@ impl PartitionStoreManager {
             }
         };
         Ok(repository
-            .get_pinned(partition_id, &restore.snapshot, cancellation)
+            .get_pinned(partition_id, &restore.snapshot, cancellation, progress)
             .await?)
     }
 

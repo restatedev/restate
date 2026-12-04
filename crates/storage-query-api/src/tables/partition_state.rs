@@ -81,6 +81,29 @@ define_schema! {
             /// and a replica restored from a snapshot continues from the snapshot's.
             /// NULL while the partition doesn't track byte offsets.
             partition_store_byte_offset: Option<u64> => DataType::UInt64,
+            /// What the node does to start the processor: `waiting_to_retry`,
+            /// `opening_store`, `downloading_snapshot`, `importing_snapshot`,
+            /// `migrating_store` or `starting_processor`. NULL once the processor replays or
+            /// follows its log, and between two attempts to start it.
+            start_phase: Option<ReString> => DataType::Utf8,
+            /// When `start_phase` began.
+            start_phase_since: Option<MillisSinceEpoch> => TimestampMillisecond,
+            /// How often the processor failed in a row, counted until it reaches its log.
+            /// NULL unless the processor is starting.
+            start_failures: Option<u32> => DataType::UInt32,
+            /// Why the processor failed the last time, if `start_failures` isn't 0.
+            start_last_error: Option<ReString> => DataType::Utf8,
+            /// The snapshot that the start downloads or imports to create the partition
+            /// store from.
+            start_snapshot_id: Option<ReString> => DataType::Utf8,
+            /// Where that snapshot comes from: `repository` (the cluster's own snapshot
+            /// repository) or `restore_source` (the repository of the cluster that this one
+            /// was restored from).
+            start_snapshot_origin: Option<ReString> => DataType::Utf8,
+            /// The size of that snapshot's files in bytes.
+            start_snapshot_bytes: Option<u64> => DataType::UInt64,
+            /// How many of those bytes the node has downloaded.
+            start_snapshot_downloaded_bytes: Option<u64> => DataType::UInt64,
             /// Whether the row is a report: `reported` (the worker's own report),
             /// `node_unavailable` (no complete report from the node: it wasn't asked, or
             /// its request failed, timed out or broke off), `not_reported` (the node's

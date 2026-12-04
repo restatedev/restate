@@ -42,6 +42,7 @@ use restate_types::{GenerationalNodeId, Version};
 use super::mock_random_service_invocation;
 use crate::restore::{RESTORE_OUTBOX_JUMP, recover_restored_store};
 use crate::snapshots::{RestorePlan, SnapshotPartitionTask, SnapshotRepository};
+use crate::start_progress::{SnapshotOrigin, StartPhase, StartProgress};
 use crate::{OpenError, PartitionStore, PartitionStoreManager};
 
 const OUTBOX_SEQ: u64 = 7;
@@ -329,8 +330,18 @@ async fn partition_is_restored_from_its_pinned_snapshot() -> anyhow::Result<()> 
 
     // The first open imports the pinned snapshot and prepares it. The state of the partition
     // itself is kept: what it applied from other partitions and what it has left to send.
-    let mut store = manager.open(&partition, None).await?;
+    let progress = StartProgress::default();
+    let mut store = manager
+        .open_cancellable(&partition, None, &[], &CancellationToken::new(), &progress)
+        .await?;
     assert_eq!(restored_state(&mut store).await?, restored);
+    // An observer of the open saw where the store came from.
+    let report = progress.report().expect("the open reported its steps");
+    assert_eq!(report.phase, StartPhase::ImportingSnapshot);
+    let imported = report.snapshot.expect("the import names its snapshot");
+    assert_eq!(imported.snapshot_id, pinned.snapshot_id);
+    assert_eq!(imported.origin, SnapshotOrigin::RestoreSource);
+    assert_eq!(imported.downloaded_bytes, imported.total_bytes);
     assert_eq!(
         store
             .get_dedup_sequence_number(&ProducerId::Partition(PartitionId::from(9)))
@@ -363,7 +374,12 @@ async fn partition_is_restored_from_its_pinned_snapshot() -> anyhow::Result<()> 
     // is replaced by the pinned snapshot again. Nothing is prepared twice.
     let unprepared = env
         .source_repository
-        .get_pinned(partition.partition_id, &pinned, &CancellationToken::new())
+        .get_pinned(
+            partition.partition_id,
+            &pinned,
+            &CancellationToken::new(),
+            &StartProgress::default(),
+        )
         .await?;
     let mut store = manager.open_from_snapshot(&partition, unprepared).await?;
     assert_eq!(store.get_restore_marker()?, None);

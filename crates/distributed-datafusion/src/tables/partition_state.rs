@@ -52,7 +52,7 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 
-use restate_core::Metadata;
+use restate_core::{Metadata, ShutdownError};
 use restate_platform::sync::Mutex;
 use restate_storage_query_api::tables::partition_state::PartitionState;
 use restate_storage_query_api::{NodeWarning, NodeWarnings};
@@ -65,7 +65,7 @@ use restate_types::nodes_config::Role;
 use restate_types::partitions::state::PartitionReplicaSetStates;
 use restate_types::{GenerationalNodeId, PlainNodeId};
 use restate_util_string::{ReString, ToReString};
-use restate_worker_api::ProcessorsManagerHandle;
+use restate_worker_api::{PartitionStartProgress, ProcessorsManagerHandle};
 
 use crate::QuerySource;
 use crate::node_fan_out::{NodeFanOutExecutionPlan, TargetNode};
@@ -86,6 +86,19 @@ impl QuerySource for PartitionStateReports {
         ReString::from_static("partition_state_reports")
     }
 }
+
+/// The columns about the start of a processor. They aren't part of the status that the
+/// processor manager reports, and are asked for only when a query reads one of them.
+const START_COLUMNS: [&str; 8] = [
+    "start_phase",
+    "start_phase_since",
+    "start_failures",
+    "start_last_error",
+    "start_snapshot_id",
+    "start_snapshot_origin",
+    "start_snapshot_bytes",
+    "start_snapshot_downloaded_bytes",
+];
 
 const REPORTED: &str = "reported";
 const NODE_UNAVAILABLE: &str = "node_unavailable";
@@ -668,13 +681,25 @@ impl Scan for ReportsScanner {
         let processors = self.processors.clone();
         let node_id = self.metadata.my_node_id();
         let timeout = report_timeout();
+        let reads_start = START_COLUMNS
+            .iter()
+            .any(|column| projection.column_with_name(column).is_some());
         let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&projection), 2);
         let tx = stream.tx();
         stream.spawn(async move {
             // A manager that is alive but stuck fails this scan on its own, even if
             // the coordinator's cancellation never arrives.
-            let state = match tokio::time::timeout(timeout, processors.get_state()).await {
-                Ok(Ok(state)) => state,
+            let report = async {
+                let state = processors.get_state().await?;
+                let starts = if reads_start {
+                    processors.get_start_progress().await?
+                } else {
+                    BTreeMap::new()
+                };
+                Ok::<_, ShutdownError>((state, starts))
+            };
+            let (state, starts) = match tokio::time::timeout(timeout, report).await {
+                Ok(Ok(report)) => report,
                 Ok(Err(err)) => {
                     return Err(datafusion::error::DataFusionError::External(err.into()));
                 }
@@ -686,7 +711,13 @@ impl Scan for ReportsScanner {
             };
             let mut builder = PartitionStateBuilder::new(projection);
             for (partition, status) in state.iter().take(limit.unwrap_or(usize::MAX)) {
-                append_partition_row(&mut builder, node_id, *partition, status);
+                append_partition_row(
+                    &mut builder,
+                    node_id,
+                    *partition,
+                    status,
+                    starts.get(partition),
+                );
                 if builder.num_rows() >= batch_size && tx.send(builder.finish()).await.is_err() {
                     return Ok(());
                 }
@@ -705,8 +736,25 @@ fn append_partition_row(
     node_id: GenerationalNodeId,
     partition_id: PartitionId,
     state: &PartitionProcessorStatus,
+    start: Option<&PartitionStartProgress>,
 ) {
     let mut row = builder.row();
+    if let Some(start) = start {
+        row.start_failures(start.failed_attempts);
+        if let Some(error) = &start.last_error {
+            row.fmt_start_last_error(error);
+        }
+        if let Some(progress) = &start.progress {
+            row.fmt_start_phase(progress.phase);
+            row.start_phase_since(progress.since.as_u64() as i64);
+            if let Some(snapshot) = &progress.snapshot {
+                row.fmt_start_snapshot_id(snapshot.snapshot_id);
+                row.fmt_start_snapshot_origin(snapshot.origin);
+                row.start_snapshot_bytes(snapshot.total_bytes);
+                row.start_snapshot_downloaded_bytes(snapshot.downloaded_bytes);
+            }
+        }
+    }
     row.partition_id(u32::from(partition_id));
     row.fmt_plain_node_id(node_id.as_plain());
     row.fmt_gen_node_id(node_id);

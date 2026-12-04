@@ -865,9 +865,28 @@ async fn shared_tables_preserve_v1_contracts_with_v2_metadata_strings() {
             .schema()
             .fields()
             .to_vec();
-        // V2's `partition_state` adds `report` after V1's columns.
+        // V2's `partition_state` adds columns after V1's: how far the start of a processor
+        // is, which only the processor's node knows, and `report`.
         if name == "partition_state" {
-            assert_eq!(actual.pop().unwrap().name(), "report");
+            let added: Vec<_> = actual
+                .split_off(expected.len())
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            assert_eq!(
+                added,
+                [
+                    "start_phase",
+                    "start_phase_since",
+                    "start_failures",
+                    "start_last_error",
+                    "start_snapshot_id",
+                    "start_snapshot_origin",
+                    "start_snapshot_bytes",
+                    "start_snapshot_downloaded_bytes",
+                    "report",
+                ]
+            );
         }
         assert_eq!(
             actual, expected,

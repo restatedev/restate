@@ -10,7 +10,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt};
@@ -54,6 +53,7 @@ use super::{
 use crate::metric_definitions::{
     SNAPSHOT_DOWNLOAD_BYTES, SNAPSHOT_DOWNLOAD_INFLIGHT, SNAPSHOT_UPLOAD_BYTES,
 };
+use crate::start_progress::{SnapshotOrigin, StartProgress};
 
 /// Provides read and write access to the long-term partition snapshot storage destination.
 ///
@@ -906,8 +906,13 @@ impl SnapshotRepository {
             return Ok(None);
         };
         Ok(Some(
-            self.get_snapshot(partition_id, latest, cancellation)
-                .await?,
+            self.get_snapshot(
+                partition_id,
+                latest,
+                cancellation,
+                &StartProgress::default(),
+            )
+            .await?,
         ))
     }
 
@@ -916,17 +921,21 @@ impl SnapshotRepository {
     ///
     /// If `cancellation` fires mid-download, in-flight downloads are aborted and drained before
     /// the staging directory is removed, and an error is returned.
+    ///
+    /// `progress` learns which snapshot is downloaded and how far the download is.
     pub(crate) async fn get_snapshot(
         &self,
         partition_id: PartitionId,
         snapshot_ref: &SnapshotReference,
         cancellation: &CancellationToken,
+        progress: &StartProgress,
     ) -> Result<LocalPartitionSnapshot, GetSnapshotError> {
         self.download(
             partition_id,
             snapshot_ref.snapshot_id,
             &snapshot_ref.path,
             cancellation,
+            progress,
         )
         .await
     }
@@ -938,9 +947,16 @@ impl SnapshotRepository {
         partition_id: PartitionId,
         pinned: &PinnedSnapshot,
         cancellation: &CancellationToken,
+        progress: &StartProgress,
     ) -> Result<LocalPartitionSnapshot, GetSnapshotError> {
-        self.download(partition_id, pinned.snapshot_id, &pinned.path, cancellation)
-            .await
+        self.download(
+            partition_id,
+            pinned.snapshot_id,
+            &pinned.path,
+            cancellation,
+            progress,
+        )
+        .await
     }
 
     #[instrument(level = "error", skip_all, fields(%partition_id, %snapshot_id))]
@@ -950,6 +966,7 @@ impl SnapshotRepository {
         snapshot_id: SnapshotId,
         path: &str,
         cancellation: &CancellationToken,
+        progress: &StartProgress,
     ) -> Result<LocalPartitionSnapshot, GetSnapshotError> {
         let _inflight = InflightGuard::new(metrics::gauge!(SNAPSHOT_DOWNLOAD_INFLIGHT));
 
@@ -1002,7 +1019,14 @@ impl SnapshotRepository {
             "Downloading partition snapshot"
         );
         let started = Instant::now();
-        let downloaded = Arc::new(AtomicU64::new(0));
+        progress.begin_download(
+            snapshot_metadata.snapshot_id,
+            match self.identity {
+                RepositoryIdentity::Own => SnapshotOrigin::Repository,
+                RepositoryIdentity::Source(_) => SnapshotOrigin::RestoreSource,
+            },
+            size.as_u64(),
+        );
 
         let directory = snapshot_dir.path().to_string_lossy().to_string();
         let concurrency_limiter = Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY_LIMIT));
@@ -1024,7 +1048,7 @@ impl SnapshotRepository {
             let snapshot_id = snapshot_metadata.snapshot_id;
             let snapshot_filename = filename.to_owned();
             let downloaded_bytes = metrics::counter!(SNAPSHOT_DOWNLOAD_BYTES);
-            let downloaded = Arc::clone(&downloaded);
+            let progress = progress.clone();
 
             let handle = downloads.build_task().name(filename).spawn(async move {
                 let _permit = concurrency_limiter.acquire().await.map_err(GetSnapshotError::unavailable)?;
@@ -1037,7 +1061,7 @@ impl SnapshotRepository {
                         .into_stream()
                         .inspect_ok(|chunk| {
                             downloaded_bytes.increment(chunk.len() as u64);
-                            downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            progress.add_downloaded(chunk.len() as u64);
                         }),
                 );
 
@@ -1081,7 +1105,7 @@ impl SnapshotRepository {
                 }
                 next = downloads.join_next() => next,
                 _ = progress_log.tick() => {
-                    let downloaded = downloaded.load(Ordering::Relaxed);
+                    let downloaded = progress.downloaded_bytes();
                     debug!(
                         downloaded = %ByteCount::from(downloaded),
                         %size,
@@ -1513,6 +1537,7 @@ mod tests {
     use super::{
         PartitionSnapshotMetadata, SnapshotCompatibility, SnapshotDir, SnapshotFormatVersion,
     };
+    use crate::start_progress::{SnapshotDownload, SnapshotOrigin, StartPhase, StartProgress};
 
     /// Wraps an in-memory store, counting single puts and multipart uploads and their parts.
     #[derive(Debug, Default)]
@@ -1839,14 +1864,24 @@ mod tests {
         let candidates = repository.get_snapshot_candidates(PartitionId::MIN).await?;
         assert!(
             repository
-                .get_snapshot(PartitionId::MIN, &candidates[0], &cancelled)
+                .get_snapshot(
+                    PartitionId::MIN,
+                    &candidates[0],
+                    &cancelled,
+                    &StartProgress::default(),
+                )
                 .await
                 .is_err()
         );
         assert!(std::fs::read_dir(&staging_dir)?.next().is_none());
 
         let latest = repository
-            .get_snapshot(PartitionId::MIN, &candidates[0], &CancellationToken::new())
+            .get_snapshot(
+                PartitionId::MIN,
+                &candidates[0],
+                &CancellationToken::new(),
+                &StartProgress::default(),
+            )
             .await?;
         assert_eq!(latest.min_applied_lsn, snapshot2.min_applied_lsn);
         let local_path = latest.base_dir.path().to_string_lossy().to_string();
@@ -2071,11 +2106,35 @@ mod tests {
 
         let candidates = repository.get_snapshot_candidates(PartitionId::MIN).await?;
         let started = tokio::time::Instant::now();
-        let downloaded = repository
-            .get_snapshot(PartitionId::MIN, &candidates[0], &CancellationToken::new())
-            .await?;
-        assert_eq!(downloaded.min_applied_lsn, Lsn::new(1000));
-        assert!(started.elapsed() >= DOWNLOAD_PROGRESS_LOG_INTERVAL * 2);
+        let progress = StartProgress::default();
+        let cancellation = CancellationToken::new();
+        let download =
+            repository.get_snapshot(PartitionId::MIN, &candidates[0], &cancellation, &progress);
+        // an observer sees the download while the snapshot's file is under way
+        let observer = async {
+            tokio::time::sleep(DOWNLOAD_PROGRESS_LOG_INTERVAL * 4).await;
+            progress.report()
+        };
+        let (downloaded, under_way) = tokio::join!(download, observer);
+        assert_eq!(downloaded?.min_applied_lsn, Lsn::new(1000));
+        assert!(started.elapsed() >= DOWNLOAD_PROGRESS_LOG_INTERVAL * 5);
+
+        let expected = SnapshotDownload {
+            snapshot_id: snapshot.snapshot_id,
+            origin: SnapshotOrigin::Repository,
+            total_bytes: 13,
+            downloaded_bytes: 0,
+        };
+        let under_way = under_way.expect("the download reported that it began");
+        assert_eq!(under_way.phase, StartPhase::DownloadingSnapshot);
+        assert_eq!(under_way.snapshot, Some(expected));
+        assert_eq!(
+            progress.report().unwrap().snapshot,
+            Some(SnapshotDownload {
+                downloaded_bytes: 13,
+                ..expected
+            })
+        );
 
         Ok(())
     }
@@ -2083,6 +2142,7 @@ mod tests {
     #[restate_core::test]
     async fn download_snapshot_falls_back_to_older_when_latest_fails() -> anyhow::Result<()> {
         let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let progress = StartProgress::default();
 
         let snapshots_destination = tempdir()?;
         let destination = Url::from_file_path(snapshots_destination.path())
@@ -2107,7 +2167,13 @@ mod tests {
         // An empty repository is "no snapshot present", not an error.
         assert!(
             snapshots
-                .download_snapshot(PartitionId::MIN, None, &[], &CancellationToken::new())
+                .download_snapshot(
+                    PartitionId::MIN,
+                    None,
+                    &[],
+                    &CancellationToken::new(),
+                    &progress
+                )
                 .await?
                 .is_none()
         );
@@ -2134,7 +2200,13 @@ mod tests {
 
         // Happy path: the latest snapshot is restored.
         let restored = snapshots
-            .download_snapshot(PartitionId::MIN, None, &[], &CancellationToken::new())
+            .download_snapshot(
+                PartitionId::MIN,
+                None,
+                &[],
+                &CancellationToken::new(),
+                &progress,
+            )
             .await?
             .expect("a snapshot is available");
         assert_eq!(restored.min_applied_lsn, Lsn::new(3000));
@@ -2146,6 +2218,7 @@ mod tests {
                 Some(Lsn::new(2500)),
                 &[],
                 &CancellationToken::new(),
+                &progress,
             )
             .await?
             .expect("latest snapshot satisfies the target LSN");
@@ -2158,6 +2231,7 @@ mod tests {
                 None,
                 &[PartitionFeatureChange::EnableJournalV2],
                 &CancellationToken::new(),
+                &progress,
             )
             .await?
             .expect("snapshot A has journal_v2");
@@ -2169,6 +2243,7 @@ mod tests {
                     None,
                     &[PartitionFeatureChange::EnableByteOffsets],
                     &CancellationToken::new(),
+                    &progress
                 )
                 .await?
                 .is_none()
@@ -2181,7 +2256,8 @@ mod tests {
                     PartitionId::MIN,
                     Some(Lsn::new(5000)),
                     &[],
-                    &CancellationToken::new()
+                    &CancellationToken::new(),
+                    &progress,
                 )
                 .await?
                 .is_none()
@@ -2197,7 +2273,13 @@ mod tests {
             std::os::unix::fs::symlink(&sst, &sst)?;
             assert!(
                 snapshots
-                    .download_snapshot(PartitionId::MIN, None, &[], &CancellationToken::new())
+                    .download_snapshot(
+                        PartitionId::MIN,
+                        None,
+                        &[],
+                        &CancellationToken::new(),
+                        &progress
+                    )
                     .await
                     .is_err()
             );
@@ -2208,7 +2290,13 @@ mod tests {
         // Corrupt the latest by removing its data file; the download must fall back to A.
         std::fs::remove_file(sst_path(&snapshot_b))?;
         let restored = snapshots
-            .download_snapshot(PartitionId::MIN, None, &[], &CancellationToken::new())
+            .download_snapshot(
+                PartitionId::MIN,
+                None,
+                &[],
+                &CancellationToken::new(),
+                &progress,
+            )
             .await?
             .expect("falls back to the older snapshot");
         assert_eq!(restored.min_applied_lsn, Lsn::new(2000));
@@ -2217,7 +2305,13 @@ mod tests {
         std::fs::remove_file(sst_path(&snapshot_a))?;
         assert!(
             snapshots
-                .download_snapshot(PartitionId::MIN, None, &[], &CancellationToken::new())
+                .download_snapshot(
+                    PartitionId::MIN,
+                    None,
+                    &[],
+                    &CancellationToken::new(),
+                    &progress
+                )
                 .await
                 .is_err()
         );

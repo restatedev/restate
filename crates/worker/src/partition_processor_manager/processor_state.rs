@@ -17,6 +17,7 @@ use ulid::Ulid;
 
 use restate_core::network::ShardSender;
 use restate_partition_store::snapshots::CommitFenceRequest;
+use restate_partition_store::start_progress::{StartProgress, StartProgressReport};
 use restate_types::cluster::cluster_state::{
     BrokenReason, PartitionProcessorStatus, ReplayStatus, RunMode,
 };
@@ -401,6 +402,20 @@ impl ProcessorState {
         }
     }
 
+    /// What the start of the processor does, while the processor has not reached its log:
+    /// `Some(None)` if the start has not taken its first step. `None` once the processor
+    /// replays or follows its log, and when there is nothing to start.
+    pub fn start_progress(&self) -> Option<Option<StartProgressReport>> {
+        match self {
+            ProcessorState::Starting { .. } => Some(None),
+            ProcessorState::Started {
+                processor: Some(processor),
+                ..
+            } if !processor.reached_log() => Some(processor.start_progress.report()),
+            _ => None,
+        }
+    }
+
     /// The Partition Processor is in a state in which it is acceptable to create and publish
     /// snapshots. Since we generally don't want newer snapshots to move backwards in applied LSN,
     /// the current implementation checks whether the processor is fully caught up with the log.
@@ -438,6 +453,7 @@ pub struct StartedProcessor {
     watch_rx: watch::Receiver<PartitionProcessorStatus>,
     commit_fence_tx: mpsc::Sender<CommitFenceRequest>,
     query: QueryAdmission,
+    start_progress: StartProgress,
 }
 
 /// The manager's side of a processor's query admission: the bounded queue of
@@ -466,7 +482,20 @@ impl StartedProcessor {
             watch_rx,
             commit_fence_tx,
             query,
+            start_progress: StartProgress::default(),
         }
+    }
+
+    /// The processor's start notes in `start_progress` what it does.
+    pub fn with_start_progress(mut self, start_progress: StartProgress) -> Self {
+        self.start_progress = start_progress;
+        self
+    }
+
+    /// Whether the processor got as far as its log, which it replays or follows from then on.
+    /// Until then it is still starting.
+    pub fn reached_log(&self) -> bool {
+        self.watch_rx.borrow().replay_status != ReplayStatus::Starting
     }
 
     /// Whether the processor admits query reads yet. Tests only.
@@ -626,6 +655,58 @@ mod query_tests {
                 partition: PartitionId::MIN,
                 reason: "AheadOfLog".into()
             })
+        );
+    }
+}
+
+#[cfg(test)]
+mod start_progress_tests {
+    use restate_partition_store::start_progress::StartPhase;
+
+    use super::*;
+
+    /// The start of a processor is reported from the first attempt until the processor
+    /// replays or follows its log.
+    #[test]
+    fn start_is_reported_until_the_processor_reaches_its_log() {
+        let starting = ProcessorState::starting(RunMode::Follower, None);
+        assert_eq!(starting.start_progress(), Some(None));
+
+        let start_progress = StartProgress::default();
+        let (status_tx, status_rx) = watch::channel(PartitionProcessorStatus::default());
+        let processor = StartedProcessor::new(
+            CancellationToken::new(),
+            KeyRange::FULL,
+            watch::channel(TargetLeaderState::Follower).0,
+            ShardSender::new().0,
+            status_rx,
+            mpsc::channel(1).0,
+            QueryAdmission {
+                requests: mpsc::channel(1).0,
+                ready: watch::channel(QueryReadiness::Initializing).1,
+            },
+        )
+        .with_start_progress(start_progress.clone());
+        let mut state = ProcessorState::started(processor, Instant::now(), None);
+        assert_eq!(state.start_progress(), Some(None));
+
+        start_progress.enter(StartPhase::OpeningStore);
+        let report = state
+            .start_progress()
+            .flatten()
+            .expect("the start took a step");
+        assert_eq!(report.phase, StartPhase::OpeningStore);
+
+        for reached in [ReplayStatus::CatchingUp, ReplayStatus::Active] {
+            status_tx.send_modify(|status| status.replay_status = reached);
+            assert_eq!(state.start_progress(), None);
+        }
+
+        state.stop();
+        assert_eq!(state.start_progress(), None);
+        assert_eq!(
+            ProcessorState::broken(BrokenReason::AheadOfLog).start_progress(),
+            None
         );
     }
 }

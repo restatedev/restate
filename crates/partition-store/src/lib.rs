@@ -51,6 +51,7 @@ pub mod restore;
 pub mod scan;
 pub mod service_status_table;
 pub mod snapshots;
+pub mod start_progress;
 pub mod state_table;
 pub mod stats;
 mod status_lanes;

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::partition_db::State;
+use crate::start_progress::StartProgress;
 use crate::{CommitFence, PartitionStore, SnapshotError, SnapshotErrorKind};
 
 pub use self::metadata::*;
@@ -178,6 +179,7 @@ impl Snapshots {
         target_lsn: Option<Lsn>,
         required_features: &[PartitionFeatureChange],
         cancellation: &CancellationToken,
+        progress: &StartProgress,
     ) -> anyhow::Result<Option<LocalPartitionSnapshot>> {
         use crate::metric_definitions::{SNAPSHOT_DOWNLOAD_DURATION, SNAPSHOT_DOWNLOAD_FAILED};
 
@@ -193,6 +195,7 @@ impl Snapshots {
             target_lsn,
             required_features,
             cancellation,
+            progress,
         )
         .await;
         metrics::histogram!(SNAPSHOT_DOWNLOAD_DURATION).record(start.elapsed().as_secs_f64());
@@ -208,6 +211,7 @@ impl Snapshots {
         target_lsn: Option<Lsn>,
         required_features: &[PartitionFeatureChange],
         cancellation: &CancellationToken,
+        progress: &StartProgress,
     ) -> anyhow::Result<Option<LocalPartitionSnapshot>> {
         use crate::metric_definitions::SNAPSHOT_DOWNLOAD_FALLBACK;
 
@@ -261,7 +265,7 @@ impl Snapshots {
         let mut last_error: Option<anyhow::Error> = None;
         for (i, snapshot_ref) in candidates.iter().enumerate() {
             match repository
-                .get_snapshot(partition_id, snapshot_ref, cancellation)
+                .get_snapshot(partition_id, snapshot_ref, cancellation, progress)
                 .await
             {
                 Ok(snapshot) => {

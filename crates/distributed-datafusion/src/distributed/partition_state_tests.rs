@@ -24,18 +24,25 @@ use tokio::sync::watch;
 use restate_core::TaskCenter;
 use restate_core::network::transport_connector::test_util::MockConnector;
 use restate_core::test_env::{TestCoreEnv, TestCoreEnvBuilder, create_mock_nodes_config};
+use restate_partition_store::start_progress::{
+    SnapshotDownload, SnapshotOrigin, StartPhase, StartProgressReport,
+};
 use restate_storage_query_api::{QueryOptions, QuerySession, SessionOptions};
 use restate_types::cluster::cluster_state::PartitionProcessorStatus;
 use restate_types::cluster_state::NodeState;
 use restate_types::identifiers::PartitionId;
+use restate_types::identifiers::SnapshotId;
 use restate_types::logs::{Lsn, SequenceNumber};
 use restate_types::nodes_config::Role;
 use restate_types::partition_table::PartitionTable;
 use restate_types::partitions::state::{
     LeadershipState, MemberState, PartitionReplicaSetStates, ReplicaSetState,
 };
+use restate_types::time::MillisSinceEpoch;
 use restate_types::{GenerationalNodeId, PlainNodeId, Version};
-use restate_worker_api::{ProcessorsManagerCommand, ProcessorsManagerHandle};
+use restate_worker_api::{
+    PartitionStartProgress, ProcessorsManagerCommand, ProcessorsManagerHandle,
+};
 
 use crate::context::DataFusionQueryEngine;
 use crate::source_registry::SourceRegistry;
@@ -46,8 +53,32 @@ use super::DistributedQueryServer;
 use super::tests::{TestInvokers, UnusedRuleBook, environment};
 
 /// A partition processor manager answering every state request with `state`, or
-/// never answering without one.
+/// never answering without one. Its partition 3 is still starting.
 fn manager(state: Option<&[u16]>) -> ProcessorsManagerHandle {
+    manager_asked_for_starts(state, true)
+}
+
+/// The start that [`manager`] reports for its partition 3: it downloads a snapshot, after
+/// two failures.
+fn start_of_partition_3() -> PartitionStartProgress {
+    PartitionStartProgress {
+        progress: Some(StartProgressReport {
+            phase: StartPhase::DownloadingSnapshot,
+            since: MillisSinceEpoch::new(1_000),
+            snapshot: Some(SnapshotDownload {
+                snapshot_id: SnapshotId::from_parts(1, 2),
+                origin: SnapshotOrigin::RestoreSource,
+                total_bytes: 100,
+                downloaded_bytes: 40,
+            }),
+        }),
+        failed_attempts: 2,
+        last_error: Some("no snapshot".to_owned()),
+    }
+}
+
+/// Like [`manager`]. Unless `starts`, it must not be asked how far its starts are.
+fn manager_asked_for_starts(state: Option<&[u16]>, starts: bool) -> ProcessorsManagerHandle {
     let state: Option<BTreeMap<_, _>> = state.map(|partitions| {
         partitions
             .iter()
@@ -61,10 +92,21 @@ fn manager(state: Option<&[u16]>) -> ProcessorsManagerHandle {
             return std::future::pending().await;
         };
         while let Some(command) = receiver.recv().await {
-            let ProcessorsManagerCommand::GetState(reply) = command else {
-                panic!("expected a state request");
-            };
-            let _ = reply.send(state.clone());
+            match command {
+                ProcessorsManagerCommand::GetState(reply) => {
+                    let _ = reply.send(state.clone());
+                }
+                ProcessorsManagerCommand::GetStartProgress(reply) if starts => {
+                    let _ = reply.send(
+                        state
+                            .keys()
+                            .filter(|partition| **partition == PartitionId::from(3))
+                            .map(|partition| (*partition, start_of_partition_3()))
+                            .collect(),
+                    );
+                }
+                _ => panic!("expected a state request"),
+            }
         }
     });
     ProcessorsManagerHandle::new(commands, Arc::new(UnusedRuleBook), TestInvokers::empty())
@@ -315,6 +357,46 @@ async fn partition_state_reconciles_worker_reports() {
         ],
         ["3", "N1", "N1:1"]
     );
+    // The start of a processor comes from the manager too, for the partitions that start.
+    let start = |row_index| {
+        [
+            "start_phase",
+            "start_failures",
+            "start_last_error",
+            "start_snapshot_origin",
+            "start_snapshot_bytes",
+            "start_snapshot_downloaded_bytes",
+        ]
+        .map(|column| row(column, row_index))
+    };
+    assert_eq!(start(0), ["", "", "", "", "", ""]);
+    assert_eq!(
+        start(1),
+        [
+            "downloading_snapshot",
+            "2",
+            "no snapshot",
+            "restore_source",
+            "100",
+            "40"
+        ]
+    );
+    assert_eq!(
+        row("start_snapshot_id", 1),
+        SnapshotId::from_parts(1, 2).to_string()
+    );
+    assert_eq!(row("start_phase_since", 1), "1970-01-01T00:00:01Z");
+    // A scan that reads none of these columns doesn't ask the manager for them.
+    let without_starts = reports_schema().project(&[0, 1]).map(Arc::new).unwrap();
+    let batches = PartitionStateTable::create_reports_scanner(
+        manager_asked_for_starts(Some(&[0, 3]), false),
+        coordinator.metadata.clone(),
+    )
+    .scan(without_starts, &[], 128, None)
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(batches[0].num_rows(), 2);
     let started = tokio::time::Instant::now();
     let stuck = scan(manager(None)).await.unwrap_err().to_string();
     assert!(stuck.contains("didn't answer within 3s"), "{stuck}");
@@ -417,6 +499,19 @@ async fn partition_state_reconciles_worker_reports() {
             ("N8", "not asked: not a worker in the nodes configuration"),
             ("N9", "wrong owner"),
         ],
+    );
+
+    // The replicas that are still starting, with what each node does and why it failed.
+    let sql = "SELECT partition_id, plain_node_id, start_phase, start_failures, \
+        start_last_error, start_snapshot_downloaded_bytes, start_snapshot_bytes \
+        FROM partition_state WHERE start_phase IS NOT NULL";
+    let (rows, _) = rows_and_warnings(session.as_ref(), sql).await;
+    assert_eq!(
+        rows,
+        strings(&[
+            "3|N1|downloading_snapshot|2|no snapshot|40|100",
+            "3|N7|downloading_snapshot|2|no snapshot|40|100",
+        ])
     );
     let plan = explain(sql).await;
     assert!(

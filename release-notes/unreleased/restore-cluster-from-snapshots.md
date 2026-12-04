@@ -54,6 +54,11 @@ missing:
    `restatectl snapshots create-snapshot`. Once every partition has a snapshot in the new repository, the
    cluster no longer reads from the repository it was restored from.
 
+How far the restore is can be queried, see the release note about the progress of starting a
+partition: the `partitions` table shows where every partition is restored from, and the
+`partition_state` table shows the replicas that still download their snapshot and the ones that
+fail to.
+
 Keep in mind:
 
 - The restored cluster continues the invocations in the snapshots. It calls the registered

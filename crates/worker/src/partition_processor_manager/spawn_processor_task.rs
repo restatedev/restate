@@ -17,6 +17,7 @@ use tracing::{debug, info, instrument, warn};
 use restate_core::network::{ShardSender, TransportConnect};
 use restate_core::{MetadataWriter, RuntimeTaskHandle, TaskCenter, TaskKind, cancellation_token};
 use restate_ingestion_client::IngestionClient;
+use restate_partition_store::start_progress::{StartPhase, StartProgress};
 use restate_partition_store::{MigrationError, PartitionStoreManager};
 use restate_platform::prelude::ReString;
 use restate_types::cluster::cluster_state::PartitionProcessorStatus;
@@ -131,6 +132,7 @@ where
         }
         let (query_tx, query_rx) = mpsc::channel(QUERY_ADMISSION_QUEUE);
         let (query_ready_tx, query_ready_rx) = watch::channel(QueryReadiness::Initializing);
+        let start_progress = StartProgress::default();
 
         let key_range = partition.key_range;
 
@@ -139,10 +141,12 @@ where
             task_name,
             Some(partition.partition_id),
             {
+                let start_progress = start_progress.clone();
                 move || async move {
                     let cancellation = cancellation_token();
                     let wait_for_delay = async {
                         if let Some(delay) = delay {
+                            start_progress.enter(StartPhase::WaitingToRetry);
                             tokio::time::sleep(delay).await;
                         }
                     };
@@ -164,7 +168,13 @@ where
                     // replacement processor cannot race the abandoned open. Snapshot downloads
                     // observe the cancellation token and stop early.
                     let partition_store = partition_store_manager
-                        .open_cancellable(&partition, fast_forward_lsn, REQUIRED_PARTITION_FEATURES, &cancellation)
+                        .open_cancellable(
+                            &partition,
+                            fast_forward_lsn,
+                            REQUIRED_PARTITION_FEATURES,
+                            &cancellation,
+                            &start_progress,
+                        )
                         .await;
 
                     if cancellation.is_cancelled() {
@@ -188,6 +198,7 @@ where
                         return Err(ProcessorError::from(seal));
                     }
 
+                    start_progress.enter(StartPhase::MigratingStore);
                     // Verify local feature compatibility before decoding the FSM and finish any
                     // physical migration before its table-specific caches are constructed. Only
                     // this local partition copy is migrated; inactive replicas can remain on an
@@ -236,6 +247,7 @@ where
                         }
                     }
 
+                    start_progress.enter(StartPhase::StartingProcessor);
                     // A cluster that was restored from partition snapshots gets its schema and
                     // rule book back from the partitions.
                     if partition.restore_point().is_some() {
@@ -285,7 +297,8 @@ where
                 requests: query_tx,
                 ready: query_ready_rx,
             },
-        );
+        )
+        .with_start_progress(start_progress);
 
         Ok((state, root_task_handle))
     }

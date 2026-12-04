@@ -386,8 +386,11 @@ async fn partition_scopes_share_layouts_and_cancel_idle_consumers() {
                         let _ = reply.send(Default::default());
                         continue;
                     }
-                    Some(ProcessorsManagerCommand::GetLatestSnapshots(_)) => {
-                        unreachable!("reads don't ask for the latest snapshots")
+                    Some(
+                        ProcessorsManagerCommand::GetLatestSnapshots(_)
+                        | ProcessorsManagerCommand::GetStartProgress(_),
+                    ) => {
+                        unreachable!("reads ask for neither snapshots nor starts")
                     }
                 };
                 admitted_reads += 1;
@@ -758,8 +761,11 @@ async fn an_abandoned_read_can_admit_after_its_query_ended() {
                         let _ = reply.send(Default::default());
                         continue;
                     }
-                    Some(ProcessorsManagerCommand::GetLatestSnapshots(_)) => {
-                        unreachable!("reads don't ask for the latest snapshots")
+                    Some(
+                        ProcessorsManagerCommand::GetLatestSnapshots(_)
+                        | ProcessorsManagerCommand::GetStartProgress(_),
+                    ) => {
+                        unreachable!("reads ask for neither snapshots nor starts")
                     }
                 };
                 let (admitted, partition) = (execution(&request.metadata), request.partition);

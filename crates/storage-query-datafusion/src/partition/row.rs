@@ -49,4 +49,9 @@ pub(crate) fn append_partition_row(
 
     row.fmt_leader_epoch(leadership.current_leader_epoch);
     row.partition_table_version(ver.into());
+    if let Some(restore) = partition.restore_point() {
+        row.fmt_restore_id(restore.restore_id);
+        row.restore_source(&restore.source.location);
+        row.fmt_restore_snapshot_id(restore.snapshot.snapshot_id);
+    }
 }

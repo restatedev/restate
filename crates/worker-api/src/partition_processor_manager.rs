@@ -19,6 +19,7 @@ use restate_core::ShutdownError;
 use restate_limiter::rule_book::RuleBookObserver;
 use restate_partition_store::ReadSnapshot;
 use restate_partition_store::snapshots::PartitionSnapshotStatus;
+use restate_partition_store::start_progress::StartProgressReport;
 use restate_storage_query_api::QueryMetadata;
 use restate_types::sharding::KeyRange;
 use restate_types::{cluster::cluster_state::PartitionProcessorStatus, identifiers::PartitionId};
@@ -35,7 +36,22 @@ pub enum ProcessorsManagerCommand {
     /// The latest snapshot status of each partition whose processor runs on this
     /// node, as far as known; `None` if the node has no snapshot repository.
     GetLatestSnapshots(oneshot::Sender<Option<BTreeMap<PartitionId, PartitionSnapshotStatus>>>),
+    /// How far this node is with starting each partition whose processor has not reached
+    /// its log yet. It stays on the node: the status that nodes send each other has none of
+    /// it.
+    GetStartProgress(oneshot::Sender<BTreeMap<PartitionId, PartitionStartProgress>>),
     ReadPartition(PartitionReadRequest),
+}
+
+/// How far a node is with starting one partition's processor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionStartProgress {
+    /// What the start does now. `None` between two attempts.
+    pub progress: Option<StartProgressReport>,
+    /// How often the start failed in a row.
+    pub failed_attempts: u32,
+    /// Why it failed the last time.
+    pub last_error: Option<String>,
 }
 
 /// A query's request to capture one partition. The partition processor manager
@@ -169,6 +185,18 @@ impl ProcessorsManagerHandle {
         let (tx, rx) = oneshot::channel();
         self.sender
             .send(ProcessorsManagerCommand::GetState(tx))
+            .await
+            .map_err(|_| ShutdownError)?;
+        rx.await.map_err(|_| ShutdownError)
+    }
+
+    /// See [`ProcessorsManagerCommand::GetStartProgress`].
+    pub async fn get_start_progress(
+        &self,
+    ) -> Result<BTreeMap<PartitionId, PartitionStartProgress>, ShutdownError> {
+        let (tx, rx) = oneshot::channel();
+        self.sender
+            .send(ProcessorsManagerCommand::GetStartProgress(tx))
             .await
             .map_err(|_| ShutdownError)?;
         rx.await.map_err(|_| ShutdownError)

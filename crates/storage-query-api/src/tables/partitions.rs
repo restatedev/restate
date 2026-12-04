@@ -48,6 +48,14 @@ define_schema! {
             next_replica_set: Option<ReString> => DataType::Utf8,
             /// Version of the partition table the row comes from.
             partition_table_version: u32 => DataType::UInt32,
+            /// The restore that the partition starts from, if the cluster was restored from
+            /// the partition snapshots of another cluster; NULL otherwise. The same for all
+            /// partitions of a restore.
+            restore_id: Option<ReString> => DataType::Utf8,
+            /// The snapshot repository of the cluster that the partition was restored from.
+            restore_source: Option<ReString> => DataType::Utf8,
+            /// The snapshot of that repository that the partition starts from.
+            restore_snapshot_id: Option<ReString> => DataType::Utf8,
         }
     }
 }

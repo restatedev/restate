@@ -12,6 +12,7 @@ mod introspection;
 mod processor_state;
 mod reconciliation;
 mod spawn_processor_task;
+mod start_failures;
 
 pub use introspection::{LeaderQueryGuard, PartitionLeaderHandlesRegistry};
 
@@ -85,7 +86,9 @@ use restate_util_string::format_restring;
 use restate_util_time::DurationExt;
 use restate_wal_protocol::v2::{Envelope, Raw};
 use restate_worker_api::invoker::capacity::InvokerCapacity;
-use restate_worker_api::{PartitionReadError, ProcessorsManagerCommand, ProcessorsManagerHandle};
+use restate_worker_api::{
+    PartitionReadError, PartitionStartProgress, ProcessorsManagerCommand, ProcessorsManagerHandle,
+};
 
 use crate::metric_definitions::{
     ERROR_STOP, FLARE_REASON_AHEAD_OF_LOG, FLARE_REASON_MIGRATION_BARRIER,
@@ -102,6 +105,7 @@ use crate::partition_processor_manager::processor_state::{
 };
 use crate::partition_processor_manager::reconciliation::{ReconciliationPlan, StopDisposition};
 use crate::partition_processor_manager::spawn_processor_task::SpawnPartitionProcessorTask;
+use crate::partition_processor_manager::start_failures::StartFailures;
 use crate::rule_book_cache::{RuleBookCache, RuleBookCacheHandle};
 
 pub struct PartitionProcessorManager<T> {
@@ -131,6 +135,7 @@ pub struct PartitionProcessorManager<T> {
     snapshot_export_tasks: FuturesUnordered<TaskHandle<SnapshotResultInternal>>,
     snapshot_repository: Option<SnapshotRepository>,
     fast_forward_on_startup: HashMap<PartitionId, Lsn>,
+    start_failures: StartFailures,
 
     partition_table: Live<PartitionTable>,
     wait_for_partition_table_update: bool,
@@ -311,6 +316,7 @@ where
             snapshot_export_tasks: FuturesUnordered::default(),
             snapshot_repository,
             fast_forward_on_startup: HashMap::default(),
+            start_failures: StartFailures::default(),
             partition_table: Metadata::with_current(|m| m.updateable_partition_table()),
             wait_for_partition_table_update: false,
             invoker_capacity,
@@ -651,6 +657,11 @@ where
                     Err(err) => {
                         info!(%partition_id, %err, "Partition processor failed to start");
                         self.processor_states.remove(&partition_id);
+                        self.start_failures.processor_ended(
+                            partition_id,
+                            false,
+                            Some(format!("{err:#}")),
+                        );
                         self.restart_partition_processor_if_replica(
                             partition_id,
                             RestartDelay::Fixed,
@@ -676,6 +687,11 @@ where
                         ProcessorState::Starting { .. } => {
                             counter!(PARTITION_STOP, PARTITION_LABEL => partition_id.to_string(), TYPE_LABEL => STARTUP_ERROR_STOP).increment(1);
                             warn!(%partition_id, "Partition processor failed to start: {result:?}");
+                            self.start_failures.processor_ended(
+                                partition_id,
+                                false,
+                                result.as_ref().err().map(ToString::to_string),
+                            );
                             PostStopAction::Restart(RestartDelay::Fixed)
                         }
                         ProcessorState::Started {
@@ -687,8 +703,28 @@ where
                             // Defensive: normally the processor unregisters itself during
                             // step_down before run() returns, but this guards against panics
                             // or abnormal exits that skip that path.
-                            self.leader_handles_registry.unregister_all(
-                                processor.as_ref().expect("must be some").key_range(),
+                            let processor = processor.as_ref().expect("must be some");
+                            self.leader_handles_registry
+                                .unregister_all(processor.key_range());
+
+                            self.start_failures.processor_ended(
+                                partition_id,
+                                processor.reached_log(),
+                                match &result {
+                                    Ok(_) => None,
+                                    // the processor fast-forwards over the gap when it starts
+                                    // again, which is how a replica that fell behind catches up
+                                    Err(
+                                        ProcessorError::TrimGapEncountered { .. }
+                                        | ProcessorError::DataLossGapEncountered { .. },
+                                    ) if self
+                                        .partition_store_manager
+                                        .is_repository_configured() =>
+                                    {
+                                        None
+                                    }
+                                    Err(err) => Some(err.to_string()),
+                                },
                             );
 
                             match &result {
@@ -789,6 +825,7 @@ where
                     PostStopAction::Restart(delay) => {
                         if !self.restart_partition_processor_if_replica(partition_id, delay) {
                             debug!("Partition processor stopped: {result:?}");
+                            self.start_failures.forget(partition_id);
                         }
                     }
                     PostStopAction::Park(reason) => {
@@ -1012,6 +1049,25 @@ where
         statuses
     }
 
+    /// How far the start of each processor is that has not reached its log yet.
+    fn start_progress(&self) -> BTreeMap<PartitionId, PartitionStartProgress> {
+        self.processor_states
+            .iter()
+            .filter_map(|(partition_id, processor_state)| {
+                let progress = processor_state.start_progress()?;
+                let failures = self.start_failures.get(*partition_id);
+                Some((
+                    *partition_id,
+                    PartitionStartProgress {
+                        progress,
+                        failed_attempts: failures.map_or(0, |(attempts, _)| attempts),
+                        last_error: failures.map(|(_, error)| error.to_owned()),
+                    },
+                ))
+            })
+            .collect()
+    }
+
     fn on_command(&mut self, command: ProcessorsManagerCommand) {
         match command {
             ProcessorsManagerCommand::GetState(sender) => {
@@ -1024,6 +1080,9 @@ where
                         .filter_map(|id| Some((*id, self.latest_snapshots.get(id)?.clone())))
                         .collect()
                 }));
+            }
+            ProcessorsManagerCommand::GetStartProgress(sender) => {
+                let _ = sender.send(self.start_progress());
             }
             ProcessorsManagerCommand::ReadPartition(request) => {
                 match self.processor_states.get(&request.partition) {

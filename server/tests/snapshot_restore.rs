@@ -139,6 +139,33 @@ async fn restore_cluster_from_partition_snapshots() -> anyhow::Result<()> {
             .await?;
         cluster.wait_ready().await?;
 
+        // The restore can be queried: where every partition comes from, and that no replica
+        // is still busy starting.
+        let partitions = cluster
+            .sql("SELECT partition_id, restore_id, restore_source FROM cluster.partitions ORDER BY partition_id")
+            .await?;
+        assert_eq!(partitions.len(), usize::from(NUM_PARTITIONS));
+        for partition in &partitions {
+            assert_eq!(partition["restore_id"], partitions[0]["restore_id"]);
+            assert!(partition["restore_id"].is_string(), "{partition}");
+            assert_eq!(
+                partition["restore_source"],
+                repository(restore_from).as_str()
+            );
+        }
+        within("every replica has reached its log", async {
+            loop {
+                let starting = cluster
+                    .sql("SELECT partition_id, plain_node_id, start_phase FROM cluster.partition_state WHERE start_failures IS NOT NULL")
+                    .await?;
+                if starting.is_empty() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await?;
+
         // The partitions have the state of their snapshots, although the cluster started with
         // empty disks. Reading it invokes the deployment, which is known from the restored
         // schema: it's not registered again.
@@ -170,6 +197,69 @@ async fn restore_cluster_from_partition_snapshots() -> anyhow::Result<()> {
         cluster.shutdown().await?;
         restore_from = name;
     }
+
+    // A restore that can't finish says why. The snapshot of partition 0 has lost its files:
+    // the restore is accepted, because the snapshot's description is there, but no node can
+    // download it.
+    let lost_partition = repositories.path().join(restore_from).join("0");
+    let mut lost_files = 0;
+    for snapshot in std::fs::read_dir(&lost_partition)? {
+        let snapshot = snapshot?.path();
+        if !snapshot.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(snapshot)? {
+            let file = file?.path();
+            if file.extension().is_some_and(|extension| extension == "sst") {
+                std::fs::remove_file(file)?;
+                lost_files += 1;
+            }
+        }
+    }
+    ensure!(lost_files > 0, "partition 0 has no snapshot files to lose");
+
+    info!("Restoring cluster 'incomplete' from the damaged snapshots of '{restore_from}'");
+    let mut cluster = TestCluster::start("incomplete", &repository("incomplete")).await?;
+    cluster.cluster.nodes[0]
+        .provision_cluster_from_snapshots(
+            &repository(restore_from),
+            ClusterFeature::default_features(),
+            ReplicationProperty::new_unchecked(2),
+            Some(log_provider()),
+        )
+        .await?;
+    let failing = within("the replicas of partition 0 report that they can't start", async {
+        loop {
+            let failing = cluster
+                .sql("SELECT partition_id, plain_node_id, start_failures, start_last_error FROM cluster.partition_state WHERE start_failures >= 2")
+                .await?;
+            if failing.len() >= 2 {
+                return Ok(failing);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await?;
+    info!("The replicas that can't start: {failing:?}");
+    for replica in &failing {
+        assert_eq!(replica["partition_id"], 0, "{replica}");
+        let error = replica["start_last_error"].as_str().unwrap_or_default();
+        assert!(error.contains(".sst"), "{replica}");
+    }
+    // the other partitions are restored and get their leaders
+    within(
+        "the partitions with a complete snapshot have leaders",
+        async {
+            loop {
+                if cluster.leaders().await? == BTreeSet::from([1, 2, 3]) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        },
+    )
+    .await?;
+    cluster.shutdown().await?;
 
     Ok(())
 }
@@ -312,6 +402,8 @@ impl TestCluster {
         config.common.log_format = LogFormat::Compact;
         config.common.log_disable_ansi_codes = true;
         config.common.gossip.gossip_suspect_interval = Duration::from_secs(1).into();
+        // for `sql`
+        config.common.experimental.set_query_operator_tables(true);
         config.worker.snapshots = SnapshotsOptions {
             destination: Some(snapshot_destination.to_owned()),
             ..config.worker.snapshots
@@ -460,13 +552,40 @@ impl TestCluster {
         Self::http_client(address, "ingress")
     }
 
-    async fn register_deployment(&self, port: u16) -> anyhow::Result<()> {
+    fn admin(&self) -> anyhow::Result<reqwest::Client> {
         let address = self.cluster.nodes[0]
             .admin_address()
             .clone()
             .map(|address| address.into_address())
             .transpose()?;
-        let response = Self::http_client(address, "admin")?
+        Self::http_client(address, "admin")
+    }
+
+    /// The rows of a query on the cluster's tables. It runs on the distributed query engine,
+    /// which asks every node about the partition processors that it starts.
+    async fn sql(&self, query: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+        let response = self
+            .admin()?
+            .post("http://localhost/query")
+            .header("accept", "application/json")
+            .header("x-restate-query-engine", "v2")
+            .header("x-restate-query-level", "operator")
+            .json(&serde_json::json!({ "query": query }))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        ensure!(status.is_success(), "'{query}' failed: {body}");
+        let mut body: serde_json::Value = serde_json::from_str(&body)?;
+        match body["rows"].take() {
+            serde_json::Value::Array(rows) => Ok(rows),
+            _ => bail!("'{query}' returned no rows: {body}"),
+        }
+    }
+
+    async fn register_deployment(&self, port: u16) -> anyhow::Result<()> {
+        let response = self
+            .admin()?
             .post("http://localhost/deployments")
             .json(&serde_json::json!({ "uri": format!("http://127.0.0.1:{port}") }))
             .send()
