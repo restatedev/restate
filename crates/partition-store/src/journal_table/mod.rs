@@ -117,6 +117,7 @@ fn get_journal_entry<S: StorageRead>(
     invocation_id: &InvocationId,
     journal_index: u32,
 ) -> Result<Option<JournalEntry>> {
+    let _x = RocksDbReadPerfGuard::new("get-journal-entry");
     let key = write_journal_entry_key(invocation_id, journal_index);
 
     storage.get_value_proto(key)
@@ -149,6 +150,7 @@ fn delete_journal<S: StorageAccess>(
     invocation_id: &InvocationId,
     journal_length: EntryIndex,
 ) -> Result<()> {
+    let _x = RocksDbReadPerfGuard::new("delete-journal");
     let mut key = write_journal_entry_key(invocation_id, 0);
     let k = &mut key;
     for journal_index in 0..journal_length {
@@ -165,7 +167,6 @@ impl ReadJournalTable for PartitionStore {
         journal_index: u32,
     ) -> Result<Option<JournalEntry>> {
         self.assert_partition_key(invocation_id)?;
-        let _x = RocksDbReadPerfGuard::new("get-journal-entry");
         get_journal_entry(self, invocation_id, journal_index)
     }
 
@@ -190,7 +191,6 @@ impl ReadJournalTable for PartitionStoreTransaction<'_> {
         journal_index: u32,
     ) -> Result<Option<JournalEntry>> {
         self.assert_partition_key(invocation_id)?;
-        let _x = RocksDbReadPerfGuard::new("get-journal-entry");
         get_journal_entry(self, invocation_id, journal_index)
     }
 
@@ -215,7 +215,6 @@ impl ReadJournalTable for PartitionStoreSnapshot<'_> {
         journal_index: u32,
     ) -> Result<Option<JournalEntry>> {
         self.assert_partition_key(invocation_id)?;
-        let _x = RocksDbReadPerfGuard::new("get-journal-entry");
         get_journal_entry(self, invocation_id, journal_index)
     }
 
@@ -336,7 +335,6 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
         journal_length: EntryIndex,
     ) -> Result<()> {
         self.assert_partition_key(invocation_id)?;
-        let _x = RocksDbReadPerfGuard::new("delete-journal");
         delete_journal(self, invocation_id, journal_length)
     }
 }
