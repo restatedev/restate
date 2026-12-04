@@ -8161,6 +8161,7 @@ dependencies = [
  "derive_builder",
  "futures",
  "googletest",
+ "metrics",
  "pin-project",
  "restate-core",
  "restate-types",

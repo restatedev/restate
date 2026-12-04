@@ -2247,6 +2247,7 @@ mod tests {
             &None,
         );
         let ingestion_client = IngestionClient::new(
+            "testing",
             env_builder.networking.clone(),
             env_builder.metadata.updateable_partition_table(),
             PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
@@ -2373,6 +2374,7 @@ mod tests {
         note_replica_set(1, node_id);
         let partition_store_manager = PartitionStoreManager::create(false).await?;
         let ingestion_client = IngestionClient::new(
+            "testing",
             env_builder.networking.clone(),
             env_builder.metadata.updateable_partition_table(),
             PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
@@ -2500,6 +2502,7 @@ mod tests {
         let replica_set_states = PartitionReplicaSetStates::default();
 
         let ingestion_client = IngestionClient::new(
+            "testing",
             env_builder.networking.clone(),
             env_builder.metadata.updateable_partition_table(),
             PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),

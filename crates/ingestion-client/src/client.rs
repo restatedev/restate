@@ -11,7 +11,7 @@
 use std::{marker::PhantomData, num::NonZeroUsize, sync::Arc, task::Poll};
 
 use bytes::BytesMut;
-use futures::{FutureExt, future::BoxFuture, ready};
+use futures::{FutureExt, future::BoxFuture};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use restate_core::{
@@ -29,6 +29,7 @@ use restate_types::{
 
 use crate::{
     Ingestion, RecordCommit, SessionOptions,
+    metric_definitions::{ClientMetrics, PermitWait, describe_metrics},
     session::{SessionHandle, SessionManager},
 };
 
@@ -47,6 +48,8 @@ pub enum IngestionError {
 /// [`IngestionClient`] can be cloned and shared across different routines. All users will share the same budget
 /// and underlying partition sessions.
 pub struct IngestionClient<T, V> {
+    // client metrics
+    metrics: Arc<ClientMetrics>,
     manager: SessionManager<T>,
     partition_table: Live<PartitionTable>,
     // memory budget for inflight invocations.
@@ -62,6 +65,7 @@ where
 {
     fn clone(&self) -> Self {
         Self {
+            metrics: Arc::clone(&self.metrics),
             manager: self.manager.clone(),
             partition_table: self.partition_table.clone(),
             permits: Arc::clone(&self.permits),
@@ -76,14 +80,18 @@ impl<T, V> IngestionClient<T, V> {
     /// Builds a new ingestion facade with the provided networking stack, partition metadata, and
     /// budget (in bytes) for inflight records.
     pub fn new(
+        name: &'static str,
         networking: Networking<T>,
         partition_table: Live<PartitionTable>,
         partition_routing: PartitionRouting,
         memory_budget: NonZeroUsize,
         opts: SessionOptions,
     ) -> Self {
+        describe_metrics();
+        let metrics = Arc::new(ClientMetrics::new(name, memory_budget));
         Self {
-            manager: SessionManager::new(networking, partition_routing, opts),
+            manager: SessionManager::new(networking, partition_routing, opts, Arc::clone(&metrics)),
+            metrics,
             partition_table,
             permits: Arc::new(Semaphore::new(memory_budget.get())),
             memory_budget,
@@ -153,7 +161,7 @@ where
 
         let acquire = self.permits.clone().acquire_many_owned(budget as u32);
 
-        IngestFuture::awaiting_permits(record, handle, acquire)
+        IngestFuture::awaiting_permits(record, handle, acquire, Arc::clone(&self.metrics))
     }
 }
 
@@ -167,6 +175,10 @@ enum IngestFutureState {
         record: Option<IngestRecord>,
         handle: SessionHandle,
         acquire: BoxFuture<'static, Result<OwnedSemaphorePermit, AcquireError>>,
+        // Set only once acquiring the permit actually blocks, so the fast path stays free of
+        // metric updates. Dropped with the state, which also covers a cancelled wait.
+        wait: Option<PermitWait>,
+        metrics: Arc<ClientMetrics>,
     },
     Done,
 }
@@ -187,7 +199,12 @@ impl IngestFuture {
 
     /// create a pending ingestion future that will eventually resolve to
     /// [`RecordCommit`] or error
-    fn awaiting_permits<F>(record: IngestRecord, handle: SessionHandle, acquire: F) -> Self
+    fn awaiting_permits<F>(
+        record: IngestRecord,
+        handle: SessionHandle,
+        acquire: F,
+        metrics: Arc<ClientMetrics>,
+    ) -> Self
     where
         F: Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send + 'static,
     {
@@ -196,6 +213,8 @@ impl IngestFuture {
                 record: Some(record),
                 handle,
                 acquire: acquire.boxed(),
+                wait: None,
+                metrics,
             },
         }
     }
@@ -215,8 +234,14 @@ impl Future for IngestFuture {
                 record,
                 handle,
                 acquire,
+                wait,
+                metrics,
             } => {
-                let output = match ready!(acquire.as_mut().poll(cx)) {
+                let Poll::Ready(acquired) = acquire.as_mut().poll(cx) else {
+                    wait.get_or_insert_with(|| PermitWait::new(Arc::clone(metrics)));
+                    return Poll::Pending;
+                };
+                let output = match acquired {
                     Ok(permit) => {
                         let record = record.take().unwrap();
                         handle
@@ -368,6 +393,7 @@ mod test {
         let my_node_id = builder.my_node_id;
         let env = builder.build().await;
         let client = IngestionClient::new(
+            "testing",
             env.networking,
             env.metadata.updateable_partition_table(),
             PartitionRouting::new(partition_replica_set_states.clone(), TaskCenter::current()),

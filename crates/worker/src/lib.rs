@@ -169,6 +169,7 @@ where
         // A dedicated ingestion client for PPM that uses
         // BifrostData swimlane
         let ppm_ingestion_client = IngestionClient::new(
+            "shuffler",
             networking.clone(),
             Metadata::with_current(|m| m.updateable_partition_table()),
             partition_routing,

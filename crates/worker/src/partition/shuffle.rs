@@ -678,6 +678,7 @@ mod ingestion_client_tests {
         let stream = svc.start();
 
         let ingestion = IngestionClient::new(
+            "testing",
             env.networking.clone(),
             env.metadata.updateable_partition_table(),
             PartitionRouting::new(partition_replica_set_states, TaskCenter::current()),

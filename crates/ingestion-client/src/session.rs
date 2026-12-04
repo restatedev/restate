@@ -8,10 +8,16 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::{mem, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    mem,
+    num::NonZeroUsize,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use dashmap::DashMap;
 use futures::{FutureExt, StreamExt, ready, stream};
+use metrics::Gauge;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -28,7 +34,10 @@ use restate_types::{
     retries::RetryPolicy,
 };
 
-use crate::chunks_size::ChunksSize;
+use crate::{
+    chunks_size::ChunksSize,
+    metric_definitions::{ClientMetrics, SessionMetrics},
+};
 
 #[cfg(any(test, feature = "test-util"))]
 const DEFAULT_MAX_RECORD_SIZE: usize = 32 * 1024 * 1024; // 32MiB
@@ -77,8 +86,32 @@ where
     }
 }
 
+/// A memory budget permit that keeps its target partition's budget-in-use gauge up to date.
+/// The permit is released, and the gauge decremented, when it's dropped.
+struct BudgetPermit {
+    permit: OwnedSemaphorePermit,
+    budget_in_use: Gauge,
+}
+
+impl BudgetPermit {
+    fn new(permit: OwnedSemaphorePermit, budget_in_use: Gauge) -> Self {
+        budget_in_use.increment(permit.num_permits() as f64);
+        Self {
+            permit,
+            budget_in_use,
+        }
+    }
+}
+
+impl Drop for BudgetPermit {
+    fn drop(&mut self) {
+        self.budget_in_use
+            .decrement(self.permit.num_permits() as f64);
+    }
+}
+
 impl RecordCommit {
-    fn new(permit: OwnedSemaphorePermit) -> (Self, RecordCommitResolver) {
+    fn new(permit: BudgetPermit) -> (Self, RecordCommitResolver) {
         let (tx, rx) = oneshot::channel();
         (
             Self { v: Some(()), rx },
@@ -126,7 +159,7 @@ impl<V> RecordCommit<V> {
 
 struct RecordCommitResolver {
     tx: oneshot::Sender<Result<(), CancelledError>>,
-    _permit: OwnedSemaphorePermit,
+    _permit: BudgetPermit,
 }
 
 impl RecordCommitResolver {
@@ -238,6 +271,7 @@ impl Default for SessionOptions {
 #[derive(Clone)]
 pub struct SessionHandle {
     tx: mpsc::UnboundedSender<(RecordCommitResolver, IngestRecord)>,
+    budget_in_use: Gauge,
 }
 
 impl SessionHandle {
@@ -247,6 +281,7 @@ impl SessionHandle {
         permit: OwnedSemaphorePermit,
         record: IngestRecord,
     ) -> Result<RecordCommit, SessionClosed> {
+        let permit = BudgetPermit::new(permit, self.budget_in_use.clone());
         let (commit, resolver) = RecordCommit::new(permit);
         self.tx
             .send((resolver, record))
@@ -269,6 +304,7 @@ pub struct PartitionSession<T> {
     partition_routing: PartitionRouting,
     networking: Networking<T>,
     opts: SessionOptions,
+    metrics: SessionMetrics,
     rx: UnboundedReceiverStream<(RecordCommitResolver, IngestRecord)>,
     tx: mpsc::UnboundedSender<(RecordCommitResolver, IngestRecord)>,
     // It carries the single un-acked batch and is sent ahead of what's stored in carry over to
@@ -286,6 +322,7 @@ impl<T> PartitionSession<T> {
         partition_routing: PartitionRouting,
         partition: PartitionId,
         opts: SessionOptions,
+        metrics: SessionMetrics,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let rx = UnboundedReceiverStream::new(rx);
@@ -296,6 +333,7 @@ impl<T> PartitionSession<T> {
             partition_routing,
             networking,
             opts,
+            metrics,
             rx,
             tx,
             in_flight: None,
@@ -307,6 +345,7 @@ impl<T> PartitionSession<T> {
     pub fn handle(&self) -> SessionHandle {
         SessionHandle {
             tx: self.tx.clone(),
+            budget_in_use: self.metrics.budget_in_use.clone(),
         }
     }
 }
@@ -459,12 +498,22 @@ where
             };
 
             trace!("Sending ingest batch, len: {}", records.len());
+            // Use a monotonic `Instant` rather than `MillisSinceEpoch`: healthy RPCs often complete
+            // in under a millisecond, which the millisecond-resolution (and possibly stale) cached
+            // wall clock would record as 0, and a wall-clock step back would also collapse to 0.
+            let sent_at = Instant::now();
             let reply_rx = permit
                 .send_rpc(IngestRequest { records }, Some(self.partition.into()))
                 .expect("encoding version to match");
 
-            match reply_rx.await.map(|r| r.status) {
+            let reply = reply_rx.await.map(|r| r.status);
+            self.metrics.record_response(&reply, sent_at.elapsed());
+
+            match reply {
                 Ok(ResponseStatus::Ack) => {
+                    self.metrics
+                        .acked_records
+                        .increment(batch.records.len() as u64);
                     batch.committed();
                     made_progress = true;
                 }
@@ -511,6 +560,7 @@ struct SessionManagerInner<T> {
     networking: Networking<T>,
     partition_routing: PartitionRouting,
     opts: SessionOptions,
+    metrics: Arc<ClientMetrics>,
     // Since ingestion sessions are started on demand
     // we make sure we decouple the session cancellation
     // from the initiating task. Hence the session manager
@@ -541,6 +591,7 @@ where
             self.partition_routing.clone(),
             id,
             self.opts.clone(),
+            SessionMetrics::new(&self.metrics, id),
         );
 
         let handle = session.handle();
@@ -575,11 +626,13 @@ impl<T> SessionManager<T> {
         networking: Networking<T>,
         partition_routing: PartitionRouting,
         opts: SessionOptions,
+        metrics: Arc<ClientMetrics>,
     ) -> Self {
         let inner = SessionManagerInner {
             networking,
             partition_routing,
             opts,
+            metrics,
             handles: Default::default(),
             cancellation: CancellationToken::new(),
         };
