@@ -25,7 +25,13 @@ define_schema! {
     journal {
         name: "sys_journal",
         sharding: ShardingScheme::ByPartitionKey { is_leader_required: false },
-        sharding_columns { partition_key: PartitionKey, id: InvocationId },
+        // A content blob's ID holds its journal's partition key, so an entry joins
+        // its blob within one partition.
+        sharding_columns {
+            partition_key: PartitionKey,
+            id: InvocationId,
+            content_blob_id: BlobId,
+        },
         row: for<'a> JournalView<'a>, append: append_journal,
         columns {
             /// Internal column that is used for partitioning the services invocations. Can be ignored.
@@ -59,7 +65,9 @@ define_schema! {
             /// reading this field will be much more efficient than reading length(raw).
             raw_length: Option<u64> => DataType::UInt64,
             /// The ID of the blob holding the entry's content, if it's stored in one:
-            /// a large output, with `experimental-enable-write-blob-table`. Since v1.8.2.
+            /// a large output, with `experimental-enable-write-blob-table`. `sys_blob.content`
+            /// holds the content; query engine V2 shows it only there, leaving the entry's `raw`,
+            /// `name` and JSON columns NULL. Since v1.8.2.
             content_blob_id: Option<BlobId> => DataType::Utf8,
             /// The journal version.
             version: u32 => DataType::UInt32,

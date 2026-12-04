@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use crate::LogicalSchema;
 use crate::schema::rows::TableColumn;
 use crate::tables::{
-    deployment, invocation_state, invocation_status, journal, journal_events, locks, promise,
+    blob, deployment, invocation_state, invocation_status, journal, journal_events, locks, promise,
     rules, scheduler, service, state, user_limits, vqueue_entry_status, vqueue_meta,
 };
 
@@ -78,6 +78,7 @@ macro_rules! docs {
 /// Every documented table, in the order of the reference.
 pub fn all_table_docs() -> Vec<TableDocs> {
     vec![
+        docs!(blob::Blob),
         docs!(deployment::Deployment),
         sys_inbox_table_docs(),
         docs!(journal::Journal),

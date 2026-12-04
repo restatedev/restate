@@ -58,9 +58,11 @@
 //!
 //! These are V2's types. V1 keeps its own schemas: `LargeUtf8` for the strings
 //! of the user tables and `Utf8` for those of the cluster tables. Its statistics
-//! tables share the row builders with V2 and ask them for `LargeUtf8`.
+//! tables and `sys_blob` share the row builders with V2 and ask them for
+//! `LargeUtf8`.
 
 pub mod bifrost_read_streams;
+pub mod blob;
 pub mod config;
 pub mod deployment;
 pub mod index;

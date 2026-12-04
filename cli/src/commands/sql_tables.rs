@@ -14,6 +14,15 @@ pub struct SqlColumnDoc { pub name: &'static str, pub ty: &'static str, pub desc
 pub struct SqlTableDoc { pub name: &'static str, pub description: &'static str, pub columns: &'static [SqlColumnDoc] }
 
 pub static SQL_TABLES: &[SqlTableDoc] = &[
+    SqlTableDoc { name: "sys_blob", description: "Blobs: large values, such as an invocation's output, stored once outside the journal or the invocation status, with a count of the references to them. One row per blob; only `experimental-enable-write-blob-table` writes them. Query engine V2 shows the content of a journal entry stored in a blob only here: join `sys_journal.content_blob_id = sys_blob.id`. Since v1.8.2.", columns: &[
+        SqlColumnDoc { name: "partition_key", ty: "UInt64", description: "Internal column that is used for partitioning. Can be ignored." },
+        SqlColumnDoc { name: "id", ty: "Utf8", description: "The ID of the blob." },
+        SqlColumnDoc { name: "kind", ty: "Utf8", description: "What the blob holds: `journal` for a journal entry's content, `state` or `generic`." },
+        SqlColumnDoc { name: "ref_count", ty: "UInt64", description: "How many references hold the blob: 0 once it is released, until compaction removes it." },
+        SqlColumnDoc { name: "created_at", ty: "TimestampMillisecond", description: "When the blob was created, to the second: the time its ID holds." },
+        SqlColumnDoc { name: "content_length", ty: "UInt64", description: "The byte length of `content`. If you only need the length, reading this column is much cheaper than reading `length(content)`." },
+        SqlColumnDoc { name: "content", ty: "Binary", description: "The content of the blob. Empty once the blob is released." },
+    ] },
     SqlTableDoc { name: "sys_deployment", description: "Registered deployments. A deployment is a version of your service(s) code that Restate calls.", columns: &[
         SqlColumnDoc { name: "id", ty: "Utf8", description: "The ID of the service deployment." },
         SqlColumnDoc { name: "ty", ty: "Utf8", description: "The type of the endpoint. Either `http` or `lambda`." },
@@ -44,7 +53,7 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "promise_name", ty: "Utf8", description: "If this entry is a promise related entry (GetPromise, PeekPromise, CompletePromise), indicates the promise name." },
         SqlColumnDoc { name: "raw", ty: "Binary", description: "Raw binary representation of the entry. Check the [service protocol](https://github.com/restatedev/service-protocol) for more details to decode it." },
         SqlColumnDoc { name: "raw_length", ty: "UInt64", description: "The byte length of the raw entry. If you are writing a query that only needs to know the length, reading this field will be much more efficient than reading length(raw)." },
-        SqlColumnDoc { name: "content_blob_id", ty: "Utf8", description: "The ID of the blob holding the entry's content, if it's stored in one: a large output, with `experimental-enable-write-blob-table`. Since v1.8.2." },
+        SqlColumnDoc { name: "content_blob_id", ty: "Utf8", description: "The ID of the blob holding the entry's content, if it's stored in one: a large output, with `experimental-enable-write-blob-table`. `sys_blob.content` holds the content; query engine V2 shows it only there, leaving the entry's `raw`, `name` and JSON columns NULL. Since v1.8.2." },
         SqlColumnDoc { name: "version", ty: "UInt32", description: "The journal version." },
         SqlColumnDoc { name: "entry_json", ty: "Utf8", description: "The entry serialized as a JSON string. Filled only if journal version is 2." },
         SqlColumnDoc { name: "entry_lite_json", ty: "Utf8", description: "The EntryLite projection serialized as a JSON string. Filled only if journal version is 2." },
@@ -296,4 +305,4 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
     ] },
 ];
 
-pub static SQL_TABLES_HELP: &str = "Queryable introspection tables:\n  sys_deployment, sys_inbox, sys_journal, sys_journal_events, sys_locks, sys_promise, sys_rules, sys_scheduler, sys_service, state, sys_user_limits, sys_vqueue_entry_status, sys_vqueue_meta, sys_vqueues, sys_invocation\n\nRun `restate sql describe <table>` for a table's columns.";
+pub static SQL_TABLES_HELP: &str = "Queryable introspection tables:\n  sys_blob, sys_deployment, sys_inbox, sys_journal, sys_journal_events, sys_locks, sys_promise, sys_rules, sys_scheduler, sys_service, state, sys_user_limits, sys_vqueue_entry_status, sys_vqueue_meta, sys_vqueues, sys_invocation\n\nRun `restate sql describe <table>` for a table's columns.";

@@ -15,10 +15,17 @@ output itself is needed.
 
 ### Impact on Users
 
-Without the option, outputs stay in the journal, and the new `sys_journal` column
-`content_blob_id` is always NULL. With it, `content_blob_id` names the blob holding a large
-output. The default query engine shows the entry's content as before; the experimental query
-engine V2 leaves its `raw`, `name` and JSON columns NULL.
+Without the option, outputs stay in the journal: the new `sys_journal` column `content_blob_id`
+is always NULL, and the new `sys_blob` table is empty. With it, `content_blob_id` names the blob
+holding a large output, and `sys_blob` lists the blobs. The default query engine shows the entry's
+content as before. The experimental query engine V2 leaves the entry's `raw`, `name` and JSON
+columns NULL; a join reads its blob's `content` instead, the same bytes as `raw`:
+
+```sql
+SELECT j.index, b.content
+FROM sys_journal j JOIN sys_blob b ON b.id = j.content_blob_id
+WHERE j.id = 'inv_...'
+```
 
 Once enabled, the option cannot be turned off again, and you cannot roll back to an older Restate
 version: outputs written meanwhile can't be read by older versions. This also applies to

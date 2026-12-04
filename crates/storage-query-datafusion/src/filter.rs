@@ -24,7 +24,6 @@ use datafusion::physical_plan::expressions::{BinaryExpr, Column, InListExpr, IsN
 use strum::EnumCount;
 
 use restate_storage_api::vqueue_table::Stage;
-use restate_types::PartitionedResourceId;
 use restate_types::identifiers::partitioner::HashPartitioner;
 use restate_types::identifiers::{
     BaseEntryId, CanonicalEntryId, InvocationId, PartitionKey, ResourceId, WithPartitionKey,
@@ -70,6 +69,19 @@ pub(crate) struct PartitionKeySelection {
 
 impl Default for FirstMatchingPartitionKeyExtractor {
     fn default() -> Self {
+        Self::matching_partition_key(PointReadFanout::PerKey)
+    }
+}
+
+impl FirstMatchingPartitionKeyExtractor {
+    /// [`Self::default`], with the `partition_key` matches grouped into one scan
+    /// per Restate partition: for tables whose scan reads its whole partition
+    /// whatever its key range, which a scan per key would read once per key.
+    pub(crate) fn grouping_partition_keys() -> Self {
+        Self::matching_partition_key(PointReadFanout::PerPartition)
+    }
+
+    fn matching_partition_key(fanout: PointReadFanout) -> Self {
         let extractors = vec![PartitionKeyExtractorEntry {
             extractor: Box::new(MatchingColumnExtractor::new(
                 "partition_key",
@@ -78,13 +90,11 @@ impl Default for FirstMatchingPartitionKeyExtractor {
                     _ => anyhow::bail!("expected UInt64 partition key"),
                 },
             )),
-            fanout: PointReadFanout::PerKey,
+            fanout,
         }];
         Self { extractors }
     }
-}
 
-impl FirstMatchingPartitionKeyExtractor {
     pub fn with_scope(self, column_name: impl Into<String>) -> Self {
         // we only use the scope value if it's not empty, otherwise we cannot
         // rely on it to get the partition key.
@@ -96,7 +106,7 @@ impl FirstMatchingPartitionKeyExtractor {
 
     pub fn with_partitioned_resource_id<T>(self, column_name: impl Into<String>) -> Self
     where
-        T: PartitionedResourceId + ResourceId + FromStr,
+        T: WithPartitionKey + ResourceId + FromStr,
         <T as FromStr>::Err: std::error::Error + Send + Sync + 'static,
     {
         self.append(Self::create_partitioned_resource_id_extractor::<T>(
@@ -107,7 +117,7 @@ impl FirstMatchingPartitionKeyExtractor {
     /// Adds a partitioned-resource-id extractor whose matches are grouped by Restate partition.
     pub fn with_grouped_partitioned_resource_id<T>(self, column_name: impl Into<String>) -> Self
     where
-        T: PartitionedResourceId + ResourceId + FromStr,
+        T: WithPartitionKey + ResourceId + FromStr,
         <T as FromStr>::Err: std::error::Error + Send + Sync + 'static,
     {
         self.append_with_fanout(
@@ -120,7 +130,7 @@ impl FirstMatchingPartitionKeyExtractor {
         column_name: impl Into<String>,
     ) -> impl PartitionKeyExtractor
     where
-        T: PartitionedResourceId + ResourceId + FromStr,
+        T: WithPartitionKey + ResourceId + FromStr,
         <T as FromStr>::Err: std::error::Error + Send + Sync + 'static,
     {
         MatchingColumnExtractor::new(column_name, |value: &ScalarValue| {

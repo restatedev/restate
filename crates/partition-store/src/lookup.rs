@@ -170,6 +170,21 @@ impl<T: LookupTable> LookupCandidates<T> {
             .collect();
         (!keys.is_empty()).then(|| (keys.len(), EncodedKeys { keys }.encode_to_vec()))
     }
+
+    /// The keys stored under a partition key within `range`, if any, as the
+    /// request of a read on this node: [`Self::within`] without the encoding.
+    pub fn keys_within(&self, range: KeyRange) -> Option<LookupKeys<T>> {
+        let keys: Vec<_> = self
+            .keys
+            .iter()
+            .filter(|key| range.contains(&key.partition_key))
+            .cloned()
+            .collect();
+        (!keys.is_empty()).then_some(LookupKeys {
+            keys,
+            _table: std::marker::PhantomData,
+        })
+    }
 }
 
 /// Encodes `keys` as a lookup request as given, without checking or sorting

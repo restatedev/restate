@@ -11,9 +11,10 @@
 //! Shard-local JOINs prove colocation from declared sharding columns, never from
 //! names or types, and give both inputs one admission per partition.
 
-use restate_clock::{UniqueTimestamp, time::MillisSinceEpoch};
+use restate_clock::{RoughTimestamp, UniqueTimestamp, time::MillisSinceEpoch};
 use restate_limiter::{Level, LimitKey};
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
+use restate_storage_api::blob_table::{BlobBuilder, WriteBlobTable};
 use restate_storage_api::invocation_status_table::{
     InFlightInvocationMetadata, InvocationStatus, StatusTimestamps, WriteInvocationStatusTable,
 };
@@ -25,6 +26,7 @@ use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryValue, Stage, Status,
     WriteVQueueTable, stats::EntryStatistics,
 };
+use restate_types::blob::{BlobId, BlobKind};
 use restate_types::config::Configuration;
 use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionKey, WithPartitionKey};
 use restate_types::journal::CompletionResult;
@@ -44,6 +46,8 @@ use restate_worker_api::{
 };
 
 use crate::UserTables;
+use crate::mocks::{enable_journal_blobs, put_output};
+use crate::tables::blob::SysBlobTable;
 use crate::tables::invocation_state::SysInvocationStateTable;
 use crate::tables::invocation_status::SysInvocationStatusTable;
 use crate::tables::journal::SysJournalTable;
@@ -198,6 +202,9 @@ async fn cross_schema_fixture_with(
                 SysInvocationStatusTable::create_local_scanner(),
             ));
             SysJournalTable::register_scanners(sources);
+            sources.register_declared_scanner::<SysBlobTable>(Arc::new(
+                SysBlobTable::create_local_scanner(),
+            ));
             sources.register_declared_scanner::<SysJournalEventsTable>(Arc::new(
                 SysJournalEventsTable::create_local_scanner(),
             ));
@@ -2395,5 +2402,173 @@ async fn join_filters_narrow_journal_reads_to_their_invocations() {
         metric(&analyzed, "sys_journal_events", "dynamic_lookups"),
         8,
         "{analyzed}"
+    );
+}
+
+/// A journal entry whose content went to a blob names its blob, whose ID holds
+/// the invocation's partition key: the entry joins its blob within its
+/// partition, on the partition's owner, and the owner reads the blob by key.
+/// Each partition holds its first invocation's two outputs, one stored in a
+/// blob and one inline, and an unrelated blob; partition 0's store also still
+/// holds a blob of partition 1's keys, as after a split, which no owner lists.
+/// The rows are the global JOIN's. A blob ID reaches only its partition, and a
+/// page by `id` spans the owners.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn journal_entries_join_their_blobs_within_each_owner() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    let blob_of =
+        |partition_key, kind| BlobId::new(kind, RoughTimestamp::new(1_000), partition_key, [1; 14]);
+    let mut expected = HashMap::<&str, Vec<String>>::new();
+    let mut expect = |query, row: String| expected.entry(query).or_default().push(row);
+    // Every listed blob ID, and the entry naming each journal blob.
+    let (mut ids, mut named) = (Vec::new(), Vec::new());
+    for mut store in fixture.stores.iter().cloned() {
+        enable_journal_blobs(&mut store).await;
+        let start = store.partition_key_range().start();
+        let partition = store.partition_id();
+        let invocation = InvocationId::from_parts(start, InvocationUuid::from_u128(0));
+        let mut tx = store.transaction();
+        let blob = put_output(&mut tx, &invocation, 0, 100).expect("in a blob");
+        assert_eq!(put_output(&mut tx, &invocation, 1, 1), None, "inline");
+        ids.extend([
+            blob.to_string(),
+            blob_of(start, BlobKind::Generic).to_string(),
+        ]);
+        named.push((partition, blob, invocation));
+        let mut generic = vec![blob_of(start, BlobKind::Generic)];
+        if partition == PartitionId::MIN {
+            generic.push(blob_of(
+                partition_start(PartitionId::from(1)),
+                BlobKind::Generic,
+            ));
+        }
+        for id in generic {
+            tx.put_blob(
+                id,
+                BlobBuilder::new(BlobKind::Generic).build(b"gen".as_slice()),
+            )
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        expect("inner", format!("{invocation}|0|journal"));
+        expect("left", format!("{invocation}|0|journal"));
+        expect("left", format!("{invocation}|1|"));
+        expect("blobs", "journal|0".to_owned());
+        expect("blobs", "generic|".to_owned());
+        expect("statuses", format!("{invocation}|{blob}"));
+    }
+    let env = environment(4, 1).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    let plan_of = async |sql: &str| rows_of_execution(session.as_ref(), sql).await.0.join("\n");
+    let blob_reads = |analyzed: &str, name: &str| -> u64 {
+        analyzed
+            .lines()
+            .filter(|line| line.contains("TableScanExec: table=sys_blob"))
+            .filter_map(|line| line.split(&format!("{name}=")).nth(1))
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum()
+    };
+    assert_eq!(
+        rows_and_warnings(session.as_ref(), "SELECT count(*) FROM sys_blob").await,
+        (vec!["16".to_owned()], vec![]),
+        "lists_each_owned_blob_once"
+    );
+    #[rustfmt::skip]
+    let joins = [
+        ("inner", "SELECT j.id, j.index, b.kind FROM sys_journal j JOIN sys_blob b ON {on}", "b.id", "j.content_blob_id"),
+        ("left", "SELECT j.id, j.index, b.kind FROM sys_journal j LEFT JOIN sys_blob b ON {on}", "b.id", "j.content_blob_id"),
+        ("blobs", "SELECT b.kind, j.index FROM sys_blob b LEFT JOIN sys_journal j ON {on}", "j.content_blob_id", "b.id"),
+    ];
+    for (name, sql, left, right) in joins {
+        let local = sql.replace("{on}", &format!("{left} = {right}"));
+        // A cast hides the sharding columns: a global JOIN, the reference.
+        let global = sql.replace(
+            "{on}",
+            &format!("CAST({left} AS VARCHAR) = CAST({right} AS VARCHAR)"),
+        );
+        let plan = plan_of(&format!("EXPLAIN {local}")).await;
+        assert!(joins_in_partition_reads(&plan), "shard_local: {plan}");
+        let global_plan = plan_of(&format!("EXPLAIN {global}")).await;
+        assert!(
+            !joins_in_partition_reads(&global_plan),
+            "global: {global_plan}"
+        );
+        let (rows, warned) = rows_and_warnings(session.as_ref(), &local).await;
+        let mut want = expected[name].clone();
+        want.sort();
+        assert_eq!((&rows, &warned), (&want, &vec![]), "{local}");
+        assert_eq!(
+            rows_and_warnings(session.as_ref(), &global).await.0,
+            rows,
+            "same_rows_as_global: {local}"
+        );
+    }
+    // Through an invocation's status too. Only the first JOIN is shard-local: a
+    // JOIN's output is no input of another one's (see `shard_joins`).
+    let statuses = "SELECT s.id, b.id FROM sys_invocation_status s \
+         JOIN sys_journal j ON j.id = s.id JOIN sys_blob b ON b.id = j.content_blob_id";
+    let mut want = expected["statuses"].clone();
+    want.sort();
+    assert_eq!(
+        rows_and_warnings(session.as_ref(), statuses).await,
+        (want, vec![]),
+        "{statuses}"
+    );
+    // Each owner looks up its partitions' blob IDs, one per partition, and
+    // neither scans the blobs nor looks up the inline entries' NULL.
+    let analyzed = plan_of(
+        "EXPLAIN ANALYZE SELECT j.id, b.kind FROM sys_journal j \
+         JOIN sys_blob b ON b.id = j.content_blob_id",
+    )
+    .await;
+    assert_eq!(
+        (
+            blob_reads(&analyzed, "requested_keys"),
+            blob_reads(&analyzed, "read_rows")
+        ),
+        (8, 8),
+        "reads_blobs_by_key: {analyzed}"
+    );
+    // A blob ID names its partition: an entry found by its blob reads only that
+    // partition's journal.
+    let (partition, blob, invocation) = named[3];
+    let by_blob = format!("SELECT id, index FROM sys_journal WHERE content_blob_id = '{blob}'");
+    let plan = plan_of(&format!("EXPLAIN {by_blob}")).await;
+    let scans: Vec<_> = plan
+        .lines()
+        .filter(|line| line.contains("TableScanExec: table=sys_journal"))
+        .collect();
+    assert!(
+        !scans.is_empty()
+            && scans
+                .iter()
+                .all(|line| line.contains(&format!("partitions=[{partition}]"))),
+        "reads_one_partition: {plan}"
+    );
+    assert_eq!(
+        rows_and_warnings(session.as_ref(), &by_blob).await,
+        (vec![format!("{invocation}|0")], vec![]),
+        "{by_blob}"
+    );
+    // A page by `id` over every owner holds the first IDs of all partitions.
+    ids.sort();
+    let page = "SELECT id FROM sys_blob ORDER BY id LIMIT 3";
+    assert_eq!(
+        rows_of_execution(session.as_ref(), page).await.0,
+        ids[..3],
+        "{page}"
     );
 }

@@ -70,6 +70,19 @@ impl ScanLocalPartitionFilter for KeyRange {
     }
 }
 
+/// What a scan reads that prepares its read from the query's filter: its key
+/// range, and the filter as it was when the scan started.
+pub(crate) struct ScanFilter {
+    pub(crate) range: KeyRange,
+    pub(crate) initial: Option<Arc<dyn PhysicalExpr>>,
+}
+
+impl ScanLocalPartitionFilter for ScanFilter {
+    fn new(range: KeyRange, initial: Option<Arc<dyn PhysicalExpr>>) -> Self {
+        Self { range, initial }
+    }
+}
+
 pub(crate) trait ScanLocalPartition: Send + Sync + Debug + 'static {
     type Builder: Builder + Send + 'static;
     type Filter: ScanLocalPartitionFilter + Send + Sync + 'static;

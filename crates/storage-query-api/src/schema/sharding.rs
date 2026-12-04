@@ -137,7 +137,7 @@ pub enum ShardKeyOrigin {
     /// The value is the shard key: a partition key, a partition ID, a plain node.
     Value,
     /// The value encodes the shard key, which is read out of it: an invocation,
-    /// vqueue or entry ID, a generational node ID. Such a value names its type, and
+    /// vqueue, entry or blob ID, a generational node ID. Such a value names its type, and
     /// each type reads the key from its own layout, so equal values are one ID
     /// with one key.
     Encoded,
@@ -287,6 +287,9 @@ pub mod shard_key {
         /// `ByPartitionKey`: the partition key encoded in an invocation ID.
         InvocationId: restate_types::identifiers::InvocationId, PartitionKeySharding,
             |ids| ids.map_values(WithPartitionKey::partition_key);
+        /// `ByPartitionKey`: the partition key encoded in a blob ID.
+        BlobId: restate_types::blob::BlobId, PartitionKeySharding,
+            |ids| ids.map_values(WithPartitionKey::partition_key);
         /// `ByPartitionKey`: the partition key encoded in a vqueue ID.
         VQueueId: restate_types::vqueues::VQueueId, PartitionKeySharding,
             |ids| ids.map_values(restate_types::vqueues::VQueueId::partition_key);
@@ -318,6 +321,7 @@ impl ShardKeyKind {
         match self {
             Self::PartitionKey | Self::PartitionId | Self::PlainNodeId => ShardKeyOrigin::Value,
             Self::InvocationId
+            | Self::BlobId
             | Self::VQueueId
             | Self::BaseEntryId
             | Self::CanonicalEntryId
@@ -459,7 +463,9 @@ mod tests {
     use crate::LogicalSchema;
     use crate::selection::domain::Domain;
     use crate::tables::bifrost_read_streams::{BifrostReadStreams, BifrostReadStreamsColumn};
+    use crate::tables::blob::{Blob, BlobColumn};
     use crate::tables::invocation_status::{InvocationStatus, InvocationStatusColumn};
+    use crate::tables::journal::{Journal, JournalColumn};
     use crate::tables::scheduler::{Scheduler, SchedulerColumn};
     use crate::tables::stats::service_stats::ServiceStats;
 
@@ -477,6 +483,22 @@ mod tests {
                 (InvocationStatusColumn::PartitionKey, K::PartitionKey, false),
                 (InvocationStatusColumn::Id, K::InvocationId, false),
                 (InvocationStatusColumn::Scope, K::Scope, true),
+            ]
+        );
+        // A journal entry's content blob is optional; a blob always has an ID.
+        assert_eq!(
+            declared(Journal::SHARDING_COLUMNS),
+            [
+                (JournalColumn::PartitionKey, K::PartitionKey, false),
+                (JournalColumn::Id, K::InvocationId, false),
+                (JournalColumn::ContentBlobId, K::BlobId, true),
+            ]
+        );
+        assert_eq!(
+            declared(Blob::SHARDING_COLUMNS),
+            [
+                (BlobColumn::PartitionKey, K::PartitionKey, false),
+                (BlobColumn::Id, K::BlobId, false),
             ]
         );
         assert_eq!(
@@ -525,10 +547,13 @@ mod tests {
         for (left, right, colocated) in [
             (K::InvocationId, K::BaseEntryId, true),
             (K::BaseEntryId, K::CanonicalEntryId, true),
+            (K::BlobId, K::BlobId, true),
             (K::Scope, K::Scope, true),
             (K::PartitionKey, K::PartitionKey, true),
             (K::Scope, K::InvocationId, false),
             (K::PartitionKey, K::InvocationId, false),
+            (K::PartitionKey, K::BlobId, false),
+            (K::Scope, K::BlobId, false),
             (K::PlainNodeId, K::GenerationalNodeId, false),
             (K::Scope, K::PlainNodeId, false),
         ] {
