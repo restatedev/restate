@@ -10,6 +10,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt};
 use anyhow::{Context, anyhow, bail};
@@ -43,6 +45,7 @@ use restate_types::logs::{LogId, Lsn};
 use restate_types::nodes_config::ClusterFingerprint;
 use restate_types::partition_table::{PinnedSnapshot, SnapshotSource};
 use restate_types::time::MillisSinceEpoch;
+use restate_util_time::DurationExt;
 
 use super::{
     LocalPartitionSnapshot, PartitionSnapshotMetadata, SnapshotCompatibility, SnapshotDir,
@@ -109,6 +112,9 @@ const MULTIPART_UPLOAD_MAX_PARTS: u64 = 10_000;
 
 /// Maximum number of concurrent downloads when getting snapshots from the repository.
 const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
+
+/// How often a snapshot download logs how far it is.
+const DOWNLOAD_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LatestSnapshotVersion {
@@ -987,7 +993,16 @@ impl SnapshotRepository {
             &self.staging_dir,
         )
         .map_err(GetSnapshotError::unavailable)?;
-        debug!(path = %snapshot_dir.path().display(), "Downloading snapshot");
+        let size = snapshot_metadata.data_size_in_bytes();
+        let files = snapshot_metadata.files.len();
+        info!(
+            %size,
+            files,
+            path = %snapshot_dir.path().display(),
+            "Downloading partition snapshot"
+        );
+        let started = Instant::now();
+        let downloaded = Arc::new(AtomicU64::new(0));
 
         let directory = snapshot_dir.path().to_string_lossy().to_string();
         let concurrency_limiter = Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY_LIMIT));
@@ -1009,6 +1024,7 @@ impl SnapshotRepository {
             let snapshot_id = snapshot_metadata.snapshot_id;
             let snapshot_filename = filename.to_owned();
             let downloaded_bytes = metrics::counter!(SNAPSHOT_DOWNLOAD_BYTES);
+            let downloaded = Arc::clone(&downloaded);
 
             let handle = downloads.build_task().name(filename).spawn(async move {
                 let _permit = concurrency_limiter.acquire().await.map_err(GetSnapshotError::unavailable)?;
@@ -1019,7 +1035,10 @@ impl SnapshotRepository {
                         .await
                         .map_err(|err| GetSnapshotError::from_object_store(err, format!("failed to download partition {partition_id} snapshot {snapshot_id} file {key:?}")))?
                         .into_stream()
-                        .inspect_ok(|chunk| downloaded_bytes.increment(chunk.len() as u64)),
+                        .inspect_ok(|chunk| {
+                            downloaded_bytes.increment(chunk.len() as u64);
+                            downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }),
                 );
 
                 let mut snapshot_file =
@@ -1047,6 +1066,12 @@ impl SnapshotRepository {
             file.directory.clone_from(&directory);
         }
 
+        let mut progress_log = tokio::time::interval_at(
+            tokio::time::Instant::now() + DOWNLOAD_PROGRESS_LOG_INTERVAL,
+            DOWNLOAD_PROGRESS_LOG_INTERVAL,
+        );
+        progress_log.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
             let next = tokio::select! {
                 biased;
@@ -1055,6 +1080,17 @@ impl SnapshotRepository {
                     return Err(GetSnapshotError::Unavailable(anyhow!("Snapshot download cancelled")));
                 }
                 next = downloads.join_next() => next,
+                _ = progress_log.tick() => {
+                    let downloaded = downloaded.load(Ordering::Relaxed);
+                    debug!(
+                        downloaded = %ByteCount::from(downloaded),
+                        %size,
+                        percent = percent_of(downloaded, size.as_u64()),
+                        elapsed = %whole_millis(started.elapsed()).friendly(),
+                        "Downloading partition snapshot"
+                    );
+                    continue;
+                }
             };
             match next {
                 None => {
@@ -1078,8 +1114,13 @@ impl SnapshotRepository {
             }
         }
 
+        let elapsed = started.elapsed();
         info!(
             snapshot_id = %snapshot_metadata.snapshot_id,
+            %size,
+            files,
+            elapsed = %whole_millis(elapsed).friendly(),
+            rate = %format_args!("{}/s", bytes_per_second(size.as_u64(), elapsed)),
             path = %snapshot_dir.path().display(),
             "Downloaded partition snapshot",
         );
@@ -1399,6 +1440,24 @@ impl Drop for InflightGuard {
     }
 }
 
+/// `part` of `total` in percent; all of it if there is nothing to do.
+fn percent_of(part: u64, total: u64) -> u64 {
+    if total == 0 {
+        100
+    } else {
+        (u128::from(part) * 100 / u128::from(total)) as u64
+    }
+}
+
+/// `duration` without what is below a millisecond, to keep it short in logs.
+fn whole_millis(duration: Duration) -> Duration {
+    Duration::from_millis(duration.as_millis() as u64)
+}
+
+fn bytes_per_second(bytes: u64, elapsed: Duration) -> ByteCount {
+    ByteCount::from((bytes as f64 / elapsed.as_secs_f64().max(0.001)) as u64)
+}
+
 async fn abort_tasks<T: 'static>(mut join_set: JoinSet<T>) {
     join_set.abort_all();
     while join_set.join_next().await.is_some() {}
@@ -1422,6 +1481,7 @@ mod tests {
     use jiff::Timestamp;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
         ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, UploadPart,
@@ -1447,8 +1507,8 @@ mod tests {
     use crate::snapshots::repository::{LatestSnapshotVersion, SnapshotUploadProgress};
 
     use super::{
-        LatestSnapshot, SnapshotReference, SnapshotRepository, UniqueSnapshotKey,
-        put_snapshot_object,
+        DOWNLOAD_PROGRESS_LOG_INTERVAL, LatestSnapshot, SnapshotReference, SnapshotRepository,
+        UniqueSnapshotKey, put_snapshot_object,
     };
     use super::{
         PartitionSnapshotMetadata, SnapshotCompatibility, SnapshotDir, SnapshotFormatVersion,
@@ -1974,6 +2034,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Lsn::new(4000), Lsn::new(3000), Lsn::new(2000)],
         );
+
+        Ok(())
+    }
+
+    #[restate_core::test(start_paused = true)]
+    async fn download_slower_than_its_progress_reports() -> anyhow::Result<()> {
+        let _env = TestCoreEnv::create_with_single_node(1, 1).await;
+
+        let snapshots_destination = tempdir()?;
+        let opts = SnapshotsOptions {
+            destination: Some(
+                Url::from_file_path(snapshots_destination.path())
+                    .unwrap()
+                    .to_string(),
+            ),
+            ..SnapshotsOptions::default()
+        };
+        let mut repository = SnapshotRepository::new_from_config(&opts, tempdir()?.keep())
+            .await?
+            .unwrap();
+        // in memory, because the throttled store can't serve the files of a local file system
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        repository.object_store = Arc::clone(&store);
+        let (snapshot, dir) = mock_snapshot(b"snapshot-data", Lsn::new(1000)).await?;
+        repository.put(&snapshot, SnapshotDir::new(dir)).await?;
+
+        // every request takes longer than the interval at which the download logs its progress
+        repository.object_store = Arc::new(ThrottledStore::new(
+            store,
+            ThrottleConfig {
+                wait_get_per_call: DOWNLOAD_PROGRESS_LOG_INTERVAL * 5 / 2,
+                ..ThrottleConfig::default()
+            },
+        ));
+
+        let candidates = repository.get_snapshot_candidates(PartitionId::MIN).await?;
+        let started = tokio::time::Instant::now();
+        let downloaded = repository
+            .get_snapshot(PartitionId::MIN, &candidates[0], &CancellationToken::new())
+            .await?;
+        assert_eq!(downloaded.min_applied_lsn, Lsn::new(1000));
+        assert!(started.elapsed() >= DOWNLOAD_PROGRESS_LOG_INTERVAL * 2);
 
         Ok(())
     }
