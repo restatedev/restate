@@ -3320,4 +3320,65 @@ mod tests {
         demand.set_waiters(&node, 1);
         assert_eq!(demand.suspensions_needed(&node), 0);
     }
+
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
+    async fn eager_suspension_waits_until_invocation_is_idle_long_enough() {
+        let options = InvokerOptions::default();
+        let runner =
+            |_: InvocationId,
+             _: InvocationTarget,
+             _: EmptyStorageReader,
+             _: fair_channel::Sender<InvocationTaskOutput>,
+             mut notifications: mpsc::UnboundedReceiver<Notification>| async move {
+                while notifications.recv().await.is_some() {}
+            };
+        let (_input_tx, _status_tx, _effects_rx, mut service_inner) =
+            ServiceInner::mock(runner, MockSchemas::default(), EmptyStorageReader);
+        service_inner
+            .invocation_state_machine_manager
+            .set_eager_suspension_min_idle(Duration::from_millis(200));
+        let demand = service_inner
+            .invocation_state_machine_manager
+            .suspension_demand();
+
+        let id = InvocationId::mock_random();
+        service_inner.handle_vqueue_invoke(
+            &options,
+            VQueueInvokeCommand {
+                qid: VQueueId::custom(id.partition_key(), id.to_string()),
+                permit: ReservedResources::new_empty(),
+                invocation_id: id,
+                fencing_token: 0,
+                invocation_target: InvocationTarget::mock_service(),
+                limit_key: LimitKey::None,
+                idempotency_key: None,
+            },
+        );
+        let awaiting = || UnresolvedFuture::Single(NotificationId::CompletionId(1));
+        let node = SuspensionResource::InvokerConcurrency;
+
+        // A queue blocks while the invocation has been idle for less than the threshold:
+        // nothing is suspended yet.
+        service_inner.handle_awaiting_on(&options, id, awaiting(), true);
+        demand.set_waiters(&node, 1);
+        service_inner.handle_suspension_demand(&options, &node, EAGER_SUSPENSION_QUEUE_BLOCKED);
+        tokio::time::advance(Duration::from_millis(150)).await;
+
+        // A notification restarts the idle clock.
+        service_inner.handle_notification(&options, id, 2, NotificationId::CompletionId(2));
+        service_inner.handle_awaiting_on(&options, id, awaiting(), true);
+        tokio::time::advance(Duration::from_millis(150)).await;
+        assert!(!service_inner.requested_eager_suspension(&id));
+        assert_eq!(demand.suspensions_needed(&node), 1);
+
+        // The invoker loop suspends it once it has been idle long enough since its last report.
+        // The timer is still armed for the first report, so the first step only re-arms it.
+        let started = tokio::time::Instant::now();
+        for _ in 0..2 {
+            service_inner.step(&options).await;
+        }
+        assert!(service_inner.requested_eager_suspension(&id));
+        assert_eq!(demand.suspensions_needed(&node), 0);
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+    }
 }
