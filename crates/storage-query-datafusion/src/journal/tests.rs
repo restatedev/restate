@@ -249,7 +249,8 @@ async fn get_blob_output_entry() {
 
     let records = engine
         .execute(
-            "SELECT entry_type, raw_length, name, entry_lite_json, entry_json FROM sys_journal",
+            "SELECT entry_type, raw_length, content_blob_id, name, entry_lite_json, entry_json \
+             FROM sys_journal",
         )
         .await
         .unwrap()
@@ -267,6 +268,7 @@ async fn get_blob_output_entry() {
                 "entry_type" => LargeStringArray: eq("Command: Output"),
                 // Known without reading the blob
                 "raw_length" => UInt64Array: eq(raw_length),
+                "content_blob_id" => LargeStringArray: eq(blob_id.unwrap().to_string()),
                 "name" => LargeStringArray: eq("my-output"),
                 "entry_lite_json" => LargeStringArray: eq(r#"{"Command":{"Output":{"result":"Success"}}}"#),
                 // The result is read back from the blob

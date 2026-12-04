@@ -57,6 +57,9 @@ define_schema! {
             /// The byte length of the raw entry. If you are writing a query that only needs to know the length,
             /// reading this field will be much more efficient than reading length(raw).
             raw_length: Option<u64> => DataType::UInt64,
+            /// The ID of the blob holding the entry's content, if it's stored in one:
+            /// a large output, with `experimental-enable-write-blob-table`. Since v1.8.2.
+            content_blob_id: Option<ReString> => DataType::Utf8,
             /// The journal version.
             version: u32 => DataType::UInt32,
             /// The entry serialized as a JSON string. Filled only if journal version is 2.

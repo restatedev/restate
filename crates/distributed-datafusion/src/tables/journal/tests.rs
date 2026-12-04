@@ -19,7 +19,9 @@ use restate_service_protocol::codec::ProtobufRawEntryCodec;
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::Transaction;
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
-use restate_storage_api::journal_table_v2::WriteJournalTable as WriteJournalTableV2;
+use restate_storage_api::journal_table_v2::{
+    JournalBlobOrigin, WriteJournalTable as WriteJournalTableV2,
+};
 use restate_storage_query_api::{QueryOptions, QuerySession};
 use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionId};
 use restate_types::invocation::{InvocationTarget, ServiceInvocationSpanContext};
@@ -274,5 +276,74 @@ async fn journal_matches_v1_and_id_lookups_skip_other_invocations() {
         .await
         .is_empty(),
         "unselected_corruption_is_still_read"
+    );
+}
+
+/// An entry whose content is in a blob names the blob, as in V1. This engine doesn't read the
+/// blob: the entry's content columns stay NULL, while an inline entry's are filled.
+#[restate_core::test]
+async fn blob_stored_entries_name_their_blob() {
+    use restate_types::journal_v2::{OutputCommand, OutputResult};
+    use restate_types::logs::Lsn;
+    use restate_types::vqueues::Seq;
+
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = restate_types::config::Configuration::default();
+    config.common.experimental.set_write_blob_table(true);
+    store
+        .verify_and_run_migrations(Default::default(), &config)
+        .await
+        .unwrap();
+
+    let id = InvocationId::from_parts(7, InvocationUuid::from_u128(42));
+    let output = |size: usize| {
+        StoredRawEntry::new(
+            StoredRawEntryHeader::new(MillisSinceEpoch::new(1_700_000_000_000)),
+            restate_types::journal_v2::Entry::from(OutputCommand {
+                result: OutputResult::Success(Bytes::from(vec![b'a'; size])),
+                name: "out".into(),
+            })
+            .encode::<ServiceProtocolV4Codec>(),
+        )
+    };
+    let mut tx = store.transaction();
+    // Well above the blob overhead, and well below it.
+    let origin = |record_lsn| {
+        Some(JournalBlobOrigin {
+            creation_seq: Seq::new(1),
+            record_lsn: Lsn::new(record_lsn),
+        })
+    };
+    let blob =
+        WriteJournalTableV2::put_journal_entry(&mut tx, &id, 0, &output(1024), &[], origin(2))
+            .unwrap()
+            .unwrap();
+    let inline =
+        WriteJournalTableV2::put_journal_entry(&mut tx, &id, 1, &output(1), &[], origin(3))
+            .unwrap();
+    assert!(inline.is_none());
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let [old, new] = differential_sessions(&manager).await;
+    let sql = "SELECT index, raw_length, content_blob_id FROM sys_journal ORDER BY index";
+    let expected = rows(old.as_ref(), sql).await;
+    assert_eq!(
+        (expected[0][2].as_str(), expected[1][2].as_str()),
+        (blob.to_string().as_str(), "")
+    );
+    assert_eq!(rows(new.as_ref(), sql).await, expected);
+    assert_eq!(
+        rows(
+            new.as_ref(),
+            "SELECT raw IS NULL, entry_json IS NULL FROM sys_journal ORDER BY index"
+        )
+        .await,
+        [["true", "true"], ["false", "false"]]
     );
 }
