@@ -26,8 +26,10 @@ use crate::{PartitionStore, PartitionStoreTransaction, ReadSnapshot, StorageAcce
 
 mod binding;
 mod header;
+mod reader;
 pub use binding::{BlobBinding, BlobTable};
 pub use header::*;
+pub use reader::{BlobCursor, BlobReader, WithBlobs};
 
 define_table_key!(TableKind::Blob, KeyKind::Blob, BlobKey(blob_id: BlobId));
 
@@ -67,6 +69,17 @@ fn get_blob<S: StorageAccess, D: BlobDecoder>(
         }
         D::decode_blob(header, payload).map(Some)
     })
+}
+
+/// Stores `record` as blob `id`'s stored value as it is, without encoding a
+/// header: for tests of reads that must fail on a value that doesn't decode.
+#[cfg(any(test, feature = "test-util"))]
+pub fn put_raw_blob_record(
+    tx: &mut PartitionStoreTransaction<'_>,
+    id: BlobId,
+    record: &[u8],
+) -> Result<()> {
+    tx.put_kv_raw(BlobKey { blob_id: id }, record)
 }
 
 impl ReadSnapshot {

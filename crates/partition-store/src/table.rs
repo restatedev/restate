@@ -457,6 +457,14 @@ impl<T: PhysicalTable> TableCursor<T> {
     pub fn evaluated(&self) -> u64 {
         self.evaluated
     }
+
+    /// The snapshot the current record was read from.
+    pub(crate) fn snapshot(&self) -> Option<&ReadSnapshot> {
+        self.inner
+            .as_ref()
+            .filter(|_| self.positioned)
+            .map(|(cursor, _)| cursor.snapshot())
+    }
 }
 
 impl<T: PhysicalTable> CursorScan<T> for ReadSnapshot {

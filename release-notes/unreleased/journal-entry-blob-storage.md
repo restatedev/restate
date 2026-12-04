@@ -17,14 +17,15 @@ output itself is needed.
 
 Without the option, outputs stay in the journal: the new `sys_journal` column `content_blob_id`
 is always NULL, and the new `sys_blob` table is empty. With it, `content_blob_id` names the blob
-holding a large output, and `sys_blob` lists the blobs. The default query engine shows the entry's
-content as before. The experimental query engine V2 leaves the entry's `raw`, `name` and JSON
-columns NULL; a join reads its blob's `content` instead, the same bytes as `raw`:
+holding a large output, and `sys_blob` lists the blobs. `sys_journal` shows the entry's content
+as before, in both query engines; it reads the blob only when a query selects a column derived
+from the content, such as `raw`, `name` or `entry_json`. So this query finds the largest
+outputs stored separately without reading them:
 
 ```sql
-SELECT j.index, b.content
-FROM sys_journal j JOIN sys_blob b ON b.id = j.content_blob_id
-WHERE j.id = 'inv_...'
+SELECT id, index, raw_length FROM sys_journal
+WHERE content_blob_id IS NOT NULL
+ORDER BY raw_length DESC LIMIT 10
 ```
 
 Once enabled, the option cannot be turned off again, and you cannot roll back to an older Restate
