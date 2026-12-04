@@ -9433,8 +9433,8 @@ dependencies = [
 
 [[package]]
 name = "restate-web-ui"
-version = "1.1.11"
-source = "git+https://github.com/restatedev/restate-web-ui-crate?tag=v1.1.11#743c66910652d3f706de4bc3c0be444569c5d471"
+version = "1.1.12"
+source = "git+https://github.com/restatedev/restate-web-ui-crate?tag=v1.1.12#ab946db4c2ce2a94a2c1b756bb82e7f5fd62878e"
 
 [[package]]
 name = "restate-worker"
