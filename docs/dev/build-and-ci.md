@@ -20,6 +20,7 @@ This document describes Restate's build infrastructure, CI pipelines, and releas
 - [Homebrew Distribution](#homebrew-distribution)
 - [Helm Chart](#helm-chart)
 - [Namespace Runners](#namespace-runners)
+- [WarpBuild Runners](#warpbuild-runners)
 - [Analytics and Observability](#analytics-and-observability)
 - [Secrets Required](#secrets-required)
 
@@ -227,7 +228,7 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 **Build optimizations:**
 - Builds run on a BuildKit builder inside the runner, not on Namespace's shared Remote Builders. Every build in the workspace, PRs included, can write to the Remote Builders' cache, so a PR could plant artifacts that a later `main` or release build picks up
 - The builder keeps its layer cache and the Dockerfile's `sccache` cache mount (`/var/cache/sccache`) in the cache volume of the job's Namespace runner profile, one volume per profile and repository. The profiles only let `main` commit, so release and `main` builds only reuse what `main` built:
-  - `restate-docker` (16x64): `release` and other Cargo profiles; `docker-tools.yml` shares it
+  - `restate-docker` (16x64): `release` and other Cargo profiles
   - `restate-docker-release-lite` (16x64): PR builds, warmed on `main` by `docker-pr-cache`. A separate volume keeps it from overwriting the `release` builds' commits, since both run on every `main` push
   - `restate-docker-32x` (32x128): Parca (release) builds and `runnerSize: 32x`. Nothing builds these on `main`, so they start cold
 - `~/.cargo/registry` and `~/.cargo/git` come from the same volume, because `cargo hakari disable` resolves the workspace and downloads every crate
@@ -243,8 +244,8 @@ Triggered by pushing a version tag (e.g., `v1.0.0`). Orchestrated by [cargo-dist
 
 1. **Plan**: Determines what to build based on `dist-workspace.toml`
 2. **Build local artifacts**: Platform-specific binaries
-   - macOS builds on `nscloud-macos-sequoia-arm64-6x14` (x86_64 cross-compiled from ARM)
-   - Linux MUSL builds in dev-tools containers on `nscloud-ubuntu-24.04-{amd64,arm64}-32x128`
+   - macOS builds on `warp-macos-latest-arm64-6x` (x86_64 cross-compiled from ARM)
+   - Linux MUSL builds in dev-tools containers on `warp-ubuntu-latest-*-32x`
 3. **Custom CI**: Runs full test suite
 4. **Docker build**: Builds release Docker images with debug symbols for Parca
 5. **Build global artifacts**: Checksums, Homebrew formulae
@@ -334,20 +335,38 @@ The Helm chart (`charts/restate-helm/`) is published to GHCR as an OCI artifact.
 
 ## Namespace Runners
 
-Most CI jobs use [Namespace](https://namespace.so/) runners instead of GitHub-hosted runners. Most jobs select a machine shape directly by label. Jobs whose caches feed `main` and release builds use runner profiles (`namespace-profile-<name>`) configured in the Namespace workspace: `restate-ci`, `restate-docker`, `restate-docker-release-lite` and `restate-docker-32x`. Each has a 100 GB cache volume with protected branches set to `main`. Inspect them with `nsc github profile list -o json`.
+The workflows that run on pull requests (`ci.yml`, `docker.yml` and `deps.yml`) use [Namespace](https://namespace.so/) runners instead of GitHub-hosted runners. The other workflows still use [WarpBuild runners](#warpbuild-runners). Most jobs select a machine shape directly by label. Jobs whose caches feed `main` and release builds use runner profiles (`namespace-profile-<name>`) configured in the Namespace workspace: `restate-ci`, `restate-docker`, `restate-docker-release-lite` and `restate-docker-32x`. Each has a 100 GB cache volume with protected branches set to `main`. Inspect them with `nsc github profile list -o json`.
 
 **Runner naming:**
 - `nscloud-ubuntu-24.04-amd64-<cpu>x<mem>`: Linux x64, e.g. `16x64` is 16 vCPUs and 64 GB
 - `nscloud-ubuntu-24.04-arm64-<cpu>x<mem>`: Linux ARM64
-- `nscloud-macos-sequoia-arm64-6x14`: macOS ARM64
 - Appending `-with-cache` attaches a cache volume. `nscloud-cache-size-<n>gb` sets its size and `nscloud-cache-tag-<tag>` selects which volume. A job forks the volume's last committed state and commits it back when it succeeds; the last write wins
 - Labels come from the workflow file, which a pull request can change, so commit restrictions set by label (`nscloud-cache-allow-commit-from-<branch>`) only guard against mistakes. A profile's protected branches are enforced by Namespace, and a label job can't reach a profile's volume even by naming its tag
 
 **Cache integration:**
 - `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from the cache volume. `build-and-test` uses the `restate-ci` profile's volume, which only `main` commits. PRs and other branches start from `main`'s cache and their changes are discarded
 - `.github/actions/prune-rust-target` empties `target/` when the Rust toolchain changed since the last build. Nothing else prunes the volume, and a volume that outgrows its size is not cloned for the next job, which then starts empty
-- Docker builds (`docker.yml`, `docker-tools.yml`) run on the runner's own builder, whose layer and cache-mount caches live in a profile cache volume that only `main` commits; see [Docker Build Workflow](#docker-build-workflow-dockeryml)
+- Docker builds (`docker.yml`) run on the runner's own builder, whose layer and cache-mount caches live in a profile cache volume that only `main` commits; see [Docker Build Workflow](#docker-build-workflow-dockeryml)
 - The Namespace registry (nscr.io) is used to pass the CI image to the e2e jobs. Runners are already logged in, and `$NSC_CONTAINER_REGISTRY` holds the registry address. CI images (`restate:ci-<run_id>`) don't expire unless an expiry policy is set on the repository (`nsc registry policy set`)
+
+## WarpBuild Runners
+
+The release workflow (`release.yml` and the workflows it calls, except `ci.yml` and `docker.yml`), `docker-tools.yml`, `hack-clippy.yml` and `pullfrog.yml` still use [WarpBuild](https://warpbuild.com/) runners:
+
+**Benefits:**
+- Larger machines at lower cost (up to 32x runners for release builds)
+- Unlimited build cache
+- Faster checkout and artifact operations
+
+**Runner naming:**
+- `warp-ubuntu-latest-x64-{2,4,16,32}x`: Linux x64 with N cores
+- `warp-ubuntu-latest-arm64-{2,4,32}x`: Linux ARM64
+- `warp-macos-latest-arm64-6x`: macOS ARM64
+
+**Cache integration:**
+- `WarpBuilds/rust-cache@v2`: Fork of Swatinem/rust-cache using WarpBuild cache
+- `WarpBuilds/cache@v1`: General-purpose cache action
+- Docker layer caching via GHA cache proxy (`cache-from: type=gha,url=http://127.0.0.1:49160/`)
 
 ## Analytics and Observability
 
