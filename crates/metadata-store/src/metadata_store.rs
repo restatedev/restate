@@ -299,8 +299,9 @@ impl MetadataStoreClient {
             let value = self.inner.get(key).await?;
 
             if let Some(mut versioned_value) = value {
-                let value = StorageCodec::decode::<T, _>(&mut versioned_value.value)
-                    .map_err(|err| ReadError::Codec(err.into()))?;
+                let value =
+                    off_async_worker(|| StorageCodec::decode::<T, _>(&mut versioned_value.value))
+                        .map_err(|err| ReadError::Codec(err.into()))?;
 
                 assert_eq!(
                     versioned_value.version,
@@ -569,6 +570,16 @@ struct MetadataSizeHardLimitError {
     key: String,
     size: ByteCount,
     hard_limit: ByteCount,
+}
+
+/// Runs `f` in [`tokio::task::block_in_place`] on a multi-threaded runtime, so that the other tasks
+/// of this worker, such as the failure detector's, run on another thread meanwhile. Decoding a large
+/// value, such as the schema of a cluster with many deployments, can take more than a second.
+fn off_async_worker<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
 }
 
 pub fn serialize_value<T: Versioned + StorageEncode>(
