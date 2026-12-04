@@ -17,6 +17,7 @@ mod server;
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -28,6 +29,8 @@ use restate_types::invocation::client::{
 use restate_types::invocation::{InvocationQuery, InvocationRequest, InvocationResponse};
 use restate_types::journal_v2::Signal;
 use restate_types::net::address::SocketAddress;
+use restate_types::net::partition_processor::ProbeRpcResponse;
+use restate_types::partition_processor::requests::Probe;
 
 pub use rpc_request_dispatcher::InvocationClientRequestDispatcher;
 pub use server::{HyperServerIngress, IngressServerError};
@@ -63,6 +66,16 @@ impl ConnectInfo {
 pub enum RequestDispatcherError {
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+/// The outcome of probing a partition processor leader.
+#[derive(Debug)]
+pub struct ProbeOutcome {
+    /// How many times the probe was sent.
+    pub attempts: u32,
+    /// How long the last attempt took, from sending the probe to receiving its reply or error.
+    pub last_attempt: Duration,
+    pub result: Result<ProbeRpcResponse, RequestDispatcherError>,
 }
 
 /// Trait used by the invoker to dispatch requests to target partition processors.
@@ -112,6 +125,9 @@ pub trait RequestDispatcher {
         target_invocation: InvocationId,
         signal: Signal,
     ) -> impl Future<Output = Result<(), RequestDispatcherError>> + Send;
+
+    /// Probe the leader of a partition, retrying any error up to `max_retries` times.
+    fn probe(&self, probe: Probe, max_retries: u32) -> impl Future<Output = ProbeOutcome> + Send;
 }
 
 // Contains some mocks we use in unit tests in this crate
@@ -362,6 +378,14 @@ mod mocks {
             signal: Signal,
         ) -> impl Future<Output = Result<(), RequestDispatcherError>> + Send {
             MockRequestDispatcher::send_signal(self, target_invocation, signal)
+        }
+
+        fn probe(
+            &self,
+            probe: Probe,
+            max_retries: u32,
+        ) -> impl Future<Output = ProbeOutcome> + Send {
+            MockRequestDispatcher::probe(self, probe, max_retries)
         }
     }
 }

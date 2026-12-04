@@ -13,11 +13,15 @@ use serde::{Deserialize, Serialize};
 pub use restate_storage_api::vqueue_table::scheduler::SchedulerDecisionsCommand;
 use restate_types::{
     bilrost_storage_encode_decode, flexbuffers_storage_encode_decode,
-    identifiers::{EntryIndex, InvocationId, WithInvocationId, WithPartitionKey},
+    identifiers::{
+        EntryIndex, InvocationId, PartitionProcessorRpcRequestId, WithInvocationId,
+        WithPartitionKey,
+    },
     invocation::{self, JournalCompletionTarget, ResponseResult},
     logs::{HasRecordKeys, Keys},
     message::MessageIndex,
     state_mut,
+    time::NanosSinceEpoch,
 };
 
 use super::sealed::Sealed;
@@ -162,6 +166,36 @@ pub struct TruncateOutboxCommand {
 }
 
 bilrost_storage_encode_decode!(TruncateOutboxCommand);
+
+/// A synthetic probe. Applying it changes no state beyond the applied LSN; the leader replies to
+/// the probe RPC with the latencies it measured. The timestamps are taken on the leader and only
+/// feed the reply.
+///
+/// *Since v1.8.2*
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct ProbeCommand {
+    #[bilrost(1)]
+    pub request_id: PartitionProcessorRpcRequestId,
+    /// When the leader received the probe RPC.
+    #[bilrost(2)]
+    pub rpc_received_at: NanosSinceEpoch,
+    /// When the leader proposed this command, read from the system clock.
+    ///
+    /// The record's own `created_at` can't stand in for it: it is stamped with
+    /// `NanosSinceEpoch::now()`, which reads the cached wall clock that is refreshed only every
+    /// 1ms. Being up to ~1ms stale, it would skew the sub-millisecond write-to-read latency the
+    /// probe measures.
+    #[bilrost(3)]
+    pub proposed_at: NanosSinceEpoch,
+}
+
+bilrost_storage_encode_decode!(ProbeCommand);
+
+impl HasRecordKeys for ProbeCommand {
+    fn record_keys(&self) -> Keys {
+        Keys::None
+    }
+}
 
 #[derive(
     Clone,
@@ -539,4 +573,9 @@ command! {
 command! {
     @kind=CommandKind::VQueuesResume,
     @command=VQueuesResumeCommand
+}
+
+command! {
+    @kind=CommandKind::Probe,
+    @command=ProbeCommand
 }

@@ -8,7 +8,12 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use super::{RequestDispatcher, RequestDispatcherError};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+use tracing::{Instrument, debug_span, trace};
 
 use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId, WithInvocationId};
 use restate_types::invocation::client::{
@@ -18,11 +23,10 @@ use restate_types::invocation::client::{
 use restate_types::invocation::{InvocationQuery, InvocationRequest, InvocationResponse};
 use restate_types::journal_v2::Signal;
 use restate_types::partition_processor::client::PartitionProcessorClientError;
+use restate_types::partition_processor::requests::Probe;
 use restate_types::retries::RetryPolicy;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
-use tracing::{Instrument, debug_span, trace};
+
+use super::{ProbeOutcome, RequestDispatcher, RequestDispatcherError};
 
 pub struct InvocationClientRequestDispatcher<IC> {
     invocation_client: IC,
@@ -178,5 +182,50 @@ where
         })
             .instrument(debug_span!("send invocation response", %request_id, invocation_id = %target_invocation))
             .await
+    }
+
+    async fn probe(&self, probe: Probe, max_retries: u32) -> ProbeOutcome {
+        let partition_id = probe.partition_id;
+        let mut backoff = self.retry_policy.iter();
+        let mut attempts = 0;
+        async {
+            loop {
+                attempts += 1;
+                // A fresh request id per attempt: a retry that reused it would get the reply of
+                // the attempt the leader proposed first, whose latencies don't match the attempt
+                // timed here. Probes change no state, so proposing one twice is harmless.
+                let request_id = PartitionProcessorRpcRequestId::default();
+                let sent_at = Instant::now();
+                let result = self
+                    .invocation_client
+                    .send(request_id, probe.clone())
+                    .instrument(debug_span!("probe attempt", %request_id))
+                    .await;
+                let last_attempt = sent_at.elapsed();
+                match result {
+                    Ok(response) => {
+                        return ProbeOutcome {
+                            attempts,
+                            last_attempt,
+                            result: Ok(response),
+                        };
+                    }
+                    Err(e) if attempts <= max_retries => {
+                        trace!("Retrying probe because of error: {e}.");
+                        // The policy has no attempt limit.
+                        tokio::time::sleep(backoff.next().unwrap_or_default()).await;
+                    }
+                    Err(e) => {
+                        return ProbeOutcome {
+                            attempts,
+                            last_attempt,
+                            result: Err(e.into_inner().into()),
+                        };
+                    }
+                }
+            }
+        }
+        .instrument(debug_span!("probe partition", %partition_id))
+        .await
     }
 }

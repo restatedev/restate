@@ -294,6 +294,12 @@ where
             }
             Ok(RequestType::Lookup)
         }
+        "probe" => {
+            if path_parts.next().is_some() {
+                return Err(HandlerError::BadRestateApiPath);
+            }
+            Ok(RequestType::Probe)
+        }
         _ => Err(HandlerError::NotFound),
     }
 }

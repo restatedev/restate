@@ -55,8 +55,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::GenerationalNodeId;
 use crate::identifiers::{
-    DeploymentId, EntryIndex, InvocationId, PartitionId, PartitionProcessorRpcRequestId,
+    DeploymentId, EntryIndex, InvocationId, LeaderEpoch, PartitionId,
+    PartitionProcessorRpcRequestId,
 };
 use crate::invocation::client::{
     AttachInvocationResponse, CancelInvocationResponse, GetInvocationOutputResponse,
@@ -66,6 +68,7 @@ use crate::invocation::client::{
 };
 use crate::invocation::{InvocationQuery, InvocationRequest, InvocationResponse};
 use crate::journal_v2;
+use crate::logs::Lsn;
 use crate::net::codec::{
     EncodeError, WireDecode, WireEncode, decode_as_bilrost, decode_as_flexbuffers,
     encode_as_bilrost, encode_as_flexbuffers,
@@ -1177,6 +1180,61 @@ pub enum PartitionProcessorRpcResponse {
     PauseInvocation(PauseInvocationRpcResponse),
 }
 
+/// A synthetic probe: the leader proposes a probe command, applies it, and replies with the
+/// latencies it measured once the apply committed.
+///
+/// *Since v1.8.2*
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct ProbeRpcRequest {
+    #[bilrost(tag(1))]
+    pub header: PartitionProcessorRpcRequestHeader,
+    /// The partition the probe targets. A processor of another partition rejects it.
+    #[bilrost(tag(2))]
+    pub partition_id: PartitionId,
+}
+bilrost_wire_codec!(ProbeRpcRequest);
+
+#[derive(Debug, Clone, bilrost::Oneof, bilrost::Message)]
+pub enum ProbeRpcResponse {
+    #[bilrost(empty)]
+    Unknown,
+    #[bilrost(tag(1), message)]
+    Applied(ProbeResult),
+    /// The partition doesn't accept probes yet.
+    #[bilrost(tag(2), message)]
+    Disabled,
+}
+
+/// The latencies a probe measured on the partition processor leader, in microseconds, all by
+/// the leader's clock.
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct ProbeResult {
+    /// The leader that applied the probe.
+    #[bilrost(tag(1))]
+    pub leader: Option<GenerationalNodeId>,
+    #[bilrost(tag(2))]
+    pub leader_epoch: LeaderEpoch,
+    /// The LSN of the probe command.
+    #[bilrost(tag(3))]
+    pub lsn: Lsn,
+    /// From the leader's node receiving the RPC to its processor taking it off its queue: waiting
+    /// for memory to admit the RPC, then for the processor's loop to dequeue it.
+    #[bilrost(tag(4))]
+    pub rpc_dequeue_us: u64,
+    /// From the leader proposing the probe to applying it: handing it to the self-proposer,
+    /// writing it to the log and reading it back.
+    #[bilrost(tag(5))]
+    pub write_to_read_us: u64,
+    /// From the probe command being applied to the reply: mostly committing the transaction,
+    /// which also applies the records after the probe in the same batch and holds their writes,
+    /// and handing over the reply.
+    #[bilrost(tag(6))]
+    pub commit_us: u64,
+    /// From the leader receiving the RPC to the reply.
+    #[bilrost(tag(7))]
+    pub total_us: u64,
+}
+
 /// Registers dedicated partition processor rpcs: `Request => Ok` means the processor answers
 /// `Request` with `Ok`. The envelope is fixed for all new RPCs.
 macro_rules! define_partition_processor_rpcs {
@@ -1219,4 +1277,5 @@ define_partition_processor_rpcs! {
     RestartAsNewInvocationRpcRequest => RestartAsNewInvocationRpcResponse,
     ResumeInvocationRpcRequest => ResumeInvocationRpcResponse,
     PauseInvocationRpcRequest => PauseInvocationRpcResponse,
+    ProbeRpcRequest => ProbeRpcResponse,
 }
