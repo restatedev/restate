@@ -3269,7 +3269,7 @@ pub mod v1 {
 
             fn try_from(value: RelatedBlob) -> Result<Self, Self::Error> {
                 Ok(Self {
-                    id: BlobId::from_slice(&value.id)
+                    id: BlobId::try_from(&value.id[..])
                         .map_err(|err| ConversionError::InvalidData(err.into()))?,
                     size: value.size,
                 })
@@ -3279,7 +3279,7 @@ pub mod v1 {
         impl From<restate_types::blob::RelatedBlob> for RelatedBlob {
             fn from(value: restate_types::blob::RelatedBlob) -> Self {
                 RelatedBlob {
-                    id: Bytes::copy_from_slice(&value.id.to_bytes()),
+                    id: Bytes::copy_from_slice(value.id.as_bytes()),
                     size: value.size,
                 }
             }
@@ -3935,7 +3935,7 @@ pub mod v1 {
                             ),
                         };
                         CompletedOutput::Blob(OutputBlob {
-                            blob_id: Bytes::copy_from_slice(&blob_id.to_bytes()),
+                            blob_id: Bytes::copy_from_slice(blob_id.as_bytes()),
                             completion_status: completion_status.into(),
                             failure_status_code,
                             failure_message,
@@ -3967,7 +3967,7 @@ pub mod v1 {
                         }
                     }
                 };
-                let blob_id = BlobId::from_slice(&blob.blob_id)
+                let blob_id = BlobId::try_from(&blob.blob_id[..])
                     .map_err(|err| ConversionError::InvalidData(anyhow!("blob_id: {err}")))?;
 
                 Ok(Self::Completed(invocation_status_table::CompletedResult {

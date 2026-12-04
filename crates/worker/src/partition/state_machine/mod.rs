@@ -52,6 +52,7 @@ use restate_storage_api::invocation_status_table::{InvocationStatus, ScheduledIn
 use restate_storage_api::journal_events::WriteJournalEventsTable;
 use restate_storage_api::journal_table::ReadJournalTable;
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
+use restate_storage_api::journal_table_v2::JournalBlobOrigin;
 use restate_storage_api::lock_table::WriteLockTable;
 use restate_storage_api::outbox_table::{OpaqueMessage, OutboxMessage, WriteOutboxTable};
 use restate_storage_api::promise_table::{
@@ -291,13 +292,22 @@ impl<S, P> StateMachineApplyContext<'_, S, P> {
 }
 
 impl<S, P: HasFsm> StateMachineApplyContext<'_, S, P> {
-    /// Whether journal entries may store their content in a blob: only once the partition has
-    /// fully migrated to vqueues, so that every invocation referencing a blob is in a vqueue.
-    fn allow_journal_entry_blobs(&self) -> bool {
+    /// The origin of a journal entry whose content the record being applied produces, for the
+    /// invocation created with `creation_seq`. `Some` lets the entry store its content in a blob.
+    ///
+    /// Blobs are written only once the partition has fully migrated to vqueues, so that every
+    /// invocation referencing a blob is in a vqueue, and only if `creation_seq` is known: without
+    /// it, the entry stays inline rather than reading the vqueue entry to backfill it.
+    fn journal_blob_origin(&self, creation_seq: Option<Seq>) -> Option<JournalBlobOrigin> {
+        let creation_seq = creation_seq?;
         self.processor
             .fsm()
             .features()
             .is_fully_migrated_to_vqueues()
+            .then_some(JournalBlobOrigin {
+                creation_seq,
+                record_lsn: self.record_lsn,
+            })
     }
 }
 
@@ -936,7 +946,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             }
 
             // Now write the entry in the new table
-            let allow_blob = self.allow_journal_entry_blobs();
+            let blob = self.journal_blob_origin(pre_flight_invocation_metadata.creation_seq);
             journal_table_v2::WriteJournalTable::put_journal_entry(
                 self.storage,
                 invocation_id,
@@ -946,7 +956,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     new_raw_entry,
                 ),
                 &[],
-                allow_blob,
+                blob,
             )?;
 
             // Input is now a journal directly. Setting the input to PreFlightInvocationArgument::Journal
@@ -1463,15 +1473,15 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 new_raw_entry,
             );
 
-            // Now write the entry in the new table
-            let allow_blob = self.allow_journal_entry_blobs();
+            // Now write the entry in the new table. Inline: a blob is allocated only by the record
+            // that produces the content, and this Input was produced by an earlier record.
             journal_table_v2::WriteJournalTable::put_journal_entry(
                 self.storage,
                 invocation_id,
                 0,
                 &stored_entry,
                 &[],
-                allow_blob,
+                None,
             )?;
 
             Ok(())

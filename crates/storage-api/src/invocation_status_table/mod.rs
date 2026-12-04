@@ -1333,20 +1333,22 @@ impl PartitionStoreProtobufValue for InvocationLite {
 
 #[cfg(test)]
 mod tests {
-    use restate_clock::UniqueTimestamp;
+    use restate_clock::RoughTimestamp;
+    use restate_types::blob::{BlobKind, RelatedBlob};
     use restate_types::errors::{InvocationError, codes};
 
     use super::*;
+    use crate::protobuf_types::v1;
     use crate::protobuf_types::v1::InvocationStatusV2;
     use crate::protobuf_types::v1::invocation_status_v2::{Output, OutputBlob};
 
     #[test]
     fn completed_output_round_trip() {
         let blob_id = BlobId::new(
-            UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(1_700_000_000_000)),
-            7u64,
+            BlobKind::Journal,
+            RoughTimestamp::from_unix_millis_clamped(MillisSinceEpoch::new(1_700_000_000_000)),
             42,
-            [1; 16],
+            [1; 14],
         );
         let cases = [
             ResponseResultRef::Success(Bytes::from_static(b"ok")),
@@ -1378,14 +1380,44 @@ mod tests {
 
             // A failed blob output without a failure status code is rejected
             if let Some(Output::Blob(blob)) = proto.output.clone() {
-                let invalid = InvocationStatusV2 {
-                    output: Some(Output::Blob(OutputBlob {
-                        failure_status_code: None,
-                        ..blob
-                    })),
-                    ..proto
+                let with_blob = |blob| InvocationStatusV2 {
+                    output: Some(Output::Blob(blob)),
+                    ..proto.clone()
                 };
+                let invalid = with_blob(OutputBlob {
+                    failure_status_code: None,
+                    ..blob.clone()
+                });
                 assert!(InvocationStatus::try_from(invalid).is_err());
+
+                // So are invalid blob ids, here and in journal entries: a wrong length, an unknown
+                // kind and a second of u32::MAX
+                let mut unknown_kind = *blob_id.as_bytes();
+                unknown_kind[0] = 3;
+                let mut max_second = *blob_id.as_bytes();
+                max_second[1..5].fill(0xff);
+                for id in [&blob_id.as_bytes()[1..], &unknown_kind, &max_second] {
+                    let id = Bytes::copy_from_slice(id);
+                    let invalid = with_blob(OutputBlob {
+                        blob_id: id.clone(),
+                        ..blob.clone()
+                    });
+                    assert!(InvocationStatus::try_from(invalid).is_err());
+                    assert!(RelatedBlob::try_from(v1::RelatedBlob { id, size: 1 }).is_err());
+                }
+                let valid = v1::RelatedBlob {
+                    id: Bytes::copy_from_slice(blob_id.as_bytes()),
+                    size: 1,
+                };
+                let decoded = RelatedBlob::try_from(valid.clone()).unwrap();
+                assert_eq!(
+                    decoded,
+                    RelatedBlob {
+                        id: blob_id,
+                        size: 1
+                    }
+                );
+                assert_eq!(v1::RelatedBlob::from(decoded), valid);
             }
         }
     }

@@ -1883,15 +1883,17 @@ async fn output_blob_outlives_dropped_journal() -> TestResult {
     Ok(())
 }
 
-/// Outputs are stored in blobs only once the partition has fully migrated to vqueues. Until then,
-/// a large output stays inline in both the journal and the completed status, even though the
-/// invocation itself runs in a vqueue.
+/// Outputs are stored in blobs only once the partition has fully migrated to vqueues, and only for
+/// invocations whose creation sequence is known. Otherwise, a large output stays inline in both
+/// the journal and the completed status, even though the invocation itself runs in a vqueue.
 #[rstest::rstest]
-#[case::skip_completed(PartitionFeatureChange::EnableVqueuesSkipCompleted, false)]
-#[case::fully_migrated(PartitionFeatureChange::EnableVqueues, true)]
+#[case::skip_completed(PartitionFeatureChange::EnableVqueuesSkipCompleted, true, false)]
+#[case::fully_migrated(PartitionFeatureChange::EnableVqueues, true, true)]
+#[case::unknown_creation_seq(PartitionFeatureChange::EnableVqueues, false, false)]
 #[restate_core::test]
 async fn output_blobs_require_full_vqueue_migration(
     #[case] vqueues: PartitionFeatureChange,
+    #[case] known_creation_seq: bool,
     #[case] in_blob: bool,
 ) -> TestResult {
     let mut test_env = TestEnv::create_with_features(PersistedFeatures::from_iter([
@@ -1911,10 +1913,24 @@ async fn output_blobs_require_full_vqueue_migration(
         }))
         .await;
     test_env.run_invocation(invocation_id).await;
-    let result = Bytes::from(vec![7; 5000]);
     test_env
-        .apply_multiple([
-            fixtures::pinned_deployment(invocation_id, ServiceProtocolVersion::V5),
+        .apply(fixtures::pinned_deployment(
+            invocation_id,
+            ServiceProtocolVersion::V5,
+        ))
+        .await;
+    if !known_creation_seq {
+        // Mimics an invocation created by an older version
+        test_env
+            .modify_invocation_status(invocation_id, |status| {
+                status.get_invocation_metadata_mut().unwrap().creation_seq = None
+            })
+            .await;
+    }
+    let result = Bytes::from(vec![7; 5000]);
+    let (record_time, record_lsn) = (MillisSinceEpoch::now(), Lsn::new(70_000));
+    test_env
+        .apply_at(
             fixtures::invoker_entry_effect(
                 invocation_id,
                 OutputCommand {
@@ -1922,7 +1938,9 @@ async fn output_blobs_require_full_vqueue_migration(
                     name: Default::default(),
                 },
             ),
-        ])
+            record_time,
+            record_lsn,
+        )
         .await;
 
     let output_blob = journal_table_v2::ReadJournalTable::get_journal_entry(
@@ -1942,6 +1960,19 @@ async fn output_blobs_require_full_vqueue_migration(
     else {
         panic!("expected a completed invocation");
     };
+    // The id comes from the invocation incarnation and the record that produced the Output
+    if let Some(blob_id) = output_blob {
+        let creation_seq = completed.creation_seq.expect("known creation seq");
+        assert_eq!(
+            blob_id,
+            BlobId::for_journal_entry(
+                &BaseEntryId::from(&invocation_id).canonicalize(creation_seq),
+                1,
+                record_time,
+                record_lsn,
+            )
+        );
+    }
     // The status shares the Output's blob, or inlines the result like the journal
     let expected = match output_blob {
         Some(blob_id) => ResponseResultRef::Completed(CompletedResult {

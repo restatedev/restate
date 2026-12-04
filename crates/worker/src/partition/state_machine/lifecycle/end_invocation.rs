@@ -468,15 +468,15 @@ where
     // Not counted in the journal usage: the deployment's Output was already counted when received,
     // and the synthesized one (killed/failed) isn't written by the user.
 
+    let blob = ctx.journal_blob_origin(invocation_metadata.creation_seq);
     let journal_metadata = &mut invocation_metadata.journal_metadata;
-    let allow_blob = ctx.allow_journal_entry_blobs();
     let blob_id = journal_table_v2::WriteJournalTable::put_journal_entry(
         ctx.storage,
         &invocation_id,
         journal_metadata.length,
         &StoredRawEntry::new(StoredRawEntryHeader::new(ctx.record_created_at), entry),
         &[],
-        allow_blob,
+        blob,
     )?;
     journal_metadata.length += 1;
     journal_metadata.commands += 1;

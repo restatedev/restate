@@ -21,7 +21,7 @@ use restate_service_protocol::codec::ProtobufRawEntryCodec;
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::Transaction;
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
-use restate_storage_api::journal_table_v2;
+use restate_storage_api::journal_table_v2::{self, JournalBlobOrigin};
 use restate_types::config::Configuration;
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::InvocationTarget;
@@ -30,9 +30,11 @@ use restate_types::journal::enriched::{
 };
 use restate_types::journal::{Entry, EntryType, InputEntry};
 use restate_types::journal_v2::{self, OutputCommand, OutputResult};
+use restate_types::logs::Lsn;
 use restate_types::service_protocol;
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::time::MillisSinceEpoch;
+use restate_types::vqueues::Seq;
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_entries() {
@@ -235,7 +237,10 @@ async fn get_blob_output_entry() {
             raw_entry,
         ),
         &[],
-        true,
+        Some(JournalBlobOrigin {
+            creation_seq: Seq::new(1),
+            record_lsn: Lsn::new(2),
+        }),
     )
     .unwrap();
     assert!(blob_id.is_some());

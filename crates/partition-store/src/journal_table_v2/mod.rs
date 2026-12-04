@@ -28,14 +28,14 @@ use restate_memory::{ClaimedMemoryPool, LocalMemoryLease, LocalMemoryPool};
 use restate_rocksdb::RocksDbReadPerfGuard;
 use restate_storage_api::blob_table::{BlobBuilder, WriteBlobTable};
 use restate_storage_api::journal_table_v2::{
-    BudgetedJournalItem, JournalEntryIndex, NotificationEntryIndex, ReadJournalTable, StoredEntry,
-    StoredEntryLite, StoredUnhydratedRawEntry, WriteJournalTable,
+    BudgetedJournalItem, JournalBlobOrigin, JournalEntryIndex, NotificationEntryIndex,
+    ReadJournalTable, StoredEntry, StoredEntryLite, StoredUnhydratedRawEntry, WriteJournalTable,
 };
 use restate_storage_api::protobuf_types::PartitionStoreProtobufValue;
 use restate_storage_api::{BudgetedReadError, Result, StorageError};
 use restate_types::blob::{BlobId, BlobKind, RelatedBlob};
 use restate_types::identifiers::{
-    EntryIndex, InvocationId, InvocationUuid, PartitionKey, WithPartitionKey,
+    BaseEntryId, EntryIndex, InvocationId, InvocationUuid, PartitionKey, WithPartitionKey,
 };
 use restate_types::journal_v2::{
     CommandType, CompletionId, EntryMetadata, EntryType, NotificationId,
@@ -167,7 +167,7 @@ fn is_blob_eligible(entry: &StoredRawEntry) -> bool {
     }
 }
 
-/// Writes the entry, storing its content in a blob if writing blobs is enabled and it's
+/// Writes the entry, storing its content in a blob if `blob` is given and the entry is
 /// [eligible](is_blob_eligible).
 ///
 /// See [`WriteJournalTable::put_journal_entry`]: an entry must be written only once, as the blob id
@@ -178,23 +178,25 @@ fn put_journal_entry<S: StorageAccess + WriteBlobTable>(
     journal_index: u32,
     journal_entry: &StoredRawEntry,
     related_completion_ids: &[CompletionId],
-    write_blobs: bool,
+    blob: Option<JournalBlobOrigin>,
 ) -> Result<Option<BlobId>> {
-    let entry = if write_blobs && is_blob_eligible(journal_entry) {
-        StoredUnhydratedRawEntry::store_content(journal_entry.clone(), |content| {
-            let id = BlobId::generate_journal_entry_blob_id(
-                journal_entry.header.append_time,
-                journal_index,
-                invocation_id,
-            );
-            let size = storage.put_blob(
-                id,
-                BlobBuilder::new(BlobKind::Journal).build(content.as_ref()),
-            )?;
-            Ok::<_, StorageError>(RelatedBlob { id, size })
-        })?
-    } else {
-        journal_entry.clone().into()
+    let entry = match blob {
+        Some(origin) if is_blob_eligible(journal_entry) => {
+            StoredUnhydratedRawEntry::store_content(journal_entry.clone(), |content| {
+                let id = BlobId::for_journal_entry(
+                    &BaseEntryId::from(invocation_id).canonicalize(origin.creation_seq),
+                    journal_index,
+                    journal_entry.header.append_time,
+                    origin.record_lsn,
+                );
+                let size = storage.put_blob(
+                    id,
+                    BlobBuilder::new(BlobKind::Journal).build(content.as_ref()),
+                )?;
+                Ok::<_, StorageError>(RelatedBlob { id, size })
+            })?
+        }
+        _ => journal_entry.clone().into(),
     };
 
     let blob_id = entry.content_blob().map(|blob| blob.id);
@@ -904,18 +906,20 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
         index: u32,
         entry: &StoredRawEntry,
         related_completion_ids: &[CompletionId],
-        allow_blob: bool,
+        blob: Option<JournalBlobOrigin>,
     ) -> Result<Option<BlobId>> {
         self.assert_partition_key(invocation_id)?;
+        let blob = blob.filter(|_| {
+            self.storage_features().is_journal_entry_blobs
+                && !self.settings().disable_journal_entry_blobs
+        });
         put_journal_entry(
             self,
             invocation_id,
             index,
             entry,
             related_completion_ids,
-            allow_blob
-                && self.storage_features().is_journal_entry_blobs
-                && !self.settings().disable_journal_entry_blobs,
+            blob,
         )
     }
 

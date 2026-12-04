@@ -20,6 +20,7 @@ use crossterm::style::{Color, Stylize};
 
 use restate_cli_util::CliContext;
 use restate_partition_store::keys::{IndexKeyPrefix, KeyKind};
+use restate_types::blob::BlobKind;
 
 use super::HEX_CHARS;
 
@@ -85,15 +86,26 @@ fn build_segments(key: &[u8]) -> Vec<Segment> {
     };
 
     if key_kind == KeyKind::Blob {
-        // BlobId is not prefixed by the partition key: timestamp(8) + seq(8) + partition_key(8) + remainder(16)
+        // BlobId is not prefixed by the partition key: blob_kind(1) + second(4) + partition_key(8)
+        // + remainder(14). Journal blobs split the remainder into fingerprint(8) + entry_index(4)
+        // + lsn_low(2).
         let mut pos = 2;
+        let is_journal = key.get(pos) == Some(&(BlobKind::Journal as u8));
+        let remainder: &[_] = if is_journal {
+            &[
+                (8, KeySegment::FixedField, "fingerprint"),
+                (4, KeySegment::FixedField, "entry_index"),
+                (2, KeySegment::FixedField, "lsn_low"),
+            ]
+        } else {
+            &[(14, KeySegment::FixedField, "remainder")]
+        };
         let fields = [
-            (8, KeySegment::FixedField, "timestamp"),
-            (8, KeySegment::FixedField, "seq"),
+            (1, KeySegment::FixedField, "blob_kind"),
+            (4, KeySegment::FixedField, "second"),
             (8, KeySegment::Partition, "partition_key"),
-            (16, KeySegment::FixedField, "remainder"),
         ];
-        for (len, kind, label) in fields {
+        for &(len, kind, label) in fields.iter().chain(remainder) {
             if pos + len > key.len() {
                 break;
             }
@@ -822,27 +834,57 @@ mod tests {
     #[test]
     fn build_segments_for_blob_key() {
         use restate_types::blob::BlobId;
-        use restate_types::clock::UniqueTimestamp;
+        use restate_types::clock::RoughTimestamp;
+        use restate_types::identifiers::{BaseEntryId, InvocationId, InvocationUuid};
+        use restate_types::logs::Lsn;
+        use restate_types::time::MillisSinceEpoch;
+        use restate_types::vqueues::Seq;
 
-        let blob_id = BlobId::new(UniqueTimestamp::MIN, 7u64, 42, [0xab; 16]);
-        let mut key = Vec::new();
-        key.extend_from_slice(KeyKind::Blob.as_bytes());
-        key.extend_from_slice(&blob_id.to_bytes());
+        let blob_key = |id: BlobId| [&KeyKind::Blob.as_bytes()[..], id.as_bytes()].concat();
+        let fields = |key: &[u8]| {
+            build_segments(key)
+                .iter()
+                .map(|s| (s.label, s.start, s.len))
+                .collect::<Vec<_>>()
+        };
 
-        let segments = build_segments(&key);
-        let labels: Vec<&str> = segments.iter().map(|s| s.label).collect();
-        assert_eq!(
-            labels,
-            ["kind", "timestamp", "seq", "partition_key", "remainder"]
+        let invocation_id = InvocationId::from_parts(42, InvocationUuid::from_u128(1));
+        let journal = BlobId::for_journal_entry(
+            &BaseEntryId::from(&invocation_id).canonicalize(Seq::new(7)),
+            3,
+            MillisSinceEpoch::now(),
+            Lsn::new(9),
         );
+        let key = blob_key(journal);
+        assert_eq!(
+            fields(&key),
+            [
+                ("kind", 0, 2),
+                ("blob_kind", 2, 1),
+                ("second", 3, 4),
+                ("partition_key", 7, 8),
+                ("fingerprint", 15, 8),
+                ("entry_index", 23, 4),
+                ("lsn_low", 27, 2),
+            ]
+        );
+        assert_eq!(key.len(), 29);
+        assert_eq!(key[7..15], 42u64.to_be_bytes());
+        assert_eq!(key[23..27], 3u32.to_be_bytes());
+        assert_eq!(key[27..29], 9u16.to_be_bytes());
+        assert!(matches!(
+            build_segments(&key)[3].kind,
+            KeySegment::Partition
+        ));
 
-        let pk = &segments[3];
-        assert!(matches!(pk.kind, KeySegment::Partition));
-        assert_eq!((pk.start, pk.len), (18, 8));
-        assert_eq!(key[pk.start..pk.start + pk.len], 42u64.to_be_bytes());
-
-        let last = segments.last().unwrap();
-        assert_eq!(last.start + last.len, key.len());
+        // The remainder of other kinds is opaque
+        let state = BlobId::new(
+            BlobKind::State,
+            RoughTimestamp::RESTATE_EPOCH,
+            42,
+            [0xab; 14],
+        );
+        assert_eq!(fields(&blob_key(state))[4..], [("remainder", 15, 14)]);
     }
 
     #[test]

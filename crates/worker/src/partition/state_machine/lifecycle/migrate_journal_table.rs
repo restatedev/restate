@@ -64,8 +64,9 @@ where
                 .into();
                 let new_raw_entry = new_entry.encode::<ServiceProtocolV4Codec>();
 
-                // Now write the entry in the new table, and remove it from the old one
-                let allow_blob = ctx.allow_journal_entry_blobs();
+                // Now write the entry in the new table, and remove it from the old one. Inline: a
+                // blob is allocated only by the record that produces the content, and this Input
+                // was produced by an earlier record.
                 journal_table_v2::WriteJournalTable::put_journal_entry(
                     ctx.storage,
                     &self.invocation_id,
@@ -75,7 +76,7 @@ where
                         new_raw_entry,
                     ),
                     &[],
-                    allow_blob,
+                    None,
                 )?;
                 journal_table_v1::WriteJournalTable::delete_journal(
                     ctx.storage,

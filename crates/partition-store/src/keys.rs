@@ -917,7 +917,7 @@ pub(crate) use define_table_key;
 use restate_storage_api::StorageError;
 use restate_storage_api::deduplication_table::ProducerId;
 use restate_storage_api::timer_table::TimerKeyKind;
-use restate_types::identifiers::{InvocationUuid, ResourceId};
+use restate_types::identifiers::InvocationUuid;
 use restate_types::journal_v2::{CompletionId, NotificationId, SignalIndex};
 
 /// Encodes a table-specific field or key payload, without an ordering guarantee.
@@ -1427,7 +1427,7 @@ impl KeyDecode for NotificationId {
 
 impl KeyEncode for BlobId {
     fn encode<B: BufMut>(&self, target: &mut B) {
-        target.put_slice(&self.to_bytes());
+        target.put_slice(self.as_bytes());
     }
 
     fn serialized_length(&self) -> usize {
@@ -1441,7 +1441,7 @@ impl KeyDecode for BlobId {
             .split_first_chunk::<{ BlobId::RAW_BYTES_LEN }>()
             .ok_or(StorageError::DataIntegrityError)?;
         *source = rest;
-        BlobId::from_slice(bytes).map_err(|_| StorageError::DataIntegrityError)
+        BlobId::try_from(&bytes[..]).map_err(|_| StorageError::DataIntegrityError)
     }
 }
 

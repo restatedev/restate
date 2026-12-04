@@ -179,16 +179,26 @@ fn decode_blob_id(input: &str) -> anyhow::Result<()> {
 
     c_title!("🔍", "Decoded Components");
     let mut components = Table::new_styled();
+    components.add_kv_row("Blob Kind:", id.kind());
+    // Second precision: the time of the record that allocated the blob
     components.add_kv_row(
         "Created At:",
-        format_timestamp(id.timestamp().to_unix_millis()),
+        format_timestamp(id.second().as_unix_millis()),
     );
     components.add_kv_row("Partition Key:", id.partition_key());
-    components.add_kv_row("Seq:", id.sequence());
-    components.add_kv_row("ID:", u128::from_be_bytes(id.remainder()));
+    if let Some(journal) = id.journal_remainder() {
+        components.add_kv_row(
+            "Incarnation Fingerprint:",
+            hex_encode(&journal.fingerprint()),
+        );
+        components.add_kv_row("Entry Index:", journal.entry_index());
+        components.add_kv_row("Record LSN (low 16 bits):", journal.record_lsn_low_bits());
+    } else {
+        components.add_kv_row("Remainder:", hex_encode(id.remainder()));
+    }
     c_println!("{components}");
 
-    print_raw_bytes(&id.to_bytes());
+    print_raw_bytes(id.as_bytes());
 
     Ok(())
 }

@@ -127,7 +127,7 @@ async fn key_ordered_reads_come_out_in_their_declared_orders() {
                 })
                 .encode::<ServiceProtocolV4Codec>(),
             );
-            WriteJournalTable::put_journal_entry(&mut tx, id, index, &entry, &[], false).unwrap();
+            WriteJournalTable::put_journal_entry(&mut tx, id, index, &entry, &[], None).unwrap();
         }
         for lsn in 0..2 {
             let event = Event::Paused(PausedEvent { last_failure: None });
