@@ -32,7 +32,7 @@ use restate_types::replicated_loglet::ReplicatedLogletParams;
 use restate_types::replication::{NodeSet, ReplicationProperty};
 use restate_types::{GenerationalNodeId, PlainNodeId, RestateVersion, Version};
 
-use super::sql::{PartitionRow, ReadStreamRow, SqlData, Tables};
+use super::sql::{PartitionRow, ReadStreamRow, STARTS, SqlData, StartRow, Tables};
 use super::*;
 
 /// The tables a cluster returns with `sql`'s rows: those read once, and those sampled.
@@ -55,6 +55,7 @@ fn tables(sql: SqlData) -> (Tables, Tables) {
             "bifrost_read_streams".to_owned(),
             rows(sql.read_streams.into_values().flatten()),
         ),
+        (STARTS.to_owned(), rows(sql.starts.into_values())),
     ]);
     (settled, sampled)
 }
@@ -247,6 +248,7 @@ fn snapshot_of_a_cluster_that_lost_a_node() -> Snapshot {
                 ],
             ),
         ]),
+        starts: HashMap::new(),
     });
     Snapshot {
         nodes_config,
@@ -1057,6 +1059,7 @@ pub(crate) fn large_cluster_snapshot() -> Snapshot {
         memberships,
         loglet_workers,
         read_streams,
+        starts: HashMap::new(),
     });
     Snapshot {
         nodes_config,
@@ -1184,4 +1187,359 @@ pub(crate) fn migrations_of(view: &ClusterView) -> migrations::MigrationsView {
         jobs: Ok(jobs),
         registry: Ok(registry),
     }
+}
+
+/// A cluster of three nodes that is restored from the partition snapshots of another cluster,
+/// with a partition in every stage and one that can't be restored:
+///
+/// - P0 has a leader and a snapshot of its own.
+/// - P1 has a leader, from stores that all come from the other cluster's snapshot.
+/// - P2: N2 replays the log, N3 is starting.
+/// - P3: N1 downloads the snapshot, 40 of 100 MiB in 10 seconds; N3 opens its store.
+/// - P4: N2 failed to start three times, N3 has received nothing of its snapshot for 2 minutes.
+pub(crate) fn snapshot_of_a_cluster_being_restored() -> Snapshot {
+    use restate_types::identifiers::{PartitionId, RestoreId, SnapshotId};
+    use restate_types::partition_table::{
+        Partition, PartitionTableBuilder, PinnedSnapshot, RestorePoint, SnapshotSource,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+    let captured_at = Utc::now();
+
+    let mut nodes_config = NodesConfiguration::new(
+        Version::MIN,
+        "restored".to_owned(),
+        ClusterFingerprint::generate(),
+    );
+    for id in 1..=3 {
+        nodes_config.upsert_node(node(id));
+    }
+
+    let restore_id = RestoreId::new();
+    let mut partition_table = PartitionTableBuilder::default();
+    for (_, partition) in PartitionTable::with_equally_sized_partitions(Version::MIN, 5).iter() {
+        let snapshot_id = SnapshotId::new();
+        partition_table
+            .add_partition(
+                Partition::new(partition.partition_id, partition.key_range).with_restore_point(
+                    RestorePoint {
+                        restore_id,
+                        source: SnapshotSource {
+                            location: "s3://backups/prod".to_owned(),
+                            cluster_name: "prod".to_owned(),
+                            cluster_fingerprint: None,
+                        },
+                        snapshot: PinnedSnapshot {
+                            snapshot_id,
+                            path: format!("lsn_100-{snapshot_id}"),
+                        },
+                    },
+                ),
+            )
+            .unwrap();
+    }
+    partition_table.set_partition_replication(PartitionReplication::Limit(
+        ReplicationProperty::new_unchecked(2),
+    ));
+    let partition_table = partition_table.build();
+    assert!(partition_table.get(&PartitionId::from(4)).is_some());
+
+    let starting = || PartitionProcessorStatus {
+        planned_mode: RunMode::Follower.into(),
+        effective_mode: RunMode::Follower.into(),
+        replay_status: ReplayStatus::Starting.into(),
+        updated_at: Some(std::time::SystemTime::now().into()),
+        ..Default::default()
+    };
+    let archived = |mut status: PartitionProcessorStatus| {
+        status.last_archived_log_lsn = Some(common::Lsn { value: 120 });
+        status
+    };
+    let cluster_state = ClusterState {
+        nodes: BTreeMap::from([
+            (
+                1,
+                alive(
+                    1,
+                    vec![
+                        (
+                            0,
+                            archived(processor(RunMode::Leader, ReplayStatus::Active, 1)),
+                        ),
+                        (1, processor(RunMode::Leader, ReplayStatus::Active, 1)),
+                        (3, starting()),
+                    ],
+                ),
+            ),
+            (
+                2,
+                alive(
+                    2,
+                    vec![
+                        (0, processor(RunMode::Follower, ReplayStatus::Active, 1)),
+                        (1, processor(RunMode::Follower, ReplayStatus::Active, 1)),
+                        (2, processor(RunMode::Follower, ReplayStatus::CatchingUp, 0)),
+                        (4, starting()),
+                    ],
+                ),
+            ),
+            (
+                3,
+                alive(3, vec![(2, starting()), (3, starting()), (4, starting())]),
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    let start = |partition_id: u32, node: u32, phase: &str, seconds_ago: i64| {
+        (
+            (partition_id, format!("N{node}")),
+            StartRow {
+                partition_id,
+                plain_node_id: format!("N{node}"),
+                start_phase: Some(phase.to_owned()),
+                start_phase_since: Some(captured_at - chrono::TimeDelta::seconds(seconds_ago)),
+                ..Default::default()
+            },
+        )
+    };
+    let downloading = |(key, row): (_, StartRow), downloaded: u64| {
+        (
+            key,
+            StartRow {
+                start_snapshot_id: Some("snap_1".to_owned()),
+                start_snapshot_origin: Some("restore_source".to_owned()),
+                start_snapshot_bytes: Some(100 * MIB),
+                start_snapshot_downloaded_bytes: Some(downloaded),
+                ..row
+            },
+        )
+    };
+    let (failing_key, failing) = start(4, 2, "waiting_to_retry", 1);
+    let (tables, sampled) = tables(SqlData {
+        memberships: HashMap::from([
+            membership(0, "N1,N2", None),
+            membership(1, "N1,N2", None),
+            membership(2, "N2,N3", None),
+            membership(3, "N1,N3", None),
+            membership(4, "N2,N3", None),
+        ]),
+        loglet_workers: HashMap::new(),
+        read_streams: HashMap::new(),
+        starts: HashMap::from([
+            downloading(start(3, 1, "downloading_snapshot", 10), 40 * MIB),
+            start(3, 3, "opening_store", 2),
+            (
+                failing_key,
+                StartRow {
+                    start_failures: 3,
+                    start_last_error: Some("snapshot is missing: 000024.sst not found".to_owned()),
+                    ..failing
+                },
+            ),
+            downloading(start(4, 3, "downloading_snapshot", 120), 0),
+        ]),
+    });
+    Snapshot {
+        nodes_config,
+        partition_table: Some(partition_table),
+        logs: None,
+        idents: HashMap::new(),
+        metadata_servers: BTreeMap::new(),
+        tables,
+        nodes_probed: false,
+        dialed: HashMap::new(),
+        warnings: Vec::new(),
+        sample: Sample {
+            captured_at,
+            cluster_state: Some(cluster_state),
+            tables: sampled,
+            warnings: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn restore_of_a_cluster_shows_how_far_every_partition_is() {
+    let view = ClusterView::build(snapshot_of_a_cluster_being_restored());
+    let now = view.captured_at;
+
+    // every partition is in the stage that its replicas report
+    let stages: Vec<_> = view.partitions.iter().map(|p| p.restore.unwrap()).collect();
+    assert_eq!(
+        stages,
+        [
+            RestoreStage::Independent,
+            RestoreStage::Serving,
+            RestoreStage::Replaying,
+            RestoreStage::Downloading,
+            RestoreStage::Downloading,
+        ]
+    );
+    // a partition without a leader is being restored, unless a replica can't start
+    let health: Vec<_> = view.partitions.iter().map(|p| p.health).collect();
+    assert_eq!(
+        health,
+        [
+            PartitionHealth::Healthy,
+            PartitionHealth::Healthy,
+            PartitionHealth::Restoring,
+            PartitionHealth::Restoring,
+            PartitionHealth::Unavailable,
+        ]
+    );
+    let restore = view.restore.as_ref().unwrap();
+    assert_eq!(
+        (restore.source.as_str(), restore.source_cluster.as_str()),
+        ("s3://backups/prod", "prod")
+    );
+    assert_eq!(restore.stages, [0, 2, 1, 1, 1]);
+    assert_eq!(
+        restore.stages_label(),
+        "2 downloading, 1 replaying, 1 serving, 1 independent"
+    );
+    assert_eq!(restore.failing, 1);
+    assert_eq!(
+        (restore.downloaded_bytes, restore.download_bytes),
+        (40 << 20, 200 << 20)
+    );
+    assert!(!restore.is_serving() && !restore.is_complete());
+    assert!(restore.next_step().unwrap().contains("can't be restored"));
+
+    // what the node of a starting replica does
+    let label = |partition: usize, node: u32| {
+        let replica = view.partitions[partition]
+            .replica_on(PlainNodeId::new(node))
+            .unwrap();
+        start_label(replica, now)
+    };
+    assert_eq!(label(2, 3), "starting");
+    assert_eq!(
+        label(3, 1),
+        "downloading snapshot 40% of 100.0 MiB, 15s left"
+    );
+    assert_eq!(label(3, 3), "opening store");
+    assert_eq!(label(4, 2), "waiting to retry (failed 3×)");
+    assert_eq!(label(4, 3), "downloading snapshot 0% of 100.0 MiB");
+    assert_eq!(view.nodes[2].partitions.starting, 3);
+
+    let findings = analyze(&view);
+    let found = |code: &str, subject: Subject| {
+        findings
+            .iter()
+            .find(|f| f.code == code && f.subject == subject)
+            .map(|f| (f.severity, f.message.as_str()))
+    };
+    // a restore explains its partitions without a leader, and isn't critical
+    let (severity, message) = found("partition-restoring", Subject::Partition(3)).unwrap();
+    assert_eq!(severity, Severity::Info);
+    assert!(
+        message.contains("N1:1 downloading snapshot 40%"),
+        "{message}"
+    );
+    assert_eq!(found("partition-unavailable", Subject::Partition(3)), None);
+    assert_eq!(
+        found("restore", Subject::Cluster).map(|f| f.0),
+        Some(Severity::Info)
+    );
+    // a partition that can't be restored is unavailable, and says why
+    assert_eq!(
+        found("partition-unavailable", Subject::Partition(4)).map(|f| f.0),
+        Some(Severity::Critical)
+    );
+    let (severity, message) = found("replica-start-failing", Subject::Partition(4)).unwrap();
+    assert_eq!(severity, Severity::Warning);
+    assert!(
+        message.contains("N2:1 failed to start 3 times: snapshot is missing"),
+        "{message}"
+    );
+    assert_eq!(
+        found("download-stalled", Subject::Partition(4)).map(|f| f.0),
+        Some(Severity::Warning)
+    );
+
+    // the JSON of the view has the restore, the stages and the starts
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["restore"]["source"], "s3://backups/prod");
+    assert_eq!(json["partitions"][3]["health"], "restoring");
+    assert_eq!(json["partitions"][3]["restore"], "downloading");
+    assert_eq!(
+        json["partitions"][3]["replicas"][0]["start"]["snapshot"]["downloaded_bytes"],
+        40 << 20
+    );
+
+    // the pages show the restore and each starting replica
+    let status = crate::tui::views::status(&view, &findings, false, 160)
+        .into_lines()
+        .join("\n");
+    for expected in [
+        "Restore",
+        "from s3://backups/prod (cluster prod)",
+        "2 downloading",
+        "1 independent",
+        "downloading 40.0 MiB of 200.0 MiB",
+        "1 partition can't be restored",
+    ] {
+        assert!(
+            status.contains(expected),
+            "'{expected}' is missing in:\n{status}"
+        );
+    }
+    let partitions: Vec<_> = view.partitions.iter().collect();
+    let replicas = crate::tui::views::partitions(&view, &partitions, &[], None, true, false, 160)
+        .into_lines()
+        .join("\n");
+    for expected in [
+        "restoring",
+        "downloading snapshot 40% of 100.0 MiB, 15s left",
+        "waiting to retry (failed 3×)",
+    ] {
+        assert!(
+            replicas.contains(expected),
+            "'{expected}' is missing in:\n{replicas}"
+        );
+    }
+}
+
+/// Once every partition has a leader, the restore asks for snapshots; once every partition has
+/// one of its own, it's over.
+#[test]
+fn restore_ends_with_a_snapshot_of_every_partition() {
+    let mut snapshot = snapshot_of_a_cluster_being_restored();
+    let leading = |archived: bool| {
+        let mut status = processor(RunMode::Leader, ReplayStatus::Active, 1);
+        status.last_archived_log_lsn = archived.then_some(common::Lsn { value: 120 });
+        status
+    };
+    let mut serve = |archived: [bool; 5]| {
+        snapshot.sample.tables.remove(STARTS);
+        snapshot.sample.cluster_state = Some(ClusterState {
+            nodes: BTreeMap::from([(
+                1,
+                alive(
+                    1,
+                    (0..5).map(|p| (p, leading(archived[p as usize]))).collect(),
+                ),
+            )]),
+            ..Default::default()
+        });
+        ClusterView::build(snapshot.clone())
+    };
+
+    let view = serve([true, false, false, false, false]);
+    let restore = view.restore.as_ref().unwrap();
+    assert!(restore.is_serving() && !restore.is_complete());
+    assert!(restore.next_step().unwrap().contains("create a snapshot"));
+    let findings = analyze(&view);
+    let finding = findings.iter().find(|f| f.code == "restore").unwrap();
+    assert_eq!(finding.severity, Severity::Warning);
+    assert!(finding.message.contains("4 of 5 restored partitions"));
+
+    let view = serve([true; 5]);
+    assert!(view.restore.as_ref().unwrap().is_complete());
+    assert!(!analyze(&view).iter().any(|f| f.code == "restore"));
+    let status = crate::tui::views::status(&view, &[], false, 160)
+        .into_lines()
+        .join("\n");
+    assert!(!status.contains("Restore"), "{status}");
 }

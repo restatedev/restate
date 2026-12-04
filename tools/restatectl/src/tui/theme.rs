@@ -25,6 +25,7 @@ pub const GREEN: Rgb = (0x3f, 0xb9, 0x50);
 pub const AMBER: Rgb = (0xd2, 0x99, 0x22);
 pub const RED: Rgb = (0xf8, 0x51, 0x49);
 pub const BLUE: Rgb = (0x58, 0xa6, 0xff);
+pub const PURPLE: Rgb = (0xa3, 0x71, 0xf7);
 pub const MUTED: Rgb = (0x7d, 0x85, 0x90);
 pub const BORDER: Rgb = (0x4a, 0x52, 0x5c);
 pub const TRACK: Rgb = (0x30, 0x36, 0x3d);
@@ -116,6 +117,7 @@ pub fn tile(health: PartitionHealth) -> Style {
         PartitionHealth::Healthy => ((0x1a, 0x4a, 0x2b), (0xaf, 0xf5, 0xb4)),
         PartitionHealth::Reconfiguring => ((0x1f, 0x5f, 0xc8), (0xff, 0xff, 0xff)),
         PartitionHealth::Degraded => ((0xc0, 0x8a, 0x10), (0x0d, 0x11, 0x17)),
+        PartitionHealth::Restoring => ((0x6e, 0x40, 0xc9), (0xff, 0xff, 0xff)),
         PartitionHealth::Unavailable => ((0xda, 0x36, 0x33), (0xff, 0xff, 0xff)),
         PartitionHealth::Unknown => (TRACK, (0xc9, 0xd1, 0xd9)),
     };
@@ -132,6 +134,7 @@ pub fn health(health: PartitionHealth) -> Rgb {
         PartitionHealth::Healthy => GREEN,
         PartitionHealth::Reconfiguring => BLUE,
         PartitionHealth::Degraded => AMBER,
+        PartitionHealth::Restoring => PURPLE,
         PartitionHealth::Unavailable => RED,
         PartitionHealth::Unknown => MUTED,
     }

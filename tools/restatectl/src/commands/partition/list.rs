@@ -25,7 +25,7 @@ use crate::connection::ConnectionInfo;
 use crate::observe::{
     ClusterView, Finding, Mode, PartitionHealth, PartitionPlacement, PartitionView, ReaderPhase,
     Replay, ReplicaView, SOURCE_UNAVAILABLE, SequencerState, Subject, analyze, imbalanced,
-    mode_label,
+    mode_label, start_label,
 };
 use crate::preview;
 use crate::render::{
@@ -537,7 +537,14 @@ fn replicas_table(
                 format!("catching up to {}", opt(r.target_tail_lsn)),
                 Color::Yellow,
             ),
-            Replay::Starting => paint("starting", Color::Yellow),
+            Replay::Starting => paint(
+                start_label(r, now),
+                if r.start.as_ref().is_some_and(|s| s.is_failing()) {
+                    Color::Red
+                } else {
+                    Color::Yellow
+                },
+            ),
             Replay::Unknown => paint("unknown", Color::Red),
         };
         let member = if p.membership.is_some() {

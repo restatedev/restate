@@ -39,6 +39,9 @@ pub struct PartitionSummary {
     pub healthy: usize,
     pub reconfiguring: usize,
     pub degraded: usize,
+    /// without a leader yet, while the cluster is restored from partition snapshots
+    #[serde(skip_serializing_if = "is_zero")]
+    pub restoring: usize,
     pub unavailable: usize,
     /// without the cluster state, the processors and so the partitions' health are unknown
     pub unknown: usize,
@@ -98,6 +101,7 @@ impl Summary {
                 healthy: health(PartitionHealth::Healthy),
                 reconfiguring: health(PartitionHealth::Reconfiguring),
                 degraded: health(PartitionHealth::Degraded),
+                restoring: health(PartitionHealth::Restoring),
                 unavailable: health(PartitionHealth::Unavailable),
                 unknown: health(PartitionHealth::Unknown),
             },
@@ -119,4 +123,8 @@ impl Summary {
             metadata,
         }
     }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }

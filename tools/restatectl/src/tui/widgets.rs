@@ -20,13 +20,15 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Cell, Paragraph, Row, Table, Widget};
 
+use restate_memory::ByteCount;
 use restate_types::{GenerationalNodeId, PlainNodeId};
 
-use super::theme::{self, AMBER, BLUE, GREEN, RED, TRACK};
+use super::theme::{self, AMBER, BLUE, GREEN, PURPLE, RED, TRACK};
 use crate::observe::{
     ClusterView, Liveness, LogPlacement, LogView, Mode, NodeView, PartitionHealth,
-    PartitionPlacement, PartitionView, ReaderPhase, ReaderView, Replay, ReplicaView,
-    SequencerState, Severity, Summary, imbalanced, mode_label, short_duration,
+    PartitionPlacement, PartitionView, ReaderPhase, ReaderView, Replay, ReplicaView, RestoreStage,
+    RestoreView, SequencerState, Severity, Summary, imbalanced, mode_label, short_duration,
+    start_label,
 };
 use crate::render::{FindingLine, Verdict, ago, health_label};
 
@@ -152,13 +154,14 @@ impl Widget for Header<'_> {
 
         let mut label = vec![span("partitions led", theme::muted())];
         label.extend(note(s.partitions.unavailable, "down", RED));
+        label.extend(note(s.partitions.restoring, "restoring", PURPLE));
         label.extend(note(s.partitions.degraded, "degraded", AMBER));
         label.extend(note(s.partitions.reconfiguring, "moving", BLUE));
         let partitions_value = if !view.has_cluster_state {
             unknown(s.partitions.total)
         } else if s.partitions.unavailable > 0 {
             ratio(
-                s.partitions.total - s.partitions.unavailable,
+                s.partitions.total - s.partitions.unavailable - s.partitions.restoring,
                 s.partitions.total,
                 Some(RED),
             )
@@ -230,6 +233,118 @@ impl Widget for Header<'_> {
             };
             Paragraph::new(vec![value, label]).render(column, buf);
         }
+    }
+}
+
+// -- restore
+
+pub const RESTORE_HEIGHT: u16 = 4;
+
+/// How far a cluster is that was restored from the partition snapshots of another cluster.
+pub struct RestoreCard<'a> {
+    pub restore: &'a RestoreView,
+}
+
+impl RestoreCard<'_> {
+    /// The card of `view`'s restore, until every partition has a snapshot of its own.
+    pub fn of(view: &ClusterView) -> Option<RestoreCard<'_>> {
+        view.restore
+            .as_ref()
+            .filter(|restore| !restore.is_complete())
+            .map(|restore| RestoreCard { restore })
+    }
+
+    fn stage_color(stage: RestoreStage) -> theme::Rgb {
+        match stage {
+            RestoreStage::Waiting => theme::MUTED,
+            RestoreStage::Downloading => PURPLE,
+            RestoreStage::Replaying => BLUE,
+            RestoreStage::Serving => AMBER,
+            RestoreStage::Independent => GREEN,
+        }
+    }
+}
+
+impl Widget for RestoreCard<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let restore = self.restore;
+        let color = if restore.failing > 0 {
+            RED
+        } else if restore.is_serving() {
+            AMBER
+        } else {
+            PURPLE
+        };
+        let block = rounded(theme::fg(color)).title(Line::from(vec![
+            raw(" "),
+            span("Restore", theme::bold()),
+            span(
+                format!(
+                    "  from {} (cluster {}) ",
+                    restore.source, restore.source_cluster
+                ),
+                theme::muted(),
+            ),
+        ]));
+        let inner = block.inner(area);
+        block.render(area, buf);
+
+        let stages: Vec<_> = RestoreStage::ALL
+            .into_iter()
+            .filter(|stage| restore.count(*stage) > 0)
+            .collect();
+        let mut legend = Vec::new();
+        for stage in &stages {
+            legend.push(span("■ ", theme::fg(Self::stage_color(*stage))));
+            legend.push(raw(format!(
+                "{} {}  ",
+                restore.count(*stage),
+                stage.label()
+            )));
+        }
+        // one bar over all partitions, a stretch per stage, each at least a cell wide
+        let legend_width = Line::from(legend.clone()).width();
+        let bar_width = usize::from(inner.width)
+            .saturating_sub(legend_width + 4)
+            .min(60);
+        let total = restore.partitions().max(1);
+        let mut bar = vec![raw(" ")];
+        let mut left = bar_width;
+        for (i, stage) in stages.iter().enumerate() {
+            let cells = if i + 1 == stages.len() {
+                left
+            } else {
+                (restore.count(*stage) * bar_width / total)
+                    .max(1)
+                    .min(left.saturating_sub(stages.len() - 1 - i))
+            };
+            left -= cells;
+            bar.push(span(
+                "█".repeat(cells),
+                theme::fg(Self::stage_color(*stage)),
+            ));
+        }
+        bar.push(raw("  "));
+        bar.extend(legend);
+
+        let mut detail = vec![raw(" ")];
+        if restore.download_bytes > 0 {
+            detail.push(span(
+                format!(
+                    "downloading {} of {}",
+                    ByteCount::from(restore.downloaded_bytes),
+                    ByteCount::from(restore.download_bytes)
+                ),
+                theme::muted(),
+            ));
+        }
+        if let Some(step) = restore.next_step() {
+            if detail.len() > 1 {
+                detail.push(span(" · ", theme::muted()));
+            }
+            detail.push(span(step, theme::fg(color)));
+        }
+        Paragraph::new(vec![Line::from(bar), Line::from(detail)]).render(inner, buf);
     }
 }
 
@@ -420,6 +535,7 @@ fn node_card(
     for (count, text, color) in [
         (p.broken, "broken", RED),
         (p.catching_up, "catching up", AMBER),
+        (p.starting, "starting", AMBER),
         (p.transitioning, "changing leadership", BLUE),
     ] {
         if count > 0 {
@@ -533,6 +649,7 @@ impl Widget for PartitionTiles<'_> {
         let mut counts = Vec::new();
         for health in [
             PartitionHealth::Unavailable,
+            PartitionHealth::Restoring,
             PartitionHealth::Degraded,
             PartitionHealth::Reconfiguring,
             PartitionHealth::Healthy,
@@ -1373,6 +1490,7 @@ fn health_cell(health: PartitionHealth) -> Line<'static> {
         PartitionHealth::Healthy => Line::from(span("●", style)),
         PartitionHealth::Reconfiguring => Line::from(span("◆ moving", style)),
         PartitionHealth::Degraded => Line::from(span("◐ degraded", style)),
+        PartitionHealth::Restoring => Line::from(span("◔ restoring", style)),
         PartitionHealth::Unavailable => {
             Line::from(span("○ unavailable", style.add_modifier(Modifier::BOLD)))
         }
@@ -1680,7 +1798,14 @@ pub fn replicas_table(partitions: &[&PartitionView], extra: bool, now: DateTime<
                     ),
                     theme::fg(AMBER),
                 ),
-                Replay::Starting => span("starting", theme::fg(AMBER)),
+                Replay::Starting => span(
+                    start_label(r, now),
+                    theme::fg(if r.start.as_ref().is_some_and(|s| s.is_failing()) {
+                        RED
+                    } else {
+                        AMBER
+                    }),
+                ),
                 Replay::Unknown => span("unknown", theme::fg(RED)),
             };
             let stale = r.updated_at.is_some_and(|t| (now - t).num_seconds() > 30);
@@ -2180,6 +2305,7 @@ pub fn nodes_table(view: &ClusterView, nodes: &[&NodeView], compact: bool) -> Ri
         for (count, text, color) in [
             (p.broken, "broken", RED),
             (p.catching_up, "catching up", AMBER),
+            (p.starting, "starting", AMBER),
             (p.transitioning, "changing leadership", BLUE),
         ] {
             if count > 0 {

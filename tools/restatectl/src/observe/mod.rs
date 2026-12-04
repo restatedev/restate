@@ -20,6 +20,7 @@ mod health;
 pub mod migrations;
 mod model;
 mod placement;
+mod restore;
 pub(crate) mod sql;
 mod summary;
 #[cfg(test)]
@@ -41,17 +42,19 @@ use restate_types::PlainNodeId;
 use restate_types::logs::metadata::Logs;
 use restate_types::nodes_config::{NodesConfiguration, Role};
 use restate_types::partition_table::PartitionTable;
-use restate_types::protobuf::cluster::ClusterState;
 use restate_types::protobuf::cluster::node_state::State;
+use restate_types::protobuf::cluster::{ClusterState, ReplayStatus};
 
 use crate::connection::{ConnectionInfo, ConnectionInfoError};
 use crate::util::grpc_channel;
 
 pub use health::{
     Finding, SOURCE_UNAVAILABLE, Severity, Subject, analyze, mode_label, short_duration,
+    start_label,
 };
 pub use model::*;
 pub use placement::*;
+pub use restore::*;
 pub use summary::*;
 
 /// How long to wait for each node's own report
@@ -104,7 +107,30 @@ impl Sample {
             .await;
         match admin {
             Ok((channel, cluster_state)) => {
-                let (tables, warnings) = sql::fetch(&channel, tables).await;
+                // asking every node how far its starts are is only worth it while some replica
+                // is starting
+                let starting = cluster_state.as_ref().is_some_and(|state| {
+                    state.nodes.values().any(|node| match &node.state {
+                        Some(State::Alive(alive)) => alive
+                            .partitions
+                            .values()
+                            .any(|p| p.replay_status() == ReplayStatus::Starting),
+                        _ => false,
+                    })
+                });
+                let starts = async {
+                    if starting {
+                        sql::fetch_starts(&channel).await
+                    } else {
+                        None
+                    }
+                };
+                let ((mut tables, mut warnings), starts) =
+                    tokio::join!(sql::fetch(&channel, tables), starts);
+                if let Some((rows, node_warnings)) = starts {
+                    tables.insert(sql::STARTS.to_owned(), rows);
+                    warnings.extend(node_warnings);
+                }
                 let sample = Self {
                     captured_at,
                     cluster_state,

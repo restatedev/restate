@@ -30,6 +30,18 @@ The `partitions` table has the new columns `restore_id`, `restore_source` and
 A snapshot download also logs its size when it starts, its duration and rate when it is done,
 and, at debug level, how far it is every 10 seconds.
 
+`restatectl --preview` shows all of it, in `status`, `partitions list --replicas` and the live
+dashboard:
+
+- A starting replica says what its node does, for example
+  `downloading snapshot 41% of 2.9 GiB, 20s left` or `waiting to retry (failed 3×)`.
+- A replica that keeps failing to start is a finding with the reason, and so is a download that
+  has received nothing for a minute.
+- While a cluster is restored from partition snapshots, a restore section shows how many
+  partitions are waiting, downloading, replaying, serving, and independent of the repository
+  they were restored from, and what to do next. A partition without a leader shows as
+  `restoring`, not as unavailable, as long as none of its replicas fails to start.
+
 ### Impact on Users
 
 The `start_*` columns exist in the experimental query engine V2 only, because the node that

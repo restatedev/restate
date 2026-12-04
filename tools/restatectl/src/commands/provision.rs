@@ -18,7 +18,7 @@ use tonic::Code;
 use restate_cli_util::_comfy_table::{Cell, Table};
 
 use restate_cli_util::ui::console::{StyledTable, confirm_or_exit};
-use restate_cli_util::{CliContext, c_error, c_println, c_warn};
+use restate_cli_util::{CliContext, c_error, c_println, c_tip, c_warn};
 use restate_core::protobuf::node_ctl_svc::{
     ClusterFeature as ProtoClusterFeature, ClusterRestoreRequest, ProvisionClusterRequest,
     new_node_ctl_client,
@@ -290,6 +290,7 @@ async fn provision_cluster(
             )
         });
 
+    let restoring = restore.is_some();
     let request = ProvisionClusterRequest {
         dry_run: false,
         // a restored cluster gets its partitions from the snapshot repository
@@ -308,6 +309,12 @@ async fn provision_cluster(
             debug_assert!(!response.dry_run, "Provision w/o dry run");
 
             c_println!("✅ Cluster has been successfully provisioned.");
+            if restoring {
+                c_tip!(
+                    "Its nodes download the snapshots of their partitions now. See how far they \
+                     are with: restatectl --preview status"
+                );
+            }
         }
         Err(err) => {
             if err.code() == Code::AlreadyExists {

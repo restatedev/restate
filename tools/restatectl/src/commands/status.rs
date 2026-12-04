@@ -31,8 +31,8 @@ use crate::commands::partition::list::partitions_table;
 use crate::connection::{ConnectionInfo, ConnectionInfoError};
 use crate::observe::dump::{self, Dump};
 use crate::observe::{
-    ClusterView, Finding, LogProvider, LogView, NodeView, PartitionView, Summary, Versions,
-    analyze, short_duration,
+    ClusterView, Finding, LogProvider, LogView, NodeView, PartitionView, RestoreView, Summary,
+    Versions, analyze, short_duration,
 };
 use crate::preview;
 use crate::render::{
@@ -361,6 +361,7 @@ fn header(view: &ClusterView, findings: &[Finding]) -> String {
     };
     for (count, label, color) in [
         (p.unavailable, "unavailable", Color::Red),
+        (p.restoring, "restoring", Color::Blue),
         (p.degraded, "degraded", Color::Yellow),
         (p.reconfiguring, "reconfiguring", Color::Cyan),
     ] {
@@ -372,6 +373,26 @@ fn header(view: &ClusterView, findings: &[Finding]) -> String {
         partitions.push_str(&dim(format!(" · replication {replication}")));
     }
     lines.push(kv("partitions", partitions));
+
+    if let Some(restore) = view.restore.as_ref().filter(|r| !r.is_complete()) {
+        let mut text = format!(
+            "from {} (cluster {}): {}",
+            restore.source,
+            restore.source_cluster,
+            restore.stages_label()
+        );
+        if restore.download_bytes > 0 {
+            text.push_str(&dim(format!(
+                " · downloading {} of {}",
+                ByteCount::from(restore.downloaded_bytes),
+                ByteCount::from(restore.download_bytes)
+            )));
+        }
+        lines.push(kv("restore", text));
+        if let Some(step) = restore.next_step() {
+            lines.push(kv("", paint(step, Color::Yellow)));
+        }
+    }
 
     let mut logs = format!("{}", summary.logs.total);
     if summary.logs.sealed > 0 {
@@ -598,6 +619,9 @@ fn followers_cell(node: &NodeView) -> restate_cli_util::_comfy_table::Cell {
             Color::Yellow,
         ));
     }
+    if p.starting > 0 {
+        notes.push(paint(format!("{} starting", p.starting), Color::Yellow));
+    }
     if p.broken > 0 {
         notes.push(paint(format!("{} broken", p.broken), Color::Red));
     }
@@ -637,6 +661,9 @@ struct StatusReport<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     log_provider: Option<&'a LogProvider>,
     summary: Summary,
+    /// the restore that the cluster started from, if it was restored from partition snapshots
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore: Option<&'a RestoreView>,
     nodes: &'a [NodeView],
     findings: &'a [Finding],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -656,6 +683,7 @@ impl<'a> StatusReport<'a> {
             partition_replication: view.partition_replication.as_deref(),
             log_provider: view.log_provider.as_ref(),
             summary: Summary::new(view),
+            restore: view.restore.as_ref(),
             nodes: &view.nodes,
             findings,
             partitions: extra.then_some(view.partitions.as_slice()),

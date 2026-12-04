@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, Utc};
 use itertools::Itertools;
 use serde::Serialize;
 
@@ -19,6 +20,7 @@ use restate_types::PlainNodeId;
 use restate_types::replication::ReplicationProperty;
 
 use super::model::*;
+use super::restore::{RestoreStage, STALLED_DOWNLOAD_SECS};
 use crate::preview;
 
 /// The code of the findings about data sources that couldn't be read
@@ -28,6 +30,8 @@ pub const SOURCE_UNAVAILABLE: &str = "source-unavailable";
 const STALE_REPORT_SECS: i64 = 30;
 /// A node that started less than this long ago has recently restarted
 const RECENT_RESTART_SECS: u64 = 600;
+/// How much of the error of a failed start a finding shows
+const MAX_ERROR_CHARS: usize = 300;
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -110,6 +114,33 @@ pub fn analyze(view: &ClusterView) -> Vec<Finding> {
     }
     for log in &view.logs {
         log_findings(view, log, &mut findings);
+    }
+    if let Some(restore) = view.restore.as_ref().filter(|r| !r.is_complete()) {
+        let needs_snapshots = restore.is_serving();
+        findings.push(Finding::new(
+            if needs_snapshots {
+                Severity::Warning
+            } else {
+                Severity::Info
+            },
+            "restore",
+            Subject::Cluster,
+            if needs_snapshots {
+                format!(
+                    "{} of {} restored partitions have no snapshot of their own yet: the cluster \
+                     needs {} until they do (restatectl snapshots create-snapshot)",
+                    restore.count(RestoreStage::Serving),
+                    restore.partitions(),
+                    restore.source
+                )
+            } else {
+                format!(
+                    "is being restored from {}: {}",
+                    restore.source,
+                    restore.stages_label()
+                )
+            },
+        ));
     }
     for warning in &view.warnings {
         findings.push(Finding::new(
@@ -391,21 +422,34 @@ fn partition_findings(
                 opt_id(p.log_id)
             ),
         ));
-    } else if p.health == PartitionHealth::Unavailable {
+    } else if matches!(
+        p.health,
+        PartitionHealth::Unavailable | PartitionHealth::Restoring
+    ) {
         let replicas = if p.replicas.is_empty() {
             "no processors running".to_owned()
         } else {
             p.replicas
                 .iter()
-                .map(|r| format!("{} {}", r.node, replica_state(r)))
+                .map(|r| format!("{} {}", r.node, replica_state(r, now)))
                 .join(", ")
         };
-        findings.push(Finding::new(
-            Severity::Critical,
-            "partition-unavailable",
-            subject,
-            format!("no active leader ({replicas})"),
-        ));
+        // a partition that is being restored has no leader yet; that's what the restore is for
+        findings.push(if p.health == PartitionHealth::Restoring {
+            Finding::new(
+                Severity::Info,
+                "partition-restoring",
+                subject,
+                format!("is being restored from its snapshot ({replicas})"),
+            )
+        } else {
+            Finding::new(
+                Severity::Critical,
+                "partition-unavailable",
+                subject,
+                format!("no active leader ({replicas})"),
+            )
+        });
     }
 
     if let Some(membership) = &p.membership {
@@ -494,12 +538,7 @@ fn partition_findings(
                         .unwrap_or_default()
                 ),
             )),
-            Replay::Starting => findings.push(Finding::new(
-                Severity::Info,
-                "replica-starting",
-                subject,
-                format!("{} is starting", r.node),
-            )),
+            Replay::Starting => start_findings(p, r, subject, now, findings),
             Replay::Active | Replay::Unknown => {}
         }
         if matches!(
@@ -685,13 +724,71 @@ pub fn mode_label(mode: Mode) -> &'static str {
     }
 }
 
-fn replica_state(r: &ReplicaView) -> &'static str {
+fn replica_state(r: &ReplicaView, now: DateTime<Utc>) -> String {
     match (r.mode, r.replay) {
-        (Mode::Broken, _) => "broken",
-        (_, Replay::CatchingUp) => "catching up",
-        (_, Replay::Starting) => "starting",
-        (mode, _) => mode_label(mode),
+        (Mode::Broken, _) => "broken".to_owned(),
+        (_, Replay::CatchingUp) => "catching up".to_owned(),
+        (_, Replay::Starting) => start_label(r, now),
+        (mode, _) => mode_label(mode).to_owned(),
     }
+}
+
+/// What the node of a starting replica does, as far as it tells.
+pub fn start_label(r: &ReplicaView, now: DateTime<Utc>) -> String {
+    r.start
+        .as_ref()
+        .map_or_else(|| "starting".to_owned(), |start| start.label(now))
+}
+
+/// A replica whose processor is starting: what its node does, and what keeps it from getting
+/// on.
+fn start_findings(
+    p: &PartitionView,
+    r: &ReplicaView,
+    subject: Subject,
+    now: DateTime<Utc>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(start) = r.start.as_ref().filter(|start| start.is_failing()) else {
+        // the finding about a partition without a leader says what each of its replicas does
+        if p.is_led() {
+            findings.push(Finding::new(
+                Severity::Info,
+                "replica-starting",
+                subject,
+                format!("{} is {}", r.node, start_label(r, now)),
+            ));
+        }
+        if r.start.as_ref().is_some_and(|start| start.is_stalled(now)) {
+            findings.push(Finding::new(
+                Severity::Warning,
+                "download-stalled",
+                subject,
+                format!(
+                    "{} has received nothing of its snapshot for {}",
+                    r.node,
+                    short_duration(STALLED_DOWNLOAD_SECS)
+                ),
+            ));
+        }
+        return;
+    };
+    let error = start.last_error.as_deref().unwrap_or("unknown error");
+    let error = match error.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((end, _)) => format!("{}…", &error[..end]),
+        None => error.to_owned(),
+    };
+    findings.push(Finding::new(
+        Severity::Warning,
+        "replica-start-failing",
+        subject,
+        format!(
+            "{} failed to start {} time{}: {error}",
+            r.node,
+            start.failures,
+            if start.failures == 1 { "" } else { "s" }
+        ),
+    ));
 }
 
 /// `90` → `1m30s`, `7200` → `2h`

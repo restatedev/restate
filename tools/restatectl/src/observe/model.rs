@@ -31,6 +31,7 @@ use restate_types::replication::NodeSetChecker;
 use restate_types::{GenerationalNodeId, PlainNodeId, Version, Versioned};
 
 use super::migrations::MigrationsView;
+use super::restore::{RestoreStage, RestoreView, StartView};
 use super::sql::{LogletWorkerRow, SqlData};
 use super::{Sample, Snapshot};
 use crate::commands::log::deserialize_replicated_log_params;
@@ -63,6 +64,10 @@ pub struct ClusterView {
     /// the partition stores' migration jobs and registries, when they were read
     #[serde(skip)]
     pub migrations: Option<MigrationsView>,
+    /// the restore that the cluster started from, if it was restored from the partition
+    /// snapshots of another cluster
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreView>,
 }
 
 /// The error of a metadata server that can't report its status: it isn't replicated.
@@ -182,6 +187,8 @@ pub struct ReplicaCounts {
     pub transitioning: u32,
     pub catching_up: u32,
     pub broken: u32,
+    /// replicas whose processor the node is starting
+    pub starting: u32,
 }
 
 #[derive(Serialize, Default)]
@@ -250,6 +257,10 @@ pub struct PartitionView {
     pub sequencer: Option<GenerationalNodeId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_tail_lsn: Option<u64>,
+    /// how far the partition is, if the cluster was restored from the partition snapshots of
+    /// another cluster
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreStage>,
 }
 
 impl PartitionView {
@@ -323,6 +334,9 @@ pub enum PartitionHealth {
     Reconfiguring,
     /// led, with replicas missing or not running normally
     Degraded,
+    /// without a leader yet, while its replicas get their stores from the partition's snapshot
+    /// of the cluster that this one was restored from
+    Restoring,
     /// without an active leader, or with a log that can't take appends
     Unavailable,
     /// its processors couldn't be observed
@@ -414,6 +428,9 @@ pub struct ReplicaView {
     /// the node's tailing read stream of the partition's log
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reader: Option<ReaderView>,
+    /// what the node does to start the processor, until it replays or follows its log
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<StartView>,
 }
 
 impl ReplicaView {
@@ -764,6 +781,10 @@ impl ClusterView {
                 .collect();
             replicas.sort_by_key(|r| r.node);
             for replica in &mut replicas {
+                replica.start = sql
+                    .starts
+                    .get(&(partition_id, replica.node.as_plain().to_string()))
+                    .map(StartView::from);
                 if let Some(m) = &membership {
                     replica.member = m.members.contains(&replica.node.as_plain());
                     replica.next_member = m
@@ -810,7 +831,11 @@ impl ClusterView {
                 missing,
                 sequencer: None,
                 log_tail_lsn: None,
+                restore: None,
             };
+            if has_cluster_state && partition.is_some_and(|p| p.restore_point().is_some()) {
+                view.restore = Some(RestoreStage::of(&view));
+            }
             if has_cluster_state {
                 view.health = classify(&view, desired_copies);
             } else {
@@ -1004,6 +1029,9 @@ impl ClusterView {
                 if replica.replay == Replay::CatchingUp {
                     counts.catching_up += 1;
                 }
+                if replica.replay == Replay::Starting && replica.mode != Mode::Broken {
+                    counts.starting += 1;
+                }
             }
             for log in &log_views {
                 if log.nodeset.contains(&plain) {
@@ -1037,6 +1065,10 @@ impl ClusterView {
                 }),
         };
 
+        let restore = partition_table
+            .as_ref()
+            .and_then(|table| RestoreView::new(table, &partitions));
+
         ClusterView {
             cluster_name: nodes_config.cluster_name().to_owned(),
             captured_at,
@@ -1053,6 +1085,7 @@ impl ClusterView {
             has_cluster_state,
             file: None,
             migrations,
+            restore,
         }
     }
 
@@ -1188,7 +1221,19 @@ pub struct MetadataMembers {
 
 fn classify(partition: &PartitionView, desired_copies: Option<u8>) -> PartitionHealth {
     if !partition.is_led() {
-        return PartitionHealth::Unavailable;
+        // A partition that is being restored has no leader yet, which is expected as long as
+        // its replicas get on.
+        let restoring = partition
+            .restore
+            .is_some_and(|stage| stage < RestoreStage::Serving)
+            && !partition.replicas.iter().any(|r| {
+                r.broken_reason.is_some() || r.start.as_ref().is_some_and(StartView::is_failing)
+            });
+        return if restoring {
+            PartitionHealth::Restoring
+        } else {
+            PartitionHealth::Unavailable
+        };
     }
     let under_replicated = match (&partition.membership, desired_copies) {
         (Some(m), Some(copies)) => m.members.len() < usize::from(copies),
@@ -1283,6 +1328,7 @@ fn replica_view(
         updated_at: timestamp(status.updated_at),
         last_record_applied_at: timestamp(status.last_record_applied_at),
         reader: None,
+        start: None,
     }
 }
 

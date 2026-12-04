@@ -117,6 +117,22 @@ pub(crate) fn query_request(sql: String, origin: QueryOrigin) -> tonic::Request<
     request
 }
 
+/// Like [`query_request`], for `engine` if one is given, else for the server's default engine.
+pub(crate) fn query_request_on(
+    sql: String,
+    origin: QueryOrigin,
+    engine: Option<QueryEngine>,
+) -> tonic::Request<QueryRequest> {
+    let mut request = query_request(sql, origin);
+    if let Some(engine) = engine {
+        request.metadata_mut().insert(
+            QUERY_ENGINE_HEADER,
+            MetadataValue::from_static(engine.as_str()),
+        );
+    }
+    request
+}
+
 /// Fails unless the server reports that it ran the query on the `requested`
 /// engine. A server older than v1.8.2 ignores the selection and runs the query
 /// on V1; an A/B comparison mustn't silently compare V1 with V1.
@@ -143,13 +159,7 @@ async fn query(connection: &ConnectionInfo, args: &SqlOpts) -> anyhow::Result<()
     let start_time = Instant::now();
     let mut client = new_cluster_ctrl_client(channel, &CliContext::get().network);
 
-    let mut request = query_request(args.query.clone(), QueryOrigin::User);
-    if let Some(engine) = args.engine {
-        request.metadata_mut().insert(
-            QUERY_ENGINE_HEADER,
-            MetadataValue::from_static(engine.as_str()),
-        );
-    }
+    let request = query_request_on(args.query.clone(), QueryOrigin::User, args.engine);
     let response = client.query(request).await.context("Failed to run query")?;
     let served_engine = response
         .metadata()

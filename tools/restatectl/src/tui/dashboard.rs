@@ -35,19 +35,19 @@ use restate_types::PlainNodeId;
 
 use super::migrations::{self as mig, Tiles};
 use super::mouse::{self, Selection, token_at};
-use super::theme::{self, AMBER, BLUE, GREEN, RED};
+use super::theme::{self, AMBER, BLUE, GREEN, PURPLE, RED, TRACK};
 use super::widgets::{
     Findings, HEADER_HEIGHT, Header, NodeCards, NodeTiles, PartitionTiles, PlacementBars,
-    RichTable, SortedBy, chain_view, generational_span, logs_table, node_span, nodes_table, panel,
-    partitions_table, replicas_table, show_node_cards,
+    RESTORE_HEIGHT, RestoreCard, RichTable, SortedBy, chain_view, generational_span, logs_table,
+    node_span, nodes_table, panel, partitions_table, replicas_table, show_node_cards,
 };
 use crate::connection::ConnectionInfo;
 use crate::observe::migrations::{DefinitionGroup, JobGroup, JobState};
 use crate::observe::sql;
 use crate::observe::{
-    ClusterView, Finding, LocatedAddress, LogPlacement, LogView, NodeView, PartitionHealth,
-    PartitionPlacement, PartitionView, ReaderPhase, ReaderView, SequencerState, Severity,
-    SnapshotBytes, SnapshotToTail, Subject, analyze, short_duration,
+    ClusterView, Finding, LocatedAddress, LogPlacement, LogView, Mode, NodeView, PartitionHealth,
+    PartitionPlacement, PartitionView, ReaderPhase, ReaderView, Replay, SequencerState, Severity,
+    SnapshotBytes, SnapshotToTail, Subject, analyze, short_duration, start_label,
 };
 use crate::render::{Verdict, compress_ids, group_findings, snapshot_taken};
 
@@ -1324,13 +1324,26 @@ impl App {
             partitions: view.partitions.iter().collect(),
             selected: None,
         };
-        let [nodes_area, rate_area, tiles_area, findings_area] = Layout::vertical([
+        // a restore that isn't done yet comes first: it explains most of what's below
+        let restore = RestoreCard::of(view);
+        let [
+            restore_area,
+            nodes_area,
+            rate_area,
+            tiles_area,
+            findings_area,
+        ] = Layout::vertical([
+            Constraint::Length(if restore.is_some() { RESTORE_HEIGHT } else { 0 }),
             Constraint::Length(nodes_height),
             Constraint::Length(4),
             Constraint::Length(tiles.height(area.width)),
             Constraint::Min(3),
         ])
         .areas(area);
+        if let Some(restore) = restore {
+            self.panes.push(inside(restore_area));
+            frame.render_widget(restore, restore_area);
+        }
         match cards {
             Some(cards) => {
                 for (card, node) in cards.cards(nodes_area) {
@@ -1536,6 +1549,41 @@ impl App {
                     theme::muted(),
                 ),
             );
+        }
+
+        // what the nodes of the replicas that are starting do, with how far a download is and
+        // why a start failed
+        for r in &p.replicas {
+            if r.replay != Replay::Starting || r.mode == Mode::Broken {
+                continue;
+            }
+            let start = r.start.as_ref();
+            let failing = start.is_some_and(|s| s.is_failing());
+            text.field(
+                label("starting"),
+                vec![
+                    generational_span(r.node),
+                    Span::raw(" "),
+                    Span::styled(
+                        start_label(r, view.captured_at),
+                        theme::fg(if failing { RED } else { AMBER }),
+                    ),
+                ],
+            );
+            if let Some(percent) = start.and_then(|s| s.percent()) {
+                let cells = usize::from(width.saturating_sub(9)).min(40);
+                let done = cells * percent.min(100) as usize / 100;
+                text.field(
+                    label(""),
+                    vec![
+                        Span::styled("█".repeat(done), theme::fg(PURPLE)),
+                        Span::styled("░".repeat(cells - done), theme::fg(TRACK)),
+                    ],
+                );
+            }
+            if let Some(error) = start.and_then(|s| s.last_error.as_deref()) {
+                text.field(label(""), Span::styled(error.to_owned(), theme::muted()));
+            }
         }
 
         let [info, replicas, applied, read, lag] = Layout::vertical([
@@ -2987,7 +3035,7 @@ mod tests {
     use restate_types::PlainNodeId;
 
     use super::*;
-    use crate::observe::tests::cluster_that_lost_a_node;
+    use crate::observe::tests::{cluster_that_lost_a_node, snapshot_of_a_cluster_being_restored};
     use crate::tui::to_ansi;
     use crate::tui::widgets::metadata_table;
 
@@ -3045,6 +3093,49 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             table.render(area, &mut buffer);
             assert!(!to_ansi(&buffer).is_empty());
+        }
+    }
+
+    /// A cluster that is restored from partition snapshots shows how far it is, in the
+    /// overview and for each replica, at wide and cramped sizes.
+    #[test]
+    fn a_restore_shows_how_far_it_is() {
+        let mut app = App::new(Options {
+            tab: Tab::Overview,
+            interval: Duration::from_secs(1),
+            unhealthy_only: false,
+            partition_sort: PartitionSort::Partition,
+        });
+        let view = ClusterView::build(snapshot_of_a_cluster_being_restored());
+        let findings = analyze(&view);
+        app.update(Ok((view, findings)));
+        app.selected_partition = Some(3);
+
+        for (width, height) in [(180, 50), (100, 30), (60, 16), (20, 5)] {
+            for tab in TABS {
+                app.tab = tab;
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| app.draw(frame)).unwrap();
+                let screen = text(terminal.backend().buffer());
+                match (width, tab) {
+                    (180, Tab::Overview) => {
+                        for expected in [
+                            "Restore  from s3://backups/prod (cluster prod)",
+                            "2 downloading",
+                            "1 partition can't be restored",
+                            "2 restoring",
+                        ] {
+                            assert!(screen.contains(expected), "'{expected}' in:\n{screen}");
+                        }
+                    }
+                    (180, Tab::Partitions) => {
+                        for expected in ["restoring", "downloading snapshot 40%"] {
+                            assert!(screen.contains(expected), "'{expected}' in:\n{screen}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

@@ -103,6 +103,7 @@ pub fn health_glyph(health: PartitionHealth) -> String {
         PartitionHealth::Healthy => paint("●", Color::Green),
         PartitionHealth::Reconfiguring => paint("◆", Color::Cyan),
         PartitionHealth::Degraded => paint("◐", Color::Yellow),
+        PartitionHealth::Restoring => paint("◔", Color::Blue),
         PartitionHealth::Unavailable => paint(bold("○"), Color::Red),
         PartitionHealth::Unknown => dim("?"),
     }
@@ -113,6 +114,7 @@ pub fn health_label(health: PartitionHealth) -> &'static str {
         PartitionHealth::Healthy => "healthy",
         PartitionHealth::Reconfiguring => "reconfiguring",
         PartitionHealth::Degraded => "degraded",
+        PartitionHealth::Restoring => "restoring",
         PartitionHealth::Unavailable => "unavailable",
         PartitionHealth::Unknown => "unknown",
     }
@@ -276,6 +278,9 @@ fn group_summary(code: &str) -> Option<&'static str> {
         "under-replicated" => "fewer replicas than the replication factor",
         "catching-up" => "a replica is catching up",
         "replica-starting" => "a replica is starting",
+        "partition-restoring" => "is being restored from its snapshot",
+        "replica-start-failing" => "a replica keeps failing to start",
+        "download-stalled" => "a replica has received nothing of its snapshot",
         "stale-leader" => "a replica still leads a stale epoch",
         "stale-report" => "a replica hasn't reported recently",
         "leadership-change" => "leadership is changing",

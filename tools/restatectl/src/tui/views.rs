@@ -21,8 +21,9 @@ use restate_cli_util::c_println;
 use super::theme;
 use super::to_ansi;
 use super::widgets::{
-    Findings, HEADER_HEIGHT, Header, NodeCards, PartitionTiles, PlacementBars, RichTable,
-    logs_table, metadata_table, nodes_table, partitions_table, replicas_table, show_node_cards,
+    Findings, HEADER_HEIGHT, Header, NodeCards, PartitionTiles, PlacementBars, RESTORE_HEIGHT,
+    RestoreCard, RichTable, logs_table, metadata_table, nodes_table, partitions_table,
+    replicas_table, show_node_cards,
 };
 use crate::observe::{
     ClusterView, Finding, LogPlacement, LogView, PartitionPlacement, PartitionView,
@@ -104,6 +105,9 @@ pub fn status(view: &ClusterView, findings: &[Finding], extra: bool, width: u16)
         width,
         HEADER_HEIGHT,
     );
+    if let Some(restore) = RestoreCard::of(view) {
+        page.add(restore, width, RESTORE_HEIGHT);
+    }
 
     if show_node_cards(view) {
         let cards = NodeCards {

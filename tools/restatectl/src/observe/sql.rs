@@ -31,7 +31,7 @@ use restate_core::protobuf::cluster_ctrl_svc::{
     QueryResponse, QueryWarning, new_cluster_ctrl_client,
 };
 
-use crate::commands::sql::{QueryOrigin, RecordBatchStream, query_request};
+use crate::commands::sql::{QueryEngine, QueryOrigin, RecordBatchStream, query_request_on};
 
 /// The tables the views read once per snapshot.
 pub const SETTLED: &[&str] = &["partitions"];
@@ -42,6 +42,9 @@ pub const DUMPED: &[&str] = &["nodes", "logs", "partition_state", "partition_rep
 /// The partition stores' registries and background migration jobs, for the views of their
 /// progress; read only by what shows them.
 pub const MIGRATIONS: &[&str] = &["registry", "migration_jobs"];
+/// The replicas whose processors are starting, with how far each start is. Not a table of the
+/// cluster: the columns of `partition_state` that only its node knows, see [`fetch_starts`].
+pub const STARTS: &str = "partition_starts";
 
 /// Tables by name: their rows, or why they couldn't be read.
 pub type Tables = BTreeMap<String, Result<Vec<Value>, String>>;
@@ -50,7 +53,7 @@ pub type Tables = BTreeMap<String, Result<Vec<Value>, String>>;
 /// engine, and warns about each table some node couldn't answer for.
 pub async fn fetch(channel: &Channel, tables: &[&str]) -> (Tables, Vec<String>) {
     let results = join_all(tables.iter().map(|table| async move {
-        let result = query(channel.clone(), &format!("SELECT * FROM {table}")).await;
+        let result = query(channel.clone(), &format!("SELECT * FROM {table}"), None).await;
         (*table, result)
     }))
     .await;
@@ -72,6 +75,21 @@ pub async fn fetch(channel: &Channel, tables: &[&str]) -> (Tables, Vec<String>) 
 
 /// A warning per node whose rows of `table` are missing from the result: it couldn't be asked,
 /// or failed while answering.
+/// Reads [`STARTS`], with the warnings about nodes whose rows are missing. Only the distributed
+/// query engine has these columns: it asks every node about the processors that it starts. A
+/// server that doesn't know the columns is older than them: `None`.
+pub async fn fetch_starts(channel: &Channel) -> Option<(Result<Vec<Value>, String>, Vec<String>)> {
+    const SQL: &str = "SELECT partition_id, plain_node_id, start_phase, start_phase_since, \
+        start_failures, start_last_error, start_snapshot_id, start_snapshot_origin, \
+        start_snapshot_bytes, start_snapshot_downloaded_bytes \
+        FROM partition_state WHERE start_failures IS NOT NULL";
+    match query(channel.clone(), SQL, Some(QueryEngine::V2)).await {
+        Ok((rows, node_warnings)) => Some((Ok(rows), incomplete(STARTS, &node_warnings).collect())),
+        Err(err) if format!("{err:#}").contains("No field named") => None,
+        Err(err) => Some((Err(format!("{err:#}")), Vec::new())),
+    }
+}
+
 fn incomplete<'a>(
     table: &'a str,
     node_warnings: &'a [QueryWarning],
@@ -94,6 +112,7 @@ pub(crate) fn label(table: &str) -> &str {
         "bifrost_read_streams" => "read streams",
         "registry" => "partition store registries",
         "migration_jobs" => "migration jobs",
+        STARTS => "starting partition processors",
         other => other,
     }
 }
@@ -223,6 +242,28 @@ pub struct MigrationJobRow {
     pub last_error_at: Option<DateTime<Utc>>,
 }
 
+/// A replica whose processor is starting ([`STARTS`]).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(default)]
+pub struct StartRow {
+    pub partition_id: u32,
+    pub plain_node_id: String,
+    /// `waiting_to_retry`, `opening_store`, `downloading_snapshot`, `importing_snapshot`,
+    /// `migrating_store` or `starting_processor`; unset between two attempts
+    pub start_phase: Option<String>,
+    #[serde(deserialize_with = "timestamp")]
+    pub start_phase_since: Option<DateTime<Utc>>,
+    /// how often the processor failed in a row
+    pub start_failures: u32,
+    pub start_last_error: Option<String>,
+    pub start_snapshot_id: Option<String>,
+    /// `repository` or `restore_source`
+    pub start_snapshot_origin: Option<String>,
+    pub start_snapshot_bytes: Option<u64>,
+    pub start_snapshot_downloaded_bytes: Option<u64>,
+}
+
 /// A timestamp column as the JSON writer prints it, RFC 3339 with the column's `+00:00` zone,
 /// or without a zone, as UTC.
 fn timestamp<'de, D: Deserializer<'de>>(
@@ -248,6 +289,8 @@ pub struct SqlData {
     pub loglet_workers: HashMap<u32, Vec<LogletWorkerRow>>,
     /// nodes' read streams, keyed by log id
     pub read_streams: HashMap<u32, Vec<ReadStreamRow>>,
+    /// the replicas whose processors are starting, keyed by partition id and node
+    pub starts: HashMap<(u32, String), StartRow>,
 }
 
 impl SqlData {
@@ -268,6 +311,13 @@ impl SqlData {
             .flatten()
         {
             data.read_streams.entry(row.log_id).or_default().push(row);
+        }
+        for row in rows::<StartRow>(tables, STARTS, warnings)
+            .into_iter()
+            .flatten()
+        {
+            data.starts
+                .insert((row.partition_id, row.plain_node_id.clone()), row);
         }
         data
     }
@@ -292,11 +342,19 @@ fn rows<T: DeserializeOwned>(
         .ok()
 }
 
-/// Runs `sql` on the cluster's default query engine, and returns its rows and the warnings
-/// about nodes whose rows are missing.
-async fn query(channel: Channel, sql: &str) -> anyhow::Result<(Vec<Value>, Vec<QueryWarning>)> {
+/// Runs `sql` on `engine`, or on the cluster's default query engine without one, and returns
+/// its rows and the warnings about nodes whose rows are missing.
+async fn query(
+    channel: Channel,
+    sql: &str,
+    engine: Option<QueryEngine>,
+) -> anyhow::Result<(Vec<Value>, Vec<QueryWarning>)> {
     let response = new_cluster_ctrl_client(channel, &CliContext::get().network)
-        .query(query_request(sql.to_owned(), QueryOrigin::BuiltIn))
+        .query(query_request_on(
+            sql.to_owned(),
+            QueryOrigin::BuiltIn,
+            engine,
+        ))
         .await?
         .into_inner();
     read_rows(response).await
