@@ -548,6 +548,9 @@ where
                 };
                 }
             },
+            () = self.invocation_state_machine_manager.eager_suspension_timer_fired() => {
+                self.handle_eager_suspension_timer(options);
+            },
             Some(expired) = self.retry_timers.next() => {
                 let timer_key = expired.key();
                 let invocation_id = expired.into_inner();
@@ -904,7 +907,8 @@ where
         // inactivity timeout, unless the service or handler opted out of eager suspension.
         // A report that says otherwise outdates an earlier one.
         if suspendable && !options.disable_eager_suspension {
-            // Suspensions that blocked queues still need are served now.
+            // Suspensions that blocked queues still need are served now, or once the
+            // invocation has been idle long enough.
             if self
                 .invocation_state_machine_manager
                 .mark_suspendable(&invocation_id)
@@ -922,8 +926,10 @@ where
     /// that has been waiting the longest among those whose suspension releases `resource`. The
     /// released permits reach the scheduler through the usual permit release path.
     ///
-    /// If fewer invocations can be suspended now, those that start waiting later are suspended
-    /// in [`Self::handle_awaiting_on`], as long as vqueues are still blocked.
+    /// Only invocations idle for long enough are suspended. If fewer invocations can be
+    /// suspended now, those that start waiting later are suspended in
+    /// [`Self::handle_awaiting_on`], and those that become idle long enough in
+    /// [`Self::handle_eager_suspension_timer`], as long as vqueues are still blocked.
     #[instrument(level = "trace", skip_all, fields(?resource, trigger))]
     fn handle_suspension_demand(
         &mut self,
@@ -939,6 +945,17 @@ where
             .eager_suspend(resource)
         {
             self.on_eager_suspension(&invocation_id, trigger);
+        }
+    }
+
+    /// Marked invocations may have been idle long enough by now: serve the suspensions that
+    /// blocked queues still need.
+    fn handle_eager_suspension_timer(&mut self, options: &InvokerOptions) {
+        for resource in self
+            .invocation_state_machine_manager
+            .resources_needing_suspension()
+        {
+            self.handle_suspension_demand(options, &resource, EAGER_SUSPENSION_INVOCATION_AWAITING);
         }
     }
 
@@ -1840,7 +1857,7 @@ mod tests {
             let (status_tx, status_rx) = mpsc::unbounded_channel();
             let (output_tx, output_rx) = mpsc::channel(1024);
 
-            let service_inner = Self {
+            let mut service_inner = Self {
                 input_rx,
                 status_rx,
                 task_outputs: Default::default(),
@@ -1857,6 +1874,9 @@ mod tests {
                     output_tx,
                 ),
             };
+            service_inner
+                .invocation_state_machine_manager
+                .set_eager_suspension_min_idle(Duration::ZERO);
             (input_tx, status_tx, output_rx, service_inner)
         }
 
@@ -3299,5 +3319,66 @@ mod tests {
         assert_eq!(demand.suspensions_needed(&node), 1);
         demand.set_waiters(&node, 1);
         assert_eq!(demand.suspensions_needed(&node), 0);
+    }
+
+    #[test(restate_core::test(flavor = "local", start_paused = true))]
+    async fn eager_suspension_waits_until_invocation_is_idle_long_enough() {
+        let options = InvokerOptions::default();
+        let runner =
+            |_: InvocationId,
+             _: InvocationTarget,
+             _: EmptyStorageReader,
+             _: fair_channel::Sender<InvocationTaskOutput>,
+             mut notifications: mpsc::UnboundedReceiver<Notification>| async move {
+                while notifications.recv().await.is_some() {}
+            };
+        let (_input_tx, _status_tx, _effects_rx, mut service_inner) =
+            ServiceInner::mock(runner, MockSchemas::default(), EmptyStorageReader);
+        service_inner
+            .invocation_state_machine_manager
+            .set_eager_suspension_min_idle(Duration::from_millis(200));
+        let demand = service_inner
+            .invocation_state_machine_manager
+            .suspension_demand();
+
+        let id = InvocationId::mock_random();
+        service_inner.handle_vqueue_invoke(
+            &options,
+            VQueueInvokeCommand {
+                qid: VQueueId::custom(id.partition_key(), id.to_string()),
+                permit: ReservedResources::new_empty(),
+                invocation_id: id,
+                fencing_token: 0,
+                invocation_target: InvocationTarget::mock_service(),
+                limit_key: LimitKey::None,
+                idempotency_key: None,
+            },
+        );
+        let awaiting = || UnresolvedFuture::Single(NotificationId::CompletionId(1));
+        let node = SuspensionResource::InvokerConcurrency;
+
+        // A queue blocks while the invocation has been idle for less than the threshold:
+        // nothing is suspended yet.
+        service_inner.handle_awaiting_on(&options, id, awaiting(), true);
+        demand.set_waiters(&node, 1);
+        service_inner.handle_suspension_demand(&options, &node, EAGER_SUSPENSION_QUEUE_BLOCKED);
+        tokio::time::advance(Duration::from_millis(150)).await;
+
+        // A notification restarts the idle clock.
+        service_inner.handle_notification(&options, id, 2, NotificationId::CompletionId(2));
+        service_inner.handle_awaiting_on(&options, id, awaiting(), true);
+        tokio::time::advance(Duration::from_millis(150)).await;
+        assert!(!service_inner.requested_eager_suspension(&id));
+        assert_eq!(demand.suspensions_needed(&node), 1);
+
+        // The invoker loop suspends it once it has been idle long enough since its last report.
+        // The timer is still armed for the first report, so the first step only re-arms it.
+        let started = tokio::time::Instant::now();
+        for _ in 0..2 {
+            service_inner.step(&options).await;
+        }
+        assert!(service_inner.requested_eager_suspension(&id));
+        assert_eq!(demand.suspensions_needed(&node), 0);
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
     }
 }

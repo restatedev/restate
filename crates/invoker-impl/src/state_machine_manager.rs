@@ -9,8 +9,11 @@
 // by the Apache License, Version 2.0.
 
 use std::collections::BTreeSet;
+use std::pin::Pin;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::{Instant, Sleep};
 use tracing::trace;
 
 use restate_platform::hash::HashMap;
@@ -23,6 +26,11 @@ use restate_worker_api::invoker::{
 
 use crate::InvocationStateMachine;
 
+/// How long an invocation must have been waiting on an await point before it is suspended
+/// eagerly. Suspending costs a replay when the invocation resumes, which isn't worth it for
+/// awaits that complete sooner.
+const EAGER_SUSPENSION_MIN_IDLE: Duration = Duration::from_millis(200);
+
 /// Tree of [InvocationStateMachine] held by the [Service].
 ///
 /// Also maintains the index of invocations that can be suspended eagerly (see
@@ -30,11 +38,17 @@ use crate::InvocationStateMachine;
 /// state machines' suspendable marks: entries are dropped in [`Self::remove_invocation`] and
 /// restored from the mark in [`Self::register_invocation`]. In-place changes of the mark go
 /// through [`Self::mark_suspendable`], [`Self::clear_suspendable`] and [`Self::eager_suspend`].
+///
+/// An invocation is only suspended eagerly once it has been marked for at least
+/// `eager_suspension_min_idle` ([`EAGER_SUSPENSION_MIN_IDLE`]): awaits that complete sooner
+/// would cost a replay for little gain.
 #[derive(Debug)]
 pub(super) struct InvocationStateMachineManager<SR> {
     output_tx: mpsc::Sender<FencedEffect>,
     invocation_state_machines: HashMap<InvocationId, InvocationStateMachine>,
     suspendable: SuspendableIndex,
+    eager_suspension_min_idle: Duration,
+    eager_suspension_timer: EagerSuspensionTimer,
     _partition_key_range: KeyRange,
     storage_reader: SR,
 }
@@ -53,9 +67,17 @@ where
             output_tx: sender,
             invocation_state_machines: Default::default(),
             suspendable: Default::default(),
+            eager_suspension_min_idle: EAGER_SUSPENSION_MIN_IDLE,
+            eager_suspension_timer: Default::default(),
             _partition_key_range: partition_key_range,
             storage_reader,
         }
+    }
+
+    /// Lets tests suspend invocations as soon as they are marked.
+    #[cfg(test)]
+    pub(super) fn set_eager_suspension_min_idle(&mut self, eager_suspension_min_idle: Duration) {
+        self.eager_suspension_min_idle = eager_suspension_min_idle;
     }
 
     /// The suspensions needed by the queues blocked on each resource, that the scheduler must
@@ -158,7 +180,9 @@ where
 
     /// Marks the invocation as suspendable, after the SDK reported that user code is blocked on
     /// an await point. If a queue blocked on a resource the invocation holds needs a
-    /// suspension, the invocation is told to suspend right away instead.
+    /// suspension and the invocation has been idle for `eager_suspension_min_idle`, it is told to
+    /// suspend right away instead. If it hasn't been idle for that long yet, the eager
+    /// suspension timer is armed for when it will have been.
     pub(super) fn mark_suspendable(
         &mut self,
         invocation_id: &InvocationId,
@@ -167,7 +191,8 @@ where
             return MarkSuspendableOutcome::NotEligible;
         };
         let previous_seq = ism.suspendable_seq();
-        let Some(seq) = ism.try_mark_suspendable(self.suspendable.next_seq) else {
+        let now = Instant::now();
+        let Some(mark) = ism.try_mark_suspendable(self.suspendable.next_seq, now) else {
             // Not eligible (anymore), e.g. its task stopped reading notifications.
             if let Some(seq) = ism.clear_suspendable_mark() {
                 self.suspendable
@@ -175,20 +200,25 @@ where
             }
             return MarkSuspendableOutcome::NotEligible;
         };
+        let seq = mark.seq;
         if previous_seq.is_some() && !self.suspendable.demand.has_waiters() {
             // Still marked and no queue is blocked: nothing changes.
             return MarkSuspendableOutcome::Marked;
         }
         let resources = suspension_resources(ism);
         if self.suspendable.needs_suspension(&resources) {
-            if previous_seq.is_some() {
-                self.suspendable.remove(&resources, seq, *invocation_id);
+            let eligible_at = mark.since + self.eager_suspension_min_idle;
+            if eligible_at <= now {
+                if previous_seq.is_some() {
+                    self.suspendable.remove(&resources, seq, *invocation_id);
+                }
+                return if self.suspendable.suspend(ism, resources) {
+                    MarkSuspendableOutcome::SuspensionRequested
+                } else {
+                    MarkSuspendableOutcome::NotEligible
+                };
             }
-            return if self.suspendable.suspend(ism, resources) {
-                MarkSuspendableOutcome::SuspensionRequested
-            } else {
-                MarkSuspendableOutcome::NotEligible
-            };
+            self.eager_suspension_timer.arm(eligible_at);
         }
         if previous_seq.is_none() {
             self.suspendable.next_seq += 1;
@@ -233,7 +263,9 @@ where
 
     /// If a queue blocked on `resource` needs a suspension, picks the invocation that has been
     /// marked suspendable for the longest time among those whose suspension releases
-    /// `resource`, and closes its notification channel so that it suspends.
+    /// `resource`, and closes its notification channel so that it suspends. If that invocation
+    /// hasn't been idle for `eager_suspension_min_idle` yet, none has: the eager suspension
+    /// timer is armed for when it will have been.
     pub(super) fn eager_suspend(&mut self, resource: &SuspensionResource) -> Option<InvocationId> {
         loop {
             if self.suspendable.demand.suspensions_needed(resource) == 0 {
@@ -249,11 +281,64 @@ where
                 self.suspendable.remove_from(resource, seq, invocation_id);
                 continue;
             };
+            if let Some(mark) = ism.suspendable_mark() {
+                let eligible_at = mark.since + self.eager_suspension_min_idle;
+                if eligible_at > Instant::now() {
+                    self.eager_suspension_timer.arm(eligible_at);
+                    return None;
+                }
+            }
             let resources = suspension_resources(ism);
             self.suspendable.remove(&resources, seq, invocation_id);
             if self.suspendable.suspend(ism, resources) {
                 return Some(invocation_id);
             }
+        }
+    }
+
+    /// The resources on which blocked queues still need suspensions and that some marked
+    /// invocation holds.
+    pub(super) fn resources_needing_suspension(&self) -> Vec<SuspensionResource> {
+        self.suspendable
+            .sets
+            .keys()
+            .filter(|resource| self.suspendable.demand.suspensions_needed(resource) > 0)
+            .cloned()
+            .collect()
+    }
+
+    /// Completes when the eager suspension timer fires: marked invocations may have been idle for
+    /// `eager_suspension_min_idle` by then. Cancel safe; pending forever while it is not armed.
+    pub(super) async fn eager_suspension_timer_fired(&mut self) {
+        self.eager_suspension_timer.fired().await
+    }
+}
+
+/// Fires at the earliest time a marked invocation becomes eligible for an eager suspension
+/// that blocked queues need. The sleep is created on first use, as it needs a runtime.
+#[derive(Debug, Default)]
+struct EagerSuspensionTimer {
+    sleep: Option<Pin<Box<Sleep>>>,
+    armed: bool,
+}
+
+impl EagerSuspensionTimer {
+    fn arm(&mut self, at: Instant) {
+        match &mut self.sleep {
+            Some(sleep) if self.armed && sleep.deadline() <= at => {}
+            Some(sleep) => sleep.as_mut().reset(at),
+            None => self.sleep = Some(Box::pin(tokio::time::sleep_until(at))),
+        }
+        self.armed = true;
+    }
+
+    async fn fired(&mut self) {
+        match &mut self.sleep {
+            Some(sleep) if self.armed => {
+                sleep.as_mut().await;
+                self.armed = false;
+            }
+            _ => std::future::pending().await,
         }
     }
 }
