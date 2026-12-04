@@ -112,6 +112,7 @@ fn populate_sleep_journal<T: WriteJournalTable>(txn: &mut T) {
                 mock_sleep_command(i).encode::<ServiceProtocolV4Codec>(),
             ),
             &[i],
+            false,
         )
         .unwrap();
     }
@@ -124,6 +125,7 @@ fn populate_sleep_journal<T: WriteJournalTable>(txn: &mut T) {
                 mock_sleep_completion(i - 5).encode::<ServiceProtocolV4Codec>(),
             ),
             &[],
+            false,
         )
         .unwrap();
     }
@@ -270,6 +272,7 @@ async fn call_journal() {
             mock_call_command(0, 1).encode::<ServiceProtocolV4Codec>(),
         ),
         &[0, 1],
+        false,
     )
     .unwrap();
     txn.put_journal_entry(
@@ -280,6 +283,7 @@ async fn call_journal() {
             mock_one_way_call_command(2).encode::<ServiceProtocolV4Codec>(),
         ),
         &[2],
+        false,
     )
     .unwrap();
 
@@ -351,11 +355,11 @@ async fn journal_entry_content_blob() {
 
     let mut txn = rocksdb.transaction();
     let blob_id = txn
-        .put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[])
+        .put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[], true)
         .unwrap()
         .expect("stored in a blob");
     assert_eq!(
-        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 1, &small, &[1])
+        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 1, &small, &[1], true)
             .unwrap(),
         None
     );
@@ -388,12 +392,22 @@ async fn journal_entry_content_blob() {
     );
     let call_id = InvocationId::from_parts(1, InvocationUuid::from_u128(3));
     assert_eq!(
-        txn.put_journal_entry(&call_id, 0, &large_call, &[0, 1])
+        txn.put_journal_entry(&call_id, 0, &large_call, &[0, 1], true)
             .unwrap(),
         None
     );
     let stored_call = txn.get_journal_entry(call_id, 0).await.unwrap().unwrap();
     assert_eq!(stored_call.try_into_inline().unwrap(), large_call);
+
+    // Unless the caller allows blobs, even eligible entries stay inline
+    let inline_id = InvocationId::from_parts(1, InvocationUuid::from_u128(4));
+    assert_eq!(
+        txn.put_journal_entry(&inline_id, 0, &large, &[], false)
+            .unwrap(),
+        None
+    );
+    let stored_inline = txn.get_journal_entry(inline_id, 0).await.unwrap().unwrap();
+    assert_eq!(stored_inline.try_into_inline().unwrap(), large);
 
     // The copy shares the blob
     txn.copy_journal_entry(&copy_id, 0, stored, &[]).unwrap();
@@ -474,7 +488,7 @@ async fn journal_entry_content_blob() {
     set_current_config(config);
     let mut txn = rocksdb.transaction();
     assert_eq!(
-        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[])
+        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[], true)
             .unwrap(),
         None
     );
@@ -515,7 +529,7 @@ async fn largest_accepted_entry_fits_per_invocation_memory_limit() {
     assert_eq!(entry.inner.serialized_length(), largest_message);
 
     let mut txn = rocksdb.transaction();
-    txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &entry, &[])
+    txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &entry, &[], false)
         .unwrap();
     txn.commit().await.unwrap();
     drop(txn);

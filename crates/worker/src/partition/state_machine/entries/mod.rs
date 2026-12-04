@@ -430,6 +430,7 @@ where
             }
 
             // Store journal entry
+            let allow_blob = ctx.allow_journal_entry_blobs();
             WriteJournalTable::put_journal_entry(
                 ctx.storage,
                 &self.invocation_id,
@@ -440,6 +441,7 @@ where
                 // append times.
                 &StoredRawEntry::new(StoredRawEntryHeader::new(ctx.record_created_at), entry),
                 &related_completion_ids,
+                allow_blob,
             )?;
         }
 
