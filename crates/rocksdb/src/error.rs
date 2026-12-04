@@ -8,6 +8,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::sync::Arc;
+
 use codederror::CodedError;
 use tracing::warn;
 
@@ -48,6 +50,9 @@ pub enum RocksError {
     #[error("invalid key range for partition")]
     #[code(unknown)]
     SnapshotKeyRangeMismatch,
+    #[error("I/O error: {0}")]
+    #[code(unknown)]
+    Io(Arc<std::io::Error>),
     #[error("export column family returned an empty set of SST files")]
     #[code(unknown)]
     SnapshotEmpty,
@@ -62,6 +67,12 @@ pub enum RocksError {
 impl From<IoTaskError> for RocksError {
     fn from(_: IoTaskError) -> Self {
         RocksError::Shutdown(ShutdownError)
+    }
+}
+
+impl From<std::io::Error> for RocksError {
+    fn from(err: std::io::Error) -> Self {
+        RocksError::Io(Arc::new(err))
     }
 }
 
