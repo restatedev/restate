@@ -88,6 +88,9 @@ test-log = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
 tracing-subscriber = { workspace = true }
 rand = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 url = { workspace = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
