@@ -41,6 +41,9 @@ To see what would happen without deleting anything, add `--dry-run`. The node ma
 checks and reports whether it would drop its copy and how much disk space that copy uses. The
 admin and the node log dry runs with a `[DRY RUN]` prefix.
 
+With `--json`, `drop-store` prints the outcome as a JSON object with `partition_id`, `node`,
+`dry_run`, `dropped` and `deleted_bytes`.
+
 #### Removing stale partition stores
 
 When a partition moves to other nodes, the nodes it left keep their copy of it on disk. The new
@@ -68,6 +71,12 @@ don't have a copy of a partition skip the request. The same checks as for `drop-
 is a replica again. Nodes that aren't alive are skipped, and shown as `DEAD`. If a request's
 outcome is unknown, for example because the connection broke, the command stops; running it
 again continues where it left off.
+
+With `--json`, `drop-stale-stores` prints a JSON object listing the stores it dropped (`dropped`,
+with each store's `node`, `partition_id` and `deleted_bytes`), the ones nodes refused to drop
+(`not_dropped`, with the node's `message`), the nodes it skipped because they aren't alive
+(`dead_nodes`), and the partitions it skipped because they have no replica set yet
+(`unplaced_partitions`).
 
 ### Why This Matters
 

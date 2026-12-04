@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use cling::prelude::*;
+use serde::Serialize;
 use tonic::Code;
 
 use restate_cli_util::_comfy_table::{Cell, Color, Table};
@@ -30,6 +31,7 @@ use restate_types::{PlainNodeId, Version};
 use super::drop_store::{classify_drop_partition_store_status, format_deleted_bytes};
 use super::epoch_metadata::read_epoch_metadata;
 use crate::connection::ConnectionInfo;
+use crate::render::print_json;
 use crate::util::RangeParam;
 
 #[derive(Run, Parser, Collect, Clone, Debug)]
@@ -88,6 +90,34 @@ impl Dropped {
             unknown => format!("{bytes} + {unknown} of unknown size"),
         }
     }
+}
+
+/// The outcome printed with `--json`.
+#[derive(Serialize)]
+struct Report {
+    dry_run: bool,
+    /// The stores that were dropped, or that a dry run would drop
+    dropped: Vec<DroppedStore>,
+    /// The stores the nodes refused to drop, or failed to delete
+    not_dropped: Vec<NotDroppedStore>,
+    /// Selected worker nodes that aren't alive, and weren't asked
+    dead_nodes: Vec<PlainNodeId>,
+    /// Selected partitions that were skipped because they have no replica set yet
+    unplaced_partitions: Vec<PartitionId>,
+}
+
+#[derive(Serialize)]
+struct DroppedStore {
+    node: PlainNodeId,
+    partition_id: PartitionId,
+    deleted_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct NotDroppedStore {
+    node: PlainNodeId,
+    partition_id: PartitionId,
+    message: String,
 }
 
 /// What became of one request to drop a node's copy of a partition. `dry_run` is whether the
@@ -189,6 +219,19 @@ async fn drop_stale_stores(
             join(&unplaced)
         );
     }
+    let json = CliContext::get().json_output();
+    let mut report = Report {
+        dry_run: opts.dry_run,
+        dropped: Vec::new(),
+        not_dropped: Vec::new(),
+        dead_nodes: workers
+            .iter()
+            .filter(|(_, alive)| !*alive)
+            .map(|(node_id, _)| *node_id)
+            .collect(),
+        unplaced_partitions: unplaced,
+    };
+
     let mut table = Table::new_styled();
     table.set_styled_header(vec!["NODE", "# PARTITIONS TO CHECK"]);
     for (node, alive) in &workers {
@@ -206,11 +249,15 @@ async fn drop_stale_stores(
         };
         table.add_row(row);
     }
-    c_println!("{table}");
+    if !json {
+        c_println!("{table}");
+    }
 
     let total: usize = plan.values().map(Vec::len).sum();
     if total == 0 {
-        if nodes.is_empty() {
+        if json {
+            print_json(&report)?;
+        } else if nodes.is_empty() {
             c_noop!("Nothing to check: none of the selected worker nodes is alive.");
         } else if placed == 0 {
             c_noop!("Nothing to check: none of the selected partitions has a replica set yet.");
@@ -219,20 +266,14 @@ async fn drop_stale_stores(
         }
         return Ok(());
     }
-    confirm_or_exit(&if opts.dry_run {
-        format!(
-            "[DRY RUN] Check which copies these nodes would drop ({total} requests, sent one at \
-            a time)?"
-        )
-    } else {
-        format!(
+    if !opts.dry_run {
+        confirm_or_exit(&format!(
             "This cannot be undone. Delete these nodes' local copies of partitions they are not \
             replicas of ({total} requests, sent one at a time)?"
-        )
-    })?;
+        ))?;
+    }
 
     let mut request_number = 0;
-    let mut not_dropped = 0;
     let mut dropped: BTreeMap<PlainNodeId, Dropped> = plan
         .keys()
         .map(|node| (*node, Dropped::default()))
@@ -291,40 +332,57 @@ async fn drop_stale_stores(
                         Some(bytes) => on_node.bytes += bytes,
                         None => on_node.unknown_sizes += 1,
                     }
+                    report.dropped.push(DroppedStore {
+                        node: *node,
+                        partition_id: *partition_id,
+                        deleted_bytes,
+                    });
                     if opts.dry_run {
-                        c_println!(
-                            "[DRY RUN] [{request_number}/{total}] Would drop node {node}'s copy \
-                            of partition {partition_id} ({})",
-                            format_deleted_bytes(deleted_bytes)
-                        );
+                        if !json {
+                            c_println!(
+                                "[DRY RUN] [{request_number}/{total}] Would drop node {node}'s \
+                                copy of partition {partition_id} ({})",
+                                format_deleted_bytes(deleted_bytes)
+                            );
+                        }
                     } else {
-                        c_success!(
-                            "[{request_number}/{total}] Dropped node {node}'s copy of partition \
-                            {partition_id} ({})",
-                            format_deleted_bytes(deleted_bytes)
-                        );
+                        if !json {
+                            c_success!(
+                                "[{request_number}/{total}] Dropped node {node}'s copy of \
+                                partition {partition_id} ({})",
+                                format_deleted_bytes(deleted_bytes)
+                            );
+                        }
                         if request_number < total && !opts.delay_between_drops.is_zero() {
                             tokio::time::sleep(opts.delay_between_drops).await;
                         }
                     }
                 }
                 Outcome::NoStore { .. } => {}
-                Outcome::NotDropped(message) if opts.dry_run => {
-                    not_dropped += 1;
-                    c_warn!(
-                        "[DRY RUN] [{request_number}/{total}] Would not drop node {node}'s copy \
-                        of partition {partition_id}: {message}"
-                    );
-                }
                 Outcome::NotDropped(message) => {
-                    not_dropped += 1;
-                    c_warn!(
-                        "[{request_number}/{total}] Did not drop node {node}'s copy of partition \
-                        {partition_id}: {message}"
-                    );
+                    if opts.dry_run {
+                        c_warn!(
+                            "[DRY RUN] [{request_number}/{total}] Would not drop node {node}'s \
+                            copy of partition {partition_id}: {message}"
+                        );
+                    } else {
+                        c_warn!(
+                            "[{request_number}/{total}] Did not drop node {node}'s copy of \
+                            partition {partition_id}: {message}"
+                        );
+                    }
+                    report.not_dropped.push(NotDroppedStore {
+                        node: *node,
+                        partition_id: *partition_id,
+                        message,
+                    });
                 }
             }
         }
+    }
+
+    if json {
+        return print_json(&report);
     }
 
     let prefix = if opts.dry_run { "[DRY RUN] " } else { "" };
@@ -365,6 +423,7 @@ async fn drop_stale_stores(
             );
         }
     }
+    let not_dropped = report.not_dropped.len();
     if not_dropped > 0 {
         let would = if opts.dry_run {
             "would not be"
