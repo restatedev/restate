@@ -519,16 +519,18 @@ impl BifrostInner {
         PreferenceControl::new(self.watchdog.clone(), log_id)
     }
 
-    /// Adds a new log if it doesn't exist.
+    /// Adds a new log if it doesn't exist. Its first record gets `base_lsn`.
     ///
-    /// Idempotent operation; ignores the input provider/params if the log already exists.
+    /// Idempotent operation; ignores the input base LSN/provider/params if the log already
+    /// exists.
     pub async fn add_log(
         &self,
         log_id: LogId,
+        base_lsn: Lsn,
         provider: ProviderKind,
         params: LogletParams,
     ) -> std::result::Result<(), Error> {
-        let (response_rx, cmd) = LogChainCommand::add_log(log_id, provider, params);
+        let (response_rx, cmd) = LogChainCommand::add_log(log_id, base_lsn, provider, params);
         let _ = self.watchdog.send(WatchdogCommand::ChainCommand(cmd));
 
         response_rx.await.map_err(|_| ShutdownError)?
@@ -783,7 +785,9 @@ mod tests {
     use restate_rocksdb::RocksDbManager;
     use restate_types::config::set_current_config;
     use restate_types::logs::SequenceNumber;
-    use restate_types::logs::metadata::{SegmentIndex, new_single_node_loglet_params};
+    use restate_types::logs::metadata::{
+        Logs, LogsConfiguration, ProviderConfiguration, SegmentIndex, new_single_node_loglet_params,
+    };
     use restate_types::metadata::Precondition;
     use restate_types::partition_table::PartitionTable;
     use restate_types::{Version, Versioned};
@@ -890,6 +894,73 @@ mod tests {
         assert_eq!(Lsn::from(1), lsn);
         // The append was properly delayed
         assert_eq!(delay, start.elapsed());
+        Ok(())
+    }
+
+    /// A log can be created with a first LSN above [`Lsn::OLDEST`], as the log of a partition
+    /// that was restored from a snapshot.
+    #[test(restate_core::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn log_starts_at_its_base_lsn() -> googletest::Result<()> {
+        const LOG_ID: LogId = LogId::new(4242);
+        let node_env = TestCoreEnvBuilder::with_incoming_only_connector()
+            .set_provider_kind(ProviderKind::Local)
+            .build()
+            .await;
+        RocksDbManager::init();
+        // new logs are created with the default provider
+        node_env
+            .metadata_writer
+            .global_metadata()
+            .read_modify_write(|logs: Option<Arc<Logs>>| {
+                let mut builder =
+                    Arc::unwrap_or_clone(logs.expect("logs are provisioned")).try_into_builder()?;
+                builder.set_configuration(LogsConfiguration {
+                    default_provider: ProviderConfiguration::Local,
+                });
+                anyhow::Ok(builder.build())
+            })
+            .await?;
+        let bifrost = Bifrost::init_local(node_env.metadata_writer).await;
+        assert!(Metadata::with_current(|m| m
+            .logs_ref()
+            .chain(&LOG_ID)
+            .is_none()));
+
+        let base_lsn = Lsn::from(1000);
+        bifrost.admin().ensure_log_exists(LOG_ID, base_lsn).await?;
+        assert_eq!(
+            Some(base_lsn),
+            Metadata::with_current(|m| m.logs_ref().chain(&LOG_ID).map(|c| c.head().base_lsn))
+        );
+        let tail = bifrost
+            .find_tail(LOG_ID, FindTailOptions::default())
+            .await?;
+        assert_eq!(tail.offset(), base_lsn);
+        assert!(!tail.is_sealed());
+
+        let mut appender = bifrost.create_appender(LOG_ID, ErrorRecoveryStrategy::Wait)?;
+        assert_eq!(appender.append("first").await?, base_lsn);
+        assert_eq!(appender.append("second").await?, base_lsn.next());
+        let record = bifrost.read(LOG_ID, base_lsn).await?.unwrap();
+        assert_that!(record.sequence_number(), eq(base_lsn));
+        assert!(record.is_data_record());
+
+        // an existing log keeps its first LSN
+        bifrost
+            .admin()
+            .ensure_log_exists(LOG_ID, Lsn::OLDEST)
+            .await?;
+        assert_eq!(
+            Some(base_lsn),
+            Metadata::with_current(|m| m.logs_ref().chain(&LOG_ID).map(|c| c.head().base_lsn))
+        );
+        assert_eq!(
+            bifrost
+                .find_tail(LOG_ID, FindTailOptions::default())
+                .await?
+                .offset(),
+            Lsn::from(1002)
+        );
         Ok(())
     }
 

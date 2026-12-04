@@ -10,6 +10,7 @@
 
 mod metadata;
 mod repository;
+mod restore_plan;
 mod snapshot_task;
 
 use std::path::Path;
@@ -19,6 +20,7 @@ use crate::{PartitionDb, PartitionStore, SnapshotError, SnapshotErrorKind};
 
 pub use self::metadata::*;
 pub use self::repository::{PartitionSnapshotStatus, SnapshotRepository};
+pub use self::restore_plan::{PlannedPartition, RestorePlan};
 pub use self::snapshot_task::*;
 
 use tokio::sync::Semaphore;

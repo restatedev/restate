@@ -21,6 +21,7 @@ pub mod invoker_storage_reader;
 mod leadership;
 pub mod node;
 mod processor;
+pub(crate) mod restore;
 mod rpc;
 pub mod shuffle;
 #[cfg(feature = "expose-internals")]
@@ -342,6 +343,13 @@ pub enum ProcessorError {
         "partition is blocked; restate-server cannot perform data migration. reason='{reason}'"
     )]
     MigrationBarrier { reason: String },
+    /// *Since v1.8.2*
+    #[error(
+        "the partition was restored from a snapshot and continues at LSN {restore_lsn}, but its \
+         log starts at LSN {log_base_lsn}. The log was created by a node that does not support \
+         restoring a cluster from snapshots"
+    )]
+    LogStartsBeforeRestore { log_base_lsn: Lsn, restore_lsn: Lsn },
     #[error(transparent)]
     Leadership(#[from] leadership::Error),
     #[error(transparent)]
@@ -472,11 +480,18 @@ where
             Some(Duration::from_secs(5)),
         )
         .into_iter();
+        //
+        // The log of a partition that was restored from a snapshot starts after the snapshot's
+        // applied LSN, see `restate_partition_store::restore`.
+        let restore_lsn = self
+            .partition_store
+            .get_restore_marker()?
+            .map(|marker| marker.restore_lsn);
         while let Err(e) = self
             .node_ctx
             .bifrost
             .admin()
-            .ensure_log_exists(log_id)
+            .ensure_log_exists(log_id, restore_lsn.unwrap_or(Lsn::OLDEST))
             .await
         {
             // We cannot provision the log for this partition
@@ -489,6 +504,22 @@ where
             } else {
                 return Err(e.into());
             }
+        }
+
+        // The log may exist already, created by another replica that restored the same snapshot.
+        // If it starts earlier, someone created it who didn't know about the restore.
+        if let Some(restore_lsn) = restore_lsn
+            && let Some(log_base_lsn) = Metadata::with_current(|m| {
+                m.logs_ref()
+                    .chain(&log_id)
+                    .map(|chain| chain.head().base_lsn)
+            })
+            && log_base_lsn < restore_lsn
+        {
+            return Err(ProcessorError::LogStartsBeforeRestore {
+                log_base_lsn,
+                restore_lsn,
+            });
         }
 
         debug!("Finding tail for partition",);

@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, instrument, warn};
 
 use restate_core::network::{ShardSender, TransportConnect};
-use restate_core::{RuntimeTaskHandle, TaskCenter, TaskKind, cancellation_token};
+use restate_core::{MetadataWriter, RuntimeTaskHandle, TaskCenter, TaskKind, cancellation_token};
 use restate_ingestion_client::IngestionClient;
 use restate_partition_store::{MigrationError, PartitionStoreManager};
 use restate_platform::prelude::ReString;
@@ -26,6 +26,7 @@ use restate_wal_protocol::v2::{Envelope, Raw};
 
 use crate::PartitionProcessorBuilder;
 use crate::partition::NodeContext;
+use crate::partition::restore::restore_cluster_metadata;
 use crate::partition::{ProcessorError, TargetLeaderState};
 use crate::partition_processor_manager::processor_state::StartedProcessor;
 
@@ -36,6 +37,7 @@ pub struct SpawnPartitionProcessorTask<T> {
     partition_store_manager: Arc<PartitionStoreManager>,
     fast_forward_lsn: Option<Lsn>,
     ingestion_client: IngestionClient<T, Envelope<Raw>>,
+    metadata_writer: MetadataWriter,
 }
 
 impl<T> SpawnPartitionProcessorTask<T>
@@ -49,6 +51,7 @@ where
         partition_store_manager: Arc<PartitionStoreManager>,
         fast_forward_lsn: Option<Lsn>,
         ingestion_client: IngestionClient<T, Envelope<Raw>>,
+        metadata_writer: MetadataWriter,
     ) -> Self {
         Self {
             node_ctx,
@@ -57,6 +60,7 @@ where
             partition_store_manager,
             fast_forward_lsn,
             ingestion_client,
+            metadata_writer,
         }
     }
 
@@ -82,6 +86,7 @@ where
             partition_store_manager,
             fast_forward_lsn,
             ingestion_client,
+            metadata_writer,
         } = self;
 
         let (control_tx, control_rx) = watch::channel(TargetLeaderState::Follower);
@@ -189,6 +194,17 @@ where
                             );
                             return Err(err.into());
                         }
+                    }
+
+                    // A cluster that was restored from partition snapshots gets its schema and
+                    // rule book back from the partitions.
+                    if partition.restore_point().is_some() {
+                        restore_cluster_metadata(
+                            &mut partition_store,
+                            &metadata_writer,
+                            &node_ctx.rule_book_cache,
+                        )
+                        .await?;
                     }
 
                     let db = partition_store.into_inner();

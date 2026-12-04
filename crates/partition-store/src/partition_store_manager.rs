@@ -17,17 +17,22 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, info, instrument, warn};
 
 use restate_rocksdb::{CfPrefixPattern, DbSpecBuilder, RocksDb, RocksDbManager, RocksError};
+use restate_storage_api::StorageError;
 use restate_storage_api::fsm_table::ReadFsmTable;
 use restate_types::config::Configuration;
 use restate_types::identifiers::{PartitionId, SnapshotId};
 use restate_types::logs::{Lsn, SequenceNumber};
+use restate_types::partition_table::{RestorePoint, SnapshotSource};
 use restate_types::partitions::Partition;
 use restate_types::protobuf::common::DatabaseKind;
 
 use crate::SnapshotError;
 use crate::memory::MemoryController;
 use crate::partition_db::{AllDataCf, PartitionCell, PartitionDb, RocksConfigurator};
-use crate::snapshots::{LocalPartitionSnapshot, PartitionSnapshotStatus, Snapshots};
+use crate::restore::recover_restored_store;
+use crate::snapshots::{
+    LocalPartitionSnapshot, PartitionSnapshotStatus, SnapshotRepository, Snapshots,
+};
 use crate::{BuildError, OpenError, PartitionStore, SnapshotErrorKind};
 
 const PARTITION_CF_PREFIX: &str = "data-";
@@ -128,6 +133,9 @@ pub struct PartitionStoreManager {
     db_cache: AsyncMutex<HashMap<restate_rocksdb::DbName, Weak<RocksDb>>>,
     memory_controller: MemoryController,
     use_multi_db_layout: bool,
+    /// The repository of the cluster that this one was restored from, opened when a partition
+    /// first needs its pinned snapshot.
+    restore_source: AsyncMutex<Option<(SnapshotSource, SnapshotRepository)>>,
 }
 
 impl PartitionStoreManager {
@@ -146,6 +154,7 @@ impl PartitionStoreManager {
             db_cache: Default::default(),
             memory_controller,
             use_multi_db_layout,
+            restore_source: Default::default(),
         });
 
         Ok(psm)
@@ -233,6 +242,12 @@ impl PartitionStoreManager {
     ///
     /// If `target_lsn` is `None`, then the store will be opened from the local database
     /// regardless of whether there is a snapshot available or not.
+    ///
+    /// A partition with a [`RestorePoint`] takes its initial state from the snapshot pinned
+    /// there, see [`crate::restore`]. Its store always carries the marker of that restore: a
+    /// local store without it is replaced, a snapshot of the cluster's own repository must have
+    /// it, and without either the pinned snapshot is imported and prepared. Such a partition
+    /// never gets an empty store.
     #[instrument(level = "error", skip_all, fields(partition_id = %partition.partition_id, cf_name = %partition.cf_name()))]
     pub async fn open(
         &self,
@@ -247,18 +262,33 @@ impl PartitionStoreManager {
 
         let mut state_guard = cell.inner.write().await;
 
+        let restore = partition.restore_point();
+        // A local store that must make way for a snapshot whatever the target LSN is.
+        let mut replace_local_store = false;
         if let Some(db) = state_guard.get_or_reopen() {
             // we have a database, but perhaps it doesn't meet the min_applied_lsn requirement?
             let mut partition_store = PartitionStore::from(db);
-            match target_lsn {
-                None => return Ok(partition_store),
-                Some(min_applied_lsn) => {
-                    let my_applied_lsn = partition_store.get_applied_lsn().await?;
-                    if my_applied_lsn.unwrap_or(Lsn::INVALID) >= min_applied_lsn {
-                        // We have an initialized partition store, and no fast-forward target - go on and open it.
-                        return Ok(partition_store);
-                    }
+            // The pinned snapshot is prepared right after its import and before any processor
+            // uses the store. A store without the marker was imported but not prepared, and
+            // nothing has been applied to it since: it's replaced.
+            match restore {
+                Some(restore) if !descends_from(&mut partition_store, restore)? => {
+                    warn!(
+                        restore_id = %restore.restore_id,
+                        "Local partition store was not completely restored, replacing it"
+                    );
+                    replace_local_store = true;
                 }
+                _ => match target_lsn {
+                    None => return Ok(partition_store),
+                    Some(min_applied_lsn) => {
+                        let my_applied_lsn = partition_store.get_applied_lsn().await?;
+                        if my_applied_lsn.unwrap_or(Lsn::INVALID) >= min_applied_lsn {
+                            // We have an initialized partition store, and no fast-forward target - go on and open it.
+                            return Ok(partition_store);
+                        }
+                    }
+                },
             }
         }
 
@@ -276,18 +306,51 @@ impl PartitionStoreManager {
 
         match (snapshot, target_lsn) {
             (None, None) => {
-                debug!("No snapshot found for partition, creating new partition store");
-                let db = cell.provision(&mut state_guard, rocksdb.clone()).await?;
-                Ok(PartitionStore::from(db))
+                let Some(restore) = restore else {
+                    debug!("No snapshot found for partition, creating new partition store");
+                    let db = cell.provision(&mut state_guard, rocksdb.clone()).await?;
+                    return Ok(PartitionStore::from(db));
+                };
+
+                info!(
+                    restore_id = %restore.restore_id,
+                    snapshot_id = %restore.snapshot.snapshot_id,
+                    source = %restore.source.location,
+                    "Restoring the partition from its pinned snapshot"
+                );
+                let snapshot = self
+                    .download_pinned_snapshot(partition.partition_id, restore)
+                    .await
+                    .map_err(OpenError::Snapshot)?;
+                if replace_local_store {
+                    cell.drop_cf(&mut state_guard).await?;
+                }
+                let db = cell
+                    .import_cf(&mut state_guard, snapshot, rocksdb.clone())
+                    .await?;
+                let mut partition_store = PartitionStore::from(db);
+                let marker =
+                    recover_restored_store(&mut partition_store, restore.restore_id).await?;
+                // Persist the marker, so that a crash doesn't cost another download.
+                partition_store.partition_db().flush_memtables(true).await?;
+                info!(
+                    restore_id = %marker.restore_id,
+                    restore_lsn = %marker.restore_lsn,
+                    "Restored the partition from its pinned snapshot"
+                );
+                Ok(partition_store)
             }
 
             (Some(snapshot), None) => {
                 info!("Found partition snapshot, restoring it");
+                if replace_local_store {
+                    cell.drop_cf(&mut state_guard).await?;
+                }
                 let db = cell
                     .import_cf(&mut state_guard, snapshot, rocksdb.clone())
                     .await?;
 
-                Ok(PartitionStore::from(db))
+                check_descends_from(PartitionStore::from(db), restore)
             }
 
             // Good snapshot
@@ -303,7 +366,7 @@ impl PartitionStoreManager {
                 let db = cell
                     .import_cf(&mut state_guard, snapshot, rocksdb.clone())
                     .await?;
-                Ok(PartitionStore::from(db))
+                check_descends_from(PartitionStore::from(db), restore)
             }
             (maybe_snapshot, Some(fast_forward_lsn)) => {
                 // Play it safe and keep the partition store intact; we can't do much else at this
@@ -337,6 +400,36 @@ impl PartitionStoreManager {
                 }
             }
         }
+    }
+
+    /// Downloads the snapshot that `restore` pinned for the partition from the repository of
+    /// the cluster that this one was restored from.
+    async fn download_pinned_snapshot(
+        &self,
+        partition_id: PartitionId,
+        restore: &RestorePoint,
+    ) -> anyhow::Result<LocalPartitionSnapshot> {
+        let repository = {
+            let mut source = self.restore_source.lock().await;
+            match &*source {
+                Some((location, repository)) if *location == restore.source => repository.clone(),
+                _ => {
+                    let (options, staging_dir) = {
+                        let config = Configuration::pinned();
+                        (
+                            config.worker.snapshots.clone(),
+                            config.worker.storage.snapshots_staging_dir(),
+                        )
+                    };
+                    let repository =
+                        SnapshotRepository::new_for_source(&restore.source, &options, staging_dir)
+                            .await?;
+                    *source = Some((restore.source.clone(), repository.clone()));
+                    repository
+                }
+            }
+        };
+        repository.get_pinned(partition_id, &restore.snapshot).await
     }
 
     /// Closes a partition store for the given partition
@@ -433,5 +526,32 @@ impl PartitionStoreManager {
                 .await
                 .expect("rocksdb cannot be closed if others are still holding references to it");
         }
+    }
+}
+
+/// Whether the store carries the marker of `restore`.
+fn descends_from(
+    partition_store: &mut PartitionStore,
+    restore: &RestorePoint,
+) -> Result<bool, StorageError> {
+    Ok(partition_store
+        .get_restore_marker()?
+        .is_some_and(|marker| marker.restore_id == restore.restore_id))
+}
+
+/// Passes on a store imported from the cluster's own repository, unless the partition has a
+/// restore point and the store doesn't descend from it.
+fn check_descends_from(
+    mut partition_store: PartitionStore,
+    restore: Option<&RestorePoint>,
+) -> Result<PartitionStore, OpenError> {
+    match restore {
+        Some(restore) if !descends_from(&mut partition_store, restore)? => {
+            Err(OpenError::SnapshotNotFromRestore {
+                partition_id: partition_store.partition_id(),
+                restore_id: restore.restore_id,
+            })
+        }
+        _ => Ok(partition_store),
     }
 }

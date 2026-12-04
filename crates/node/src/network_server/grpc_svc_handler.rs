@@ -25,13 +25,14 @@ use restate_types::net::connect_opts::GrpcConnectionOptions;
 
 use restate_core::protobuf::node_ctl_svc::node_ctl_svc_server::{NodeCtlSvc, NodeCtlSvcServer};
 use restate_core::protobuf::node_ctl_svc::{
-    DatabaseCompactionResult, GetMetadataRequest, GetMetadataResponse, IdentResponse,
-    ProvisionClusterRequest, ProvisionClusterResponse, TriggerCompactionRequest,
-    TriggerCompactionResponse, cluster_features_from_proto,
+    ClusterRestore, DatabaseCompactionResult, GetMetadataRequest, GetMetadataResponse,
+    IdentResponse, ProvisionClusterRequest, ProvisionClusterResponse, TriggerCompactionRequest,
+    TriggerCompactionResponse, cluster_features_from_proto, cluster_restore,
 };
 use restate_core::{Identification, MetadataWriter, TaskCenter, TaskKind};
 use restate_core::{Metadata, MetadataKind};
 use restate_metadata_store::{MetadataStoreClient, ReadError, WriteError};
+use restate_partition_store::snapshots::RestorePlan;
 use restate_rocksdb::RocksDbManager;
 use restate_types::config::{Configuration, NetworkingOptions};
 use restate_types::errors::{ConversionError, MaybeRetryableError};
@@ -118,6 +119,23 @@ impl NodeCtlSvcHandler {
     }
 }
 
+fn restore_plan_to_proto(plan: &RestorePlan) -> ClusterRestore {
+    ClusterRestore {
+        source: plan.source.location.clone(),
+        cluster_name: plan.source.cluster_name.clone(),
+        partitions: plan
+            .partitions
+            .iter()
+            .map(|partition| cluster_restore::Partition {
+                partition_id: u32::from(u16::from(partition.partition_id)),
+                snapshot_id: partition.snapshot.snapshot_id.to_string(),
+                min_applied_lsn: partition.min_applied_lsn.into(),
+                created_at: partition.created_at.to_string(),
+            })
+            .collect(),
+    }
+}
+
 #[async_trait::async_trait]
 impl NodeCtlSvc for NodeCtlSvcHandler {
     async fn get_ident(&self, _request: Request<()>) -> Result<Response<IdentResponse>, Status> {
@@ -169,14 +187,42 @@ impl NodeCtlSvc for NodeCtlSvcHandler {
         let dry_run = request.dry_run;
         let disabled = cluster_features_from_proto(&request.disabled_features)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
-        let features = ClusterFeature::default_features() - disabled;
-        let cluster_configuration = Self::resolve_cluster_configuration(&config, request)
+        let (features, restore_plan) = match &request.restore {
+            None => (ClusterFeature::default_features() - disabled, None),
+            Some(restore) => {
+                if request.num_partitions.is_some() || !disabled.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "a cluster that is restored from snapshots gets the partitions and the \
+                         cluster features of the cluster it is restored from; neither the number \
+                         of partitions nor features to disable can be set",
+                    ));
+                }
+                let features = cluster_features_from_proto(&restore.features)
+                    .map_err(|err| Status::invalid_argument(err.to_string()))?;
+                let plan = RestorePlan::read(&restore.source, &config.worker.snapshots)
+                    .await
+                    .map_err(|err| {
+                        Status::failed_precondition(format!(
+                            "cannot restore from '{}': {err:#}",
+                            restore.source
+                        ))
+                    })?;
+                (features, Some(plan))
+            }
+        };
+        let mut cluster_configuration = Self::resolve_cluster_configuration(&config, request)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        let restore = restore_plan.as_ref().map(|plan| {
+            cluster_configuration.num_partitions = u16::try_from(plan.partitions.len())
+                .expect("partition ids are distinct and fit into u16");
+            restore_plan_to_proto(plan)
+        });
 
         if dry_run {
             return Ok(Response::new(ProvisionClusterResponse::dry_run(
                 ProtoClusterConfiguration::from(cluster_configuration),
                 features,
+                restore,
             )));
         }
 
@@ -185,6 +231,7 @@ impl NodeCtlSvc for NodeCtlSvcHandler {
             &config.common,
             &cluster_configuration,
             features,
+            restore_plan.as_ref(),
         )
         .await
         .map_err(|err| Status::internal(err.to_string()))?;
@@ -198,6 +245,7 @@ impl NodeCtlSvc for NodeCtlSvcHandler {
         Ok(Response::new(ProvisionClusterResponse::provisioned(
             ProtoClusterConfiguration::from(cluster_configuration),
             features,
+            restore,
         )))
     }
 

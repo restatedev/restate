@@ -16,7 +16,7 @@ use restate_types::config::Configuration;
 use restate_types::logs::metadata::{
     InternalKind, LogletParams, ProviderKind, SealMetadata, SegmentIndex,
 };
-use restate_types::logs::{LogId, Lsn, TailState};
+use restate_types::logs::{LogId, Lsn, SequenceNumber, TailState};
 
 use crate::bifrost::BifrostInner;
 use crate::error::AdminError;
@@ -51,9 +51,13 @@ impl<'a> BifrostAdmin<'a> {
         self.inner.trim(log_id, trim_point).await
     }
 
-    /// Creates the log if it doesn't exist
+    /// Creates the log if it doesn't exist. The first record of a log created here gets
+    /// `base_lsn`: [`Lsn::OLDEST`] for a new log, or the LSN at which a partition that was
+    /// restored from a snapshot continues.
+    ///
+    /// An existing log is left as it is, whatever its first LSN.
     #[instrument(level = "debug", skip(self))]
-    pub async fn ensure_log_exists(&self, log_id: LogId) -> Result<()> {
+    pub async fn ensure_log_exists(&self, log_id: LogId, base_lsn: Lsn) -> Result<()> {
         self.inner.fail_if_shutting_down()?;
         let logs = Metadata::with_current(|m| m.logs_snapshot());
         let provider_config = &logs.configuration().default_provider;
@@ -63,10 +67,11 @@ impl<'a> BifrostAdmin<'a> {
                 provider.propose_new_loglet_params(log_id, None, provider_config)?;
             debug!(
                 %log_id,
+                %base_lsn,
                 provider = %provider_config.kind(),
                 "Provisioning log"
             );
-            self.add_log(log_id, provider_config.kind(), proposed_params)
+            self.add_log(log_id, base_lsn, provider_config.kind(), proposed_params)
                 .await?;
         }
 
@@ -95,7 +100,7 @@ impl<'a> BifrostAdmin<'a> {
         if logs.chain(&log_id).is_none() && segment_index.is_none() {
             let proposed_params =
                 provider.propose_new_loglet_params(log_id, None, provider_config)?;
-            self.add_log(log_id, provider_config.kind(), proposed_params)
+            self.add_log(log_id, Lsn::OLDEST, provider_config.kind(), proposed_params)
                 .await?;
             return Ok(());
         }
@@ -298,11 +303,14 @@ impl<'a> BifrostAdmin<'a> {
     async fn add_log(
         &self,
         log_id: LogId,
+        base_lsn: Lsn,
         provider: ProviderKind,
         params: LogletParams,
     ) -> Result<()> {
         self.inner.fail_if_shutting_down()?;
-        self.inner.add_log(log_id, provider, params).await?;
+        self.inner
+            .add_log(log_id, base_lsn, provider, params)
+            .await?;
 
         Ok(())
     }

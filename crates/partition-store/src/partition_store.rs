@@ -31,7 +31,7 @@ use tracing::{instrument, trace, warn};
 
 use restate_core::ShutdownError;
 use restate_rocksdb::{IoMode, IterAction, Priority, RocksDb, RocksError};
-use restate_storage_api::fsm_table::ReadFsmTable;
+use restate_storage_api::fsm_table::{ReadFsmTable, RestoreMarker};
 use restate_storage_api::protobuf_types::{PartitionStoreProtobufValue, ProtobufStorageWrapper};
 use restate_storage_api::{IsolationLevel, Storage, StorageError, Transaction};
 use restate_types::SemanticRestateVersion;
@@ -51,12 +51,12 @@ use crate::fsm_table::get_partition_seal;
 use crate::fsm_table::put_min_restate_version;
 use crate::fsm_table::put_storage_features;
 use crate::fsm_table::put_storage_version;
-use crate::fsm_table::seal_partition;
 use crate::fsm_table::{
     get_locally_durable_lsn, get_min_restate_version_from_partition_db,
     get_storage_features_from_partition_db, get_storage_version_from_partition_db,
     is_jc_orphan_cleanup_done, put_jc_orphan_cleanup_done,
 };
+use crate::fsm_table::{get_restore_marker, seal_partition};
 use crate::keys::{EncodeTableKey, EncodeTableKeyPrefix, KeyKind};
 use crate::migrations::MigrationError;
 use crate::partition_db::PartitionDb;
@@ -708,6 +708,12 @@ impl PartitionStore {
 
     pub async fn seal(&mut self, seal: &PartitionSeal) -> Result<()> {
         seal_partition(self, seal).await
+    }
+
+    /// The restore of the cluster from partition snapshots that this store descends from, if
+    /// any.
+    pub fn get_restore_marker(&mut self) -> Result<Option<RestoreMarker>> {
+        get_restore_marker(self)
     }
 
     /// Returns `true` if the one-time cleanup of orphaned `jc` index entries has not yet been

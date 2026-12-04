@@ -13,7 +13,7 @@ use std::future::Future;
 use bytes::BytesMut;
 
 use restate_limiter::RuleBook;
-use restate_types::identifiers::LeaderEpoch;
+use restate_types::identifiers::{LeaderEpoch, RestoreId};
 use restate_types::logs::Lsn;
 use restate_types::message::MessageIndex;
 use restate_types::partitions::features::PersistedFeatures;
@@ -25,7 +25,9 @@ use restate_types::storage::{
     encode,
 };
 use restate_types::time::MillisSinceEpoch;
-use restate_types::{GenerationalNodeId, SemanticRestateVersion, Version};
+use restate_types::{
+    GenerationalNodeId, SemanticRestateVersion, Version, bilrost_storage_encode_decode,
+};
 
 use crate::Result;
 use crate::protobuf_types::PartitionStoreProtobufValue;
@@ -92,6 +94,26 @@ pub trait WriteFsmTable {
     /// *Since v1.7.0*
     fn put_state_machine_features(&mut self, features: &PersistedFeatures) -> Result<()>;
 }
+
+/// Marks a partition store as descending from a restore of the cluster from partition snapshots.
+///
+/// It is written when a partition's pinned snapshot is imported, in the commit that prepares the
+/// store for the restored cluster. Every replica that restores the partition writes the same
+/// value, and snapshots taken afterwards carry it.
+///
+/// *Since v1.8.2*
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bilrost::Message)]
+pub struct RestoreMarker {
+    /// The restore that the store descends from.
+    #[bilrost(tag(1))]
+    pub restore_id: RestoreId,
+    /// The first LSN of the log that the restored partition continues with: the applied LSN of
+    /// the snapshot it was restored from, plus one.
+    #[bilrost(tag(2), encoding(fixed))]
+    pub restore_lsn: Lsn,
+}
+
+bilrost_storage_encode_decode!(RestoreMarker);
 
 #[derive(Debug, Clone, Copy, derive_more::From, derive_more::Into)]
 pub struct SequenceNumber(pub u64);

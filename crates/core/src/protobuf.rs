@@ -106,27 +106,31 @@ pub mod node_ctl_svc {
         pub fn dry_run(
             cluster_configuration: ClusterConfiguration,
             enabled_features: EnumSet<nodes_config::ClusterFeature>,
+            restore: Option<ClusterRestore>,
         ) -> Self {
             ProvisionClusterResponse {
                 dry_run: true,
                 cluster_configuration: Some(cluster_configuration),
                 enabled_features: features_to_proto(enabled_features),
+                restore,
             }
         }
 
         pub fn provisioned(
             cluster_configuration: ClusterConfiguration,
             enabled_features: EnumSet<nodes_config::ClusterFeature>,
+            restore: Option<ClusterRestore>,
         ) -> Self {
             ProvisionClusterResponse {
                 dry_run: false,
                 cluster_configuration: Some(cluster_configuration),
                 enabled_features: features_to_proto(enabled_features),
+                restore,
             }
         }
     }
 
-    fn features_to_proto(features: EnumSet<nodes_config::ClusterFeature>) -> Vec<i32> {
+    pub fn features_to_proto(features: EnumSet<nodes_config::ClusterFeature>) -> Vec<i32> {
         features
             .iter()
             .map(|f| ClusterFeature::from(f) as i32)

@@ -146,7 +146,16 @@ pub enum Role {
 }
 
 #[derive(
-    Debug, Hash, EnumSetType, Ord, PartialOrd, strum::Display, serde::Serialize, serde::Deserialize,
+    Debug,
+    Hash,
+    EnumSetType,
+    Ord,
+    PartialOrd,
+    strum::Display,
+    strum::EnumString,
+    strum::VariantNames,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[enumset(serialize_repr = "list")]
@@ -180,6 +189,14 @@ pub enum ClusterFeature {
 impl ClusterFeature {
     pub fn default_features() -> EnumSet<Self> {
         enumset::enum_set!(Self::ControlledIdempotentSharding)
+    }
+
+    /// The names of all features, as they are displayed and parsed.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        <Self as strum::VariantNames>::VARIANTS
+            .iter()
+            .copied()
+            .filter(|name| *name != "unknown")
     }
 }
 

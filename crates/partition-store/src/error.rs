@@ -15,7 +15,7 @@ use codederror::CodedError;
 use restate_core::ShutdownError;
 use restate_rocksdb::RocksError;
 use restate_storage_api::StorageError;
-use restate_types::identifiers::PartitionId;
+use restate_types::identifiers::{PartitionId, RestoreId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -27,6 +27,14 @@ pub enum OpenError {
     SnapshotUnsuitable,
     #[error("partition store for partition does not exist in local database")]
     NoLocalStore,
+    #[error(
+        "the snapshot repository holds a snapshot of partition {partition_id} that does not descend from restore {restore_id}. \
+         A restored cluster needs a snapshot destination that no other cluster has written to"
+    )]
+    SnapshotNotFromRestore {
+        partition_id: PartitionId,
+        restore_id: RestoreId,
+    },
     #[error("open failed due to snapshot-related error: {0:#}")]
     Snapshot(#[from] anyhow::Error),
     #[error("open failed due to rocksdb error: {0}")]

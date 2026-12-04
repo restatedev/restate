@@ -10,10 +10,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use ahash::{HashMap, HashMapExt};
 use anyhow::{Context, anyhow, bail};
 use bytes::BytesMut;
+use futures::TryStreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{
     MultipartUpload, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
@@ -36,7 +39,10 @@ use restate_types::config::SnapshotsOptions;
 use restate_types::identifiers::{PartitionId, SnapshotId};
 use restate_types::logs::{LogId, Lsn};
 use restate_types::nodes_config::ClusterFingerprint;
+use restate_types::partition_table::{PinnedSnapshot, SnapshotSource};
 use restate_types::time::MillisSinceEpoch;
+use restate_util_bytecount::ByteCount;
+use restate_util_time::DurationExt;
 
 use super::{
     LocalPartitionSnapshot, PartitionSnapshotMetadata, SnapshotDir, SnapshotFormatVersion,
@@ -59,6 +65,7 @@ use super::{
 #[derive(Clone)]
 pub struct SnapshotRepository {
     object_store: Arc<dyn ObjectStore>,
+    identity: RepositoryIdentity,
     destination: Url,
     prefix: ObjectPath,
     staging_dir: PathBuf,
@@ -71,8 +78,35 @@ pub struct SnapshotRepository {
 /// API error to attempt a multipart put below this size, apart from the final segment.
 const MULTIPART_UPLOAD_CHUNK_SIZE_BYTES: usize = 5 * 1024 * 1024;
 
+/// The cluster whose snapshots a repository holds. Snapshots of any other cluster are rejected.
+#[derive(Clone, Debug)]
+enum RepositoryIdentity {
+    /// The cluster this node belongs to.
+    Own,
+    /// The cluster that this node's cluster was restored from. Its repository is only read.
+    Source(SnapshotSource),
+}
+
+impl RepositoryIdentity {
+    fn with<R>(&self, f: impl FnOnce(&str, Option<ClusterFingerprint>) -> R) -> R {
+        match self {
+            Self::Own => Metadata::with_current(|m| {
+                let nodes_config = m.nodes_config_ref();
+                f(
+                    nodes_config.cluster_name(),
+                    nodes_config.cluster_fingerprint(),
+                )
+            }),
+            Self::Source(source) => f(&source.cluster_name, source.cluster_fingerprint),
+        }
+    }
+}
+
 /// Maximum number of concurrent downloads when getting snapshots from the repository.
 const DOWNLOAD_CONCURRENCY_LIMIT: usize = 8;
+
+/// How often a snapshot download logs how far it is.
+const DOWNLOAD_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum LatestSnapshotVersion {
@@ -305,17 +339,50 @@ impl SnapshotRepository {
         snapshots_options: &SnapshotsOptions,
         staging_dir: PathBuf,
     ) -> anyhow::Result<Option<SnapshotRepository>> {
-        let mut destination = if let Some(ref destination) = snapshots_options.destination {
-            Url::parse(destination).context("Failed parsing snapshot repository URL")?
-        } else {
+        let Some(destination) = &snapshots_options.destination else {
             return Ok(None);
         };
-        // Prevent passing configuration options to object_store via the destination URL.
-        destination
-            .query()
-            .inspect(|params| info!("Snapshot destination parameters ignored: {params}"));
-        destination.set_query(None);
 
+        // Best-effort cleanup of leftover snapshot staging directories from a previous run
+        // (e.g. downloads interrupted by a hard crash mid-import, which the per-download RAII
+        // guard cannot clean up). Safe here because no downloads are in flight at startup.
+        // See https://github.com/restatedev/restate/issues/4838.
+        Self::sweep_staging_dir(&staging_dir).await;
+
+        Self::open(
+            destination,
+            RepositoryIdentity::Own,
+            snapshots_options,
+            staging_dir,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Creates an instance for the repository of the cluster that this node's cluster was
+    /// restored from. It is accessed with the object store options of this cluster's own
+    /// repository, and is only read.
+    pub async fn new_for_source(
+        source: &SnapshotSource,
+        snapshots_options: &SnapshotsOptions,
+        staging_dir: PathBuf,
+    ) -> anyhow::Result<SnapshotRepository> {
+        Self::open(
+            &source.location,
+            RepositoryIdentity::Source(source.clone()),
+            snapshots_options,
+            staging_dir,
+        )
+        .await
+    }
+
+    async fn open(
+        location: &str,
+        identity: RepositoryIdentity,
+        snapshots_options: &SnapshotsOptions,
+        staging_dir: PathBuf,
+    ) -> anyhow::Result<SnapshotRepository> {
+        let destination = parse_repository_url(location)?;
         let prefix = destination.path().to_string();
         let object_store = create_object_store_client(
             destination.clone(),
@@ -324,21 +391,16 @@ impl SnapshotRepository {
         )
         .await?;
 
-        // Best-effort cleanup of leftover snapshot staging directories from a previous run
-        // (e.g. downloads interrupted by a hard crash mid-import, which the per-download RAII
-        // guard cannot clean up). Safe here because no downloads are in flight at startup.
-        // See https://github.com/restatedev/restate/issues/4838.
-        Self::sweep_staging_dir(&staging_dir).await;
-
-        Ok(Some(SnapshotRepository {
+        Ok(SnapshotRepository {
             object_store,
+            identity,
             destination,
             prefix: ObjectPath::from(prefix),
             staging_dir,
             num_retained: snapshots_options.num_retained,
             #[cfg(any(test, feature = "test-util"))]
             enable_cleanup: snapshots_options.enable_cleanup,
-        }))
+        })
     }
 
     /// Removes any entries left over in the snapshot staging directory by a previous run.
@@ -730,22 +792,46 @@ impl SnapshotRepository {
         let latest: LatestSnapshot = serde_json::from_slice(&latest.bytes().await?)?;
         tracing::Span::current().record("snapshot_id", tracing::field::display(latest.snapshot_id));
         debug!("Latest snapshot metadata: {latest:?}");
-        Metadata::with_current(|m| {
-            let nodes_config = m.nodes_config_ref();
+        self.identity
+            .with(|cluster_name, fingerprint| latest.validate(cluster_name, fingerprint))
+            .with_context(|| format!("'{latest_path}' has validation errors"))?;
 
-            latest.validate(
-                nodes_config.cluster_name(),
-                nodes_config.cluster_fingerprint(),
-            )?;
-            anyhow::Ok(())
-        })
-        .with_context(|| format!("'{latest_path}' has validation errors"))?;
+        self.download(partition_id, latest.snapshot_id, &latest.path)
+            .await
+            .map(Some)
+    }
 
+    /// Downloads exactly the snapshot `pinned`, whether or not the partition's `latest.json`
+    /// still refers to it. It is the caller's responsibility to delete the snapshot directory
+    /// when it is no longer needed.
+    #[instrument(
+        name = "get-pinned-snapshot",
+        level = "error",
+        skip_all,
+        fields(%partition_id, snapshot_id = %pinned.snapshot_id),
+    )]
+    pub(crate) async fn get_pinned(
+        &self,
+        partition_id: PartitionId,
+        pinned: &PinnedSnapshot,
+    ) -> anyhow::Result<LocalPartitionSnapshot> {
+        self.download(partition_id, pinned.snapshot_id, &pinned.path)
+            .await
+    }
+
+    /// Downloads the snapshot `snapshot_id` of the partition, which the repository keeps at
+    /// `path`, into the staging directory.
+    async fn download(
+        &self,
+        partition_id: PartitionId,
+        snapshot_id: SnapshotId,
+        path: &str,
+    ) -> anyhow::Result<LocalPartitionSnapshot> {
         let snapshot_metadata_path = self
             .prefix
             .clone()
             .join(partition_id.to_string())
-            .join(latest.path.as_str())
+            .join(path)
             .join("metadata.json");
         let snapshot_metadata = self.object_store.get(&snapshot_metadata_path).await;
 
@@ -753,7 +839,7 @@ impl SnapshotRepository {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => {
                 bail!(
-                    "Latest snapshot points to '{snapshot_metadata_path}' that was not found in the repository!"
+                    "The snapshot at '{snapshot_metadata_path}' was not found in the repository!"
                 );
             }
             Err(err) => return Err(err.into()),
@@ -767,22 +853,21 @@ impl SnapshotRepository {
                 snapshot_metadata.version
             );
         }
-
-        Metadata::with_current(|m| {
-            let nodes_config = m.nodes_config_ref();
-
-            snapshot_metadata.validate(
-                nodes_config.cluster_name(),
-                nodes_config.cluster_fingerprint(),
-            )?;
-            anyhow::Ok(())
-        })
-        .with_context(|| {
-            format!(
-                "failed validating metadata of snapshot {}",
+        if snapshot_metadata.snapshot_id != snapshot_id {
+            bail!(
+                "'{snapshot_metadata_path}' describes snapshot {}, not {snapshot_id}",
                 snapshot_metadata.snapshot_id
-            )
-        })?;
+            );
+        }
+
+        self.identity
+            .with(|cluster_name, fingerprint| snapshot_metadata.validate(cluster_name, fingerprint))
+            .with_context(|| {
+                format!(
+                    "failed validating metadata of snapshot {}",
+                    snapshot_metadata.snapshot_id
+                )
+            })?;
 
         if !self.staging_dir.exists() {
             std::fs::create_dir_all(&self.staging_dir)?;
@@ -794,7 +879,22 @@ impl SnapshotRepository {
             format!("{}-", snapshot_metadata.snapshot_id),
             &self.staging_dir,
         )?;
-        debug!(path = %snapshot_dir.path().display(), "Downloading snapshot");
+        let size = ByteCount::from(
+            snapshot_metadata
+                .files
+                .iter()
+                .map(|file| file.size as u64)
+                .sum::<u64>(),
+        );
+        let files = snapshot_metadata.files.len();
+        info!(
+            %size,
+            files,
+            path = %snapshot_dir.path().display(),
+            "Downloading partition snapshot"
+        );
+        let started = Instant::now();
+        let downloaded = Arc::new(AtomicU64::new(0));
 
         let directory = snapshot_dir.path().to_string_lossy().to_string();
         let concurrency_limiter = Arc::new(Semaphore::new(DOWNLOAD_CONCURRENCY_LIMIT));
@@ -807,13 +907,14 @@ impl SnapshotRepository {
                 .prefix
                 .clone()
                 .join(partition_id.to_string())
-                .join(latest.path.as_str())
+                .join(path)
                 .join(filename);
             let local_path = snapshot_dir.path().join(filename);
             let concurrency_limiter = Arc::clone(&concurrency_limiter);
             let object_store = Arc::clone(&self.object_store);
             let snapshot_id = snapshot_metadata.snapshot_id;
             let snapshot_filename = filename.to_owned();
+            let downloaded = Arc::clone(&downloaded);
 
             let handle = downloads.build_task().name(filename).spawn(async move {
                 let _permit = concurrency_limiter.acquire().await?;
@@ -823,7 +924,10 @@ impl SnapshotRepository {
                         .get(&key)
                         .await
                         .map_err(|e| anyhow!("Failed to download partition {partition_id} snapshot {snapshot_id} file {key:?}: {e}"))?
-                        .into_stream(),
+                        .into_stream()
+                        .inspect_ok(|chunk| {
+                            downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }),
                 );
 
                 let mut snapshot_file =
@@ -851,8 +955,29 @@ impl SnapshotRepository {
             file.directory.clone_from(&directory);
         }
 
+        let mut progress_log = tokio::time::interval_at(
+            tokio::time::Instant::now() + DOWNLOAD_PROGRESS_LOG_INTERVAL,
+            DOWNLOAD_PROGRESS_LOG_INTERVAL,
+        );
+        progress_log.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
-            match downloads.join_next().await {
+            let next = tokio::select! {
+                biased;
+                next = downloads.join_next() => next,
+                _ = progress_log.tick() => {
+                    let downloaded = downloaded.load(Ordering::Relaxed);
+                    debug!(
+                        downloaded = %ByteCount::from(downloaded),
+                        %size,
+                        percent = percent_of(downloaded, size.as_u64()),
+                        elapsed = %whole_millis(started.elapsed()).friendly(),
+                        "Downloading partition snapshot"
+                    );
+                    continue;
+                }
+            };
+            match next {
                 None => {
                     debug!(snapshot_id = %snapshot_metadata.snapshot_id, "All download tasks completed");
                     break;
@@ -874,22 +999,27 @@ impl SnapshotRepository {
             }
         }
 
+        let elapsed = started.elapsed();
         info!(
             snapshot_id = %snapshot_metadata.snapshot_id,
+            %size,
+            files,
+            elapsed = %whole_millis(elapsed).friendly(),
+            rate = %format_args!("{}/s", bytes_per_second(size.as_u64(), elapsed)),
             path = %snapshot_dir.path().display(),
             "Downloaded partition snapshot",
         );
         // Transfer ownership of the staging directory from the `TempDir` (which auto-cleans on
         // an early return mid-download) to the snapshot's `SnapshotDir`, which removes it on drop
         // whether the subsequent import succeeds or fails (see #4838).
-        Ok(Some(LocalPartitionSnapshot {
+        Ok(LocalPartitionSnapshot {
             base_dir: SnapshotDir::new(snapshot_dir.keep()),
             log_id: snapshot_metadata.log_id,
             min_applied_lsn: snapshot_metadata.min_applied_lsn,
             db_comparator_name: snapshot_metadata.db_comparator_name,
             files: snapshot_metadata.files,
             key_range: snapshot_metadata.key_range,
-        }))
+        })
     }
 
     /// Retrieve the latest snapshot metadata from the snapshot repository
@@ -944,13 +1074,8 @@ impl SnapshotRepository {
                     })
                     .map_err(|e| anyhow!("Failed to parse latest snapshot metadata: {}", e))?;
 
-                Metadata::with_current(|m| {
-                    let nodes_config = m.nodes_config_ref();
-                    let fingerprint = nodes_config.cluster_fingerprint();
-                    let cluster_name = nodes_config.cluster_name();
-                    latest.validate(cluster_name, fingerprint)?;
-                    anyhow::Ok(())
-                })?;
+                self.identity
+                    .with(|cluster_name, fingerprint| latest.validate(cluster_name, fingerprint))?;
 
                 Ok(Some((latest, version)))
             }
@@ -1106,6 +1231,34 @@ async fn put_snapshot_object(
             Err(err)
         }
     }
+}
+
+/// The URL of the snapshot repository at `location`.
+pub(crate) fn parse_repository_url(location: &str) -> anyhow::Result<Url> {
+    let mut url = Url::parse(location).context("Failed parsing snapshot repository URL")?;
+    // Prevent passing configuration options to object_store via the destination URL.
+    url.query()
+        .inspect(|params| info!("Snapshot destination parameters ignored: {params}"));
+    url.set_query(None);
+    Ok(url)
+}
+
+/// `part` of `total` in percent; all of it if there is nothing to do.
+fn percent_of(part: u64, total: u64) -> u64 {
+    if total == 0 {
+        100
+    } else {
+        (u128::from(part) * 100 / u128::from(total)) as u64
+    }
+}
+
+/// `duration` without what is below a millisecond, to keep it short in logs.
+fn whole_millis(duration: Duration) -> Duration {
+    Duration::from_millis(duration.as_millis() as u64)
+}
+
+fn bytes_per_second(bytes: u64, elapsed: Duration) -> ByteCount {
+    ByteCount::from((bytes as f64 / elapsed.as_secs_f64().max(0.001)) as u64)
 }
 
 async fn abort_tasks<T: 'static>(mut join_set: JoinSet<T>) {
