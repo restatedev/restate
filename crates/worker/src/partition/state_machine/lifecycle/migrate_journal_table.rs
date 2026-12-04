@@ -65,6 +65,7 @@ where
                 let new_raw_entry = new_entry.encode::<ServiceProtocolV4Codec>();
 
                 // Now write the entry in the new table, and remove it from the old one
+                let allow_blob = ctx.allow_journal_entry_blobs();
                 journal_table_v2::WriteJournalTable::put_journal_entry(
                     ctx.storage,
                     &self.invocation_id,
@@ -74,6 +75,7 @@ where
                         new_raw_entry,
                     ),
                     &[],
+                    allow_blob,
                 )?;
                 journal_table_v1::WriteJournalTable::delete_journal(
                     ctx.storage,

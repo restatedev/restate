@@ -290,6 +290,17 @@ impl<S, P> StateMachineApplyContext<'_, S, P> {
     }
 }
 
+impl<S, P: HasFsm> StateMachineApplyContext<'_, S, P> {
+    /// Whether journal entries may store their content in a blob: only once the partition has
+    /// fully migrated to vqueues, so that every invocation referencing a blob is in a vqueue.
+    fn allow_journal_entry_blobs(&self) -> bool {
+        self.processor
+            .fsm()
+            .features()
+            .is_fully_migrated_to_vqueues()
+    }
+}
+
 trait CommandHandler<CTX> {
     async fn apply(self, ctx: CTX) -> Result<(), Error>;
 }
@@ -925,6 +936,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             }
 
             // Now write the entry in the new table
+            let allow_blob = self.allow_journal_entry_blobs();
             journal_table_v2::WriteJournalTable::put_journal_entry(
                 self.storage,
                 invocation_id,
@@ -934,6 +946,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     new_raw_entry,
                 ),
                 &[],
+                allow_blob,
             )?;
 
             // Input is now a journal directly. Setting the input to PreFlightInvocationArgument::Journal
@@ -1451,12 +1464,14 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             );
 
             // Now write the entry in the new table
+            let allow_blob = self.allow_journal_entry_blobs();
             journal_table_v2::WriteJournalTable::put_journal_entry(
                 self.storage,
                 invocation_id,
                 0,
                 &stored_entry,
                 &[],
+                allow_blob,
             )?;
 
             Ok(())

@@ -832,6 +832,7 @@ mod tests {
     async fn restart_shares_content_blob() {
         let mut test_env = TestEnv::create_with_features(PersistedFeatures::from_iter([
             PartitionFeatureChange::EnableJournalV2,
+            PartitionFeatureChange::EnableVqueues,
             PartitionFeatureChange::EnableInvocationStatusOutputBlob,
         ]))
         .await;
@@ -844,14 +845,17 @@ mod tests {
             name: "my-output".into(),
         };
         let _ = test_env
+            .apply(commands::InvokeCommand::test_envelope(ServiceInvocation {
+                invocation_id: original_invocation_id,
+                invocation_target: invocation_target.clone(),
+                completion_retention_duration: Duration::from_secs(120),
+                journal_retention_duration: Duration::from_secs(120),
+                ..ServiceInvocation::mock()
+            }))
+            .await;
+        test_env.run_invocation(original_invocation_id).await;
+        test_env
             .apply_multiple([
-                commands::InvokeCommand::test_envelope(ServiceInvocation {
-                    invocation_id: original_invocation_id,
-                    invocation_target: invocation_target.clone(),
-                    completion_retention_duration: Duration::from_secs(120),
-                    journal_retention_duration: Duration::from_secs(120),
-                    ..ServiceInvocation::mock()
-                }),
                 fixtures::pinned_deployment(original_invocation_id, ServiceProtocolVersion::V6),
                 fixtures::invoker_entry_effect(original_invocation_id, output.clone()),
             ])
@@ -869,7 +873,10 @@ mod tests {
             .expect("blob-backed output")
             .id;
 
-        let new_invocation_id = InvocationId::mock_generate(&invocation_target);
+        let new_invocation_id = InvocationId::from_parts(
+            original_invocation_id.partition_key(),
+            InvocationUuid::generate(&invocation_target, None),
+        );
         let _ = test_env
             .apply(commands::RestartAsNewInvocationCommand::test_envelope(
                 RestartAsNewInvocationRequest {
