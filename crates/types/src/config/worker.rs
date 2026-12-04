@@ -826,6 +826,20 @@ pub struct ServiceClientOptions {
     /// Parsed public keys will be logged at INFO level in the same format that SDKs expect.
     pub request_identity_private_key_pem_file: Option<PathBuf>,
 
+    /// # Request identity ML-DSA-65 private key PEM file
+    ///
+    /// A path to a file, such as "/var/secrets/ml-dsa.pem", which contains exactly one ML-DSA-65
+    /// private key in PKCS#8 PEM format. Such a file can be generated with
+    /// `openssl genpkey -algorithm ML-DSA-65`. If provided, requests from this client carry a JWT
+    /// signed with this key in the `x-restate-jwt-v2` header, beside the Ed25519 one if that key
+    /// is also configured.
+    ///
+    /// This file is currently only read on client creation, but this may change in future.
+    /// Parsed public keys will be logged at INFO level in the same format that SDKs expect.
+    ///
+    /// Since v1.8.2
+    pub request_identity_ml_dsa_private_key_pem_file: Option<PathBuf>,
+
     /// # Request identity expiration leeway
     ///
     /// The validity window of the JWTs attached to outgoing requests when a request identity key is
@@ -868,6 +882,7 @@ impl Default for ServiceClientOptions {
             http: HttpOptions::default(),
             lambda: AwsLambdaOptions::default(),
             request_identity_private_key_pem_file: None,
+            request_identity_ml_dsa_private_key_pem_file: None,
             request_identity_expiration: DEFAULT_REQUEST_IDENTITY_EXPIRATION,
             additional_request_headers: None,
             gcp_federation: None,

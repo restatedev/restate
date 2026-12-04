@@ -23,6 +23,7 @@ ahash = { workspace = true }
 arc-swap = { workspace = true }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+aws-lc-rs = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }
 aws-smithy-types = { workspace = true }
 aws-sdk-lambda = {version = "1.141.0", default-features = false, features = ["behavior-version-latest", "rt-tokio", "default-https-client"]}
