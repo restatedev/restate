@@ -8450,6 +8450,7 @@ name = "restate-memory"
 version = "1.8.2-preview.1"
 dependencies = [
  "bytes",
+ "criterion",
  "futures",
  "metrics",
  "pin-project-lite",
