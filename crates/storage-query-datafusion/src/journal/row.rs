@@ -159,6 +159,11 @@ pub(crate) fn append_journal_row_v2(
     if row.is_raw_length_defined() {
         row.raw_length(entry.content_len() as u64);
     }
+    if row.is_content_blob_id_defined()
+        && let Some(blob) = entry.content_blob()
+    {
+        row.fmt_content_blob_id(blob.id);
+    }
 
     if !(row.is_raw_defined()
         || row.is_entry_lite_json_defined()

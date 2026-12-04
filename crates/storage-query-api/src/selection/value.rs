@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use restate_storage_api::vqueue_table::{Stage, Status};
+use restate_types::blob::BlobId;
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId, InvocationId};
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{EffectiveStatus, EntryKind};
@@ -66,6 +67,7 @@ pub enum LiteralConversionError {
 /// | [`EntryKind`] | `String`: `"invocation"` or `"state-mutation"` | No |
 /// | [`Stage`], [`Status`], [`EffectiveStatus`] | `String`, matched against the variant's SQL name | Finite sets via [`Self::finite_strings`] |
 /// | [`BaseEntryId`] | `String`, parsed as a base entry ID | No |
+/// | [`BlobId`] | `String`, parsed as a blob ID | No |
 /// | [`CanonicalEntryId`] | `String`, parsed as a canonical entry ID | No |
 /// | [`VQueueId`](restate_types::vqueues::VQueueId) | `String`, parsed as a queue ID | No |
 /// | `Option<V>` | The literals accepted by `V`, wrapped in `Some` | Delegates to `V` |
@@ -254,6 +256,21 @@ impl SelectionValue for InvocationId {
     }
 
     // Native ID order differs from SQL string order; ordered comparisons stay residual.
+}
+
+impl SelectionValue for BlobId {
+    fn from_literal(literal: SelectionLiteral<'_>) -> Result<Self, LiteralConversionError> {
+        match literal {
+            SelectionLiteral::String(value) => value
+                .parse()
+                .map_err(|_| LiteralConversionError::Unrepresentable),
+            SelectionLiteral::Null => Err(LiteralConversionError::Unrepresentable),
+            _ => Err(LiteralConversionError::Unsupported),
+        }
+    }
+
+    // Blob IDs sort like their text, but no read turns an ordered comparison
+    // into a key range yet: it stays residual.
 }
 
 impl SelectionValue for CanonicalEntryId {

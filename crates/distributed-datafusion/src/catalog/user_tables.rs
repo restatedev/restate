@@ -10,6 +10,7 @@
 
 use crate::context::SelectPartitions;
 use crate::source_registry::SourceRegistry;
+use crate::tables::blob::SysBlobTable;
 use crate::tables::deployment::schema::SysDeploymentTable;
 use crate::tables::invocation_state::SysInvocationStateTable;
 use crate::tables::invocation_status::SysInvocationStatusTable;
@@ -150,6 +151,11 @@ where
             "public",
             &SysLocksTable::identity(),
             SysLocksTable::create_provider(self.partition_selector.clone(), &self.sources),
+        )?;
+        inventory.add::<SysBlobTable>(
+            "public",
+            &SysBlobTable::identity(),
+            SysBlobTable::create_provider(self.partition_selector.clone(), &self.sources),
         )?;
         inventory.add::<SysPromiseTable>(
             "public",

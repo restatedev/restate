@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::cast::as_boolean_array;
 use datafusion::physical_expr::expressions::col;
@@ -93,6 +93,29 @@ impl<S: LogicalSchema> Builder for SchemaBuilder<S> {
     fn finish_and_new(&mut self) -> datafusion::common::Result<RecordBatch> {
         self.0.finish()
     }
+}
+
+/// The schema V1 shows for shared schema `S`: its declaration with every `Utf8`
+/// column as `LargeUtf8`, the type V1 has always returned. For example,
+/// `sys_service_stats.stage` is `Utf8` in V2 and `LargeUtf8` here. Scans pass
+/// this schema to the shared row builders, which write `LargeUtf8` directly,
+/// also on remote partitions.
+pub(crate) fn legacy_schema<S: LogicalSchema>() -> SchemaRef {
+    let schema = S::arrow_schema();
+    Arc::new(Schema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                if field.data_type() == &DataType::Utf8 {
+                    Arc::new(field.as_ref().clone().with_data_type(DataType::LargeUtf8))
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    ))
 }
 
 /// Builds Arrow batches from rows, applies the SQL filter, and sends each full

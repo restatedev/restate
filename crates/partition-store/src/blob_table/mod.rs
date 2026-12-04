@@ -24,7 +24,9 @@ use crate::keys::{FixedLengthTableKey, KeyKind, define_table_key};
 use crate::offloaded_reads::OffloadedRead;
 use crate::{PartitionStore, PartitionStoreTransaction, ReadSnapshot, StorageAccess, StorageRead};
 
+mod binding;
 mod header;
+pub use binding::{BlobBinding, BlobTable};
 pub use header::*;
 
 define_table_key!(TableKind::Blob, KeyKind::Blob, BlobKey(blob_id: BlobId));

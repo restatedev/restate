@@ -24,7 +24,6 @@ use datafusion::physical_plan::expressions::{BinaryExpr, Column, InListExpr, IsN
 use strum::EnumCount;
 
 use restate_storage_api::vqueue_table::Stage;
-use restate_types::PartitionedResourceId;
 use restate_types::identifiers::partitioner::HashPartitioner;
 use restate_types::identifiers::{
     BaseEntryId, CanonicalEntryId, InvocationId, PartitionKey, ResourceId, WithPartitionKey,
@@ -96,7 +95,7 @@ impl FirstMatchingPartitionKeyExtractor {
 
     pub fn with_partitioned_resource_id<T>(self, column_name: impl Into<String>) -> Self
     where
-        T: PartitionedResourceId + ResourceId + FromStr,
+        T: WithPartitionKey + ResourceId + FromStr,
         <T as FromStr>::Err: std::error::Error + Send + Sync + 'static,
     {
         self.append(Self::create_partitioned_resource_id_extractor::<T>(
@@ -107,7 +106,7 @@ impl FirstMatchingPartitionKeyExtractor {
     /// Adds a partitioned-resource-id extractor whose matches are grouped by Restate partition.
     pub fn with_grouped_partitioned_resource_id<T>(self, column_name: impl Into<String>) -> Self
     where
-        T: PartitionedResourceId + ResourceId + FromStr,
+        T: WithPartitionKey + ResourceId + FromStr,
         <T as FromStr>::Err: std::error::Error + Send + Sync + 'static,
     {
         self.append_with_fanout(
@@ -120,7 +119,7 @@ impl FirstMatchingPartitionKeyExtractor {
         column_name: impl Into<String>,
     ) -> impl PartitionKeyExtractor
     where
-        T: PartitionedResourceId + ResourceId + FromStr,
+        T: WithPartitionKey + ResourceId + FromStr,
         <T as FromStr>::Err: std::error::Error + Send + Sync + 'static,
     {
         MatchingColumnExtractor::new(column_name, |value: &ScalarValue| {

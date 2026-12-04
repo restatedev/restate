@@ -15,7 +15,16 @@ output itself is needed.
 
 ### Impact on Users
 
-Nothing changes without the option. With it, journals look the same in `sys_journal`.
+Nothing changes without the option. With it, `sys_journal` names the blob holding a large
+output in the new column `content_blob_id`, and the new `sys_blob` table lists the blobs. The
+default query engine shows the entry as before. The experimental query engine V2 leaves the
+entry's `raw`, `name` and JSON columns NULL instead, and a join reads the output:
+
+```sql
+SELECT j.index, b.content
+FROM sys_journal j JOIN sys_blob b ON b.id = j.content_blob_id
+WHERE j.id = 'inv_...'
+```
 
 Once enabled, the option cannot be turned off again, and you cannot roll back to an older Restate
 version: outputs written meanwhile can't be read by older versions. This also applies to

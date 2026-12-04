@@ -20,6 +20,7 @@ use restate_types::schema::service::ServiceMetadataResolver;
 use restate_worker_api::ProcessorsManagerHandle;
 
 use crate::source_registry::SourceRegistry;
+use crate::tables::blob::SysBlobTable;
 use crate::tables::deployment::schema::SysDeploymentTable;
 use crate::tables::invocation_state::SysInvocationStateTable;
 use crate::tables::invocation_status::SysInvocationStatusTable;
@@ -134,6 +135,8 @@ fn register_storage_sources(sources: &SourceRegistry) {
     sources.register_declared_scanner::<SysLocksTable>(Arc::new(
         SysLocksTable::create_local_scanner(),
     ));
+    sources
+        .register_declared_scanner::<SysBlobTable>(Arc::new(SysBlobTable::create_local_scanner()));
     sources.register_declared_scanner::<SysVqueueMetaTable>(Arc::new(
         SysVqueueMetaTable::create_local_scanner(),
     ));

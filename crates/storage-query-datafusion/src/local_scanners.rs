@@ -14,6 +14,7 @@ use restate_core::Metadata;
 use restate_partition_store::{PartitionStoreManager, QueryIoExecutor};
 use restate_worker_api::PartitionQueryAccess;
 
+use crate::blob::SysBlobTable;
 use crate::inbox::schema::SysInboxTable;
 use crate::invocation_state::schema::SysInvocationStateTable;
 use crate::invocation_status::schema::SysInvocationStatusTable;
@@ -100,6 +101,12 @@ pub fn register_partition_scanners(
     ));
     remote_scanner_manager.register_partition_scanner::<SysJournalEventsTable>(Arc::new(
         SysJournalEventsTable::create_local_scanner(
+            Arc::clone(&partition_store_manager),
+            io_executor.clone(),
+        ),
+    ));
+    remote_scanner_manager.register_partition_scanner::<SysBlobTable>(Arc::new(
+        SysBlobTable::create_local_scanner(
             Arc::clone(&partition_store_manager),
             io_executor.clone(),
         ),
