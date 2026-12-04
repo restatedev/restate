@@ -44,6 +44,7 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "promise_name", ty: "Utf8", description: "If this entry is a promise related entry (GetPromise, PeekPromise, CompletePromise), indicates the promise name." },
         SqlColumnDoc { name: "raw", ty: "Binary", description: "Raw binary representation of the entry. Check the [service protocol](https://github.com/restatedev/service-protocol) for more details to decode it." },
         SqlColumnDoc { name: "raw_length", ty: "UInt64", description: "The byte length of the raw entry. If you are writing a query that only needs to know the length, reading this field will be much more efficient than reading length(raw)." },
+        SqlColumnDoc { name: "content_blob_id", ty: "Utf8", description: "The ID of the blob holding the entry's content, if it's stored in one: a large output, with `experimental-enable-write-blob-table`. Since v1.8.2." },
         SqlColumnDoc { name: "version", ty: "UInt32", description: "The journal version." },
         SqlColumnDoc { name: "entry_json", ty: "Utf8", description: "The entry serialized as a JSON string. Filled only if journal version is 2." },
         SqlColumnDoc { name: "entry_lite_json", ty: "Utf8", description: "The EntryLite projection serialized as a JSON string. Filled only if journal version is 2." },

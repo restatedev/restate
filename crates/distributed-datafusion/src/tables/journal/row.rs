@@ -119,7 +119,7 @@ pub(super) fn write_v1(row: &mut JournalRowWriter<'_>, id: JournalEntryId, entry
 
 /// An entry of service protocol version 4 and later.
 /// `entry` is the stored entry, unless its content is in a blob. The content columns of the latter
-/// are left NULL: reading the blob isn't supported here.
+/// are left NULL, and `content_blob_id` names the blob instead: this engine doesn't read it.
 pub(super) fn write_v2(
     row: &mut JournalRowWriter<'_>,
     id: JournalEntryId,
@@ -128,8 +128,6 @@ pub(super) fn write_v2(
     write_identity(row, id, 2);
     let entry = match entry {
         Ok(entry) => entry,
-        // TODO: hydrate the entry, reading the blob only when a content column is requested,
-        // like the V1 engine does (`storage-query-datafusion/src/journal/row.rs`).
         Err(entry) => {
             if row.is_entry_type_defined() {
                 row.fmt_entry_type(entry.ty());
@@ -137,6 +135,11 @@ pub(super) fn write_v2(
             row.appended_at(entry.header().append_time.as_u64() as i64);
             if row.is_raw_length_defined() {
                 row.raw_length(entry.content_len() as u64);
+            }
+            if row.is_content_blob_id_defined()
+                && let Some(blob) = entry.content_blob()
+            {
+                row.fmt_content_blob_id(blob.id);
             }
             return;
         }

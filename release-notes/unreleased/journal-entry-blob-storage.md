@@ -15,7 +15,10 @@ output itself is needed.
 
 ### Impact on Users
 
-Nothing changes without the option. With it, journals look the same in `sys_journal`.
+Without the option, outputs stay in the journal, and the new `sys_journal` column
+`content_blob_id` is always NULL. With it, `content_blob_id` names the blob holding a large
+output. The default query engine shows the entry's content as before; the experimental query
+engine V2 leaves its `raw`, `name` and JSON columns NULL.
 
 Once enabled, the option cannot be turned off again, and you cannot roll back to an older Restate
 version: outputs written meanwhile can't be read by older versions. This also applies to

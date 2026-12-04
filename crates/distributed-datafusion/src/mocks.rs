@@ -15,6 +15,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
@@ -28,23 +29,31 @@ use restate_core::{TaskCenter, TaskCenterFutureExt, TaskKind, cancellation_watch
 use restate_metadata_store::MetadataStoreClient;
 use restate_partition_store::{PartitionStore, PartitionStoreManager, QueryIoExecutor};
 use restate_rocksdb::RocksDbManager;
+use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
+use restate_storage_api::journal_table_v2::{JournalBlobOrigin, WriteJournalTable};
 use restate_storage_query_api::errors::QueryExecutionError;
 use restate_storage_query_api::{
     QueryEngine, QueryOptions, QueryResult, QuerySession, SessionOptions,
 };
 use restate_storage_query_datafusion as v1;
 use restate_types::GenerationalNodeId;
-use restate_types::config::QueryEngineOptions;
+use restate_types::blob::BlobId;
+use restate_types::config::{Configuration, QueryEngineOptions};
 use restate_types::deployment::{DeploymentAddress, Headers};
 use restate_types::errors::GenericError;
-use restate_types::identifiers::{DeploymentId, PartitionId, ServiceRevision};
+use restate_types::identifiers::{DeploymentId, InvocationId, PartitionId, ServiceRevision};
+use restate_types::journal_v2::{Entry, OutputCommand, OutputResult};
 use restate_types::live::Live;
+use restate_types::logs::Lsn;
 use restate_types::net::address::{AdvertisedAddress, HttpIngressPort};
 use restate_types::partition_table::Partition;
 use restate_types::schema::deployment::{Deployment, DeploymentResolver};
 use restate_types::schema::service::test_util::MockServiceMetadataResolver;
 use restate_types::schema::service::{ServiceMetadata, ServiceMetadataResolver};
 use restate_types::sharding::KeyRange;
+use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
+use restate_types::time::MillisSinceEpoch;
+use restate_types::vqueues::Seq;
 
 use super::context::DataFusionQueryEngine;
 use crate::catalog::RegisterTable;
@@ -55,6 +64,42 @@ use crate::local_scanners::{
 };
 use crate::source_registry::{PartitionLocation, PartitionLocator, SourceRegistry};
 use crate::{DataFusionEnv, UserTables};
+
+/// Turns on blob storage of large journal outputs in `store`, as
+/// `experimental-enable-write-blob-table` does.
+pub(crate) async fn enable_journal_blobs(store: &mut PartitionStore) {
+    let mut config = Configuration::default();
+    config.common.experimental.set_write_blob_table(true);
+    store
+        .verify_and_run_migrations(Default::default(), &config)
+        .await
+        .unwrap();
+}
+
+/// Writes an output of `size` bytes as entry `index` of `id`'s journal, as a
+/// processor does: with blob storage on ([`enable_journal_blobs`]), a large
+/// output goes to a blob, whose ID this returns, and a tiny one stays inline.
+pub(crate) fn put_output(
+    tx: &mut impl WriteJournalTable,
+    id: &InvocationId,
+    index: u32,
+    size: usize,
+) -> Option<BlobId> {
+    let output = StoredRawEntry::new(
+        StoredRawEntryHeader::new(MillisSinceEpoch::new(1_700_000_000_000)),
+        Entry::from(OutputCommand {
+            result: OutputResult::Success(Bytes::from(vec![b'a'; size])),
+            name: "out".into(),
+        })
+        .encode::<ServiceProtocolV4Codec>(),
+    );
+    let origin = JournalBlobOrigin {
+        creation_seq: Seq::new(1),
+        record_lsn: Lsn::new(2),
+    };
+    tx.put_journal_entry(id, index, &output, &[], Some(origin))
+        .unwrap()
+}
 
 /// A one-thread query IO pool for tests that read partition storage.
 pub(crate) fn query_io() -> QueryIoExecutor {

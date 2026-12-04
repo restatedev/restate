@@ -34,7 +34,7 @@ use restate_types::sharding::KeyRange;
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::time::MillisSinceEpoch;
 
-use crate::mocks::{differential_sessions, rows};
+use crate::mocks::{differential_sessions, enable_journal_blobs, put_output, rows};
 
 fn key(key: impl EncodeTableKey) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(key.serialized_length());
@@ -274,5 +274,49 @@ async fn journal_matches_v1_and_id_lookups_skip_other_invocations() {
         .await
         .is_empty(),
         "unselected_corruption_is_still_read"
+    );
+}
+
+/// An entry whose content is in a blob names the blob, as in V1. This engine doesn't read the
+/// blob: the entry's content columns stay NULL, while an inline entry's are filled.
+#[restate_core::test]
+async fn blob_stored_entries_name_their_blob() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    enable_journal_blobs(&mut store).await;
+    let id = InvocationId::from_parts(7, InvocationUuid::from_u128(42));
+    let mut tx = store.transaction();
+    let blob = put_output(&mut tx, &id, 0, 1024).expect("a large output goes to a blob");
+    assert_eq!(
+        put_output(&mut tx, &id, 1, 1),
+        None,
+        "a tiny one stays inline"
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let [old, new] = differential_sessions(&manager).await;
+    let sql = "SELECT index, raw_length, content_blob_id FROM sys_journal ORDER BY index";
+    let expected = rows(old.as_ref(), sql).await;
+    assert_eq!(
+        (expected[0][2].as_str(), expected[1][2].as_str()),
+        (blob.to_string().as_str(), "")
+    );
+    assert_eq!(rows(new.as_ref(), sql).await, expected);
+    // The inline entry's `content_blob_id` is NULL, not empty, in both engines.
+    let nulls = "SELECT index FROM sys_journal WHERE content_blob_id IS NULL";
+    assert_eq!(rows(old.as_ref(), nulls).await, [["1"]]);
+    assert_eq!(rows(new.as_ref(), nulls).await, [["1"]]);
+    assert_eq!(
+        rows(
+            new.as_ref(),
+            "SELECT raw IS NULL, entry_json IS NULL FROM sys_journal ORDER BY index"
+        )
+        .await,
+        [["true", "true"], ["false", "false"]]
     );
 }
