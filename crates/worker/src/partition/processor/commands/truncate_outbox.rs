@@ -49,6 +49,7 @@ mod tests {
     use std::ops::RangeInclusive;
 
     use restate_bifrost::DataRecord;
+    use restate_partition_store::restore::RESTORE_OUTBOX_JUMP;
     use restate_partition_store::{PartitionStore, PartitionStoreManager};
     use restate_rocksdb::RocksDbManager;
     use restate_storage_api::Transaction;
@@ -150,6 +151,42 @@ mod tests {
         assert_matches!(storage.get_outbox_message(3).await, Ok(None));
         assert_matches!(storage.get_outbox_message(4).await, Ok(None));
         assert_matches!(storage.get_outbox_message(5).await, Ok(Some(_)));
+    }
+
+    /// A restore from partition snapshots moves the next outbox index far above the messages
+    /// that were in the outbox. Once those are sent, the first new message is truncated from
+    /// a head that still points below the gap.
+    #[restate_core::test]
+    async fn truncates_across_the_gap_of_a_restore() {
+        let mut storage = open_store().await;
+        populate_outbox(&mut storage, 3..=5).await;
+        let after_gap = 6 + RESTORE_OUTBOX_JUMP;
+        let mut txn = storage.transaction();
+        txn.put_outbox_seq_number(after_gap).unwrap();
+        txn.commit().await.unwrap();
+        drop(txn);
+
+        let mut processor = create_processor(&mut storage).await;
+        assert_eq!(processor.outbox().outbox_tail(), after_gap);
+        for _ in 0..2 {
+            let mut txn = storage.transaction();
+            processor
+                .outbox_mut()
+                .enqueue(&mut txn, &mock_outbox_message())
+                .unwrap();
+            txn.commit().await.unwrap();
+        }
+
+        truncate(&mut processor, &mut storage, 5).await;
+        assert_matches!(storage.get_outbox_head_seq_number().await, Ok(Some(head)) if head == after_gap);
+
+        truncate(&mut processor, &mut storage, after_gap).await;
+        assert_matches!(storage.get_outbox_message(after_gap).await, Ok(None));
+        assert_matches!(storage.get_outbox_message(after_gap + 1).await, Ok(Some(_)));
+
+        truncate(&mut processor, &mut storage, after_gap + 1).await;
+        assert_matches!(storage.get_outbox_head_seq_number().await, Ok(None));
+        assert_eq!(processor.outbox().outbox_tail(), after_gap + 2);
     }
 
     #[restate_core::test]

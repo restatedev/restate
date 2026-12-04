@@ -1881,6 +1881,7 @@ where
             self.partition_store_manager.clone(),
             self.fast_forward_on_startup.remove(&partition_id),
             self.ingestion_client.clone(),
+            self.metadata_writer.clone(),
         );
 
         self.asynchronous_operations

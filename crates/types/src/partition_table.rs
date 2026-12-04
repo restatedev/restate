@@ -14,11 +14,11 @@ use std::sync::Arc;
 
 use serde_with::serde_as;
 
-use crate::identifiers::{PartitionId, PartitionKey};
+use crate::identifiers::{PartitionId, PartitionKey, RestoreId, SnapshotId};
 use crate::logs::LogId;
 use crate::metadata::GlobalMetadata;
 use crate::net::metadata::{MetadataContainer, MetadataKind};
-use crate::nodes_config::NodesConfiguration;
+use crate::nodes_config::{ClusterFingerprint, NodesConfiguration};
 use crate::partitions::worker_candidate_filter;
 use crate::protobuf::common::DatabaseKind;
 use crate::replication::ReplicationProperty;
@@ -283,6 +283,12 @@ pub struct Partition {
     pub partition_id: PartitionId,
     pub key_range: crate::sharding::KeyRange,
     log_id: Option<LogId>,
+    /// Where the partition's initial state comes from, if the cluster was restored from
+    /// partition snapshots.
+    ///
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<Arc<RestorePoint>>,
 }
 
 impl Partition {
@@ -291,7 +297,20 @@ impl Partition {
             partition_id,
             key_range,
             log_id: None,
+            restore: None,
         }
+    }
+
+    /// Sets the snapshot this partition's state is restored from.
+    pub fn with_restore_point(mut self, restore: RestorePoint) -> Self {
+        self.restore = Some(Arc::new(restore));
+        self
+    }
+
+    /// The snapshot this partition's state is restored from, if the cluster was restored from
+    /// partition snapshots. It stays set after the restore.
+    pub fn restore_point(&self) -> Option<&RestorePoint> {
+        self.restore.as_deref()
     }
 
     pub const fn id(&self) -> PartitionId {
@@ -315,6 +334,32 @@ impl Partition {
     pub fn cf_name(&self) -> CfName {
         CfName::for_partition(self.partition_id)
     }
+}
+
+/// The snapshot that a partition of a restored cluster starts from.
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RestorePoint {
+    /// Identifies the restore. All partitions of one restore share it.
+    pub restore_id: RestoreId,
+    pub source: SnapshotSource,
+    pub snapshot: PinnedSnapshot,
+}
+
+/// The snapshot repository of the cluster that a restore reads from, and that cluster's identity.
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotSource {
+    /// Repository URL, in the form of `worker.snapshots.destination`.
+    pub location: String,
+    pub cluster_name: String,
+    pub cluster_fingerprint: Option<ClusterFingerprint>,
+}
+
+/// One snapshot of a partition in a snapshot repository.
+#[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PinnedSnapshot {
+    pub snapshot_id: SnapshotId,
+    /// Path of the snapshot relative to the partition's directory in the repository.
+    pub path: String,
 }
 
 /// Errors when building a [`PartitionTable`] via the [`PartitionTableBuilder`].
@@ -462,6 +507,9 @@ pub struct PartitionShadow {
     pub key_range: crate::sharding::KeyRange,
     #[serde(default)]
     pub db_name: Option<DbName>,
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Arc<RestorePoint>>,
 }
 
 /// Serialization helper which handles the deserialization of the current and older
@@ -496,6 +544,7 @@ impl From<PartitionTable> for PartitionTableShadow {
                             log_id: partition.log_id,
                             key_range: partition.key_range,
                             db_name: None,
+                            restore: partition.restore,
                         };
 
                         (partition_id, partition_shadow)
@@ -526,6 +575,7 @@ impl TryFrom<PartitionTableShadow> for PartitionTable {
                         partition_id,
                         log_id: partition_shadow.log_id,
                         key_range: partition_shadow.key_range,
+                        restore: partition_shadow.restore,
                     };
 
                     builder.add_partition(partition)?;
@@ -550,8 +600,12 @@ mod tests {
     use bytes::BytesMut;
     use test_log::test;
 
-    use crate::identifiers::PartitionId;
-    use crate::partition_table::{FindPartition, Partition, PartitionTable, PartitionTableBuilder};
+    use crate::identifiers::{PartitionId, RestoreId, SnapshotId};
+    use crate::nodes_config::ClusterFingerprint;
+    use crate::partition_table::{
+        FindPartition, Partition, PartitionTable, PartitionTableBuilder, PinnedSnapshot,
+        RestorePoint, SnapshotSource,
+    };
     use crate::sharding::KeyRange;
     use crate::storage::StorageCodec;
     use crate::{Version, flexbuffers_storage_encode_decode};
@@ -633,6 +687,48 @@ mod tests {
         assert!(partition_table.find_partition_id(1024).is_ok());
         assert!(partition_table.find_partition_id(1025).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn restore_point_survives_serialization() -> anyhow::Result<()> {
+        let restore_point = RestorePoint {
+            restore_id: RestoreId::new(),
+            source: SnapshotSource {
+                location: "s3://bucket/prefix".to_owned(),
+                cluster_name: "source".to_owned(),
+                cluster_fingerprint: Some(ClusterFingerprint::generate()),
+            },
+            snapshot: PinnedSnapshot {
+                snapshot_id: SnapshotId::new(),
+                path: "lsn_00000000000000000042-snap_1".to_owned(),
+            },
+        };
+        let mut builder = PartitionTableBuilder::new(Version::INVALID);
+        builder.add_partition(
+            Partition::new(PartitionId::from(0), KeyRange::new(0, 1024))
+                .with_restore_point(restore_point.clone()),
+        )?;
+        builder.add_partition(Partition::new(
+            PartitionId::from(1),
+            KeyRange::new(1025, 4096),
+        ))?;
+        let partition_table = builder.build();
+
+        let mut buf = BytesMut::default();
+        StorageCodec::encode(&partition_table, &mut buf)?;
+        let decoded = StorageCodec::decode::<PartitionTable, _>(&mut buf)?;
+
+        assert_eq!(decoded, partition_table);
+        assert_eq!(
+            decoded.get(&PartitionId::from(0)).unwrap().restore_point(),
+            Some(&restore_point)
+        );
+        // a partition written without a restore point, as by servers that predate it
+        assert_eq!(
+            decoded.get(&PartitionId::from(1)).unwrap().restore_point(),
+            None
+        );
         Ok(())
     }
 }

@@ -25,8 +25,9 @@ use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_service_protocol_v4::message_codec::Message;
 use restate_service_protocol_v4::message_codec::proto::start_message::StateEntry;
 use restate_service_protocol_v4::message_codec::proto::{
-    EndMessage, ErrorMessage, GetEagerStateCommandMessage, OutputCommandMessage,
-    SetStateCommandMessage, StartMessage, get_eager_state_command_message, output_command_message,
+    EndMessage, ErrorMessage, GetEagerStateCommandMessage, OneWayCallCommandMessage,
+    OutputCommandMessage, SetStateCommandMessage, StartMessage, get_eager_state_command_message,
+    output_command_message,
 };
 use restate_service_protocol_v4::message_codec::{Decoder, Encoder, EncodingError, proto};
 use restate_types::errors::codes;
@@ -141,6 +142,15 @@ pub async fn serve(
 pub enum Handler {
     Get,
     Add,
+    /// Sends a one-way `add` to the counter of another key. Its input is
+    /// `{"key": <key of the other counter>, "value": <value to add>}`, which it also returns.
+    Relay,
+}
+
+#[derive(serde::Deserialize)]
+struct RelayRequest {
+    key: String,
+    value: i32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -154,6 +164,7 @@ impl FromStr for Handler {
         match s {
             "get" => Ok(Self::Get),
             "add" => Ok(Self::Add),
+            "relay" => Ok(Self::Relay),
             _ => Err(InvalidHandler),
         }
     }
@@ -164,6 +175,7 @@ impl Display for Handler {
         match self {
             Self::Get => write!(f, "get"),
             Self::Add => write!(f, "add"),
+            Self::Relay => write!(f, "relay"),
         }
     }
 }
@@ -195,6 +207,11 @@ impl Handler {
                         },
                         Handler::Add => {
                             for await message in Self::handle_add(start_message, input, replayed) {
+                                yield message?
+                            }
+                        },
+                        Handler::Relay => {
+                            for await message in Self::handle_relay(input, replayed) {
                                 yield message?
                             }
                         },
@@ -235,6 +252,26 @@ impl Handler {
                 }
                 _ => {Err(FrameError::InvalidJournal)?; return},
             }
+        }
+    }
+
+    fn handle_relay(
+        input: InputCommand,
+        replayed: Vec<Message>,
+    ) -> impl Stream<Item = Result<Message, FrameError>> {
+        try_stream! {
+            // Besides its commands, the journal holds the notification with the id of the
+            // invocation that the one-way call started.
+            let sent = replayed.iter().any(|message| matches!(message, Message::OneWayCallCommand(_)));
+            let answered = replayed.iter().any(|message| matches!(message, Message::OutputCommand(_)));
+            if !sent {
+                let request: RelayRequest = serde_json::from_slice(input.payload.as_ref())?;
+                yield one_way_add(request);
+            }
+            if !answered {
+                yield output(input.payload);
+            }
+            yield end();
         }
     }
 
@@ -337,6 +374,25 @@ fn set_state(value: Bytes) -> Message {
             name: String::new(),
             key: "counter".into(),
             value: Some(proto::Value { content: value }),
+        })
+        .into(),
+    )
+}
+
+fn one_way_add(request: RelayRequest) -> Message {
+    debug!(
+        "Yielding OneWayCallCommandMessage to add {} to {}",
+        request.value, request.key
+    );
+
+    Message::OneWayCallCommand(
+        prost::Message::encode_to_vec(&OneWayCallCommandMessage {
+            service_name: "Counter".into(),
+            handler_name: "add".into(),
+            parameter: request.value.to_string().into(),
+            key: request.key,
+            invocation_id_notification_idx: 1,
+            ..OneWayCallCommandMessage::default()
         })
         .into(),
     )

@@ -47,6 +47,7 @@ pub mod promise_table;
 pub mod query_read;
 mod read_snapshot;
 pub mod registry;
+pub mod restore;
 pub mod scan;
 pub mod service_status_table;
 pub mod snapshots;

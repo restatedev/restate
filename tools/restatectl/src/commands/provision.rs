@@ -12,12 +12,16 @@ use std::cmp::Ordering;
 
 use clap::Parser;
 use cling::{Collect, Run};
+use itertools::Itertools;
 use tonic::Code;
 
-use restate_cli_util::ui::console::confirm_or_exit;
+use restate_cli_util::_comfy_table::{Cell, Table};
+
+use restate_cli_util::ui::console::{StyledTable, confirm_or_exit};
 use restate_cli_util::{CliContext, c_error, c_println, c_warn};
 use restate_core::protobuf::node_ctl_svc::{
-    ClusterFeature as ProtoClusterFeature, ProvisionClusterRequest, new_node_ctl_client,
+    ClusterFeature as ProtoClusterFeature, ClusterRestoreRequest, ProvisionClusterRequest,
+    new_node_ctl_client,
 };
 use restate_types::logs::metadata::{ProviderConfiguration, ProviderKind};
 use restate_types::nodes_config::ClusterFeature;
@@ -66,6 +70,50 @@ pub struct ProvisionOpts {
     /// (e.g. `--disable-feature a,b` or `--disable-feature a --disable-feature b`).
     #[clap(long = "disable-feature", value_delimiter = ',', num_args = 1..)]
     disable_features: Vec<ClusterFeature>,
+
+    /// Restore the cluster from the partition snapshots of another cluster.
+    ///
+    /// Takes the snapshot repository of the cluster to restore from, in the form of
+    /// `worker.snapshots.destination`. The new cluster gets the partitions found there, each
+    /// starting from its newest snapshot. Work that the other cluster did after its snapshots
+    /// is lost. The new cluster needs a snapshot destination of its own.
+    #[clap(
+        long,
+        value_name = "URL",
+        requires = "source_features",
+        conflicts_with_all = ["num_partitions", "disable_features"]
+    )]
+    restore_from: Option<String>,
+
+    /// The cluster features that the cluster to restore from had enabled.
+    ///
+    /// Snapshots don't record them, and the restored cluster must route requests to
+    /// partitions in the same way. `restatectl metadata get --key nodes_config` shows them as
+    /// `features` on a running cluster.
+    /// Accepts comma-separated feature names, or `none`.
+    #[clap(
+        long,
+        value_name = "FEATURES",
+        requires = "restore_from",
+        value_delimiter = ',',
+        num_args = 1..,
+        value_parser = parse_source_feature
+    )]
+    source_features: Vec<Option<ClusterFeature>>,
+}
+
+/// Parses a cluster feature by its name, or `none` for no feature.
+fn parse_source_feature(value: &str) -> Result<Option<ClusterFeature>, String> {
+    if value == "none" {
+        return Ok(None);
+    }
+    match value.parse() {
+        Ok(feature) if feature != ClusterFeature::Unknown => Ok(Some(feature)),
+        _ => Err(format!(
+            "unknown cluster feature; expected 'none' or any of: {}",
+            ClusterFeature::names().join(", ")
+        )),
+    }
 }
 
 async fn provision_cluster(
@@ -109,6 +157,19 @@ async fn provision_cluster(
         .map(|f| ProtoClusterFeature::from(f) as i32)
         .collect();
 
+    let restore = provision_opts
+        .restore_from
+        .as_ref()
+        .map(|source| ClusterRestoreRequest {
+            source: source.clone(),
+            features: provision_opts
+                .source_features
+                .iter()
+                .flatten()
+                .map(|feature| ProtoClusterFeature::from(*feature) as i32)
+                .collect(),
+        });
+
     let request = ProvisionClusterRequest {
         dry_run: true,
         num_partitions: provision_opts.num_partitions.map(u32::from),
@@ -119,6 +180,7 @@ async fn provision_cluster(
         log_replication,
         target_nodeset_size: provision_opts.log_default_nodeset_size.map(Into::into),
         disabled_features: disabled_features.clone(),
+        restore: restore.clone(),
     };
 
     let response = match client.provision_cluster(request).await {
@@ -165,6 +227,35 @@ async fn provision_cluster(
         }
     }
 
+    if let Some(restore) = &response.restore {
+        c_println!(
+            "Partitions to restore from the snapshots of cluster '{}' in {}:",
+            restore.cluster_name,
+            restore.source
+        );
+        let mut table = Table::new_styled();
+        table.set_styled_header(vec!["PARTITION", "SNAPSHOT", "LSN", "CREATED-AT"]);
+        for partition in &restore.partitions {
+            table.add_row(vec![
+                Cell::new(partition.partition_id),
+                Cell::new(&partition.snapshot_id),
+                Cell::new(partition.min_applied_lsn),
+                Cell::new(&partition.created_at),
+            ]);
+        }
+        c_println!("{}", table);
+        c_warn!(
+            "Everything that cluster '{}' did after these snapshots is lost in the restored \
+             cluster: later invocations and state changes, messages between partitions that \
+             were under way, and requests from Kafka or the ingestion API that it had \
+             consumed.\nThe restored cluster continues the invocations in the snapshots: it \
+             calls the registered deployments and consumes the Kafka subscriptions of cluster \
+             '{}'. Don't let it reach them unless it replaces that cluster.",
+            restore.cluster_name,
+            restore.cluster_name
+        );
+    }
+
     if let Some(default_provider) = &cluster_configuration_to_provision.bifrost_provider {
         let default_provider = ProviderConfiguration::try_from(default_provider.clone())?;
 
@@ -201,12 +292,14 @@ async fn provision_cluster(
 
     let request = ProvisionClusterRequest {
         dry_run: false,
-        num_partitions: Some(num_partitions),
+        // a restored cluster gets its partitions from the snapshot repository
+        num_partitions: restore.is_none().then_some(num_partitions),
         partition_replication,
         log_provider,
         log_replication,
         target_nodeset_size,
         disabled_features,
+        restore,
     };
 
     match client.provision_cluster(request).await {

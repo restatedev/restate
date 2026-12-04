@@ -12,8 +12,8 @@ use tracing::warn;
 
 use restate_limiter::RuleBook;
 use restate_storage_api::fsm_table::{
-    CachedEpochMetadata, FsmPosition, PartitionDurability, ReadFsmTable, SequenceNumber,
-    WriteFsmTable,
+    CachedEpochMetadata, FsmPosition, PartitionDurability, ReadFsmTable, RestoreMarker,
+    SequenceNumber, WriteFsmTable,
 };
 use restate_storage_api::protobuf_types::{PartitionStoreProtobufValue, ProtobufStorageWrapper};
 use restate_storage_api::{Result, StorageError};
@@ -143,6 +143,16 @@ pub(crate) mod fsm_variable {
     ///
     /// *Since v1.8.2*
     pub(crate) const FSM_POSITION: u64 = 13;
+
+    // 14 is taken by an unreleased variable; don't reuse it.
+
+    /// Marks a store that descends from a restore of the cluster from partition snapshots, see
+    /// [`RestoreMarker`](restate_storage_api::fsm_table::RestoreMarker). Written once, outside
+    /// the log, when the pinned snapshot is imported. Every replica writes the same value and
+    /// later snapshots carry it.
+    ///
+    /// *Since v1.8.2*
+    pub(crate) const RESTORE_MARKER: u64 = 15;
 }
 
 fn get<T: PartitionStoreProtobufValue, S: StorageAccess>(
@@ -726,6 +736,25 @@ pub(crate) fn get_applied_lsn_on_its_own(db: &PartitionDb) -> Result<Option<Lsn>
         get_proto_from_partition_db::<SequenceNumber>(db, fsm_variable::APPLIED_LSN)?
             .map(|seq_number| Lsn::from(u64::from(seq_number))),
     )
+}
+
+pub(crate) fn get_restore_marker(storage: &mut PartitionStore) -> Result<Option<RestoreMarker>> {
+    let key = create_key(storage.partition_id(), fsm_variable::RESTORE_MARKER);
+    storage.get_value_storage_codec(key)
+}
+
+pub(crate) fn put_restore_marker(
+    txn: &mut PartitionStoreTransaction<'_>,
+    marker: &RestoreMarker,
+) -> Result<()> {
+    let key = create_key(txn.partition_id(), fsm_variable::RESTORE_MARKER);
+    txn.put_kv_storage_codec(key, marker)
+}
+
+/// Deletes the partition configuration cached from the latest `AnnounceLeader`.
+pub(crate) fn delete_partition_config_state(txn: &mut PartitionStoreTransaction<'_>) -> Result<()> {
+    let key = create_key(txn.partition_id(), fsm_variable::PARTITION_CONFIG_STATE);
+    txn.delete_key(&key)
 }
 
 /// Deletes the applied LSN persisted on its own, once the partition's position holds it.

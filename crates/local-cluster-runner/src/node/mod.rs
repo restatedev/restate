@@ -47,7 +47,8 @@ use typed_builder::TypedBuilder;
 
 use restate_core::network::net_util::{DNSResolution, create_tonic_channel};
 use restate_core::protobuf::node_ctl_svc::{
-    ProvisionClusterRequest as ProtoProvisionClusterRequest, new_node_ctl_client,
+    ClusterRestoreRequest, ProvisionClusterRequest as ProtoProvisionClusterRequest,
+    features_to_proto, new_node_ctl_client,
 };
 use restate_metadata_server_grpc::grpc::{
     RemoveNodeRequest, StatusResponse, new_metadata_server_client,
@@ -865,6 +866,47 @@ impl StartedNode {
         provider_configuration: Option<ProviderConfiguration>,
         disabled_features: EnumSet<ClusterFeature>,
     ) -> anyhow::Result<bool> {
+        self.provision(
+            num_partitions,
+            partition_replication,
+            provider_configuration,
+            disabled_features,
+            None,
+        )
+        .await
+    }
+
+    /// Provisions the cluster on this node, restoring its partitions from the snapshots in the
+    /// snapshot repository `source` of another cluster that had `source_features` enabled.
+    /// Returns true if the cluster was newly provisioned.
+    pub async fn provision_cluster_from_snapshots(
+        &self,
+        source: &str,
+        source_features: EnumSet<ClusterFeature>,
+        partition_replication: ReplicationProperty,
+        provider_configuration: Option<ProviderConfiguration>,
+    ) -> anyhow::Result<bool> {
+        self.provision(
+            None,
+            partition_replication,
+            provider_configuration,
+            EnumSet::empty(),
+            Some(ClusterRestoreRequest {
+                source: source.to_owned(),
+                features: features_to_proto(source_features),
+            }),
+        )
+        .await
+    }
+
+    async fn provision(
+        &self,
+        num_partitions: Option<NonZeroU16>,
+        partition_replication: ReplicationProperty,
+        provider_configuration: Option<ProviderConfiguration>,
+        disabled_features: EnumSet<ClusterFeature>,
+        restore: Option<ClusterRestoreRequest>,
+    ) -> anyhow::Result<bool> {
         let channel = create_tonic_channel(
             self.advertised_address().clone(),
             &Configuration::default().networking,
@@ -887,10 +929,8 @@ impl StartedNode {
                     .target_nodeset_size()
                     .map(|nodeset_size| nodeset_size.as_u32())
             }),
-            disabled_features: disabled_features
-                .iter()
-                .map(|f| restate_core::protobuf::node_ctl_svc::ClusterFeature::from(f) as i32)
-                .collect(),
+            disabled_features: features_to_proto(disabled_features),
+            restore,
         };
 
         let retry_policy = RetryPolicy::exponential(

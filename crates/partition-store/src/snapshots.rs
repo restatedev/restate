@@ -10,6 +10,7 @@
 
 mod metadata;
 mod repository;
+mod restore_plan;
 mod snapshot_task;
 
 use std::ffi::OsString;
@@ -23,6 +24,7 @@ use crate::{CommitFence, PartitionStore, SnapshotError, SnapshotErrorKind};
 pub use self::metadata::*;
 use self::repository::GetSnapshotError;
 pub use self::repository::{PartitionSnapshotStatus, SnapshotReference, SnapshotRepository};
+pub use self::restore_plan::{PlannedPartition, RestorePlan};
 pub use self::snapshot_task::*;
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};

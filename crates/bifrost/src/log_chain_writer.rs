@@ -59,6 +59,7 @@ pub(super) struct LogChainCommand {
 impl LogChainCommand {
     pub fn add_log(
         log_id: LogId,
+        base_lsn: Lsn,
         provider: ProviderKind,
         params: LogletParams,
     ) -> (oneshot::Receiver<Result<(), Error>>, Self) {
@@ -66,6 +67,7 @@ impl LogChainCommand {
         let cmd = Self {
             log_id,
             op: ChainOp::AddLog {
+                base_lsn,
                 provider,
                 params,
                 response: OpOutput {
@@ -173,6 +175,7 @@ enum ChainOp {
         response: OpOutput<Lsn>,
     },
     AddLog {
+        base_lsn: Lsn,
         provider: ProviderKind,
         #[debug(skip)]
         params: LogletParams,
@@ -243,6 +246,7 @@ impl LogChainWriter {
                     for cmd in &mut buffer {
                         match cmd.op {
                             ChainOp::AddLog {
+                                base_lsn,
                                 provider,
                                 ref params,
                                 ref mut response,
@@ -250,6 +254,7 @@ impl LogChainWriter {
                                 response.stage_output(Self::add_log(
                                     &mut builder,
                                     cmd.log_id,
+                                    base_lsn,
                                     provider,
                                     params,
                                 ));
@@ -313,10 +318,14 @@ impl LogChainWriter {
     fn add_log(
         builder: &mut LogsBuilder,
         log_id: LogId,
+        base_lsn: Lsn,
         provider_kind: ProviderKind,
         params: &LogletParams,
     ) -> Result<(), Error> {
-        match builder.add_log(log_id, Chain::new(provider_kind, params.clone())) {
+        match builder.add_log(
+            log_id,
+            Chain::with_base_lsn(base_lsn, provider_kind, params.clone()),
+        ) {
             Ok(_) => Ok(()),
             // If the log already exists, it's okay to ignore the error.
             Err(BuilderError::LogAlreadyExists(_)) => Ok(()),

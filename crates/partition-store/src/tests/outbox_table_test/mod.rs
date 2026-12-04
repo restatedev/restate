@@ -82,4 +82,33 @@ pub(crate) async fn run_tests(mut rocksdb: PartitionStore) {
 
     let mut txn = rocksdb.transaction();
     verify_outbox_is_empty_after_truncation(&mut txn).await;
+    drop(txn);
+
+    // An outbox with a gap in its indexes, as a restore from partition snapshots leaves it.
+    // Truncating across the gap deletes exactly the messages in the range and doesn't visit
+    // every index of it.
+    let after_gap = 5 + (1 << 32);
+    let mut txn = rocksdb.transaction();
+    populate_data(&mut txn, vec![4, 5, after_gap, after_gap + 1]).await;
+    txn.commit().await.expect("should not fail");
+    drop(txn);
+
+    let mut txn = rocksdb.transaction();
+    txn.truncate_outbox(5..=after_gap).unwrap();
+    txn.commit().await.expect("should not fail");
+    drop(txn);
+
+    let mut txn = rocksdb.transaction();
+    verify_outbox_head_seq_number(&mut txn, Some(4)).await;
+    let next = txn
+        .get_next_outbox_message(5)
+        .await
+        .expect("should not fail");
+    assert_eq!(next.map(|(seq, _)| seq), Some(after_gap + 1));
+    txn.truncate_outbox(0..=u64::MAX).unwrap();
+    txn.commit().await.expect("should not fail");
+    drop(txn);
+
+    let mut txn = rocksdb.transaction();
+    verify_outbox_is_empty_after_truncation(&mut txn).await;
 }

@@ -20,6 +20,7 @@ use crate::TableKind::Outbox;
 use crate::keys::{DecodeTableKey, KeyKind, define_table_key};
 use crate::{
     PaddedPartitionId, PartitionStore, PartitionStoreTransaction, StorageAccess, TableScan,
+    TableScanIterationDecision,
 };
 
 define_table_key!(
@@ -101,6 +102,9 @@ fn get_outbox_message<S: StorageAccess>(
     storage.get_value_proto(outbox_key)
 }
 
+/// Ranges with more indexes than this are truncated by looking for the stored messages.
+const MAX_ENUMERATED_TRUNCATION: u64 = 1024;
+
 fn truncate_outbox<S: StorageAccess>(
     storage: &mut S,
     partition_id: PartitionId,
@@ -108,12 +112,39 @@ fn truncate_outbox<S: StorageAccess>(
 ) -> Result<()> {
     let _x = RocksDbReadPerfGuard::new("truncate-outbox");
     let partition_id: PaddedPartitionId = partition_id.into();
-    for seq in range {
-        let key = OutboxKey {
+    if range.end().saturating_sub(*range.start()) < MAX_ENUMERATED_TRUNCATION {
+        for seq in range {
+            let key = OutboxKey {
+                partition_id,
+                message_index: seq,
+            };
+            storage.delete_key(&key)?;
+        }
+        return Ok(());
+    }
+
+    // The indexes of an outbox have a gap of `RESTORE_OUTBOX_JUMP` where the cluster was
+    // restored from partition snapshots. A range across it holds few messages, so delete the
+    // ones that are stored instead of every index.
+    let start = OutboxKey::builder()
+        .partition_id(partition_id)
+        .message_index(*range.start());
+    let end = OutboxKey::builder()
+        .partition_id(partition_id)
+        .message_index(*range.end());
+    let stored = storage.for_each_key_value_in_place(
+        TableScan::RangeInclusive(start, end),
+        |mut k, _| {
+            TableScanIterationDecision::Emit(
+                OutboxKey::deserialize_from(&mut k).map(|key| key.message_index),
+            )
+        },
+    )?;
+    for seq in stored {
+        storage.delete_key(&OutboxKey {
             partition_id,
-            message_index: seq,
-        };
-        storage.delete_key(&key)?;
+            message_index: seq?,
+        })?;
     }
     Ok(())
 }

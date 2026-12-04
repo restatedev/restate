@@ -42,6 +42,7 @@ use restate_metadata_server::{
 };
 use restate_metadata_store::{ReadWriteError, WriteError, retry_on_retryable_error};
 use restate_partition_store::PartitionStoreManager;
+use restate_partition_store::snapshots::RestorePlan;
 use restate_service_client::initialize_gcp_federation_config;
 use restate_tracing_instrumentation::prometheus_metrics::Prometheus;
 use restate_types::cluster_marker::{ClusterMarker, ClusterValidationError};
@@ -553,6 +554,7 @@ impl Node {
                             &config,
                             &cluster_configuration,
                             provisioning_features(&config),
+                            None,
                         )
                         .await;
 
@@ -807,9 +809,10 @@ async fn provision_cluster_metadata(
     config: &Configuration,
     cluster_configuration: &ClusterConfiguration,
     features: EnumSet<ClusterFeature>,
+    restore: Option<&RestorePlan>,
 ) -> anyhow::Result<bool> {
     let (initial_nodes_configuration, initial_partition_table, initial_logs) =
-        generate_initial_metadata(config, cluster_configuration, features);
+        generate_initial_metadata(config, cluster_configuration, features, restore)?;
     let common_opts = &config.common;
 
     let result = retry_on_retryable_error(common_opts.network_error_retry_policy.clone(), || {
@@ -891,11 +894,22 @@ fn generate_initial_metadata(
     config: &Configuration,
     cluster_configuration: &ClusterConfiguration,
     features: EnumSet<ClusterFeature>,
-) -> (NodesConfiguration, PartitionTable, Logs) {
+    restore: Option<&RestorePlan>,
+) -> anyhow::Result<(NodesConfiguration, PartitionTable, Logs)> {
     let mut initial_partition_table_builder = PartitionTableBuilder::default();
-    initial_partition_table_builder
-        .with_equally_sized_partitions(cluster_configuration.num_partitions)
-        .expect("Empty partition table should not have conflicts");
+    match restore {
+        None => initial_partition_table_builder
+            .with_equally_sized_partitions(cluster_configuration.num_partitions)
+            .expect("Empty partition table should not have conflicts"),
+        // The partitions of the cluster to restore from, each starting from its snapshot.
+        Some(restore) => {
+            for partition in restore.partitions() {
+                initial_partition_table_builder
+                    .add_partition(partition)
+                    .context("the partitions to restore don't make up a partition table")?;
+            }
+        }
+    }
     initial_partition_table_builder
         .set_partition_replication(cluster_configuration.partition_replication.clone());
     let initial_partition_table = initial_partition_table_builder.build();
@@ -906,11 +920,11 @@ fn generate_initial_metadata(
 
     let initial_nodes_configuration = create_initial_nodes_configuration(config, features);
 
-    (
+    Ok((
         initial_nodes_configuration,
         initial_partition_table,
         initial_logs,
-    )
+    ))
 }
 
 async fn write_initial_value_dont_fail_if_it_exists<T: GlobalMetadata>(

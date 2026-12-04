@@ -67,6 +67,41 @@ message ProvisionClusterRequest {
   // (or sending it from an older client that doesn't know about a feature) will
   // result in all current default features being enabled.
   repeated ClusterFeature disabled_features = 7;
+  // If set, the partitions of the new cluster start from the newest partition
+  // snapshots of another cluster instead of being empty. The cluster gets the
+  // partitions found in that cluster's snapshot repository, so num_partitions
+  // must be unset. The cluster features are taken from the restore request, so
+  // disabled_features must be empty.
+  optional ClusterRestoreRequest restore = 8;
+}
+
+message ClusterRestoreRequest {
+  // The snapshot repository of the cluster to restore from, in the form of
+  // `worker.snapshots.destination`. It must differ from the snapshot
+  // destination of the new cluster.
+  string source = 1;
+  // The complete set of cluster features that the cluster to restore from had
+  // enabled. Snapshots don't record them, and the restored cluster must route
+  // requests to partitions in the same way.
+  repeated ClusterFeature features = 2;
+}
+
+// How a cluster is restored from the partition snapshots of another cluster.
+message ClusterRestore {
+  message Partition {
+    uint32 partition_id = 1;
+    // The snapshot that the partition starts from.
+    string snapshot_id = 2;
+    // The LSN that the snapshot's metadata records. Its data can be newer.
+    uint64 min_applied_lsn = 3;
+    // When the snapshot was created, as an RFC 3339 timestamp.
+    string created_at = 4;
+  }
+
+  string source = 1;
+  // Name of the cluster that created the snapshots.
+  string cluster_name = 2;
+  repeated Partition partitions = 3;
 }
 
 message ProvisionClusterResponse {
@@ -76,6 +111,8 @@ message ProvisionClusterResponse {
   // disabled_features from the request). Populated by the server so older
   // clients can render an authoritative preview.
   repeated ClusterFeature enabled_features = 3;
+  // Set if the cluster is restored from partition snapshots.
+  optional ClusterRestore restore = 4;
 }
 
 message IdentResponse {

@@ -1349,6 +1349,8 @@ ulid_backed_id!(Deployment @with_resource_id);
 ulid_backed_id!(Subscription @with_resource_id);
 ulid_backed_id!(PartitionProcessorRpcRequest);
 ulid_backed_id!(Snapshot @with_resource_id);
+// Identifies one restore of a cluster from partition snapshots. Since v1.8.2
+ulid_backed_id!(Restore);
 
 partitioned::partitioned_resource_id!(
     /// StateMutation request identifier
