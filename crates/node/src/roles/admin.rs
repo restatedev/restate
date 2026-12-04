@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codederror::CodedError;
+use tracing::debug;
 
 use restate_admin::StorageAccountingTask;
 use restate_admin::cluster_controller;
@@ -23,9 +24,12 @@ use restate_core::network::NetworkServerBuilder;
 use restate_core::network::Networking;
 use restate_core::network::TransportConnect;
 use restate_core::partitions::PartitionRouting;
-use restate_core::{MetadataWriter, TaskCenter, TaskKind};
+use restate_core::{
+    Metadata, MetadataKind, MetadataWriter, TaskCenter, TaskKind, cancellation_watcher,
+};
 use restate_ingestion_client::IngestionClient;
 use restate_limiter::rule_book::RuleBookObserver;
+use restate_metadata_store::WriteError;
 use restate_service_client::{AssumeRoleCacheMode, HttpClient, ServiceClient};
 use restate_service_protocol_v4::discovery::ServiceDiscovery;
 use restate_service_protocol_v4::serdes::SerdesClient;
@@ -34,12 +38,15 @@ use restate_types::config::Configuration;
 use restate_types::health::HealthStatus;
 use restate_types::live::Live;
 use restate_types::live::LiveLoadExt;
+use restate_types::metadata::Precondition;
 use restate_types::net::address::AdminPort;
 use restate_types::net::listener::AddressBook;
 use restate_types::partition_table::PartitionTable;
 use restate_types::partitions::state::PartitionReplicaSetStates;
 use restate_types::protobuf::common::AdminStatus;
 use restate_types::retries::RetryPolicy;
+use restate_types::schema::Schema;
+use restate_types::{Version, Versioned};
 use restate_wal_protocol::v2::Envelope;
 use restate_wal_protocol::v2::Raw;
 use restate_worker_api::PartitionProcessorRpcClient;
@@ -67,6 +74,7 @@ pub struct AdminRole<T> {
         PartitionProcessorRpcClient<T>,
         T,
     >,
+    metadata_writer: MetadataWriter,
     storage_accounting_task: Option<StorageAccountingTask>,
 }
 
@@ -137,7 +145,7 @@ impl<T: TransportConnect> AdminRole<T> {
                 bifrost,
                 networking,
                 server_builder,
-                metadata_writer,
+                metadata_writer.clone(),
                 refresher,
                 Arc::clone(&query_engine),
             )
@@ -152,11 +160,18 @@ impl<T: TransportConnect> AdminRole<T> {
             updateable_config,
             controller,
             admin,
+            metadata_writer,
             storage_accounting_task,
         })
     }
 
     pub fn start(self) -> Result<(), anyhow::Error> {
+        TaskCenter::spawn(
+            TaskKind::Background,
+            "ensure-initial-schema",
+            ensure_initial_schema(self.metadata_writer),
+        )?;
+
         if let Some(cluster_controller) = self.controller {
             TaskCenter::spawn(
                 TaskKind::ClusterController,
@@ -179,6 +194,95 @@ impl<T: TransportConnect> AdminRole<T> {
             self.admin.run(self.updateable_config.map(|c| &c.admin)),
         )?;
 
+        Ok(())
+    }
+}
+
+/// Backfills an empty [`Schema::initial`] for clusters provisioned before provisioning started
+/// writing one, so `schema.valid()` becomes true without blocking node start-up.
+async fn ensure_initial_schema(metadata_writer: MetadataWriter) -> anyhow::Result<()> {
+    let metadata = Metadata::current();
+    if metadata.schema().valid() {
+        return Ok(());
+    }
+
+    let initial = Arc::new(Schema::initial());
+    let mut retry_iter = RetryPolicy::exponential(
+        Duration::from_millis(100),
+        1.5,
+        None,
+        Some(Duration::from_secs(1)),
+    )
+    .into_iter();
+
+    let global_metadata = metadata_writer.global_metadata();
+    loop {
+        tokio::select! {
+            _ = cancellation_watcher() => return Ok(()),
+            // A schema loaded from the store or a peer means there is nothing to backfill.
+            _ = metadata.wait_for_version(MetadataKind::Schema, Version::MIN) => return Ok(()),
+            res = global_metadata.put(Arc::clone(&initial), Precondition::DoesNotExist) => {
+                match res {
+                    Ok(_) | Err(WriteError::FailedPrecondition(_)) => return Ok(()),
+                    Err(err) => {
+                        debug!("Failed to backfill initial schema: {err}");
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = cancellation_watcher() => return Ok(()),
+            _ = metadata.wait_for_version(MetadataKind::Schema, Version::MIN) => return Ok(()),
+            _ = tokio::time::sleep(retry_iter.next().expect("the retry policy is infinite")) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use restate_core::TestCoreEnv;
+    use restate_types::metadata_store::keys::SCHEMA_INFORMATION_KEY;
+
+    use super::*;
+
+    #[restate_core::test]
+    async fn ensure_initial_schema_backfills_empty_store() -> anyhow::Result<()> {
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
+        assert_that!(env.metadata.schema().valid(), eq(false));
+        ensure_initial_schema(env.metadata_writer.clone()).await?;
+        assert_that!(env.metadata.schema_version(), eq(Version::MIN));
+        assert_that!(
+            env.metadata_writer
+                .raw_metadata_store_client()
+                .get_version(SCHEMA_INFORMATION_KEY.clone())
+                .await?,
+            some(eq(Version::MIN))
+        );
+        Ok(())
+    }
+
+    #[restate_core::test]
+    async fn ensure_initial_schema_does_not_overwrite_existing_schema() -> anyhow::Result<()> {
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let mut existing = Schema::initial();
+        existing.touch();
+        let store = env.metadata_writer.raw_metadata_store_client().clone();
+        store
+            .put(
+                SCHEMA_INFORMATION_KEY.clone(),
+                &existing,
+                Precondition::DoesNotExist,
+            )
+            .await?;
+
+        ensure_initial_schema(env.metadata_writer.clone()).await?;
+        assert_that!(
+            store.get_version(SCHEMA_INFORMATION_KEY.clone()).await?,
+            some(eq(existing.version()))
+        );
         Ok(())
     }
 }
