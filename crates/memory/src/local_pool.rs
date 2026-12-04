@@ -31,7 +31,6 @@
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::ops::Add;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -218,11 +217,11 @@ impl LocalMemoryPool {
         if available < size {
             // Need additional memory from the global pool.
             let deficit = size - available;
-            let capacity = self.local_capacity.size();
+            let capacity = self.local_capacity.size().as_usize();
             // Only the deficit is grown, so only the deficit counts against the bound. Adding
             // `size` refused requests that `check_out_of_memory` deems feasible, and `reserve`
             // then waited for a release that never comes when nothing is in flight.
-            if capacity.add(ByteCount::from(deficit)) > self.upper_bound {
+            if deficit > self.upper_bound.as_usize().saturating_sub(capacity) {
                 return None;
             }
             if !self.local_capacity.try_grow(deficit) {
@@ -700,7 +699,24 @@ mod tests {
             .unwrap();
         assert_eq!(budget.local_capacity(), 200);
         drop(lease);
+        drop(budget);
 
+        // Part of the retained capacity in flight, part free.
+        let mut budget =
+            LocalMemoryPool::new(global.clone(), global.empty_lease(), bc(0), nzb(200));
+        drop(budget.try_reserve(150).unwrap());
+        let held = budget.try_reserve(50).unwrap();
+        assert_eq!(budget.available(), 100);
+
+        assert!(budget.try_reserve(151).is_none());
+        let lease = budget
+            .try_reserve(150)
+            .expect("50 in flight + 100 free + 50 grown fits under 200");
+        assert_eq!(budget.local_capacity(), 200);
+        assert_eq!(budget.in_flight(), 200);
+
+        drop(lease);
+        drop(held);
         drop(budget);
         assert_eq!(global.used().as_usize(), 0);
     }
