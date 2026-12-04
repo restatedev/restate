@@ -58,7 +58,9 @@ define_schema! {
             /// reading this field will be much more efficient than reading length(raw).
             raw_length: Option<u64> => DataType::UInt64,
             /// The ID of the blob holding the entry's content, if it's stored in one:
-            /// a large output, with `experimental-enable-write-blob-table`. Since v1.8.2.
+            /// a large output, with `experimental-enable-write-blob-table`. The content is in
+            /// `sys_blob.content`; query engine V2 shows it only there, leaving the entry's `raw`,
+            /// `name` and JSON columns NULL. Since v1.8.2.
             content_blob_id: Option<ReString> => DataType::Utf8,
             /// The journal version.
             version: u32 => DataType::UInt32,

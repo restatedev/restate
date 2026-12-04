@@ -19,6 +19,7 @@ use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::service::ServiceMetadataResolver;
 
 use crate::BuildError;
+use crate::blob::SysBlobTable;
 use crate::context::SelectPartitions;
 use crate::deployment::schema::SysDeploymentTable;
 use crate::inbox::schema::SysInboxTable;
@@ -218,6 +219,7 @@ where
             StateTable,
             SysJournalTable,
             SysJournalEventsTable,
+            SysBlobTable,
             SysInboxTable,
             SysPromiseTable,
             SysVqueueMetaTable,

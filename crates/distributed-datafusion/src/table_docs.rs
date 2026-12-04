@@ -14,7 +14,7 @@ use restate_storage_query_api::tables::stats::{
     virtual_object_stats::VirtualObjectStats,
 };
 use restate_storage_query_api::tables::{
-    bifrost_read_streams::BifrostReadStreams, config::Config, deployment::Deployment,
+    bifrost_read_streams::BifrostReadStreams, blob::Blob, config::Config, deployment::Deployment,
     invocation_state::InvocationState, journal::Journal, journal_events::JournalEvents,
     locks::Locks, loglet_workers::LogletWorkers, logs::Logs, migration_jobs::MigrationJobs,
     nodes::Nodes, partition_features::PartitionFeatures,
@@ -47,6 +47,7 @@ pub const ALL_TABLE_DOCS: &[StaticTableDocs] = &[
     table_docs!(restate_storage_query_api::tables::user_limits::UserLimits),
     table_docs!(restate_storage_query_api::tables::invocation_status::InvocationStatus),
     table_docs!(BifrostReadStreams),
+    table_docs!(Blob),
     table_docs!(Config),
     table_docs!(Deployment),
     table_docs!(InvocationState),

@@ -20,6 +20,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, ByteArrayType, DataType};
 
 use restate_storage_api::vqueue_table::{Stage, Status};
+use restate_types::blob::BlobId;
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId, InvocationId};
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{EffectiveStatus, EntryKind, VQueueId};
@@ -203,6 +204,15 @@ impl<V: StringValue> ArrowStringValue for V {
 }
 
 impl ArrowStringValue for BaseEntryId {
+    fn append_to<O: OffsetSizeTrait>(&self, builder: &mut GenericStringBuilder<O>) {
+        use std::fmt::Write as _;
+
+        write!(builder, "{self}").expect("formatting into Arrow is infallible");
+        builder.append_value("");
+    }
+}
+
+impl ArrowStringValue for BlobId {
     fn append_to<O: OffsetSizeTrait>(&self, builder: &mut GenericStringBuilder<O>) {
         use std::fmt::Write as _;
 

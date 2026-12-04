@@ -287,6 +287,9 @@ pub mod shard_key {
         /// `ByPartitionKey`: the partition key encoded in an invocation ID.
         InvocationId: restate_types::identifiers::InvocationId, PartitionKeySharding,
             |ids| ids.map_values(WithPartitionKey::partition_key);
+        /// `ByPartitionKey`: the partition key encoded in a blob ID.
+        BlobId: restate_types::blob::BlobId, PartitionKeySharding,
+            |ids| ids.map_values(WithPartitionKey::partition_key);
         /// `ByPartitionKey`: the partition key encoded in a vqueue ID.
         VQueueId: restate_types::vqueues::VQueueId, PartitionKeySharding,
             |ids| ids.map_values(restate_types::vqueues::VQueueId::partition_key);
@@ -318,6 +321,7 @@ impl ShardKeyKind {
         match self {
             Self::PartitionKey | Self::PartitionId | Self::PlainNodeId => ShardKeyOrigin::Value,
             Self::InvocationId
+            | Self::BlobId
             | Self::VQueueId
             | Self::BaseEntryId
             | Self::CanonicalEntryId
