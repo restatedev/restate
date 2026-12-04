@@ -31,7 +31,6 @@
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::ops::Add;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -218,8 +217,11 @@ impl LocalMemoryPool {
         if available < size {
             // Need additional memory from the global pool.
             let deficit = size - available;
-            let capacity = self.local_capacity.size();
-            if capacity.add(ByteCount::from(size)) > self.upper_bound {
+            let capacity = self.local_capacity.size().as_usize();
+            // Check `deficit`, not `size`: `available` is already part of `capacity`, and this
+            // bound must match `check_out_of_memory` so `reserve` never waits with nothing in
+            // flight.
+            if deficit > self.upper_bound.as_usize().saturating_sub(capacity) {
                 return None;
             }
             if !self.local_capacity.try_grow(deficit) {
@@ -668,6 +670,55 @@ mod tests {
 
         drop(lease1);
         drop(lease2);
+    }
+
+    /// Capacity kept from an earlier, already released lease counts toward a larger request:
+    /// only the deficit is grown, so only the deficit counts against the upper bound.
+    #[tokio::test]
+    async fn reserve_grows_from_retained_capacity_up_to_upper_bound() {
+        let global = pool(10000);
+        let mut budget =
+            LocalMemoryPool::new(global.clone(), global.empty_lease(), bc(0), nzb(200));
+
+        drop(budget.try_reserve(150).unwrap());
+        assert_eq!(budget.local_capacity(), 150);
+        assert_eq!(budget.in_flight(), 0);
+
+        let lease = budget
+            .try_reserve(180)
+            .expect("150 retained + 30 grown fits under 200");
+        assert_eq!(budget.local_capacity(), 180);
+        drop(lease);
+
+        assert!(budget.try_reserve(201).is_none());
+
+        // Nothing is in flight, so a refused but feasible reserve would wait forever.
+        let lease = tokio::time::timeout(std::time::Duration::from_secs(1), budget.reserve(200, 0))
+            .await
+            .expect("reserve must not wait when no lease is in flight")
+            .unwrap();
+        assert_eq!(budget.local_capacity(), 200);
+        drop(lease);
+        drop(budget);
+
+        // Part of the retained capacity in flight, part free.
+        let mut budget =
+            LocalMemoryPool::new(global.clone(), global.empty_lease(), bc(0), nzb(200));
+        drop(budget.try_reserve(150).unwrap());
+        let held = budget.try_reserve(50).unwrap();
+        assert_eq!(budget.available(), 100);
+
+        assert!(budget.try_reserve(151).is_none());
+        let lease = budget
+            .try_reserve(150)
+            .expect("50 in flight + 100 free + 50 grown fits under 200");
+        assert_eq!(budget.local_capacity(), 200);
+        assert_eq!(budget.in_flight(), 200);
+
+        drop(lease);
+        drop(held);
+        drop(budget);
+        assert_eq!(global.used().as_usize(), 0);
     }
 
     #[test]
