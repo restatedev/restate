@@ -38,11 +38,12 @@ use restate_types::blob::BlobId;
 use restate_types::config::{Configuration, QueryEngineOptions};
 use restate_types::errors::{KILLED_INVOCATION_ERROR, codes};
 use restate_types::identifiers::{
-    InvocationId, InvocationUuid, PartitionId, ServiceId, WithPartitionKey,
+    BaseEntryId, InvocationId, InvocationUuid, PartitionId, ServiceId, WithPartitionKey,
 };
 use restate_types::invocation::{
     InvocationTarget, Source, VirtualObjectHandlerType, WorkflowHandlerType,
 };
+use restate_types::logs::Lsn;
 use restate_types::partition_table::Partition;
 use restate_types::partitions::features::PersistedFeatures;
 use restate_types::sharding::KeyRange;
@@ -90,7 +91,12 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
                 ..CompletedInvocation::mock_neo()
             })
         };
-        let blob_id = BlobId::generate_journal_entry_blob_id(MillisSinceEpoch::new(0), 1, id);
+        let blob_id = BlobId::for_journal_entry(
+            &BaseEntryId::from(id).canonicalize(Seq::new(1)),
+            1,
+            MillisSinceEpoch::new(0),
+            Lsn::new(2),
+        );
         let status = match index % 9 {
             0 => InvocationStatus::Invoked(in_flight()),
             1 => {

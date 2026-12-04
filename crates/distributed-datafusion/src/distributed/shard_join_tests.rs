@@ -1470,7 +1470,7 @@ async fn put_journals<N: NetworkSender>(fixture: &MultiFixture<N>) {
                     })
                     .encode::<ServiceProtocolV4Codec>(),
                 );
-                WriteJournalTableV2::put_journal_entry(&mut tx, &id, index, &entry, &[], false)
+                WriteJournalTableV2::put_journal_entry(&mut tx, &id, index, &entry, &[], None)
                     .unwrap();
             }
         }

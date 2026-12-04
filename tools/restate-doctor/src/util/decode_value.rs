@@ -393,10 +393,11 @@ fn decode_blob(mut key: &[u8], value: &[u8]) -> DecodedValue {
         return DecodedValue::empty();
     }
 
+    // Second precision: the time of the record that allocated the blob
     let created_at = {
         BlobKey::deserialize_from(&mut key)
             .ok()
-            .map(|k| k.blob_id.timestamp().to_unix_millis())
+            .map(|k| k.blob_id.second().as_unix_millis())
     };
 
     match BlobHeader::decode(value) {

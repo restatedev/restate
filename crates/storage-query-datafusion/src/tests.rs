@@ -49,6 +49,7 @@ use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType};
 use restate_types::journal::EntryType;
 use restate_types::journal_v2::NotificationId;
 use restate_types::journal_v2::UnresolvedFuture;
+use restate_types::logs::Lsn;
 use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
@@ -786,10 +787,11 @@ async fn query_sys_invocation_status_completed() {
             journal_retention_duration: Duration::from_secs(10),
             // The output is stored in a blob, the status keeps only the failure code and message
             response_result: ResponseResultRef::Completed(CompletedResult {
-                blob_id: BlobId::generate_journal_entry_blob_id(
-                    MillisSinceEpoch::new(0),
+                blob_id: BlobId::for_journal_entry(
+                    &BaseEntryId::from(&invocation_id_3).canonicalize(Seq::new(1)),
                     1,
-                    &invocation_id_3,
+                    MillisSinceEpoch::new(0),
+                    Lsn::new(2),
                 ),
                 status: CompletionStatus::Failure {
                     code: codes::INTERNAL,

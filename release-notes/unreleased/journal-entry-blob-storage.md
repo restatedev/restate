@@ -5,7 +5,7 @@
 ### What Changed
 
 A new experimental option stores large invocation outputs (the journal's `Command: Output` entry)
-separately from the journal. Small outputs, up to about 50 bytes, and all other journal entries
+separately from the journal. Small outputs, up to about 40 bytes, and all other journal entries
 stay embedded, as storing them separately would cost more than it saves.
 
 ### Why This Matters

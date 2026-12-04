@@ -7,7 +7,7 @@
 With the experimental option storing large invocation outputs separately
 (`experimental-enable-write-blob-table`), the invocation status record now refers to a large
 invocation output stored that way, instead of embedding a copy of it. Small outputs, up to about
-50 bytes, stay embedded.
+40 bytes, stay embedded.
 
 ### Why This Matters
 

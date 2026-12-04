@@ -52,7 +52,7 @@ mod tests {
     use restate_clock::WallClock;
     use restate_storage_api::vqueue_table::{Stage, Status};
     use restate_types::blob::{BlobId, BlobKind};
-    use restate_types::clock::UniqueTimestamp;
+    use restate_types::clock::RoughTimestamp;
     use restate_types::sharding::PartitionId;
     use restate_util_string::ReString;
 
@@ -108,9 +108,9 @@ mod tests {
         compact.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
 
         // Blob cleanup and aggregate cleanup must share the installed factory.
-        let blob_keys = [0, 1, 2].map(|seq| {
+        let blob_keys = [0, 1, 2].map(|n| {
             BlobKey {
-                blob_id: BlobId::new(UniqueTimestamp::MIN, seq, 8, [0; 16]),
+                blob_id: BlobId::new(RoughTimestamp::RESTATE_EPOCH, BlobKind::Journal, 8, [n; 14]),
             }
             .to_bytes()
         });

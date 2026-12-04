@@ -23,7 +23,9 @@ use restate_types::journal_v2::raw::{
 use restate_types::journal_v2::{
     CommandType, CompletionId, EntryMetadata, EntryType, NotificationId, NotificationType,
 };
+use restate_types::logs::Lsn;
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
+use restate_types::vqueues::Seq;
 use restate_util_bytecount::ByteCount;
 
 use crate::Result;
@@ -263,16 +265,32 @@ pub trait ReadJournalTable {
     ) -> impl Future<Output = Result<bool>> + Send;
 }
 
+/// Where a journal entry comes from, for the id of its content blob.
+///
+/// Passed to [`WriteJournalTable::put_journal_entry`] when the entry may store its content in a
+/// blob. Together with the invocation id, the entry's index and its `append_time`, it derives the
+/// [`BlobId::for_journal_entry`]. Pass it only from the record that produces the entry's content,
+/// once the caller's conditions for blobs hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalBlobOrigin {
+    /// The sequence of the record that created the invocation. With the invocation id, it
+    /// identifies the incarnation owning the journal. Zero is a valid sequence.
+    pub creation_seq: Seq,
+    /// The LSN of the record writing the entry.
+    pub record_lsn: Lsn,
+}
+
 pub trait WriteJournalTable {
-    /// Related completion ids to this RawEntry, used to build the internal index.
+    /// Writes the entry at `index`. `related_completion_ids` build the internal completion index.
     ///
-    /// With `allow_blob`, large contents may be stored in a blob, returned if so; without it, the
-    /// content stays in the entry. The journal holds a reference to the blob, released when the
-    /// journal is deleted.
+    /// With `blob`, a large content may be stored in a blob, whose id is returned; without it, the
+    /// content stays in the entry. The store can still keep it inline, for example while its blob
+    /// feature is disabled. The journal holds a reference to the blob, released when the journal
+    /// is deleted.
     ///
-    /// An entry must be written only once: the blob id is derived from the invocation, the index
-    /// and the append time. Writing the same index again with a large content would overwrite the
-    /// blob and reset its reference count, while journals copied with
+    /// An entry must be written only once: the blob id is derived from the invocation incarnation,
+    /// the index, the append time and the record LSN. Writing the same index again with a large
+    /// content would overwrite the blob and reset its reference count, while journals copied with
     /// [`Self::copy_journal_entry`] still share it, and the previous blob would leak if the id
     /// differs.
     fn put_journal_entry(
@@ -281,11 +299,11 @@ pub trait WriteJournalTable {
         index: EntryIndex,
         entry: &StoredRawEntry,
         related_completion_ids: &[CompletionId],
-        allow_blob: bool,
+        blob: Option<JournalBlobOrigin>,
     ) -> Result<Option<BlobId>>;
 
     /// Writes an entry read from another journal as it is. A content blob is shared with that
-    /// journal.
+    /// journal and keeps its id.
     fn copy_journal_entry(
         &mut self,
         invocation_id: &InvocationId,

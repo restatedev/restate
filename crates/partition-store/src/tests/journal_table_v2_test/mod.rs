@@ -23,11 +23,12 @@ use restate_memory::{
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::blob_table::{RawParts, ReadBlobTable};
 use restate_storage_api::journal_table_v2::{
-    NotificationEntryIndex, ReadJournalTable, WriteJournalTable,
+    JournalBlobOrigin, NotificationEntryIndex, ReadJournalTable, WriteJournalTable,
 };
 use restate_storage_api::{BudgetedReadError, Transaction};
+use restate_types::blob::BlobId;
 use restate_types::config::{Configuration, InvokerOptionsBuilder, set_current_config};
-use restate_types::identifiers::{InvocationId, InvocationUuid};
+use restate_types::identifiers::{BaseEntryId, InvocationId, InvocationUuid};
 use restate_types::invocation::{InvocationTarget, ServiceInvocationSpanContext};
 use restate_types::journal_v2::raw::{RawCommandSpecificMetadata, RawNotificationResultVariant};
 use restate_types::journal_v2::{
@@ -35,8 +36,10 @@ use restate_types::journal_v2::{
     EntryMetadata, EntryType, InputCommand, NotificationId, NotificationType, OneWayCallCommand,
     OutputCommand, OutputResult, SleepCommand, SleepCompletion,
 };
+use restate_types::logs::Lsn;
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::time::MillisSinceEpoch;
+use restate_types::vqueues::Seq;
 
 const MOCK_INVOCATION_ID_1: InvocationId =
     InvocationId::from_parts(1, InvocationUuid::from_u128(12345678900001));
@@ -112,7 +115,7 @@ fn populate_sleep_journal<T: WriteJournalTable>(txn: &mut T) {
                 mock_sleep_command(i).encode::<ServiceProtocolV4Codec>(),
             ),
             &[i],
-            false,
+            None,
         )
         .unwrap();
     }
@@ -125,7 +128,7 @@ fn populate_sleep_journal<T: WriteJournalTable>(txn: &mut T) {
                 mock_sleep_completion(i - 5).encode::<ServiceProtocolV4Codec>(),
             ),
             &[],
-            false,
+            None,
         )
         .unwrap();
     }
@@ -272,7 +275,7 @@ async fn call_journal() {
             mock_call_command(0, 1).encode::<ServiceProtocolV4Codec>(),
         ),
         &[0, 1],
-        false,
+        None,
     )
     .unwrap();
     txn.put_journal_entry(
@@ -283,7 +286,7 @@ async fn call_journal() {
             mock_one_way_call_command(2).encode::<ServiceProtocolV4Codec>(),
         ),
         &[2],
-        false,
+        None,
     )
     .unwrap();
 
@@ -352,14 +355,28 @@ async fn journal_entry_content_blob() {
         mock_sleep_command(1).encode::<ServiceProtocolV4Codec>(),
     );
     let copy_id = InvocationId::from_parts(1, InvocationUuid::from_u128(2));
+    let origin = JournalBlobOrigin {
+        creation_seq: Seq::new(0),
+        record_lsn: Lsn::new(70_000),
+    };
 
     let mut txn = rocksdb.transaction();
     let blob_id = txn
-        .put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[], true)
+        .put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[], Some(origin))
         .unwrap()
         .expect("stored in a blob");
+    // Derived from the incarnation, the index, the append time and the record LSN
     assert_eq!(
-        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 1, &small, &[1], true)
+        blob_id,
+        BlobId::for_journal_entry(
+            &BaseEntryId::from(&MOCK_INVOCATION_ID_1).canonicalize(origin.creation_seq),
+            0,
+            large.header.append_time,
+            origin.record_lsn,
+        )
+    );
+    assert_eq!(
+        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 1, &small, &[1], Some(origin))
             .unwrap(),
         None
     );
@@ -392,25 +409,27 @@ async fn journal_entry_content_blob() {
     );
     let call_id = InvocationId::from_parts(1, InvocationUuid::from_u128(3));
     assert_eq!(
-        txn.put_journal_entry(&call_id, 0, &large_call, &[0, 1], true)
+        txn.put_journal_entry(&call_id, 0, &large_call, &[0, 1], Some(origin))
             .unwrap(),
         None
     );
     let stored_call = txn.get_journal_entry(call_id, 0).await.unwrap().unwrap();
     assert_eq!(stored_call.try_into_inline().unwrap(), large_call);
 
-    // Unless the caller allows blobs, even eligible entries stay inline
+    // Without an origin, even eligible entries stay inline
     let inline_id = InvocationId::from_parts(1, InvocationUuid::from_u128(4));
     assert_eq!(
-        txn.put_journal_entry(&inline_id, 0, &large, &[], false)
+        txn.put_journal_entry(&inline_id, 0, &large, &[], None)
             .unwrap(),
         None
     );
     let stored_inline = txn.get_journal_entry(inline_id, 0).await.unwrap().unwrap();
     assert_eq!(stored_inline.try_into_inline().unwrap(), large);
 
-    // The copy shares the blob
+    // The copy shares the blob, keeping its id
     txn.copy_journal_entry(&copy_id, 0, stored, &[]).unwrap();
+    let copied = txn.get_journal_entry(copy_id, 0).await.unwrap().unwrap();
+    assert_eq!(copied.content_blob().map(|blob| blob.id), Some(blob_id));
 
     txn.commit().await.unwrap();
     drop(txn);
@@ -488,7 +507,7 @@ async fn journal_entry_content_blob() {
     set_current_config(config);
     let mut txn = rocksdb.transaction();
     assert_eq!(
-        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[], true)
+        txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &large, &[], Some(origin))
             .unwrap(),
         None
     );
@@ -529,7 +548,7 @@ async fn largest_accepted_entry_fits_per_invocation_memory_limit() {
     assert_eq!(entry.inner.serialized_length(), largest_message);
 
     let mut txn = rocksdb.transaction();
-    txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &entry, &[], false)
+    txn.put_journal_entry(&MOCK_INVOCATION_ID_1, 0, &entry, &[], None)
         .unwrap();
     txn.commit().await.unwrap();
     drop(txn);
