@@ -47,7 +47,7 @@ pub async fn remove_nodes(
     for node_id in &opts.nodes {
         disable_node_checker
             .safe_to_disable_node(*node_id)
-            .context("It is not safe to disable node {node_id}")?
+            .context(format!("It is not safe to disable node {node_id}"))?
     }
 
     let precondition = Precondition::MatchesVersion(nodes_configuration.version());
