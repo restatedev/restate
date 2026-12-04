@@ -218,9 +218,9 @@ impl LocalMemoryPool {
             // Need additional memory from the global pool.
             let deficit = size - available;
             let capacity = self.local_capacity.size().as_usize();
-            // Only the deficit is grown, so only the deficit counts against the bound. Adding
-            // `size` refused requests that `check_out_of_memory` deems feasible, and `reserve`
-            // then waited for a release that never comes when nothing is in flight.
+            // Check `deficit`, not `size`: `available` is already part of `capacity`, and this
+            // bound must match `check_out_of_memory` so `reserve` never waits with nothing in
+            // flight.
             if deficit > self.upper_bound.as_usize().saturating_sub(capacity) {
                 return None;
             }
