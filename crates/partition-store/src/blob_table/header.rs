@@ -35,7 +35,7 @@ pub struct BlobFlags(u8);
 #[repr(C)]
 struct KnownFields {
     kind: BlobKind,
-    ref_count: zerocopy::big_endian::U64,
+    ref_count: zerocopy::little_endian::U64,
 }
 
 impl KnownFields {
@@ -48,8 +48,10 @@ impl KnownFields {
 ///   [1 byte]  version
 ///   [1 byte]  flags
 ///   [1 byte]  fields_len (N)
-///   [N bytes] field block: known fields (kind, ref_count u64 BE) followed by
-///             fields unknown to this version, which are preserved as-is
+///   [N bytes] field block: known fields (kind, ref_count u64 LE) followed by
+///             fields unknown to this version, which are preserved as-is.
+///             `ref_count` is never compared bytewise, so it uses the native byte
+///             order of our targets instead of paying for big-endian swaps.
 ///   [rest]    payload
 #[derive(Debug, Clone, Copy)]
 pub struct BlobHeader<'a> {
@@ -454,7 +456,7 @@ mod tests {
         let extension = [0xDE, 0xAD, 0xBE, 0xEF];
         let mut value = vec![BlobHeader::VERSION, 0x80, 9 + extension.len() as u8];
         value.push(BlobKind::Journal as u8);
-        value.extend_from_slice(&2u64.to_be_bytes());
+        value.extend_from_slice(&2u64.to_le_bytes());
         value.extend_from_slice(&extension);
         value.extend_from_slice(b"payload");
 

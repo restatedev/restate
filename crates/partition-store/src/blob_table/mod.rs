@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(header.encoded_len(), value.len());
         let v = BlobHeader::VERSION;
         let journal = BlobKind::Journal as u8;
-        assert_eq!(value, [v, 0, 9, journal, 0, 0, 0, 0, 0, 0, 1, 44]);
+        assert_eq!(value, [v, 0, 9, journal, 44, 1, 0, 0, 0, 0, 0, 0]);
         value.extend_from_slice(b"payload");
 
         let (header, payload) = BlobHeader::decode(&value).unwrap();
@@ -207,7 +207,7 @@ mod tests {
 
         // empty, unknown version, truncated prelude, fields_len past the end,
         // fields_len shorter than the known fields, unknown kind
-        let rc = [0, 0, 0, 0, 0, 0, 0, 1];
+        let rc = [1, 0, 0, 0, 0, 0, 0, 0];
         let encoded =
             |version, fields_len, kind| [&[version, 0, fields_len, kind][..], &rc].concat();
         assert!(BlobHeader::decode(&encoded(v, 9, journal)).is_ok());
