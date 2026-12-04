@@ -548,6 +548,9 @@ where
                 };
                 }
             },
+            () = self.invocation_state_machine_manager.eager_suspension_timer_fired() => {
+                self.handle_eager_suspension_timer(options);
+            },
             Some(expired) = self.retry_timers.next() => {
                 let timer_key = expired.key();
                 let invocation_id = expired.into_inner();
@@ -904,7 +907,8 @@ where
         // inactivity timeout, unless the service or handler opted out of eager suspension.
         // A report that says otherwise outdates an earlier one.
         if suspendable && !options.disable_eager_suspension {
-            // Suspensions that blocked queues still need are served now.
+            // Suspensions that blocked queues still need are served now, or once the
+            // invocation has been idle long enough.
             if self
                 .invocation_state_machine_manager
                 .mark_suspendable(&invocation_id)
@@ -922,8 +926,10 @@ where
     /// that has been waiting the longest among those whose suspension releases `resource`. The
     /// released permits reach the scheduler through the usual permit release path.
     ///
-    /// If fewer invocations can be suspended now, those that start waiting later are suspended
-    /// in [`Self::handle_awaiting_on`], as long as vqueues are still blocked.
+    /// Only invocations idle for long enough are suspended. If fewer invocations can be
+    /// suspended now, those that start waiting later are suspended in
+    /// [`Self::handle_awaiting_on`], and those that become idle long enough in
+    /// [`Self::handle_eager_suspension_timer`], as long as vqueues are still blocked.
     #[instrument(level = "trace", skip_all, fields(?resource, trigger))]
     fn handle_suspension_demand(
         &mut self,
@@ -939,6 +945,17 @@ where
             .eager_suspend(resource)
         {
             self.on_eager_suspension(&invocation_id, trigger);
+        }
+    }
+
+    /// Marked invocations may have been idle long enough by now: serve the suspensions that
+    /// blocked queues still need.
+    fn handle_eager_suspension_timer(&mut self, options: &InvokerOptions) {
+        for resource in self
+            .invocation_state_machine_manager
+            .resources_needing_suspension()
+        {
+            self.handle_suspension_demand(options, &resource, EAGER_SUSPENSION_INVOCATION_AWAITING);
         }
     }
 
@@ -1840,7 +1857,7 @@ mod tests {
             let (status_tx, status_rx) = mpsc::unbounded_channel();
             let (output_tx, output_rx) = mpsc::channel(1024);
 
-            let service_inner = Self {
+            let mut service_inner = Self {
                 input_rx,
                 status_rx,
                 task_outputs: Default::default(),
@@ -1857,6 +1874,9 @@ mod tests {
                     output_tx,
                 ),
             };
+            service_inner
+                .invocation_state_machine_manager
+                .set_eager_suspension_min_idle(Duration::ZERO);
             (input_tx, status_tx, output_rx, service_inner)
         }
 

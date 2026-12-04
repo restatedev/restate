@@ -514,7 +514,7 @@ pub struct InvokerOptions {
     /// By default, when invocations wait for a free slot of the node's concurrent invocations
     /// limit or of a concurrency rule, Restate suspends one running invocation that holds such a
     /// slot and is idle, waiting on an await point (for example a call, a sleep or an awakeable).
-    /// The slot is freed right away instead of after the inactivity timeout. Invocations resume as
+    /// The slot is freed well before the inactivity timeout. Invocations resume as
     /// usual when what they wait for completes. Services and handlers can opt out of this in the
     /// SDK by declaring themselves as not preemptable.
     ///
