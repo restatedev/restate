@@ -7,7 +7,7 @@
 When invocations wait because the node's concurrent invocations limit
 (`worker.invoker.concurrent-invocations-limit`) or a concurrency rule is reached, Restate now
 suspends a running invocation that holds such a slot and is idle, waiting on an await point (for
-example a call, a sleep or an awakeable). Its slot goes to a waiting invocation right away.
+example a call, a sleep or an awakeable). Its slot goes to a waiting invocation.
 The suspended invocation resumes as usual once what it waits for completes.
 
 Previously, an idle invocation kept its slot until its inactivity timeout fired (1 minute by

@@ -12,7 +12,6 @@
 
 pub mod limit_key;
 
-mod base62_util;
 mod id_util;
 mod locking;
 mod macros;
@@ -26,6 +25,7 @@ pub mod cluster;
 pub mod cluster_state;
 pub mod health;
 
+pub mod base62_util;
 pub mod blob;
 pub mod cluster_marker;
 pub mod config;

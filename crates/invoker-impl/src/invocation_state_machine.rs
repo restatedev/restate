@@ -158,10 +158,12 @@ impl JournalTracker {
 /// The mark only changes while the state machine is removed from the
 /// [`InvocationStateMachineManager`](crate::state_machine_manager::InvocationStateMachineManager),
 /// or through the manager's methods, so the manager's suspendable index stays in sync.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct SuspendableMark {
     /// Monotonic sequence number assigned by the suspendable index; lower means marked earlier.
-    seq: u64,
+    pub(super) seq: u64,
+    /// When the attempt was marked, i.e. since when it has been idle.
+    pub(super) since: tokio::time::Instant,
 }
 
 enum AttemptState<K: TimerKey> {
@@ -702,12 +704,16 @@ impl<K: TimerKey> InvocationStateMachine<K> {
 
     /// Marks the attempt as suspendable, see [`SuspendableMark`].
     ///
-    /// If already marked, the original sequence number is kept, so the age counts from the
-    /// first report since the mark was last cleared. Returns the effective sequence number, or
-    /// `None` if the attempt cannot be suspended eagerly: it's not in flight, its notification
-    /// channel is closed (pause or suspension in progress, request/response mode), or a run
-    /// completion it proposed is still waiting for its ack.
-    pub(super) fn try_mark_suspendable(&mut self, seq: u64) -> Option<u64> {
+    /// If already marked, the original mark is kept, so the age counts from the first report
+    /// since the mark was last cleared. Returns the effective mark, or `None` if the attempt
+    /// cannot be suspended eagerly: it's not in flight, its notification channel is closed
+    /// (pause or suspension in progress, request/response mode), or a run completion it
+    /// proposed is still waiting for its ack.
+    pub(super) fn try_mark_suspendable(
+        &mut self,
+        seq: u64,
+        now: tokio::time::Instant,
+    ) -> Option<SuspendableMark> {
         let AttemptState::InFlight {
             notifications_tx: Some(notifications_tx),
             run_completion_proposals_to_ack,
@@ -721,20 +727,22 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         if notifications_tx.is_closed() || !run_completion_proposals_to_ack.is_empty() {
             return None;
         }
-        let seq = suspendable_mark.as_ref().map_or(seq, |mark| mark.seq);
-        *suspendable_mark = Some(SuspendableMark { seq });
-        Some(seq)
+        Some(*suspendable_mark.get_or_insert(SuspendableMark { seq, since: now }))
+    }
+
+    /// The suspendable mark, if the attempt is marked.
+    pub(super) fn suspendable_mark(&self) -> Option<SuspendableMark> {
+        match &self.invocation_state {
+            AttemptState::InFlight {
+                suspendable_mark, ..
+            } => *suspendable_mark,
+            _ => None,
+        }
     }
 
     /// Sequence number of the suspendable mark, if the attempt is marked.
     pub(super) fn suspendable_seq(&self) -> Option<u64> {
-        match &self.invocation_state {
-            AttemptState::InFlight {
-                suspendable_mark: Some(mark),
-                ..
-            } => Some(mark.seq),
-            _ => None,
-        }
+        self.suspendable_mark().map(|mark| mark.seq)
     }
 
     /// Clears the suspendable mark, returning its sequence number if it was set.
