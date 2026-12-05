@@ -66,16 +66,6 @@ pub struct NetworkingOptions {
     /// this timeout, the connection is closed and re-established.
     pub http2_keep_alive_timeout: NonZeroFriendlyDuration,
 
-    /// # HTTP/2 Adaptive Window
-    ///
-    /// Deprecated and has no effect. Node-to-node connections use fixed HTTP/2 flow-control
-    /// windows sized by `data-stream-window-size`.
-    ///
-    /// Since v1.8.0 (deprecated)
-    #[deprecated(since = "1.8.0", note = "Has no effect; use `data-stream-window-size`")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    http2_adaptive_window: Option<bool>,
-
     /// # Disable Compression
     ///
     /// Disables Zstd compression of the messages a node sends over internal gRPC network
@@ -176,7 +166,6 @@ impl NetworkingOptions {
 
 impl Default for NetworkingOptions {
     fn default() -> Self {
-        #[allow(deprecated)]
         Self {
             connect_timeout: NonZeroFriendlyDuration::from_secs_unchecked(3),
             connect_retry_policy: RetryPolicy::exponential(
@@ -188,7 +177,6 @@ impl Default for NetworkingOptions {
             handshake_timeout: NonZeroFriendlyDuration::from_secs_unchecked(3),
             http2_keep_alive_interval: NonZeroFriendlyDuration::from_secs_unchecked(1),
             http2_keep_alive_timeout: NonZeroFriendlyDuration::from_secs_unchecked(3),
-            http2_adaptive_window: None,
             disable_compression: true,
             // 4MiB
             data_stream_window_size: NonZeroByteCount::new(
