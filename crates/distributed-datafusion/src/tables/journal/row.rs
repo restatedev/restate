@@ -13,8 +13,12 @@
 
 use std::fmt::Display;
 
+use bytes::Bytes;
+
+use restate_partition_store::blob_table::BlobReader;
 use restate_service_protocol::codec::ProtobufRawEntryCodec;
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
+use restate_storage_api::Result;
 use restate_storage_api::journal_table::JournalEntry;
 use restate_storage_api::journal_table_v2::StoredUnhydratedRawEntry;
 use restate_storage_query_api::tables::journal::JournalRowWriter;
@@ -117,14 +121,16 @@ pub(super) fn write_v1(row: &mut JournalRowWriter<'_>, id: JournalEntryId, entry
     }
 }
 
-/// An entry of service protocol version 4 and later.
-/// `entry` is the stored entry, unless its content is in a blob. The content columns of the latter
-/// are left NULL, and `content_blob_id` names the blob instead: this engine doesn't read it.
+/// An entry of service protocol version 4 and later. `entry` is the stored entry,
+/// or, if its content is in a blob, the entry without it: `blobs` then reads the
+/// content, only if a column derived from it is projected. A missing blob leaves
+/// those columns NULL; failing to read it fails the row.
 pub(super) fn write_v2(
     row: &mut JournalRowWriter<'_>,
     id: JournalEntryId,
     entry: &Result<StoredRawEntry, Box<StoredUnhydratedRawEntry>>,
-) {
+    blobs: BlobReader<'_>,
+) -> Result<()> {
     write_identity(row, id, 2);
     let entry = match entry {
         Ok(entry) => entry,
@@ -136,29 +142,46 @@ pub(super) fn write_v2(
             if row.is_raw_length_defined() {
                 row.raw_length(entry.content_len() as u64);
             }
-            if row.is_content_blob_id_defined()
-                && let Some(blob) = entry.content_blob()
-            {
+            let Some(blob) = entry.content_blob() else {
+                return Ok(());
+            };
+            if row.is_content_blob_id_defined() {
                 row.fmt_content_blob_id(blob.id);
             }
-            return;
+            if !(row.is_raw_defined()
+                || row.is_entry_lite_json_defined()
+                || row.is_entry_json_defined()
+                || row.is_name_defined())
+            {
+                return Ok(());
+            }
+            match blobs.read(blob.id, |content| content.map(Bytes::copy_from_slice))? {
+                Some(content) => {
+                    write_content(row, id, &entry.as_ref().clone().hydrate_with(content))
+                }
+                None => log_corruption(&id.invocation_id(), "content_blob", "blob not found"),
+            }
+            return Ok(());
         }
     };
-    let invocation_id = id.invocation_id();
     if row.is_entry_type_defined() {
         row.fmt_entry_type(entry.ty());
     }
     row.appended_at(entry.header.append_time.as_u64() as i64);
-    if row.is_raw_defined() || row.is_raw_length_defined() {
-        let serialized = entry.inner.serialized_content();
-        if row.is_raw_defined() {
-            row.raw(serialized.as_ref());
-        }
-        if row.is_raw_length_defined() {
-            row.raw_length(serialized.len() as u64);
-        }
+    if row.is_raw_length_defined() {
+        row.raw_length(entry.inner.serialized_length() as u64);
     }
-    // As in V1, an undecodable entry leaves its remaining derived columns NULL.
+    write_content(row, id, entry);
+    Ok(())
+}
+
+/// The columns derived from an entry's content: `raw`, and those decoding it. As
+/// in V1, an undecodable entry leaves its remaining derived columns NULL.
+fn write_content(row: &mut JournalRowWriter<'_>, id: JournalEntryId, entry: &StoredRawEntry) {
+    let invocation_id = id.invocation_id();
+    if row.is_raw_defined() {
+        row.raw(entry.inner.serialized_content().as_ref());
+    }
     if row.is_entry_lite_json_defined() {
         let Ok(entry_lite) = ServiceProtocolV4Codec::decode_entry_lite(&entry.inner) else {
             log_corruption(&invocation_id, "entry", "The entry should decode correctly");

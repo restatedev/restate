@@ -88,8 +88,22 @@ pub trait LookupTable: PhysicalTable<Key: EncodeTableKey> {
     fn check_key(bytes: &[u8]) -> anyhow::Result<PartitionKey>;
 }
 
+/// A table a binding reads by complete key: a [`LookupTable`], or a table
+/// whose records extend one's, such as [`WithBlobs`](crate::blob_table::WithBlobs).
+/// A lookup fetches the keys of [`Self::Keys`].
+pub trait KeyedTable: Table {
+    type Keys: LookupTable;
+}
+
+impl<T: LookupTable> KeyedTable for T {
+    type Keys = T;
+}
+
+/// The physical table whose keys binding `B` looks up.
+pub type KeysOf<B> = <<B as SchemaBinding>::Table as KeyedTable>::Keys;
+
 /// A binding whose table can be read by complete key instead of scanned.
-pub trait LookupBinding: SchemaBinding<Table: LookupTable> {
+pub trait LookupBinding: SchemaBinding<Table: KeyedTable> {
     /// The IDs one Boolean alternative of a selection can match, as a domain of
     /// the table's IDs. The engine looks the IDs up only when the union over all
     /// alternatives is a finite set ([`Domain::into_values`]) and every ID names a
@@ -97,7 +111,7 @@ pub trait LookupBinding: SchemaBinding<Table: LookupTable> {
     /// candidate cover: the query's predicate still applies to every record.
     fn lookup_ids(
         domains: &<Self::Schema as SelectionSchema>::Domains,
-    ) -> Domain<<Self::Table as LookupTable>::Id>;
+    ) -> Domain<<KeysOf<Self> as LookupTable>::Id>;
 }
 
 /// A stored key, with the partition key it's stored under.
@@ -293,6 +307,16 @@ impl<T: LookupTable> CursorScan<RecordsOf<T, LookupKeys<T>>> for ReadSnapshot {
             positioned: false,
             _table: std::marker::PhantomData,
         })
+    }
+}
+
+impl<T: LookupTable> LookupCursor<T> {
+    /// The snapshot the current record was read from.
+    pub(crate) fn snapshot(&self) -> Option<&ReadSnapshot> {
+        self.inner
+            .as_ref()
+            .filter(|_| self.positioned)
+            .map(|cursor| cursor.snapshot())
     }
 }
 

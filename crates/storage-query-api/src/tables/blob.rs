@@ -21,9 +21,8 @@ define_schema! {
     /// Blobs: large values, such as an invocation's output, stored once outside the journal or
     /// the invocation status, with a count of the references to them.
     ///
-    /// One row per blob; only `experimental-enable-write-blob-table` writes them. Query engine V2
-    /// shows the content of a journal entry stored in a blob only here: join
-    /// `sys_journal.content_blob_id = sys_blob.id`. Since v1.8.2.
+    /// One row per blob; only `experimental-enable-write-blob-table` writes them. A journal
+    /// entry stored in a blob names it in `sys_journal.content_blob_id`. Since v1.8.2.
     blob {
         name: "sys_blob",
         sharding: ShardingScheme::ByPartitionKey { is_leader_required: false },

@@ -143,7 +143,7 @@ use datafusion::physical_plan::PhysicalExpr;
 use restate_partition_store::Share;
 use restate_partition_store::index::{Lanes, ViewBinding};
 use restate_partition_store::invocation_status_table::SORTED_FETCH_KEY_BYTES;
-use restate_partition_store::lookup::{LookupBinding, LookupCandidates, LookupTable};
+use restate_partition_store::lookup::{KeysOf, LookupBinding, LookupCandidates, LookupTable};
 use restate_storage_api::vqueue_table::Stage;
 use restate_storage_query_api::scan::ReadDirection;
 use restate_storage_query_api::schema::index::{
@@ -1378,7 +1378,7 @@ pub(crate) fn select_lookup<B: LookupBinding>(
     else {
         return Ok(None);
     };
-    Ok(LookupCandidates::<B::Table>::prepare(&ids)
+    Ok(LookupCandidates::<KeysOf<B>>::prepare(&ids)
         .map(|keys| Box::new(KeyLookup(keys)) as Box<dyn PrimarySelection>))
 }
 
