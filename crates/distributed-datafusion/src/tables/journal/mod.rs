@@ -10,11 +10,13 @@
 
 //! `sys_journal` over both stored journal layouts, as two sources of one schema.
 
+use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use datafusion::catalog::TableProvider;
 
+use restate_partition_store::blob_table::WithBlobs;
 use restate_partition_store::journal_scan::{JournalTable, JournalV2Table};
 use restate_partition_store::lookup::LookupBinding;
 use restate_storage_api::Result;
@@ -25,7 +27,7 @@ use restate_storage_query_api::schema::RecordProgress;
 use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::selection::domain::Domain;
 use restate_storage_query_api::tables::journal::{
-    Journal, JournalColumn, JournalDomains, JournalView, named_journal_entries,
+    Journal, JournalColumn, JournalDomains, JournalRowWriter, JournalView, named_journal_entries,
 };
 use restate_storage_query_api::{PreparedRead, RowSink, SchemaBinding, Table};
 use restate_types::identifiers::{InvocationId, InvocationUuid, JournalEntryId, PartitionKey};
@@ -106,7 +108,13 @@ fn entry_id(partition_key: PartitionKey, uuid: InvocationUuid, index: u32) -> Jo
 }
 
 macro_rules! journal_binding {
-    ($binding:ident, $table:ty, $decode:expr, $write:path) => {
+    ($binding:ident {
+        table: $table:ty,
+        prepared_by: $physical:ty,
+        record: ($key:ident, $value:ident $(, $blobs:ident)?),
+        decode: $decode:expr,
+        write: $write:expr $(,)?
+    }) => {
         pub(crate) enum $binding {}
 
         impl SchemaBinding for $binding {
@@ -126,19 +134,19 @@ macro_rules! journal_binding {
             }
 
             fn prepare(selection: &Selection<Journal>) -> Result<PreparedRead<$table>> {
-                <$table>::prepare(selection)
+                <$physical>::prepare(selection).map(PreparedRead::of)
             }
 
             fn materialize(
-                (key, mut value): <Self::Table as Table>::Record<'_>,
+                ($key, mut $value $(, $blobs)?): <Self::Table as Table>::Record<'_>,
                 emit: &mut impl for<'a> FnMut(JournalView<'a>) -> ControlFlow<Result<()>>,
             ) -> ControlFlow<Result<()>> {
-                let decoded = key.decode_all().and_then(|key| {
+                let decoded = $key.decode_all().and_then(|key| {
                     let id = entry_id(key.partition_key, key.invocation_uuid, key.journal_index);
-                    Ok((id, ($decode)(&mut value)?))
+                    Ok((id, ($decode)(&mut $value)?))
                 });
                 match decoded {
-                    Ok((id, entry)) => emit(JournalView(&|row| $write(row, id, &entry))),
+                    Ok((id, entry)) => emit_row(emit, |row| ($write)(row, id, &entry)),
                     Err(error) => ControlFlow::Break(Err(error)),
                 }
             }
@@ -154,16 +162,40 @@ macro_rules! journal_binding {
     };
 }
 
-journal_binding!(
-    JournalV1Binding,
-    JournalTable,
-    |value: &mut &[u8]| JournalEntry::decode(value),
-    row::write_v1
-);
-journal_binding!(
-    JournalV2Binding,
-    JournalV2Table,
-    |value: &mut &[u8]| StoredEntry::decode(value)
+/// Emits the row `write` writes. The row writer can't fail, so a row that fails
+/// to be written, as when reading its blob fails, fails the read once emitted.
+fn emit_row(
+    emit: &mut impl for<'a> FnMut(JournalView<'a>) -> ControlFlow<Result<()>>,
+    write: impl Fn(&mut JournalRowWriter<'_>) -> Result<()>,
+) -> ControlFlow<Result<()>> {
+    let failed = Cell::new(None);
+    let emitted = emit(JournalView(&|row| {
+        if let Err(error) = write(row) {
+            failed.set(Some(error));
+        }
+    }));
+    match failed.into_inner() {
+        Some(error) => ControlFlow::Break(Err(error)),
+        None => emitted,
+    }
+}
+
+journal_binding!(JournalV1Binding {
+    table: JournalTable,
+    prepared_by: JournalTable,
+    record: (key, value),
+    decode: |value: &mut &[u8]| JournalEntry::decode(value),
+    write: |row: &mut JournalRowWriter<'_>, id, entry: &JournalEntry| {
+        row::write_v1(row, id, entry);
+        Ok(())
+    },
+});
+// An entry's content stored in a blob is read only for the columns showing it.
+journal_binding!(JournalV2Binding {
+    table: WithBlobs<JournalV2Table>,
+    prepared_by: JournalV2Table,
+    record: (key, value, blobs),
+    decode: |value: &mut &[u8]| StoredEntry::decode(value)
         .map(|entry| entry.0.try_into_inline().map_err(Box::new)),
-    row::write_v2
-);
+    write: |row: &mut JournalRowWriter<'_>, id, entry: &_| row::write_v2(row, id, entry, blobs),
+});

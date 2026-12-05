@@ -12,12 +12,14 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use prost::Message;
 
+use restate_partition_store::blob_table::put_raw_blob_record;
 use restate_partition_store::keys::{EncodeTableKey, KeyKind};
 use restate_partition_store::{PartitionStoreManager, journal_table, journal_table_v2};
 use restate_rocksdb::RocksDbManager;
 use restate_service_protocol::codec::ProtobufRawEntryCodec;
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::Transaction;
+use restate_storage_api::blob_table::WriteBlobTable;
 use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
 use restate_storage_api::journal_table_v2::WriteJournalTable as WriteJournalTableV2;
 use restate_storage_query_api::{QueryOptions, QuerySession};
@@ -277,10 +279,11 @@ async fn journal_matches_v1_and_id_lookups_skip_other_invocations() {
     );
 }
 
-/// An entry whose content is in a blob names the blob, as in V1. This engine doesn't read the
-/// blob: the entry's content columns stay NULL, while an inline entry's are filled.
+/// An entry whose content is in a blob names the blob, and both engines read the blob for the
+/// columns derived from the content, only when one of them is projected or filtered on: once the
+/// blob's record doesn't decode, only those queries fail. A released blob leaves them NULL.
 #[restate_core::test]
-async fn blob_stored_entries_name_their_blob() {
+async fn blob_stored_entries_show_their_content_when_projected() {
     RocksDbManager::init();
     let manager = PartitionStoreManager::create(true).await.unwrap();
     let mut store = manager
@@ -300,23 +303,69 @@ async fn blob_stored_entries_name_their_blob() {
     drop(tx);
 
     let [old, new] = differential_sessions(&manager).await;
-    let sql = "SELECT index, raw_length, content_blob_id FROM sys_journal ORDER BY index";
-    let expected = rows(old.as_ref(), sql).await;
+    let both = async |sql: &str| {
+        let expected = rows(old.as_ref(), sql).await;
+        assert_eq!(rows(new.as_ref(), sql).await, expected, "{sql}");
+        expected
+    };
+    let named =
+        both("SELECT index, raw_length, content_blob_id FROM sys_journal ORDER BY index").await;
     assert_eq!(
-        (expected[0][2].as_str(), expected[1][2].as_str()),
+        (named[0][2].as_str(), named[1][2].as_str()),
         (blob.to_string().as_str(), "")
     );
-    assert_eq!(rows(new.as_ref(), sql).await, expected);
-    // The inline entry's `content_blob_id` is NULL, not empty, in both engines.
+    // The inline entry's `content_blob_id` is NULL, not empty.
     let nulls = "SELECT index FROM sys_journal WHERE content_blob_id IS NULL";
-    assert_eq!(rows(old.as_ref(), nulls).await, [["1"]]);
-    assert_eq!(rows(new.as_ref(), nulls).await, [["1"]]);
-    assert_eq!(
-        rows(
-            new.as_ref(),
-            "SELECT raw IS NULL, entry_json IS NULL FROM sys_journal ORDER BY index"
-        )
-        .await,
-        [["true", "true"], ["false", "false"]]
+    assert_eq!(both(nulls).await, [["1"]]);
+    let content = "SELECT index, raw, entry_json, entry_lite_json, name FROM sys_journal \
+                   ORDER BY index";
+    let shown = both(content).await;
+    assert!(
+        shown.iter().flatten().all(|value| !value.is_empty()),
+        "hydrated: {shown:?}"
     );
+    // Looked up by key, as scanned.
+    let looked_up =
+        format!("SELECT index, raw, name FROM sys_journal WHERE id = '{id}' AND index = 0");
+    assert_eq!(
+        both(&looked_up).await,
+        [[
+            shown[0][0].clone(),
+            shown[0][1].clone(),
+            shown[0][4].clone()
+        ]],
+        "{looked_up}"
+    );
+
+    // Released, the blob has no content to show.
+    let mut tx = store.transaction();
+    tx.decrement_ref_count(blob, 1);
+    tx.commit().await.unwrap();
+    drop(tx);
+    let released = "SELECT raw IS NULL, name IS NULL FROM sys_journal WHERE index = 0";
+    assert_eq!(both(released).await, [["true", "true"]]);
+
+    let mut tx = store.transaction();
+    put_raw_blob_record(&mut tx, blob, &[0xff]).unwrap();
+    tx.commit().await.unwrap();
+    drop(tx);
+    for (engine, session) in [("v1", &old), ("v2", &new)] {
+        let unprojected = "SELECT index, entry_type, raw_length, content_blob_id FROM sys_journal";
+        assert_eq!(
+            rows(session.as_ref(), unprojected).await.len(),
+            2,
+            "{engine}: reads_no_blob"
+        );
+        for sql in [
+            "SELECT raw FROM sys_journal",
+            "SELECT index FROM sys_journal WHERE name = 'out'",
+        ] {
+            assert!(
+                query_error(session.as_ref(), sql)
+                    .await
+                    .contains("blob header is truncated"),
+                "{engine}: reads_the_blob: {sql}"
+            );
+        }
+    }
 }
