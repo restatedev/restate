@@ -2419,3 +2419,134 @@ fn metric(plan: &str, name: &str) -> Option<u64> {
         .unwrap_or(value.len());
     value[..digits].parse().ok()
 }
+
+/// A query naming an idempotent invocation's service, handler, key, scope and
+/// idempotency key, NULLs included, reads the statuses its derived IDs name by
+/// key: three for an unscoped service without a key, two for a keyed target, as
+/// it might be a workflow's run, one per scope. The rows are V1's, which scans,
+/// and a query leaving a column unnamed reads as before, with the same rows.
+#[restate_core::test]
+async fn idempotent_invocations_are_read_by_their_derived_ids() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let scope = restate_types::Scope::try_non_interned("tenant").unwrap();
+    let service = InvocationTarget::service("Svc", "run");
+    let invocations = [
+        (service.clone(), Some("a")),
+        (service.clone(), Some("b")),
+        (service.clone(), None),
+        (
+            InvocationTarget::virtual_object(
+                "Obj",
+                "k",
+                "add",
+                VirtualObjectHandlerType::Exclusive,
+            ),
+            Some("a"),
+        ),
+        (service.clone().with_scope(Some(scope)), Some("a")),
+        (
+            InvocationTarget::workflow("Wf", "k", "run", WorkflowHandlerType::Workflow),
+            Some("a"),
+        ),
+    ];
+    let mut tx = store.transaction();
+    let mut ids = Vec::new();
+    for (target, idempotency_key) in invocations {
+        let id = InvocationId::generate(&target, idempotency_key);
+        let mut metadata = InFlightInvocationMetadata::mock();
+        metadata.invocation_target = target;
+        metadata.idempotency_key = idempotency_key.map(Into::into);
+        tx.put_invocation_status(&id, &InvocationStatus::Invoked(metadata))
+            .unwrap();
+        ids.push(id.to_string());
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let [old, new] = differential_sessions(&manager).await;
+    let unscoped = "target_service_key IS NULL AND scope IS NULL";
+    for (condition, expected, looked_up) in [
+        (
+            format!("target_service_name = 'Svc' AND target_handler_name = 'run' AND {unscoped} AND idempotency_key = 'a'"),
+            vec![&ids[0]],
+            Some(3),
+        ),
+        (
+            format!("target_service_name = 'Svc' AND target_handler_name = 'run' AND {unscoped} AND idempotency_key IN ('a', 'b')"),
+            vec![&ids[0], &ids[1]],
+            Some(6),
+        ),
+        (
+            "target_service_name = 'Obj' AND target_handler_name = 'add' AND target_service_key = 'k' \
+             AND scope IS NULL AND idempotency_key = 'a'".to_owned(),
+            vec![&ids[3]],
+            Some(2),
+        ),
+        (
+            "target_service_name = 'Svc' AND target_handler_name = 'run' AND target_service_key IS NULL \
+             AND scope = 'tenant' AND idempotency_key = 'a'".to_owned(),
+            vec![&ids[4]],
+            Some(1),
+        ),
+        (
+            "target_service_name = 'Wf' AND target_handler_name = 'run' AND target_service_key = 'k' \
+             AND scope IS NULL AND idempotency_key = 'a'".to_owned(),
+            vec![&ids[5]],
+            Some(2),
+        ),
+        // Without the scope, any scope's ID could match: the statuses are read.
+        (
+            "target_service_name = 'Svc' AND target_handler_name = 'run' AND target_service_key IS NULL \
+             AND idempotency_key = 'a'".to_owned(),
+            vec![&ids[0], &ids[4]],
+            None,
+        ),
+        // An invocation without an idempotency key has a random ID.
+        (
+            format!("target_service_name = 'Svc' AND target_handler_name = 'run' AND {unscoped} \
+             AND (idempotency_key = 'a' OR idempotency_key IS NULL)"),
+            vec![&ids[0], &ids[2]],
+            None,
+        ),
+    ] {
+        let sql = format!("SELECT id FROM sys_invocation_status WHERE {condition} ORDER BY id");
+        let mut expected: Vec<_> = expected.into_iter().map(|id| vec![id.clone()]).collect();
+        expected.sort();
+        assert_eq!(rows(old.as_ref(), &sql).await, expected, "v1: {sql}");
+        assert_eq!(rows(new.as_ref(), &sql).await, expected, "v2: {sql}");
+        let plan = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert_eq!(metric(&plan, "requested_keys").filter(|keys| *keys > 0), looked_up, "{sql}\n{plan}");
+    }
+    // Through the view the UI reads too.
+    let view = format!(
+        "SELECT id FROM sys_invocation WHERE target_service_name = 'Svc' \
+         AND target_handler_name = 'run' AND {unscoped} AND idempotency_key = 'a'"
+    );
+    assert_eq!(
+        rows(old.as_ref(), &view).await,
+        [[ids[0].clone()]],
+        "v1: {view}"
+    );
+    assert_eq!(
+        rows(new.as_ref(), &view).await,
+        [[ids[0].clone()]],
+        "v2: {view}"
+    );
+    let plan = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {view}"))
+        .await
+        .concat()
+        .join("\n");
+    let statuses = plan
+        .lines()
+        .find(|line| line.contains("MultiGetExec: table=sys_invocation_status"))
+        .unwrap_or_else(|| panic!("looks_statuses_up: {view}\n{plan}"));
+    assert_eq!(metric(statuses, "keys"), Some(3), "{view}\n{plan}");
+}
