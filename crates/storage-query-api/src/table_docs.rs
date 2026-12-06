@@ -93,6 +93,8 @@ pub fn all_table_docs() -> Vec<TableDocs> {
         docs!(vqueue_entry_status::VqueueEntryStatus),
         docs!(vqueue_meta::VqueueMeta),
         sys_vqueues_table_docs(),
+        docs!(invocation_state::InvocationState),
+        docs!(invocation_status::InvocationStatus),
         sys_invocation_table_docs(),
     ]
 }
@@ -343,6 +345,12 @@ mod tests {
     #[test]
     fn every_table_is_documented_once_with_single_line_docs() {
         let tables = all_table_docs();
+        for name in ["sys_invocation_state", "sys_invocation_status"] {
+            assert!(
+                tables.iter().any(|table| table.name == name),
+                "{name} is documented"
+            );
+        }
         let mut names: Vec<_> = tables.iter().map(|table| table.name).collect();
         names.sort_unstable();
         names.dedup();
