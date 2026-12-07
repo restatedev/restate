@@ -23,7 +23,8 @@ use restate_storage_api::deduplication_table::{
     WriteDeduplicationTable,
 };
 use restate_storage_api::fsm_table::{
-    CachedEpochMetadata, CurrentReplicaSetState, ReadFsmTable, RestoreMarker, WriteFsmTable,
+    CachedEpochMetadata, CurrentReplicaSetState, OutboxGap, ReadFsmTable, RestoreMarker,
+    WriteFsmTable,
 };
 use restate_storage_api::outbox_table::{OutboxMessage, ReadOutboxTable, WriteOutboxTable};
 use restate_test_util::tempdir;
@@ -256,9 +257,14 @@ async fn partition_is_restored_from_its_pinned_snapshot() -> anyhow::Result<()> 
     let partition = plain
         .clone()
         .with_restore_point(restore_point(env.source.clone(), pinned.clone()));
+    let first_gap = OutboxGap {
+        start: OUTBOX_SEQ,
+        end: OUTBOX_SEQ + RESTORE_OUTBOX_JUMP,
+    };
     let restored_marker = Some(RestoreMarker {
         restore_id,
         restore_lsn: Lsn::new(101),
+        outbox_gaps: vec![first_gap],
     });
     let restored = (
         Some(Lsn::new(100)),
@@ -362,7 +368,7 @@ async fn partition_is_restored_from_its_pinned_snapshot() -> anyhow::Result<()> 
         restored_state(&mut store).await?,
         (
             Some(Lsn::new(150)),
-            restored.1,
+            restored.1.clone(),
             restored.2,
             restored.3,
             false
@@ -408,14 +414,15 @@ async fn partition_is_restored_from_its_pinned_snapshot() -> anyhow::Result<()> 
         restored_state(&mut store).await?,
         (
             Some(Lsn::new(200)),
-            restored.1,
+            restored.1.clone(),
             restored.2,
             restored.3,
             false
         )
     );
 
-    // A cluster that is restored from this one's snapshots prepares the store again.
+    // A cluster that is restored from this one's snapshots prepares the store again, and
+    // keeps the outbox indexes that the first restore skipped.
     let second_restore = RestoreId::new();
     let marker = recover_restored_store(&mut store, second_restore).await?;
     assert_eq!(
@@ -423,6 +430,13 @@ async fn partition_is_restored_from_its_pinned_snapshot() -> anyhow::Result<()> 
         RestoreMarker {
             restore_id: second_restore,
             restore_lsn: Lsn::new(201),
+            outbox_gaps: vec![
+                first_gap,
+                OutboxGap {
+                    start: OUTBOX_SEQ + RESTORE_OUTBOX_JUMP,
+                    end: OUTBOX_SEQ + 2 * RESTORE_OUTBOX_JUMP,
+                },
+            ],
         }
     );
     assert_eq!(
@@ -509,6 +523,10 @@ async fn restore_plan_pins_the_newest_snapshot_of_every_partition() -> anyhow::R
         Some(RestoreMarker {
             restore_id: plan.restore_id,
             restore_lsn: Lsn::new(21),
+            outbox_gaps: vec![OutboxGap {
+                start: OUTBOX_SEQ,
+                end: OUTBOX_SEQ + RESTORE_OUTBOX_JUMP,
+            }],
         })
     );
 

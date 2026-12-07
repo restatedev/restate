@@ -148,6 +148,16 @@ impl ProcessorRawContext {
             .set_enabled_features_in_memory(enabled_features);
     }
 
+    /// Makes the partition one of a cluster that was restored from partition snapshots,
+    /// without persisting it. Test-only.
+    #[cfg(test)]
+    pub fn set_restore_marker_in_memory(
+        &mut self,
+        restore_marker: restate_storage_api::fsm_table::RestoreMarker,
+    ) {
+        self.fsm_cache.set_restore_marker_in_memory(restore_marker);
+    }
+
     pub fn enabled_features(&self) -> &PersistedFeatures {
         self.fsm_cache.enabled_features()
     }

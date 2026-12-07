@@ -15,7 +15,8 @@ use tokio::sync::watch;
 use restate_limiter::RuleBook;
 use restate_partition_store::{PartitionStore, PartitionStoreTransaction};
 use restate_storage_api::fsm_table::{
-    CachedEpochMetadata, FsmPosition, PartitionDurability, ReadFsmTable, WriteFsmTable,
+    CachedEpochMetadata, FsmPosition, PartitionDurability, ReadFsmTable, RestoreMarker,
+    WriteFsmTable,
 };
 use restate_storage_api::{StorageError, Transaction};
 use restate_types::logs::{Lsn, SequenceNumber};
@@ -62,6 +63,10 @@ pub(super) struct Fsm {
     /// maintains it, and refreshed from that transaction for the processor's status.
     /// *Since v1.8.2*
     fsm_position: FsmPosition,
+    /// The marker of the restore that the store descends from. It is written before a
+    /// processor uses the store, and doesn't change while one runs.
+    /// *Since v1.8.2*
+    restore_marker: Option<RestoreMarker>,
 }
 
 impl Fsm {
@@ -78,7 +83,15 @@ impl Fsm {
             enabled_features,
             rule_book: Arc::new(RuleBook::default()),
             fsm_position: FsmPosition::new(Lsn::INVALID),
+            restore_marker: None,
         }
+    }
+
+    /// Makes the partition one of a cluster that was restored from partition snapshots,
+    /// without persisting it.
+    #[cfg(test)]
+    pub fn set_restore_marker_in_memory(&mut self, restore_marker: RestoreMarker) {
+        self.restore_marker = Some(restore_marker);
     }
 
     /// Overwrites the in-memory feature set without persisting it, mirroring the
@@ -88,10 +101,7 @@ impl Fsm {
         self.enabled_features = enabled_features;
     }
 
-    pub async fn create<S>(storage: &mut S) -> Result<Self, StorageError>
-    where
-        S: ReadFsmTable,
-    {
+    pub async fn create(storage: &mut PartitionStore) -> Result<Self, StorageError> {
         let min_restate_version = storage.get_min_restate_version().await?;
         let inbox_seq_number = storage.get_inbox_seq_number().await?;
         let enabled_features = storage.get_state_machine_features().await?;
@@ -111,6 +121,7 @@ impl Fsm {
             .get_fsm_position()
             .await?
             .unwrap_or_else(|| FsmPosition::new(last_applied_lsn));
+        let restore_marker = storage.get_restore_marker()?;
 
         let last_applied_lsn_watch = watch::Sender::new(last_applied_lsn);
         Ok(Self {
@@ -124,6 +135,7 @@ impl Fsm {
             durable_point,
             rule_book,
             fsm_position,
+            restore_marker,
         })
     }
 
@@ -258,6 +270,11 @@ impl FsmAccess for Fsm {
     #[inline]
     fn min_restate_version(&self) -> &SemanticRestateVersion {
         &self.min_restate_version
+    }
+
+    #[inline]
+    fn restore_marker(&self) -> Option<&RestoreMarker> {
+        self.restore_marker.as_ref()
     }
 
     #[inline]

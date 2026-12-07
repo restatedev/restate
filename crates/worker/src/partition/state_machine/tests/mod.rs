@@ -181,6 +181,25 @@ impl TestEnv {
         created_at: MillisSinceEpoch,
         lsn: Lsn,
     ) -> Vec<Action> {
+        self.try_apply_at(envelope, created_at, lsn).await.unwrap()
+    }
+
+    /// Applies the envelope like [`Self::apply`]. A command that the state machine refuses
+    /// leaves nothing behind.
+    pub async fn try_apply(
+        &mut self,
+        envelope: v2::Envelope<v2::Raw>,
+    ) -> Result<Vec<Action>, Error> {
+        self.try_apply_at(envelope, MillisSinceEpoch::now(), Lsn::OLDEST)
+            .await
+    }
+
+    async fn try_apply_at(
+        &mut self,
+        envelope: v2::Envelope<v2::Raw>,
+        created_at: MillisSinceEpoch,
+        lsn: Lsn,
+    ) -> Result<Vec<Action>, Error> {
         let mut transaction = self.storage.transaction();
         let mut action_collector = ActionCollector::default();
         let mut arena = BytesMut::new();
@@ -192,13 +211,12 @@ impl TestEnv {
             Some(&mut LeaderContext::new(NonZeroUsize::new(64 * 1024), None)),
             &mut arena,
         )
-        .await
-        .unwrap();
+        .await?;
 
         transaction.commit().await.unwrap();
         self.assert_invocations_match_entries();
 
-        action_collector
+        Ok(action_collector)
     }
 
     /// Once the partition has fully migrated to vqueues, every invocation has its
@@ -372,6 +390,14 @@ impl TestEnv {
     pub fn set_enabled_features(&mut self, features: PersistedFeatures) {
         self.processor.set_enabled_features_in_memory(features);
         self.migrated = false;
+    }
+
+    /// Makes the partition one of a cluster that was restored from partition snapshots.
+    pub fn set_restore_marker(
+        &mut self,
+        restore_marker: restate_storage_api::fsm_table::RestoreMarker,
+    ) {
+        self.processor.set_restore_marker_in_memory(restore_marker);
     }
 
     /// Enables `change` from the next record on, as a version barrier does, for a change that
