@@ -332,6 +332,40 @@ fn delete_journal<S: StorageAccess + WriteBlobTable>(
         }
     }
 
+    delete_journal_entries(storage, invocation_id, journal_length, content_blob_ids)
+}
+
+/// Like [`delete_journal`], but decodes each entry fully to pass it to `inspect`.
+fn delete_journal_inspecting<S: StorageAccess + WriteBlobTable, E: From<StorageError>>(
+    storage: &mut S,
+    invocation_id: &InvocationId,
+    journal_length: EntryIndex,
+    mut inspect: impl FnMut(&S, EntryIndex, StoredUnhydratedRawEntry) -> Result<(), E>,
+) -> Result<(), E> {
+    let _x = RocksDbReadPerfGuard::new("delete-journal");
+
+    let mut content_blob_ids = Vec::new();
+    for item in get_journal(storage, invocation_id, journal_length)? {
+        let (index, entry) = item?;
+        content_blob_ids.extend(entry.content_blob().map(|blob| blob.id));
+        inspect(storage, index, entry)?;
+    }
+
+    Ok(delete_journal_entries(
+        storage,
+        invocation_id,
+        journal_length,
+        content_blob_ids,
+    )?)
+}
+
+/// Deletes the entries and their indexes, and releases the blobs they reference.
+fn delete_journal_entries<S: StorageAccess + WriteBlobTable>(
+    storage: &mut S,
+    invocation_id: &InvocationId,
+    journal_length: EntryIndex,
+    content_blob_ids: Vec<BlobId>,
+) -> Result<()> {
     let mut key = write_journal_entry_key(invocation_id, 0);
     let k = &mut key;
     for journal_index in 0..journal_length {
@@ -942,6 +976,16 @@ impl WriteJournalTable for PartitionStoreTransaction<'_> {
         self.assert_partition_key(invocation_id)?;
         let _x = RocksDbReadPerfGuard::new("delete-journal");
         delete_journal(self, invocation_id, journal_length)
+    }
+
+    fn delete_journal_inspecting<E: From<StorageError>>(
+        &mut self,
+        invocation_id: &InvocationId,
+        journal_length: EntryIndex,
+        inspect: impl FnMut(&Self, EntryIndex, StoredUnhydratedRawEntry) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.assert_partition_key(invocation_id)?;
+        delete_journal_inspecting(self, invocation_id, journal_length, inspect)
     }
 }
 
