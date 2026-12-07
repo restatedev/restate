@@ -8700,6 +8700,7 @@ dependencies = [
  "pin-project",
  "prost",
  "rand 0.10.2",
+ "regex",
  "restate-clock",
  "restate-core",
  "restate-errors",
