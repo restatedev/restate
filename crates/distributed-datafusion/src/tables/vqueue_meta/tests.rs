@@ -31,7 +31,7 @@ use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{EntryTargetRef, HandlerRef, VQueueId};
 use restate_types::{LockName, Scope};
 
-use crate::mocks::{differential_sessions, rows, v2_session};
+use crate::mocks::{differential_sessions, read_rows, rows, v2_session};
 
 #[restate_core::test]
 async fn vqueue_metadata_matches_v1() {
@@ -419,16 +419,4 @@ async fn lock_names_find_their_partition() {
             "{sql}\n{analyzed}"
         );
     }
-}
-
-/// The rows the read of `table` in `analyzed`, an EXPLAIN ANALYZE, read.
-fn read_rows(analyzed: &str, table: &str) -> Option<u64> {
-    let read = analyzed
-        .lines()
-        .find(|line| line.contains(&format!("table={table}")))?;
-    let (_, read_rows) = read.split_once("read_rows=")?;
-    let digits = read_rows
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(read_rows.len());
-    read_rows[..digits].parse().ok()
 }

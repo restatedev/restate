@@ -101,6 +101,18 @@ pub(crate) fn put_output(
         .unwrap()
 }
 
+/// The rows the read of `table` in `analyzed`, an EXPLAIN ANALYZE, read.
+pub(crate) fn read_rows(analyzed: &str, table: &str) -> Option<u64> {
+    let read = analyzed
+        .lines()
+        .find(|line| line.contains(&format!("table={table}")))?;
+    let (_, read_rows) = read.split_once("read_rows=")?;
+    let digits = read_rows
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(read_rows.len());
+    read_rows[..digits].parse().ok()
+}
+
 /// A one-thread query IO pool for tests that read partition storage.
 pub(crate) fn query_io() -> QueryIoExecutor {
     QueryIoExecutor::new(NonZeroUsize::MIN)

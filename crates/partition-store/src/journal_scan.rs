@@ -193,15 +193,29 @@ macro_rules! journal_lookup {
 journal_lookup!(JournalTable, JournalV1Key, KeyKind::Journal);
 journal_lookup!(JournalV2Table, JournalV2Key, KeyKind::JournalV2);
 
+/// Journal reads by invocation and index, and by the blob holding an entry's
+/// content: a journal blob's ID holds its journal's partition key, so
+/// `content_blob_id = X` reads that partition key's entries instead of the
+/// partition's whole journal. Every entry referencing the blob shares that key,
+/// but not necessarily the index or invocation the blob was created for, so the
+/// condition stays residual.
 fn prepare_journal<K: PartitionKeyed>(
     selection: &Selection<Journal>,
 ) -> Result<(KeySelection<K>, SelectionPrecision)> {
     prepare_partition_keyed(
         selection,
-        &[JournalColumn::PartitionKey, JournalColumn::Id],
+        &[
+            JournalColumn::PartitionKey,
+            JournalColumn::Id,
+            JournalColumn::ContentBlobId,
+        ],
         |clause| match clause {
             JournalClause::PartitionKey(predicate) => Some(predicate.into()),
             JournalClause::Id(predicate) => Some(partition_keys(predicate)),
+            // An inline entry, whose `content_blob_id` is NULL, can be on any key.
+            JournalClause::ContentBlobId(predicate) => {
+                Some(Domain::from(predicate).try_map_values(|id| id.map(|id| id.partition_key())))
+            }
             _ => None,
         },
         |clause, literals| match clause {
