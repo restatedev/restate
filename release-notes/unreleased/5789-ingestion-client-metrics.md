@@ -14,15 +14,15 @@ Per client:
 - `restate_ingestion_client_memory_budget_bytes`: the in-flight memory budget.
 - `restate_ingestion_client_permit_waiters`: messages currently waiting for in-flight memory budget
   before they can be accepted for delivery.
-- `restate_ingestion_client_permit_wait_micros_total`: total time messages have spent waiting for
-  in-flight memory budget, in microseconds.
+- `restate_ingestion_client_permit_wait_millis_total`: total time messages have spent waiting for
+  in-flight memory budget, in milliseconds.
 
 Per client and target `partition_id`:
 - `restate_ingestion_client_memory_budget_in_use_bytes`: how much of the budget is held by messages
   the partition hasn't accepted yet. Sum by `client` for the total.
 - `restate_ingestion_client_acked_records_total`: messages the partition has accepted.
-- `restate_ingestion_client_rpcs_total` and `restate_ingestion_client_rpc_micros_total`: number and
-  total duration, in microseconds, of the requests sent to the partition. Divide the rate of the
+- `restate_ingestion_client_rpcs_total` and `restate_ingestion_client_rpc_millis_total`: number and
+  total duration, in milliseconds, of the requests sent to the partition. Divide the rate of the
   second by the rate of the first for the average response time. Both are labeled with `outcome`:
   `ack` if the partition accepted the messages, `error` otherwise (for example while leadership
   moves or the connection fails); failed requests are retried.
@@ -35,7 +35,7 @@ with a `for:` duration of about a minute so that they ignore short blips:
 - **Delivery stalled**: `permit_waiters > 0` while the rate of `acked_records_total`, summed per
   `client`, is about zero.
 - **Delivery saturated** (warning): budget in use summed per `client` is above 90% of the budget, or
-  the rate of `permit_wait_micros_total` stays above zero.
+  the rate of `permit_wait_millis_total` stays above zero.
 - **Partition stuck**: a partition has budget in use but its `acked_records_total` hasn't increased.
   A partition that is merely idle holds no budget, so it doesn't trigger the alert.
 

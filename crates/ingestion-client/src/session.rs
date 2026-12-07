@@ -8,12 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::{
-    mem,
-    num::NonZeroUsize,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{mem, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use dashmap::DashMap;
 use futures::{FutureExt, StreamExt, ready, stream};
@@ -32,6 +27,7 @@ use restate_types::{
     identifiers::PartitionId,
     net::ingest::{IngestRecord, IngestRequest, ResponseStatus},
     retries::RetryPolicy,
+    time::MillisSinceEpoch,
 };
 
 use crate::{
@@ -498,16 +494,14 @@ where
             };
 
             trace!("Sending ingest batch, len: {}", records.len());
-            // Use a monotonic `Instant` rather than `MillisSinceEpoch`: healthy RPCs often complete
-            // in under a millisecond, which the millisecond-resolution (and possibly stale) cached
-            // wall clock would record as 0, and a wall-clock step back would also collapse to 0.
-            let sent_at = Instant::now();
+            let sent_at = MillisSinceEpoch::now();
             let reply_rx = permit
                 .send_rpc(IngestRequest { records }, Some(self.partition.into()))
                 .expect("encoding version to match");
 
             let reply = reply_rx.await.map(|r| r.status);
-            self.metrics.record_response(&reply, sent_at.elapsed());
+            self.metrics
+                .record_response(&reply, MillisSinceEpoch::now().saturating_sub_ms(sent_at));
 
             match reply {
                 Ok(ResponseStatus::Ack) => {

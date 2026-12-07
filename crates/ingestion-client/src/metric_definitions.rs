@@ -8,24 +8,22 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::{
-    num::NonZeroUsize,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroUsize, sync::Arc};
 
 use metrics::{Counter, Gauge, Unit, counter, describe_counter, describe_gauge, gauge};
 
-use restate_types::{identifiers::PartitionId, net::ingest::ResponseStatus};
+use restate_types::{
+    identifiers::PartitionId, net::ingest::ResponseStatus, time::MillisSinceEpoch,
+};
 
 pub const INGESTION_CLIENT_MEMORY_BUDGET: &str = "restate.ingestion_client.memory_budget.bytes";
 pub const INGESTION_CLIENT_PERMIT_WAITERS: &str = "restate.ingestion_client.permit_waiters";
-pub const INGESTION_CLIENT_PERMIT_WAIT: &str = "restate.ingestion_client.permit_wait_micros.total";
+pub const INGESTION_CLIENT_PERMIT_WAIT: &str = "restate.ingestion_client.permit_wait_millis.total";
 pub const INGESTION_CLIENT_MEMORY_BUDGET_IN_USE: &str =
     "restate.ingestion_client.memory_budget_in_use.bytes";
 pub const INGESTION_CLIENT_ACKED_RECORDS: &str = "restate.ingestion_client.acked_records.total";
 pub const INGESTION_CLIENT_RPCS: &str = "restate.ingestion_client.rpcs.total";
-pub const INGESTION_CLIENT_RPC_DURATION: &str = "restate.ingestion_client.rpc_micros.total";
+pub const INGESTION_CLIENT_RPC_DURATION: &str = "restate.ingestion_client.rpc_millis.total";
 
 pub const CLIENT_LABEL: &str = "client";
 pub const PARTITION_ID_LABEL: &str = "partition_id";
@@ -44,7 +42,7 @@ pub(crate) fn describe_metrics() {
     );
     describe_counter!(
         INGESTION_CLIENT_PERMIT_WAIT,
-        Unit::Microseconds,
+        Unit::Milliseconds,
         "Accumulated time ingest requests spent blocked waiting for memory budget, added when a wait ends"
     );
     describe_gauge!(
@@ -64,7 +62,7 @@ pub(crate) fn describe_metrics() {
     );
     describe_counter!(
         INGESTION_CLIENT_RPC_DURATION,
-        Unit::Microseconds,
+        Unit::Milliseconds,
         "Accumulated round-trip time of ingest batch RPCs to the target partition, by outcome"
     );
 }
@@ -91,8 +89,13 @@ impl ClientMetrics {
 /// Tracks an ingest request blocked on the memory budget. It counts as a waiter until dropped,
 /// at which point its wait time is added to the accumulated wait. Dropping covers both a granted
 /// permit and a cancelled wait, so the waiters gauge can't leak.
+///
+/// Durations in this module are taken from the cached wall clock, which is cheaper to read than
+/// `Instant`. A single reading is only accurate to about a millisecond, but its staleness at the
+/// start and the end of a measurement is independent of the measured duration, so the error
+/// averages out in the `rate(duration) / rate(count)` averages these counters are meant for.
 pub(crate) struct PermitWait {
-    since: Instant,
+    since: MillisSinceEpoch,
     metrics: Arc<ClientMetrics>,
 }
 
@@ -100,8 +103,7 @@ impl PermitWait {
     pub fn new(metrics: Arc<ClientMetrics>) -> Self {
         metrics.permit_waiters.increment(1);
         Self {
-            // Monotonic, so a wall-clock step can't record a bogus wait.
-            since: Instant::now(),
+            since: MillisSinceEpoch::now(),
             metrics,
         }
     }
@@ -110,13 +112,9 @@ impl PermitWait {
 impl Drop for PermitWait {
     fn drop(&mut self) {
         self.metrics.permit_waiters.decrement(1);
-        self.metrics.permit_wait.increment(
-            self.since
-                .elapsed()
-                .as_micros()
-                .try_into()
-                .unwrap_or(u64::MAX),
-        );
+        self.metrics
+            .permit_wait
+            .increment(MillisSinceEpoch::now().saturating_sub_ms(self.since));
     }
 }
 
@@ -139,10 +137,9 @@ impl RpcMetrics {
         }
     }
 
-    fn record(&self, elapsed: Duration) {
+    fn record(&self, elapsed_ms: u64) {
         self.count.increment(1);
-        self.duration
-            .increment(elapsed.as_micros().try_into().unwrap_or(u64::MAX));
+        self.duration.increment(elapsed_ms);
     }
 }
 
@@ -174,10 +171,10 @@ impl SessionMetrics {
     }
 
     /// Records an ingest RPC under the outcome of its `reply`: `ack`, or `error` for anything else.
-    pub fn record_response<E>(&self, reply: &Result<ResponseStatus, E>, elapsed: Duration) {
+    pub fn record_response<E>(&self, reply: &Result<ResponseStatus, E>, elapsed_ms: u64) {
         match reply {
-            Ok(ResponseStatus::Ack) => self.ack.record(elapsed),
-            _ => self.error.record(elapsed),
+            Ok(ResponseStatus::Ack) => self.ack.record(elapsed_ms),
+            _ => self.error.record(elapsed_ms),
         }
     }
 }
