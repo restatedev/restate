@@ -11,6 +11,7 @@
 use datafusion::arrow::datatypes::DataType;
 
 use restate_storage_api::vqueue_table::Stage;
+use restate_types::Scope;
 use restate_types::identifiers::{InvocationId, PartitionKey};
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::EffectiveStatus;
@@ -187,5 +188,80 @@ define_schema! {
             /// Since v1.8.2.
             transitioned_at: MillisSinceEpoch => TimestampMillisecond,
         }
+        derive [derive_idempotent_ids]
     }
+}
+
+/// The most invocation IDs one alternative of a query derives from targets and
+/// idempotency keys ([`derive_idempotent_ids`]). Naming several services, handlers,
+/// keys, scopes or idempotency keys names their combinations, each with up to six
+/// IDs. Above this many, the alternative derives none and reads as it would without.
+pub const MAX_IDEMPOTENT_IDS: usize = 1_024;
+
+/// An invocation with an idempotency key has an ID derived from its target and the
+/// key ([`InvocationId::idempotent_candidates`]), so a query naming all of them,
+/// including a NULL key or scope, reads the statuses by ID instead of scanning:
+///
+/// ```sql
+/// SELECT * FROM sys_invocation_status
+/// WHERE target_service_name = 'Greeter' AND target_handler_name = 'greet'
+///   AND target_service_key IS NULL AND scope IS NULL AND idempotency_key = 'order-17'
+/// ```
+///
+/// Each combination derives up to six IDs: the unscoped invocations of a service
+/// without a key have one of three partition keys, and a workflow's run has an ID
+/// derived from the workflow and its key alone. An invocation without an
+/// idempotency key has a random ID, so an alternative that admits a NULL
+/// idempotency key, or leaves one of the columns unnamed, derives nothing.
+fn derive_idempotent_ids(domains: &mut InvocationStatusDomains) -> anyhow::Result<()> {
+    let (Some(services), Some(handlers), Some(keys), Some(scopes), Some(idempotency_keys)) = (
+        domains.target_service_name.clone().into_values(),
+        domains.target_handler_name.clone().into_values(),
+        domains.target_service_key.clone().into_values(),
+        domains.scope.clone().into_values(),
+        domains.idempotency_key.clone().into_values(),
+    ) else {
+        return Ok(());
+    };
+    let combinations = [
+        services.len(),
+        handlers.len(),
+        keys.len(),
+        scopes.len(),
+        idempotency_keys.len(),
+    ]
+    .into_iter()
+    .try_fold(6usize, usize::checked_mul);
+    if combinations.is_none_or(|ids| ids > MAX_IDEMPOTENT_IDS) {
+        return Ok(());
+    }
+    let Some(idempotency_keys) = idempotency_keys.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(());
+    };
+    let mut ids = Vec::new();
+    for scope in &scopes {
+        // No stored invocation has a scope that isn't valid.
+        let scope = match scope.as_deref().map(Scope::try_non_interned) {
+            None => None,
+            Some(Ok(scope)) => Some(scope),
+            Some(Err(_)) => continue,
+        };
+        for service in &services {
+            for handler in &handlers {
+                for key in &keys {
+                    for idempotency_key in &idempotency_keys {
+                        ids.extend(InvocationId::idempotent_candidates(
+                            scope.as_ref(),
+                            service,
+                            key.as_deref(),
+                            handler,
+                            idempotency_key,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    domains.id = std::mem::replace(&mut domains.id, Domain::empty()).intersect(Domain::values(ids));
+    Ok(())
 }

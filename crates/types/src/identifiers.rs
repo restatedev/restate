@@ -396,8 +396,9 @@ impl InvocationUuid {
     }
 
     pub fn generate(invocation_target: &InvocationTarget, idempotency_key: Option<&str>) -> Self {
-        let scope = invocation_target.scope();
-        const HASH_SEPARATOR: u8 = 0x2c;
+        let scope = invocation_target.scope().map(Scope::as_str);
+        let service_name = invocation_target.service_name();
+        let key = invocation_target.key().map(|key| key.as_ref());
 
         // --- Rules for deterministic ID (keep in sync with `is_deterministic`)
         // * If the target is _scoped_, use the scope name as part of the hash to avoid collision
@@ -405,65 +406,69 @@ impl InvocationUuid {
         // * If the target IS a workflow run, use workflow name + key
         // * If the target IS an idempotent request, use the idempotency scope + key
         // * If the target IS NEITHER an idempotent request or a workflow run, then just generate a random ulid
-
-        let id = match (idempotency_key, invocation_target.invocation_target_ty()) {
+        match (idempotency_key, invocation_target.invocation_target_ty()) {
             (_, InvocationTargetType::Workflow(WorkflowHandlerType::Workflow)) => {
-                // Workflow run
-                let mut hasher = Sha256::new();
-                hasher.update(b"wf");
-                if let Some(scope) = scope {
-                    hasher.update([HASH_SEPARATOR]);
-                    hasher.update(scope.as_bytes());
-                }
-                hasher.update([HASH_SEPARATOR]);
-                hasher.update(invocation_target.service_name());
-                hasher.update([HASH_SEPARATOR]);
-                hasher.update(
-                    invocation_target
-                        .key()
-                        .expect("Workflow targets MUST contain a key"),
-                );
-                let result = hasher.finalize();
-                let (int_bytes, _) = result.split_at(size_of::<u128>());
-                u128::from_be_bytes(
-                    int_bytes
-                        .try_into()
-                        .expect("Conversion after split can't fail"),
+                Self::workflow_run(
+                    scope,
+                    service_name,
+                    key.expect("Workflow targets MUST contain a key"),
                 )
             }
-            (Some(idempotency_key), _) => {
-                // Invocations with Idempotency key
-                let mut hasher = Sha256::new();
-                hasher.update(b"ik");
-                if let Some(scope) = scope {
-                    hasher.update([HASH_SEPARATOR]);
-                    hasher.update(scope.as_bytes());
-                }
-                hasher.update([HASH_SEPARATOR]);
-                hasher.update(invocation_target.service_name());
-                if let Some(key) = invocation_target.key() {
-                    hasher.update([HASH_SEPARATOR]);
-                    hasher.update(key);
-                }
-                hasher.update([HASH_SEPARATOR]);
-                hasher.update(invocation_target.handler_name());
-                hasher.update([HASH_SEPARATOR]);
-                hasher.update(idempotency_key);
-                let result = hasher.finalize();
-                let (int_bytes, _) = result.split_at(size_of::<u128>());
-                u128::from_be_bytes(
-                    int_bytes
-                        .try_into()
-                        .expect("Conversion after split can't fail"),
-                )
-            }
-            (_, _) => {
-                // Regular invocation
-                Ulid::generate().into()
-            }
-        };
+            (Some(idempotency_key), _) => Self::idempotent(
+                scope,
+                service_name,
+                key,
+                invocation_target.handler_name(),
+                idempotency_key,
+            ),
+            (_, _) => InvocationUuid(Ulid::generate().into()),
+        }
+    }
 
-        InvocationUuid(id)
+    /// The UUID of a workflow's run: a hash of the scope, the workflow and its key.
+    pub fn workflow_run(scope: Option<&str>, service_name: &str, key: &str) -> Self {
+        Self::hashed(b"wf", scope, [service_name, key])
+    }
+
+    /// The UUID of an invocation with an idempotency key that isn't a workflow's run: a hash of
+    /// the scope, the service, its key, the handler and the idempotency key.
+    pub fn idempotent(
+        scope: Option<&str>,
+        service_name: &str,
+        key: Option<&str>,
+        handler_name: &str,
+        idempotency_key: &str,
+    ) -> Self {
+        Self::hashed(
+            b"ik",
+            scope,
+            std::iter::once(service_name)
+                .chain(key)
+                .chain([handler_name, idempotency_key]),
+        )
+    }
+
+    /// The first 16 bytes of the SHA-256 of `prefix`, then of `scope` and each of `parts`, each
+    /// preceded by a separator.
+    fn hashed<'a>(
+        prefix: &[u8],
+        scope: Option<&'a str>,
+        parts: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        const HASH_SEPARATOR: u8 = 0x2c;
+        let mut hasher = Sha256::new();
+        hasher.update(prefix);
+        for part in scope.into_iter().chain(parts) {
+            hasher.update([HASH_SEPARATOR]);
+            hasher.update(part);
+        }
+        let result = hasher.finalize();
+        let (int_bytes, _) = result.split_at(size_of::<u128>());
+        InvocationUuid(u128::from_be_bytes(
+            int_bytes
+                .try_into()
+                .expect("Conversion after split can't fail"),
+        ))
     }
 }
 
@@ -699,6 +704,55 @@ impl InvocationId {
             partition_key,
             InvocationUuid::generate(invocation_target, idempotency_key),
         )
+    }
+
+    /// Every ID an invocation with idempotency key `idempotency_key` and this target can have.
+    /// [`Self::generate`] derives it from them, unless the invocation is a workflow's run, whose
+    /// ID derives from the workflow and its key alone. The partition key of an unscoped invocation
+    /// without a key depends on the cluster's sharding of idempotent invocations
+    /// ([`enable_controlled_idempotent_sharding`], [`enable_evenly_spaced_service_buckets`]): it's
+    /// one of the keys any of those choices gives it.
+    ///
+    /// The candidates are invocation IDs, not canonical ones: an idempotent invocation keeps its
+    /// ID when it runs again after being purged, with a new sequence number.
+    pub fn idempotent_candidates(
+        scope: Option<&Scope>,
+        service_name: &str,
+        key: Option<&str>,
+        handler_name: &str,
+        idempotency_key: &str,
+    ) -> Vec<Self> {
+        let partition_keys = match (scope, key) {
+            (Some(scope), _) => vec![scope.partition_key()],
+            (None, Some(key)) => vec![partitioner::HashPartitioner::compute_partition_key(key)],
+            (None, None) => {
+                let hashed = partitioner::HashPartitioner::compute_partition_key(idempotency_key);
+                let bucket = hashed % UNSCOPED_SERVICE_PARTITION_KEY_FANOUT;
+                vec![
+                    hashed,
+                    hashed_service_bucket_key(service_name, bucket),
+                    evenly_spaced_service_bucket_key(service_name, bucket),
+                ]
+            }
+        };
+        let scope = scope.map(Scope::as_str);
+        let uuids: Vec<_> = std::iter::once(InvocationUuid::idempotent(
+            scope,
+            service_name,
+            key,
+            handler_name,
+            idempotency_key,
+        ))
+        .chain(key.map(|key| InvocationUuid::workflow_run(scope, service_name, key)))
+        .collect();
+        partition_keys
+            .into_iter()
+            .flat_map(|partition_key| {
+                uuids
+                    .iter()
+                    .map(move |uuid| Self::from_parts(partition_key, *uuid))
+            })
+            .collect()
     }
 
     #[inline]
@@ -1761,6 +1815,52 @@ mod tests {
             InvocationId::generate(&invocation_target, Some(&idempotent_key)),
             InvocationId::generate(&invocation_target, Some(&idempotent_key))
         );
+    }
+
+    /// An invocation with an idempotency key has one of its candidate IDs, whatever its target,
+    /// and an unscoped one without a key whatever the cluster's sharding of idempotent
+    /// invocations: unsharded, hashed or evenly spaced buckets.
+    #[test]
+    fn idempotent_invocations_are_among_their_candidates() {
+        let scope = Scope::try_non_interned("tenant").unwrap();
+        let targets = [
+            InvocationTarget::service("Svc", "run"),
+            InvocationTarget::service("Svc", "run").with_scope(Some(scope.clone())),
+            InvocationTarget::virtual_object(
+                "Obj",
+                "k",
+                "add",
+                VirtualObjectHandlerType::Exclusive,
+            ),
+            InvocationTarget::workflow("Wf", "k", "run", WorkflowHandlerType::Workflow),
+            InvocationTarget::workflow("Wf", "k", "get", WorkflowHandlerType::Shared)
+                .with_scope(Some(scope)),
+        ];
+        for target in targets {
+            let candidates = InvocationId::idempotent_candidates(
+                target.scope(),
+                target.service_name(),
+                target.key().map(|key| key.as_ref()),
+                target.handler_name(),
+                "ik-1",
+            );
+            let id = InvocationId::generate(&target, Some("ik-1"));
+            assert!(
+                candidates.contains(&id),
+                "{target}: {id} not in {candidates:?}"
+            );
+            if target.scope().is_none() && target.key().is_none() {
+                let bucket = partitioner::HashPartitioner::compute_partition_key("ik-1")
+                    % UNSCOPED_SERVICE_PARTITION_KEY_FANOUT;
+                for sharded in [
+                    hashed_service_bucket_key("Svc", bucket),
+                    evenly_spaced_service_bucket_key("Svc", bucket),
+                ] {
+                    let id = InvocationId::from_parts(sharded, id.invocation_uuid());
+                    assert!(candidates.contains(&id), "{target}: sharded {id}");
+                }
+            }
+        }
     }
 
     #[test]

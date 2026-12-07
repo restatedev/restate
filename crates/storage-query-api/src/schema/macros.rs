@@ -669,6 +669,7 @@ macro_rules! define_schema {
             $(row: for<$row_lifetime:lifetime> $row_type:ty, append: $append:path,)?
             columns { $($columns:tt)* }
             $(internal { $($internal:tt)* })?
+            $(derive [$($hook:expr),* $(,)?])?
         }
     ) => {
         $crate::define_schema!(@require_sharding_columns $kind $($sharding_columns)?);
@@ -685,6 +686,7 @@ macro_rules! define_schema {
                 $(row: for<$row_lifetime> $row_type, append: $append,)?
                 columns { $($columns)* }
                 $(internal { $($internal)* })?
+                $(derive [$($hook),*])?
             }
         }
     };
@@ -698,6 +700,7 @@ macro_rules! define_schema {
             $(row: for<$row_lifetime:lifetime> $row_type:ty, append: $append:path,)?
             columns { $($columns:tt)* }
             $(internal { $($internal:tt)* })?
+            $(derive [$($hook:expr),*])?
         }
     ) => {
         $crate::schema::__private::paste! {
@@ -706,7 +709,7 @@ macro_rules! define_schema {
                 [<$schema:camel>], [<$schema:camel Row>], [<$schema:camel BatchBuilder>],
                 $name, $scheme, $sharding, $shard, [$(for<$row_lifetime> $row_type, $append)?], {
                     $($columns)*
-                } $(internal { $($internal)* })?
+                } $(internal { $($internal)* })? $(derive [$($hook),*])?
             );
             $(
                 impl $crate::schema::index::PrimarySchema for [<$schema:camel>] {}
@@ -1024,6 +1027,7 @@ macro_rules! define_schema {
               $column:ident: $native:ty => $arrow:ident $(:: $variant:ident)?),+ $(,)?
         }
         $(internal { $($(#[doc = $internal_doc:expr])* $internal:ident: $internal_type:ty),* $(,)? })?
+        $(derive [$($hook:expr),*])?
     ) => {
         $crate::define_schema! {
             $(#[doc = $doc])*
@@ -1033,6 +1037,7 @@ macro_rules! define_schema {
                   $column: $native => $crate::define_schema!(@data_type $arrow $(:: $variant)?),)+
                 $($($(#[doc = $internal_doc])* #[internal] $internal: $internal_type,)*)?
             }
+            $(derive [$($hook),*])?
         }
 
         #[derive(Debug, Clone)]
