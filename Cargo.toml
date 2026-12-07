@@ -157,10 +157,7 @@ datafusion = { version = "56.0.0", default-features = false, features = [
     "unicode_expressions",
     "recursive_protection",
 ] }
-# TODO: return to a crates.io release once a datafusion-functions-json release supports
-# DataFusion 56. Until then this is the head of the upgrade's pull request,
-# https://github.com/datafusion-contrib/datafusion-functions-json/pull/152, in our fork.
-datafusion-functions-json = { git = "https://github.com/restatedev/datafusion-functions-json", rev = "a8b8371e22066a5e6690e91a290b6866aac99983" }
+datafusion-functions-json = { version = "0.56.0" }
 datafusion-distributed = { version = "6.0.0", default-features = false }
 datafusion-proto = { version = "56.0.0", default-features = false }
 datafusion-sql = { version = "56.0.0", default-features = false }
