@@ -1172,6 +1172,8 @@ mod tests {
 
     #[restate_core::test]
     async fn opens_fence_register_retire_and_reset_indexes() {
+        // It reads the record of a job that a retention of 0 has expired.
+        records::testing::without_background_compactions();
         RocksDbManager::init();
         let manager = PartitionStoreManager::create(true).await.unwrap();
         let mut store = manager
@@ -2084,6 +2086,8 @@ mod backfill_tests {
 
     #[restate_core::test]
     async fn opening_settles_job_records_with_the_registry() {
+        // It reads the records of jobs that a retention of 0 has expired.
+        testing::without_background_compactions();
         RocksDbManager::init();
         let manager = PartitionStoreManager::create(true).await.unwrap();
         let mut store = manager
