@@ -8,6 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+mod canary;
 mod failure_detector;
 mod init;
 mod introspection;
@@ -64,7 +65,9 @@ use restate_types::protobuf::common::{
 };
 use restate_types::schema::Schema;
 use restate_types::{GenerationalNodeId, RestateVersion, Version, Versioned};
+use restate_worker_api::PartitionProcessorRpcClient;
 
+use self::canary::CanaryTask;
 use self::failure_detector::FailureDetector;
 use crate::init::NodeInit;
 use crate::network_server::NetworkServer;
@@ -158,6 +161,7 @@ pub struct Node {
     admin_role: Option<AdminRole<GrpcConnector>>,
     worker_role: Option<WorkerRole<GrpcConnector>>,
     ingress_role: Option<IngressRole<GrpcConnector>>,
+    canary: Option<CanaryTask<GrpcConnector>>,
     log_server: Option<LogServerService>,
     query_services: QueryServices,
     networking: Networking<GrpcConnector>,
@@ -464,6 +468,17 @@ impl Node {
             None
         };
 
+        let canary = config.common.canary_interval().map(|interval| {
+            CanaryTask::new(
+                PartitionProcessorRpcClient::new(
+                    networking.clone(),
+                    metadata.updateable_partition_table(),
+                    PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
+                ),
+                interval,
+            )
+        });
+
         let failure_detector = FailureDetector::new(
             &updateable_config.pinned().common.gossip,
             networking.clone(),
@@ -488,6 +503,7 @@ impl Node {
             admin_role,
             ingress_role,
             worker_role,
+            canary,
             log_server,
             query_services,
             server_builder,
@@ -694,6 +710,10 @@ impl Node {
 
         if let Some(admin_role) = self.admin_role {
             admin_role.start()?;
+        }
+
+        if let Some(canary) = self.canary {
+            TaskCenter::spawn(TaskKind::Disposable, "canary", canary.run())?;
         }
 
         let my_roles = my_node_config.roles;

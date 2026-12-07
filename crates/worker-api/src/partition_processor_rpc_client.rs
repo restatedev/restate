@@ -121,6 +121,26 @@ impl PartitionProcessorRpcClientError {
         }
     }
 
+    /// Returns true when the request didn't reach the partition's leader: it has none, or the
+    /// node it was routed to isn't (or no longer is) the leader.
+    pub fn is_not_leader(&self) -> bool {
+        match self {
+            PartitionProcessorRpcClientError::UnknownNode(_) => true,
+            PartitionProcessorRpcClientError::Rpc(err) => matches!(
+                err.source,
+                RpcErrorKind::Reply(
+                    RpcReplyError::ServiceNotFound
+                        | RpcReplyError::SortCodeNotFound
+                        | RpcReplyError::ServiceStopped
+                ) | RpcErrorKind::Processor(
+                    PartitionProcessorRpcError::NotLeader(_)
+                        | PartitionProcessorRpcError::LostLeadership(_)
+                )
+            ),
+            _ => false,
+        }
+    }
+
     fn as_metric_label(&self) -> &'static str {
         match self {
             PartitionProcessorRpcClientError::UnknownPartition(_)
@@ -297,7 +317,9 @@ where
         res
     }
 
-    async fn send_to_partition<R: PartitionProcessorRpc>(
+    /// Sends `request` to the leader of `partition_id`, skipping the partition key lookup and the
+    /// request metrics.
+    pub async fn send_to_partition<R: PartitionProcessorRpc>(
         &self,
         request_id: PartitionProcessorRpcRequestId,
         partition_id: PartitionId,

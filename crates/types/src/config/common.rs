@@ -519,6 +519,10 @@ fn default_require_client_auth() -> bool {
     false
 }
 
+fn default_canary_interval() -> FriendlyDuration {
+    FriendlyDuration::from_secs(15)
+}
+
 fn default_refresh_interval() -> NonZeroFriendlyDuration {
     NonZeroFriendlyDuration::from_secs_unchecked(3600)
 }
@@ -920,6 +924,19 @@ pub struct CommonOptions {
     #[serde(default)]
     hlc_max_drift: FriendlyDuration,
 
+    /// # Canary interval
+    ///
+    /// How often this node sends a canary to the leader of each partition. A canary writes a small
+    /// record to the partition's log and measures how long each step takes; the results are
+    /// exported as `restate.canary.*` metrics, labeled by partition. Partitions answer canaries
+    /// only once they have enabled them, see `experimental-enable-canary`.
+    ///
+    /// Set to `0` to disable canaries on this node. Changes require a restart.
+    ///
+    /// Since v1.8.2
+    #[serde(default = "default_canary_interval")]
+    canary_interval: FriendlyDuration,
+
     /// # Schema compression level
     ///
     /// Zstandard (zstd) compression level for schema data. It always applies
@@ -1265,8 +1282,8 @@ experimental! {
 
     /// # Accept synthetic canaries
     ///
-    /// When enabled, partitions accept the canaries sent through the ingress `/restate/canary`
-    /// endpoint. A partition turns this on when it next elects a leader with this option enabled.
+    /// When enabled, partitions accept the canaries that nodes send them every
+    /// `canary-interval`. A partition turns this on when it next elects a leader with this option enabled.
     /// Any leader turns it on regardless of this option once the partition requires v1.8.2
     /// anyway, for example for byte offsets.
     ///
@@ -1604,6 +1621,11 @@ impl CommonOptions {
         }
     }
 
+    /// The interval between two canaries to the same partition, or `None` if canaries are disabled.
+    pub fn canary_interval(&self) -> Option<Duration> {
+        (!self.canary_interval.is_zero()).then(|| self.canary_interval.to_std())
+    }
+
     pub fn schema_compression_level(&self) -> i32 {
         self.schema_compression_level.clamp(-22, 19)
     }
@@ -1668,6 +1690,7 @@ impl Default for CommonOptions {
             disable_config_sql_table: false,
             gossip: GossipOptions::default(),
             hlc_max_drift: FriendlyDuration::from_millis(5000),
+            canary_interval: default_canary_interval(),
             schema_compression_level: 1,
             experimental: Experimental::default(),
         }

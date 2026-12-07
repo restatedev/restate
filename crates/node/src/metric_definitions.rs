@@ -23,6 +23,20 @@ pub const GOSSIP_LONELY: &str = "restate.failure_detector.lonely";
 /// dimensioned by "state" (STATE_*)
 pub const GOSSIP_NODES: &str = "restate.failure_detector.nodes.total";
 
+// Canary metrics, dimensioned by "partition_id"
+/// dimensioned by "error_kind" (ERROR_KIND_*)
+pub const CANARY_ERRORS: &str = "restate.canary.errors.total";
+pub const CANARY_RPC_DEQUEUE: &str = "restate.canary.rpc_dequeue.us";
+pub const CANARY_WRITE_TO_READ: &str = "restate.canary.write_to_read.us";
+pub const CANARY_COMMIT: &str = "restate.canary.commit.us";
+pub const CANARY_TOTAL: &str = "restate.canary.total.us";
+pub const CANARY_ROUND_TRIP: &str = "restate.canary.round_trip.us";
+
+pub const ERROR_KIND_NOT_LEADER: &str = "not_leader";
+pub const ERROR_KIND_INTERNAL: &str = "internal";
+pub const ERROR_KIND_DISABLED: &str = "disabled";
+pub const ERROR_KIND_TIMEOUT: &str = "timeout";
+
 // Jemalloc memory statistics
 pub const JEMALLOC_ALLOCATED: &str = "restate.jemalloc.allocated.bytes";
 pub const JEMALLOC_ACTIVE: &str = "restate.jemalloc.active.bytes";
@@ -48,6 +62,37 @@ pub fn describe_metrics() {
     describe_gauge!(
         GOSSIP_NODES,
         "Number of nodes per node state, dimensioned by state"
+    );
+
+    describe_counter!(
+        CANARY_ERRORS,
+        Unit::Count,
+        "Number of failed canaries per partition, dimensioned by error_kind"
+    );
+    describe_gauge!(
+        CANARY_RPC_DEQUEUE,
+        Unit::Microseconds,
+        "Last canary's time from the leader's node receiving it to its processor dequeuing it"
+    );
+    describe_gauge!(
+        CANARY_WRITE_TO_READ,
+        Unit::Microseconds,
+        "Last canary's time from the leader proposing it to applying it"
+    );
+    describe_gauge!(
+        CANARY_COMMIT,
+        Unit::Microseconds,
+        "Last canary's time from being applied to the leader's reply, mostly the commit"
+    );
+    describe_gauge!(
+        CANARY_TOTAL,
+        Unit::Microseconds,
+        "Last canary's time from the leader receiving it to its reply"
+    );
+    describe_gauge!(
+        CANARY_ROUND_TRIP,
+        Unit::Microseconds,
+        "Last canary's time from this node sending it to receiving the reply"
     );
 
     // jemalloc memory statistics

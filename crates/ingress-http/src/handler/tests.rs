@@ -26,21 +26,17 @@ use tracing_test::traced_test;
 
 use super::ConnectInfo;
 use super::Handler;
-use super::canary::CanaryResponse;
 use super::health::HealthResponse;
 use super::lookup::LookupResponse;
 use super::mocks::*;
 use super::service_handler::*;
+use crate::MockRequestDispatcher;
 use crate::handler::error::X_RESTATE_ERROR_SOURCE;
 use crate::handler::responses::X_RESTATE_ID;
-use crate::{CanaryOutcome, MockRequestDispatcher};
 use restate_core::TestCoreEnv;
 use restate_test_util::{assert, assert_eq};
-use restate_types::GenerationalNodeId;
 use restate_types::errors::InvocationError;
-use restate_types::identifiers::{
-    IdempotencyId, InvocationId, LeaderEpoch, PartitionId, ServiceId, WithInvocationId,
-};
+use restate_types::identifiers::{IdempotencyId, InvocationId, ServiceId, WithInvocationId};
 use restate_types::invocation::client::{
     AttachInvocationResponse, GetInvocationOutputResponse, InvocationOutput,
     InvocationOutputResponse, SubmittedInvocationNotification,
@@ -50,9 +46,7 @@ use restate_types::invocation::{
     WorkflowHandlerType,
 };
 use restate_types::live::Live;
-use restate_types::logs::Lsn;
 use restate_types::net::address::SocketAddress;
-use restate_types::net::partition_processor::{CanaryResult, CanaryRpcResponse};
 use restate_types::schema::invocation_target::{
     InputContentType, InputRules, InputValidationRule, InvocationTargetMetadata,
     OutputContentTypeRule, OutputRules,
@@ -1668,105 +1662,4 @@ async fn scoped_virtual_object_allowed() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-}
-
-// -- /restate/canary ----------------------------------------------------------
-
-fn canary_request(body: serde_json::Value) -> Request<Full<Bytes>> {
-    hyper::Request::builder()
-        .uri("http://localhost/restate/canary")
-        .method(Method::POST)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
-        .unwrap()
-}
-
-/// A canary is routed to its partition and answered with the leader's latencies; invalid canaries
-/// are rejected before reaching a partition, and failures report the attempts.
-#[restate_core::test]
-#[traced_test]
-async fn canary() {
-    let mut dispatcher = MockRequestDispatcher::new();
-    dispatcher
-        .expect_canary()
-        .return_once(|canary, max_retries| {
-            assert_eq!(canary.partition_id, PartitionId::from(2));
-            assert_eq!(max_retries, 3);
-            ready(CanaryOutcome {
-                attempts: 2,
-                last_attempt: Duration::from_micros(150),
-                result: Ok(CanaryRpcResponse::Applied(CanaryResult {
-                    leader: Some(GenerationalNodeId::new(1, 1)),
-                    leader_epoch: LeaderEpoch::from(4),
-                    lsn: Lsn::from(10),
-                    rpc_dequeue_us: 2,
-                    write_to_read_us: 4,
-                    commit_us: 6,
-                    total_us: 21,
-                })),
-            })
-            .boxed()
-        });
-    let response = handle(
-        canary_request(serde_json::json!({"partition": 2})),
-        dispatcher,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response_bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let canary: CanaryResponse = serde_json::from_slice(&response_bytes).unwrap();
-    assert_eq!(canary.partition, PartitionId::from(2));
-    assert_eq!(canary.leader.as_deref(), Some("N1:1"));
-    assert_eq!(canary.leader_epoch, LeaderEpoch::from(4));
-    assert_eq!(canary.lsn, 10);
-    assert_eq!(canary.attempts, 2);
-    assert_eq!(canary.processor.commit_us, 6);
-    assert_eq!(canary.processor.total_us, 21);
-    assert_eq!(canary.ingress.transport_us, 150 - 21);
-
-    let response = handle(
-        canary_request(serde_json::json!({"partition": 999})),
-        MockRequestDispatcher::new(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-
-    let mut dispatcher = MockRequestDispatcher::new();
-    dispatcher.expect_canary().return_once(|_, max_retries| {
-        assert_eq!(max_retries, 0);
-        ready(CanaryOutcome {
-            attempts: 1,
-            last_attempt: Duration::ZERO,
-            result: Err(anyhow::anyhow!("not leader").into()),
-        })
-        .boxed()
-    });
-    let response = handle(
-        canary_request(serde_json::json!({"partition": 2, "maxRetries": 0})),
-        dispatcher,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let response_bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let message = String::from_utf8(response_bytes.to_vec()).unwrap();
-    assert!(
-        message.contains("after 1 attempt(s): not leader"),
-        "{message}"
-    );
-
-    let mut dispatcher = MockRequestDispatcher::new();
-    dispatcher.expect_canary().return_once(|_, _| {
-        ready(CanaryOutcome {
-            attempts: 1,
-            last_attempt: Duration::ZERO,
-            result: Ok(CanaryRpcResponse::Disabled),
-        })
-        .boxed()
-    });
-    let response = handle(
-        canary_request(serde_json::json!({"partition": 2})),
-        dispatcher,
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

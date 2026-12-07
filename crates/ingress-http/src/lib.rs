@@ -17,7 +17,6 @@ mod server;
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -29,8 +28,6 @@ use restate_types::invocation::client::{
 use restate_types::invocation::{InvocationQuery, InvocationRequest, InvocationResponse};
 use restate_types::journal_v2::Signal;
 use restate_types::net::address::SocketAddress;
-use restate_types::net::partition_processor::CanaryRpcResponse;
-use restate_types::partition_processor::requests::Canary;
 
 pub use rpc_request_dispatcher::InvocationClientRequestDispatcher;
 pub use server::{HyperServerIngress, IngressServerError};
@@ -66,16 +63,6 @@ impl ConnectInfo {
 pub enum RequestDispatcherError {
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
-}
-
-/// The outcome of probing a partition processor leader.
-#[derive(Debug)]
-pub struct CanaryOutcome {
-    /// How many times the canary was sent.
-    pub attempts: u32,
-    /// How long the last attempt took, from sending the canary to receiving its reply or error.
-    pub last_attempt: Duration,
-    pub result: Result<CanaryRpcResponse, RequestDispatcherError>,
 }
 
 /// Trait used by the invoker to dispatch requests to target partition processors.
@@ -125,13 +112,6 @@ pub trait RequestDispatcher {
         target_invocation: InvocationId,
         signal: Signal,
     ) -> impl Future<Output = Result<(), RequestDispatcherError>> + Send;
-
-    /// Sends a canary to the leader of a partition, retrying any error up to `max_retries` times.
-    fn canary(
-        &self,
-        canary: Canary,
-        max_retries: u32,
-    ) -> impl Future<Output = CanaryOutcome> + Send;
 }
 
 // Contains some mocks we use in unit tests in this crate
@@ -382,14 +362,6 @@ mod mocks {
             signal: Signal,
         ) -> impl Future<Output = Result<(), RequestDispatcherError>> + Send {
             MockRequestDispatcher::send_signal(self, target_invocation, signal)
-        }
-
-        fn canary(
-            &self,
-            canary: Canary,
-            max_retries: u32,
-        ) -> impl Future<Output = CanaryOutcome> + Send {
-            MockRequestDispatcher::canary(self, canary, max_retries)
         }
     }
 }

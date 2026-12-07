@@ -294,12 +294,6 @@ where
             }
             Ok(RequestType::Lookup)
         }
-        "canary" => {
-            if path_parts.next().is_some() {
-                return Err(HandlerError::BadRestateApiPath);
-            }
-            Ok(RequestType::Canary)
-        }
         _ => Err(HandlerError::NotFound),
     }
 }
