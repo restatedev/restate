@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use metrics::{SharedString, counter, gauge};
+use restate_util_time::DurationExt;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, trace};
 
@@ -99,7 +100,7 @@ impl<T: TransportConnect> CanaryTask<T> {
         let round_trip = gauge!(CANARY_ROUND_TRIP, "partition_id" => partition_label.clone());
 
         async move {
-            let mut ticker = tokio::time::interval(interval);
+            let mut ticker = tokio::time::interval(interval.add_jitter(0.2));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
