@@ -940,12 +940,12 @@ impl SourcePlan {
                 if lane != 0 {
                     return exec_err!("invalid node scan lane {lane}");
                 }
-                let stream = reader.scan(
+                let stream = reader.try_scan(
                     Arc::clone(&self.schema),
                     &[],
                     context.session_config().batch_size(),
                     self.descriptor.limit.map(|l| l as usize),
-                );
+                )?;
                 return Ok(Box::pin(LimitStream::new(
                     stream,
                     0,

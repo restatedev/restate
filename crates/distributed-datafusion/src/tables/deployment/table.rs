@@ -57,21 +57,39 @@ struct DeploymentMetadataScanner<DMR>(Live<DMR>);
 impl<DMR: DeploymentResolver + Versioned + Sync + Send + 'static> Scan
     for DeploymentMetadataScanner<DMR>
 {
+    fn check_ready(&self) -> datafusion::common::Result<()> {
+        if !self.0.pinned().valid() {
+            return Err(DataFusionError::External(Box::new(SchemaNotLoaded)));
+        }
+        Ok(())
+    }
+
     fn scan(
+        &self,
+        projection: SchemaRef,
+        filters: &[Expr],
+        batch_size: usize,
+        limit: Option<usize>,
+    ) -> SendableRecordBatchStream {
+        match self.try_scan(projection.clone(), filters, batch_size, limit) {
+            Ok(stream) => stream,
+            Err(err) => Box::pin(RecordBatchStreamAdapter::new(
+                projection,
+                futures::stream::once(std::future::ready(Err(err))),
+            )),
+        }
+    }
+
+    fn try_scan(
         &self,
         projection: SchemaRef,
         _filters: &[Expr],
         batch_size: usize,
         limit: Option<usize>,
-    ) -> SendableRecordBatchStream {
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
         let pinned = self.0.pinned();
         if !pinned.valid() {
-            return Box::pin(RecordBatchStreamAdapter::new(
-                projection,
-                futures::stream::once(std::future::ready(Err(DataFusionError::External(
-                    Box::new(SchemaNotLoaded),
-                )))),
-            ));
+            return Err(DataFusionError::External(Box::new(SchemaNotLoaded)));
         }
 
         let schema = projection.clone();
@@ -83,7 +101,7 @@ impl<DMR: DeploymentResolver + Versioned + Sync + Send + 'static> Scan
             for_each_state(schema, tx, rows, batch_size, limit).await;
             Ok(())
         });
-        stream_builder.build()
+        Ok(stream_builder.build())
     }
 }
 

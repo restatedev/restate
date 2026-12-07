@@ -268,7 +268,7 @@ impl ScanPartition for ScanToScanPartitionAdapter {
         _elapsed_compute: Time,
     ) -> anyhow::Result<SendableRecordBatchStream> {
         // Node-level scanners don't use partition-based predicates
-        Ok(self.0.scan(projection, &[], batch_size, limit))
+        Ok(self.0.try_scan(projection, &[], batch_size, limit)?)
     }
 }
 
