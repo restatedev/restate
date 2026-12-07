@@ -579,6 +579,7 @@ impl TableProvider for GenericTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        self.scanner.check_ready()?;
         let projected_schema = match projection {
             Some(p) => SchemaRef::new(self.schema.project(p)?),
             None => self.schema.clone(),
@@ -691,12 +692,12 @@ impl ExecutionPlan for GenericExecutionPlan {
     ) -> datafusion::common::Result<SendableRecordBatchStream> {
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
 
-        let inner = self.scanner.scan(
+        let inner = self.scanner.try_scan(
             self.projected_schema.clone(),
             &self.filters,
             context.session_config().batch_size(),
             self.limit,
-        );
+        )?;
 
         let metered = MeteredStream {
             inner,

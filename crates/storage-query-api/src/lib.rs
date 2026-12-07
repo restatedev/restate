@@ -80,6 +80,13 @@ pub trait QueryEngineTable: Any + Send + Sync + Clone + std::fmt::Debug + 'stati
 /// filters. [`scan::Scan`] executes prepared physical reads on query IO workers,
 /// lending storage records to typed consumers before they become Arrow batches.
 pub trait Scan: std::fmt::Debug + Send + Sync + 'static {
+    /// Checks whether the backing source is ready to answer queries (for example, that required
+    /// metadata has loaded). Called at planning time so even compound queries (`UNION ALL`,
+    /// joins) fail before emitting any rows.
+    fn check_ready(&self) -> datafusion::common::Result<()> {
+        Ok(())
+    }
+
     fn scan(
         &self,
         projection: SchemaRef,
@@ -87,4 +94,17 @@ pub trait Scan: std::fmt::Debug + Send + Sync + 'static {
         batch_size: usize,
         limit: Option<usize>,
     ) -> SendableRecordBatchStream;
+
+    /// Like [`Self::scan`], but allows failing synchronously before returning a stream (for
+    /// example, when required metadata has not been loaded yet) so execution fails before
+    /// emitting partial batches.
+    fn try_scan(
+        &self,
+        projection: SchemaRef,
+        filters: &[Expr],
+        batch_size: usize,
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        Ok(self.scan(projection, filters, batch_size, limit))
+    }
 }

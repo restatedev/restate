@@ -427,12 +427,12 @@ impl ExecutionPlan for NodeFanOutExecutionPlan {
         let inner: SendableRecordBatchStream = if target.is_local
             && let Some(local_scanner) = &self.local_scanner
         {
-            let inner = local_scanner.scan(
+            let inner = local_scanner.try_scan(
                 self.projected_schema.clone(),
                 &self.filters,
                 batch_size,
                 self.limit,
-            );
+            )?;
 
             Box::pin(
                 datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
