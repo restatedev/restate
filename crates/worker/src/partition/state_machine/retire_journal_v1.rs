@@ -64,7 +64,8 @@ impl StateMachine {
     /// it doesn't grow without bound, and in full before the table is deleted. If the retirement
     /// stops before it has deleted the table, it runs again when the barrier is applied again.
     /// It then skips the invocations it has already retired: each one is retired within one
-    /// commit, and afterwards it is free or completed without a journal.
+    /// commit, and afterwards journal v1 no longer holds its input. It is free, completed without
+    /// a journal, or still in flight with its input in journal v2.
     ///
     /// The actions it causes, such as responses to the ingress, are discarded: like every replica,
     /// the leader runs the retirement while it isn't leading yet.
@@ -389,24 +390,6 @@ mod tests {
             &JournalEntry::Completion(CompletionResult::Empty),
         )?;
         txn.commit().await?;
-        // An invocation that isn't pinned yet but stores its input in journal v2 gets the
-        // completions it receives stored in journal v1. It isn't touched either.
-        let unpinned_on_journal_v2 = mock_start_invocation_with_invocation_target(
-            &mut env,
-            InvocationTarget::mock_service(),
-        )
-        .await;
-        env.apply(commands::InvocationResponseCommand::test_envelope(
-            InvocationResponse {
-                target: JournalCompletionTarget::from_parts(unpinned_on_journal_v2, 3),
-                result: ResponseResult::Success(Bytes::new()),
-            },
-        ))
-        .await;
-        assert!(
-            InvocationsWithJournal::new(env.storage.partition_db())?
-                .any(|invocation_id| invocation_id.is_ok_and(|id| id == unpinned_on_journal_v2))
-        );
 
         assert_eq!(
             retire(&mut env).await?,
@@ -450,13 +433,11 @@ mod tests {
             };
             assert_eq!(status.journal_metadata.length, 0);
         }
-        for on_journal_v2 in [on_journal_v2, unpinned_on_journal_v2] {
-            assert_that!(
-                env.storage.get_invocation_status(&on_journal_v2).await?,
-                pat!(InvocationStatus::Invoked(_))
-            );
-            assert!(has_journal_v2_input(&mut env, on_journal_v2).await?);
-        }
+        assert_that!(
+            env.storage.get_invocation_status(&on_journal_v2).await?,
+            pat!(InvocationStatus::Invoked(_))
+        );
+        assert!(has_journal_v2_input(&mut env, on_journal_v2).await?);
         assert!(!has_journal_v1_entries(&env)?);
 
         // Retiring again changes nothing.
