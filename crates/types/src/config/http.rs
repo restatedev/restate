@@ -86,7 +86,7 @@ pub struct HttpOptions {
     ///
     /// Since v1.7.0
     ///
-    /// Default: 128
+    /// Default: 8
     pub http2_streams_per_connection_limit: NonZeroUsize,
 
     /// # HTTP/2 Idle Connection Timeout
@@ -204,7 +204,7 @@ impl Default for HttpOptions {
             no_proxy: None,
             connect_timeout: NonZeroFriendlyDuration::from_secs_unchecked(10),
             http2_initial_max_send_streams: None,
-            http2_streams_per_connection_limit: NonZeroUsize::new(128).unwrap(),
+            http2_streams_per_connection_limit: NonZeroUsize::new(8).unwrap(),
             http2_idle_connection_timeout: FriendlyDuration::from_secs(300),
             http2_max_connection_age: FriendlyDuration::from_secs(300),
             http2_max_connection_age_jitter: 0.1,

@@ -100,7 +100,7 @@ connection is immediately moved to `Closed` to prevent waiters from hanging.
 Each `Connection` has a `Concurrency` limiter (a custom async semaphore) that
 bounds the number of in-flight H2 streams. The initial limit is
 `initial_max_send_streams` (default 50) capped by
-`streams_per_connection_limit` (default 128). It is resized to the remote
+`streams_per_connection_limit` (default 8). It is resized to the remote
 peer's advertised `MAX_CONCURRENT_STREAMS`, again capped by
 `streams_per_connection_limit`, after the handshake and on every `poll_ready`.
 If the limit shrinks, waiting permits may be reclaimed; the affected requests
@@ -156,7 +156,7 @@ enum implements `AsyncRead + AsyncWrite`.
 |-----------------------------------|---------|-------------------------------------------------------------------------------|
 | `connection_saturation_threshold` | 0.7     | Stream utilization that triggers proactive expansion (`None` = disabled)      |
 | `initial_max_send_streams`        | 50      | Initial H2 stream concurrency per connection                                  |
-| `streams_per_connection_limit`    | 128     | Upper bound on per-connection streams, capping the peer's advertised limit    |
+| `streams_per_connection_limit`    | 8     | Upper bound on per-connection streams, capping the peer's advertised limit    |
 | `initial_stream_window_size`      | 2 MiB   | Initial per-stream receive flow-control window                                |
 | `initial_connection_window_size`  | 5 MiB   | Initial connection-level receive flow-control window                          |
 | `max_frame_size`                  | 16 KiB  | Largest H2 DATA frame payload accepted                                        |

@@ -49,8 +49,8 @@ pub struct PoolConfig {
     /// poorly with L4 load balancers because streams are not balanced across
     /// backends.
     ///
-    /// Default: 128
-    #[builder(default = NonZeroUsize::new(128).unwrap())]
+    /// Default: 8
+    #[builder(default = NonZeroUsize::new(8).unwrap())]
     pub(crate) streams_per_connection_limit: NonZeroUsize,
 
     /// Initial flow-control window (in bytes) for received data on each H2
@@ -120,7 +120,7 @@ impl Default for PoolConfig {
         Self {
             connection_saturation_threshold: Some(0.7f64),
             initial_max_send_streams: NonZeroU32::new(50).unwrap(),
-            streams_per_connection_limit: NonZeroUsize::new(128).unwrap(),
+            streams_per_connection_limit: NonZeroUsize::new(8).unwrap(),
             initial_stream_window_size: 2 * 1024 * 1024,
             initial_connection_window_size: 5 * 1024 * 1024,
             max_frame_size: 16 * 1024,

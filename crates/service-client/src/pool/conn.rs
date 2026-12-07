@@ -188,7 +188,7 @@ impl Default for ConnectionConfig {
     fn default() -> Self {
         Self {
             initial_max_send_streams: 50,
-            streams_per_connection_limit: 128,
+            streams_per_connection_limit: 8,
             initial_stream_window_size: 2 * 1024 * 1024,
             initial_connection_window_size: 5 * 1024 * 1024,
             max_frame_size: 16 * 1024,
