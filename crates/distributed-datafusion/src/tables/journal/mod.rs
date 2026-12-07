@@ -107,12 +107,23 @@ fn entry_id(partition_key: PartitionKey, uuid: InvocationUuid, index: u32) -> Jo
     JournalEntryId::from_parts(InvocationId::from_parts(partition_key, uuid), index)
 }
 
+/// A binding of one stored journal layout to `sys_journal`: `decode` decodes a
+/// record's entry, `header` takes its [`Header`](row::Header), and `write` writes
+/// its row. A record the sink's prefilter rejects on its header isn't written:
+/// no blob is read, nothing decoded further.
 macro_rules! journal_binding {
+    (@entry $key:ident, $value:ident, $decode:expr) => {
+        $key.decode_all().and_then(|key| {
+            let id = entry_id(key.partition_key, key.invocation_uuid, key.journal_index);
+            Ok((id, ($decode)(&mut $value)?))
+        })
+    };
     ($binding:ident {
         table: $table:ty,
         prepared_by: $physical:ty,
         record: ($key:ident, $value:ident $(, $blobs:ident)?),
         decode: $decode:expr,
+        header: $header:path,
         write: $write:expr $(,)?
     }) => {
         pub(crate) enum $binding {}
@@ -122,13 +133,20 @@ macro_rules! journal_binding {
             type Table = $table;
             type Materializer = ();
 
+            const PREFILTER_COLUMNS: &'static [JournalColumn] = row::PREFILTER_COLUMNS;
+
             fn materialize_next(
-                record: <Self::Table as Table>::Record<'_>,
+                ($key, mut $value $(, $blobs)?): <Self::Table as Table>::Record<'_>,
                 _: &mut (),
                 emit: &mut impl RowSink<Journal>,
             ) -> Result<RecordProgress> {
-                if let ControlFlow::Break(result) = Self::materialize_projected(record, emit) {
-                    result?;
+                let (id, entry) = journal_binding!(@entry $key, $value, $decode)?;
+                if emit.admits(|prefilter| $header(id, &entry).row().matches(prefilter)) {
+                    let emitted =
+                        emit_row(&mut |view| emit.append(view), |row| ($write)(row, id, &entry));
+                    if let ControlFlow::Break(result) = emitted {
+                        result?;
+                    }
                 }
                 Ok(RecordProgress::Done)
             }
@@ -141,11 +159,7 @@ macro_rules! journal_binding {
                 ($key, mut $value $(, $blobs)?): <Self::Table as Table>::Record<'_>,
                 emit: &mut impl for<'a> FnMut(JournalView<'a>) -> ControlFlow<Result<()>>,
             ) -> ControlFlow<Result<()>> {
-                let decoded = $key.decode_all().and_then(|key| {
-                    let id = entry_id(key.partition_key, key.invocation_uuid, key.journal_index);
-                    Ok((id, ($decode)(&mut $value)?))
-                });
-                match decoded {
+                match journal_binding!(@entry $key, $value, $decode) {
                     Ok((id, entry)) => emit_row(emit, |row| ($write)(row, id, &entry)),
                     Err(error) => ControlFlow::Break(Err(error)),
                 }
@@ -185,6 +199,7 @@ journal_binding!(JournalV1Binding {
     prepared_by: JournalTable,
     record: (key, value),
     decode: |value: &mut &[u8]| JournalEntry::decode(value),
+    header: row::Header::v1,
     write: |row: &mut JournalRowWriter<'_>, id, entry: &JournalEntry| {
         row::write_v1(row, id, entry);
         Ok(())
@@ -197,5 +212,6 @@ journal_binding!(JournalV2Binding {
     record: (key, value, blobs),
     decode: |value: &mut &[u8]| StoredEntry::decode(value)
         .map(|entry| entry.0.try_into_inline().map_err(Box::new)),
+    header: row::Header::v2,
     write: |row: &mut JournalRowWriter<'_>, id, entry: &_| row::write_v2(row, id, entry, blobs),
 });
