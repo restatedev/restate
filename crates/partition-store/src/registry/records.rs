@@ -537,7 +537,23 @@ pub(crate) fn get_registry(db: &PartitionDb) -> Result<Option<Registry>, Storage
 /// observe what a commit wrote.
 #[cfg(test)]
 pub(crate) mod testing {
+    use restate_types::config::{Configuration, RocksDbOptionsBuilder};
+
     use super::*;
+
+    /// Turns off RocksDB's background compactions for the stores opened from now
+    /// on. A compaction removes a job record once it expired by the wall clock
+    /// ([`compaction_filter`]), and a retention of 0 expires a finished job as
+    /// soon as it's written: without this, a test reading such a record finds it
+    /// or not depending on whether RocksDB compacted in between.
+    pub(crate) fn without_background_compactions() {
+        let mut config = Configuration::pinned().as_ref().clone();
+        config.worker.storage.rocksdb = RocksDbOptionsBuilder::default()
+            .rocksdb_disable_auto_compactions(Some(true))
+            .build()
+            .unwrap();
+        Configuration::set(config);
+    }
 
     /// Adds to `batch` the registry and the walks as the only walks of `db`,
     /// deleting the others, whether or not they would load.
