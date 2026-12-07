@@ -73,7 +73,13 @@ mod row_tests;
 /// storage, row materialization, and Arrow representation. [`LogicalSchema`] adds
 /// typed targeting, a row family, and its query adapter. Physical tables have their own contract;
 /// [`SchemaBinding`] connects their records to a logical schema when reading.
-pub trait SelectionSchema {
+pub trait SelectionSchema
+where
+    // A selection travels with the read it prepares, such as a prefilter
+    // ([`RowSink::admits`](crate::RowSink::admits)), to the thread that runs it.
+    // Every selection is `Send` and `Sync`; this tells generic code so.
+    <Self::Column as enum_map::Enum>::Array<Vec<Self::Clause>>: Send + Sync,
+{
     /// Logical column identities, independent of physical key positions.
     type Column: enum_map::Enum + Copy + Eq + 'static;
 

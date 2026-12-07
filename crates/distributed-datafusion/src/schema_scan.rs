@@ -25,11 +25,12 @@ use datafusion::physical_plan::stream::RecordBatchReceiverStream;
 use restate_partition_store::ReadSnapshot;
 use restate_partition_store::lookup::{KeysOf, LookupBinding, LookupKeys};
 use restate_storage_query_api::scan::CursorScan;
-use restate_storage_query_api::selection::{self, Selection};
+use restate_storage_query_api::selection::{self, Selection, SelectionPrecision};
 use restate_storage_query_api::{LogicalSchema, PreparedRead, RecordsOf, SchemaBinding};
 
 use crate::access::PrimaryRead;
 use crate::batches::{BatchSink, Batches, read_binding_into, read_lookup_into};
+use crate::distributed::emission::prefilter;
 use crate::table_providers::{
     PartitionReadContext, PreparedPartitionRead, ReadMetrics, ScanPartition,
 };
@@ -60,11 +61,49 @@ impl<B: SchemaBinding> SchemaScanner<B> {
         limit: Option<usize>,
     ) -> anyhow::Result<BoundSchemaRead<B>> {
         let prepared = B::prepare(&compile_selection::<B::Schema>(predicate.as_ref())?)?;
+        // An exact request reads only records that meet every compiled condition,
+        // none of which a prefilter would reject.
+        let prefilter = match prepared.precision() {
+            SelectionPrecision::Exact => None,
+            SelectionPrecision::Inexact => binding_prefilter::<B>(predicate.as_ref(), &projection)?,
+        };
         Ok(BoundSchemaRead {
             projection,
             prepared,
+            prefilter,
             limit,
         })
+    }
+}
+
+/// The prefilter of a read through binding `B` ([`prefilter`]), on its
+/// [`PREFILTER_COLUMNS`](SchemaBinding::PREFILTER_COLUMNS).
+fn binding_prefilter<B: SchemaBinding>(
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+    projection: &SchemaRef,
+) -> anyhow::Result<Option<Arc<Selection<B::Schema>>>> {
+    Ok(prefilter::<B::Schema>(predicate, projection, B::PREFILTER_COLUMNS, &[])?.map(Arc::new))
+}
+
+/// The batches of a read with `prefilter`, which counts the records it rejects.
+fn batches<S: LogicalSchema>(
+    projection: SchemaRef,
+    batch_size: usize,
+    limit: Option<usize>,
+    prefilter: Option<&Arc<Selection<S>>>,
+    metrics: &ReadMetrics,
+) -> Batches<S> {
+    let batches = Batches::new(
+        projection,
+        batch_size,
+        limit,
+        metrics.elapsed_compute.clone(),
+    );
+    match prefilter {
+        Some(prefilter) => {
+            batches.with_prefilter(Arc::clone(prefilter), metrics.counter("prefilter_rejected"))
+        }
+        None => batches,
     }
 }
 
@@ -111,6 +150,7 @@ where
 struct BoundSchemaRead<B: SchemaBinding> {
     projection: SchemaRef,
     prepared: PreparedRead<B::Table>,
+    prefilter: Option<Arc<Selection<B::Schema>>>,
     limit: Option<usize>,
 }
 
@@ -146,22 +186,20 @@ where
         let prepared = self.prepared.clone();
         let schema = Arc::clone(&self.projection);
         let limit = self.limit;
-        let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&schema), 1);
+        let batches = batches(
+            Arc::clone(&schema),
+            batch_size,
+            limit,
+            self.prefilter.as_ref(),
+            &metrics,
+        );
+        let mut stream = RecordBatchReceiverStream::builder(schema, 1);
         let tx = stream.tx();
         stream.spawn(async move {
             if limit == Some(0) {
                 return Ok(());
             }
-            read_binding_into::<B>(
-                store,
-                &executor,
-                &prepared,
-                BatchSink::new(
-                    Batches::<B::Schema>::new(schema, batch_size, limit, metrics.elapsed_compute),
-                    tx,
-                ),
-            )
-            .await
+            read_binding_into::<B>(store, &executor, &prepared, BatchSink::new(batches, tx)).await
         });
         Ok(stream.build())
     }
@@ -207,6 +245,7 @@ where
             PrimaryRead::MultiGet(keys) => {
                 keys.validate()?;
                 Arc::new(BoundLookupRead::<B> {
+                    prefilter: binding_prefilter::<B>(predicate.as_ref(), &projection)?,
                     projection,
                     keys: Arc::new(LookupKeys::decode(keys.len(), &keys.encoded)?),
                     limit,
@@ -220,6 +259,7 @@ where
 struct BoundLookupRead<B: LookupBinding> {
     projection: SchemaRef,
     keys: Arc<LookupKeys<KeysOf<B>>>,
+    prefilter: Option<Arc<Selection<B::Schema>>>,
     limit: Option<usize>,
 }
 
@@ -261,22 +301,20 @@ where
         let keys = Arc::clone(&self.keys);
         let schema = Arc::clone(&self.projection);
         let limit = self.limit;
-        let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&schema), 1);
+        let batches = batches(
+            Arc::clone(&schema),
+            batch_size,
+            limit,
+            self.prefilter.as_ref(),
+            &metrics,
+        );
+        let mut stream = RecordBatchReceiverStream::builder(schema, 1);
         let tx = stream.tx();
         stream.spawn(async move {
             if limit == Some(0) {
                 return Ok(());
             }
-            read_lookup_into::<B>(
-                store,
-                &executor,
-                keys,
-                BatchSink::new(
-                    Batches::<B::Schema>::new(schema, batch_size, limit, metrics.elapsed_compute),
-                    tx,
-                ),
-            )
-            .await
+            read_lookup_into::<B>(store, &executor, keys, BatchSink::new(batches, tx)).await
         });
         Ok(stream.build())
     }

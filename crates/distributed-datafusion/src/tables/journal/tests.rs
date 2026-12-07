@@ -36,7 +36,7 @@ use restate_types::sharding::KeyRange;
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::time::MillisSinceEpoch;
 
-use crate::mocks::{differential_sessions, enable_journal_blobs, put_output, read_rows, rows};
+use crate::mocks::{differential_sessions, enable_journal_blobs, put_output, read_metric, rows};
 
 fn key(key: impl EncodeTableKey) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(key.serialized_length());
@@ -194,6 +194,39 @@ async fn journal_matches_v1_and_id_lookups_skip_other_invocations() {
         rows(new.as_ref(), "SELECT COUNT(*) FROM sys_journal").await,
         [["13"]]
     );
+    // V2 checks an entry's header columns before building its row, as the row
+    // shows them: every value of each finds the entries V1 finds, of every kind.
+    let mut filters = vec![
+        "completed".to_owned(),
+        "NOT completed".to_owned(),
+        "appended_at > '2023-11-14T22:13:20Z'".to_owned(),
+    ];
+    for column in [
+        "version",
+        "entry_type",
+        "completed",
+        "appended_at",
+        "raw_length",
+        "content_blob_id",
+    ] {
+        filters.push(format!("{column} IS NULL"));
+    }
+    for (column, quote) in [("version", ""), ("entry_type", "'"), ("raw_length", "")] {
+        let values =
+            format!("SELECT DISTINCT {column} FROM sys_journal WHERE {column} IS NOT NULL");
+        for value in rows(old.as_ref(), &values).await.concat() {
+            filters.push(format!("{column} = {quote}{value}{quote}"));
+        }
+    }
+    assert!(filters.len() > 15, "{filters:?}");
+    for filter in filters {
+        let sql = format!("SELECT id, index FROM sys_journal WHERE {filter} ORDER BY id, index");
+        assert_eq!(
+            rows(new.as_ref(), &sql).await,
+            rows(old.as_ref(), &sql).await,
+            "{sql}"
+        );
+    }
 
     // Complete entries are looked up: `keys=` is the number of entries each layout
     // fetches. A range of indexes reads the invocations' journals instead.
@@ -368,13 +401,25 @@ async fn blob_stored_entries_show_their_content_when_projected() {
             );
         }
     }
+    // V2 rejects the entry on its header before reading its blob, unless any
+    // condition could fail: a rejected entry must still meet it, as in V1.
+    let inline = "SELECT index, raw IS NULL FROM sys_journal WHERE content_blob_id IS NULL";
+    assert_eq!(rows(new.as_ref(), inline).await, [["1", "false"]]);
+    let fallible = format!("{inline} AND length(entry_type) > 0");
+    assert!(
+        query_error(new.as_ref(), &fallible)
+            .await
+            .contains("blob header is truncated"),
+        "{fallible}"
+    );
 }
 
 /// A journal blob's ID holds its journal's partition key: the entry found by its
 /// blob is read with that key's entries, not with the partition's whole journal.
 /// Only the key: another entry may reference the blob at another index. An
-/// inline entry, NULL, can be on any key, and is read as before. The rows are
-/// V1's.
+/// inline entry, NULL, can be on any key, and is read as before. Of the entries
+/// read, the prefilter rejects the others on their headers, so only the found
+/// ones become rows. The rows are V1's.
 #[restate_core::test]
 async fn blob_ids_narrow_journal_reads_to_their_entries() {
     RocksDbManager::init();
@@ -403,24 +448,28 @@ async fn blob_ids_narrow_journal_reads_to_their_entries() {
     drop(tx);
 
     let [old, new] = differential_sessions(&manager).await;
+    // The entries read, as rows and as records the prefilter rejected.
     let read = async |sql: &str| {
         let plan = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
             .await
             .concat()
             .join("\n");
-        read_rows(&plan, "sys_journal.v2").unwrap_or_else(|| panic!("{plan}"))
+        let metric = |name| {
+            read_metric(&plan, "sys_journal.v2", name).unwrap_or_else(|| panic!("{name}: {plan}"))
+        };
+        (metric("read_rows"), metric("prefilter_rejected"))
     };
     for (sql, entries, reads) in [
         (
             format!("SELECT id, index FROM sys_journal WHERE content_blob_id = '{blob}'"),
             1,
-            5,
+            (1, 4),
         ),
         (
             "SELECT id, index FROM sys_journal WHERE content_blob_id IS NULL ORDER BY id, index"
                 .to_owned(),
             7,
-            8,
+            (7, 1),
         ),
     ] {
         let expected = rows(old.as_ref(), &sql).await;
