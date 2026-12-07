@@ -39,7 +39,7 @@ bytes = { workspace = true }
 bytestring = { workspace = true }
 codederror = { workspace = true }
 dashmap = { workspace = true }
-datafusion = { workspace = true }
+datafusion = { workspace = true, features = ["sql"] }
 datafusion-functions-json = { workspace = true }
 datafusion-proto = { workspace = true }
 derive_more = { workspace = true, features = ["debug"] }
