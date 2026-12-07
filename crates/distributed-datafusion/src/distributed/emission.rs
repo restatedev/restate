@@ -25,6 +25,10 @@
 //! evaluated: DataFusion may evaluate a conjunction's right side only on the
 //! rows its left side keeps, so dropping rows earlier could skip, or newly
 //! reach, an error.
+//!
+//! A read may also check part of the predicate before it even builds a row:
+//! the conjuncts on the columns its records hold cheaply, its [`prefilter`].
+//! The same rule applies, to the whole predicate.
 
 use std::sync::Arc;
 
@@ -35,6 +39,12 @@ use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
 };
 use datafusion::physical_expr::utils::reassign_expr_columns;
+use datafusion::physical_expr::{conjunction_opt, split_conjunction};
+
+use restate_storage_query_api::LogicalSchema;
+use restate_storage_query_api::selection::Selection;
+
+use crate::schema_scan::compile_selection;
 
 /// `predicate`, rebound to `schema` by column name, if all of it is in the safe
 /// subset: Boolean, columns named once in `schema`, and only the expressions
@@ -58,6 +68,66 @@ pub(crate) fn emission_filter(
     }
     let rebound = reassign_expr_columns(Arc::clone(predicate), schema).ok()?;
     (safe(&rebound, schema)? == DataType::Boolean).then_some(rebound)
+}
+
+/// The prefilter of a read whose records hold the `covered` columns before
+/// their rows are built: the conjuncts of `predicate` that read only those,
+/// compiled into the selection each record is checked against
+/// ([`RowSink::admits`]). Every row the predicate keeps passes it.
+///
+/// `None` unless all of `predicate` is in the safe subset
+/// ([`emission_filter`]): a record the prefilter rejects is never built, so
+/// the plan never evaluates the rest of the predicate on it, which must not
+/// skip an error. `None` too if no conjunct reads a column outside
+/// `navigated`, whose conditions the read's navigation applies already, or
+/// if none compiles. For example, for `sys_journal`, which covers
+/// `content_blob_id` and `entry_type` but neither `name` nor `id`:
+///
+/// ```text
+/// content_blob_id = 'blob_1…' AND entry_type = 'Command: Output'   both
+/// content_blob_id = 'blob_1…' AND name = 'out'                     content_blob_id = 'blob_1…'
+/// content_blob_id = 'blob_1…' OR name = 'out'                      None: the conjunct reads name
+/// id = 'inv_1…'                                                    None
+/// content_blob_id = 'blob_1…' AND length(name) > 3                 None: a function may fail
+/// ```
+///
+/// [`RowSink::admits`]: restate_storage_query_api::RowSink::admits
+pub(crate) fn prefilter<S: LogicalSchema>(
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+    schema: &Schema,
+    covered: &[S::Column],
+    navigated: &[S::Column],
+) -> anyhow::Result<Option<Selection<S>>> {
+    let Some(predicate) = predicate
+        .filter(|predicate| !covered.is_empty() && emission_filter(predicate, schema).is_some())
+    else {
+        return Ok(None);
+    };
+    let names = |columns: &[S::Column]| -> Vec<&str> {
+        columns
+            .iter()
+            .filter_map(|&column| S::sql_name(column))
+            .collect()
+    };
+    let (covered, navigated) = (names(covered), names(navigated));
+    let reads = |conjunct| {
+        let mut names = Vec::new();
+        collect_columns(conjunct, &mut names);
+        names
+    };
+    let conjuncts: Vec<_> = split_conjunction(predicate)
+        .into_iter()
+        .filter(|conjunct| reads(conjunct).iter().all(|name| covered.contains(name)))
+        .cloned()
+        .collect();
+    let checks_more = conjuncts
+        .iter()
+        .any(|conjunct| reads(conjunct).iter().any(|name| !navigated.contains(name)));
+    let Some(conjuncts) = conjunction_opt(conjuncts).filter(|_| checks_more) else {
+        return Ok(None);
+    };
+    let selection = compile_selection::<S>(Some(&conjuncts))?;
+    Ok((!matches!(selection, Selection::All)).then_some(selection))
 }
 
 fn collect_columns<'a>(expr: &'a Arc<dyn PhysicalExpr>, names: &mut Vec<&'a str>) {
