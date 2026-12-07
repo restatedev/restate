@@ -372,7 +372,7 @@ async fn purge_completed_workflow() {
     test_env.shutdown().await;
 }
 
-fn sleep_command(completion_id: CompletionId) -> SleepCommand {
+fn sleep_command(completion_id: journal_v2::CompletionId) -> SleepCommand {
     SleepCommand {
         // Matches the timestamp expected by the delete_sleep_timer matcher
         wake_up_time: MillisSinceEpoch::new(1337),

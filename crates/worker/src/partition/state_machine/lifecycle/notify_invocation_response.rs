@@ -31,7 +31,7 @@ use restate_types::journal_v2::{
     CompletionId, GetInvocationOutputCompletion, GetInvocationOutputResult, GetPromiseCompletion,
     GetPromiseResult, SleepCompletion,
 };
-use tracing::error;
+use tracing::warn;
 
 pub struct OnNotifyInvocationResponse {
     pub invocation_id: InvocationId,
@@ -69,6 +69,13 @@ where
             result,
         } = self;
 
+        // A response that doesn't match the journal of its caller is dropped. This build is for
+        // clusters that are started from volume snapshots of another cluster's nodes. The
+        // volumes are snapshotted at different times, so one partition can hold a callee whose
+        // caller, in another partition, hasn't made the call yet. The caller makes the call
+        // again when it gets there. Everywhere else such a response is evidence of a bug or of
+        // corrupted storage, and the processor has to stop: don't run this build there.
+        //
         // This code needs to be revisited once we remove Service Protocol <= V3, depending on what we still want to carry in InvocationResponse.
         //
         // For the time being we got the following completions carried using `InvocationResponse`:
@@ -130,14 +137,12 @@ where
                     .into()
                 }
                 cmd_ty => {
-                    error!(
-                        "Got an invocation response, the command type {cmd_ty} is unexpected for completion index {}. This indicates storage corruption.",
-                        caller_completion_id
+                    warn!(
+                        restate.invocation.id = %invocation_id,
+                        "Dropping an invocation response for completion index {caller_completion_id}: \
+                        a response can't complete its command of type {cmd_ty}."
                     );
-                    return Err(Error::BadCommandTypeForInvocationResponse(
-                        cmd_ty,
-                        caller_completion_id,
-                    ));
+                    return Ok(());
                 }
             };
 
@@ -145,13 +150,11 @@ where
                 .apply(ctx)
                 .await?;
         } else {
-            error!(
-                "Got an invocation response, but there is no corresponding command in the journal for completion index {}. This indicates storage corruption.",
-                caller_completion_id
+            warn!(
+                restate.invocation.id = %invocation_id,
+                "Dropping an invocation response for completion index {caller_completion_id}: \
+                the journal of its caller has no command for it."
             );
-            return Err(Error::MissingCommandForInvocationResponse(
-                caller_completion_id,
-            ));
         }
 
         Ok(())
@@ -163,6 +166,7 @@ mod tests {
     use super::*;
 
     use crate::partition::state_machine::tests::{TestEnv, fixtures, matchers};
+    use bytes::Bytes;
     use googletest::prelude::*;
     use restate_types::errors::InvocationError;
     use restate_types::identifiers::ServiceId;
@@ -172,6 +176,7 @@ mod tests {
     use restate_types::journal_v2::EntryMetadata;
     use restate_types::journal_v2::{
         CallCommand, CallInvocationIdCompletion, CallRequest, Entry, EntryType, NotificationId,
+        RunCommand,
     };
     use restate_wal_protocol::v2::{Command, commands};
 
@@ -241,6 +246,76 @@ mod tests {
                 matchers::entry_eq(call_command),
                 matchers::entry_eq(call_invocation_id_completion),
                 matchers::entry_eq(call_completion),
+            ]
+        );
+
+        test_env.shutdown().await;
+    }
+
+    /// A response that doesn't match the journal of its caller is dropped: the caller's
+    /// partition is older than the callee's and doesn't know of the call yet.
+    #[restate_core::test]
+    async fn response_that_matches_no_call() {
+        let mut test_env = TestEnv::create().await;
+        let invocation_id = fixtures::mock_start_invocation(&mut test_env).await;
+        fixtures::mock_pinned_deployment_v5(&mut test_env, invocation_id).await;
+
+        let run_completion_id = 1;
+        let invocation_id_completion_id = 2;
+        let result_completion_id = 3;
+        let response = |completion_id, value: &'static str| {
+            commands::InvocationResponseCommand::test_envelope(InvocationResponse {
+                target: JournalCompletionTarget::from_parts(invocation_id, completion_id),
+                result: ResponseResult::Success(Bytes::from_static(value.as_bytes())),
+            })
+        };
+        let run_command = RunCommand {
+            completion_id: run_completion_id,
+            name: Default::default(),
+        };
+        let _ = test_env
+            .apply(fixtures::invoker_entry_effect(
+                invocation_id,
+                run_command.clone(),
+            ))
+            .await;
+
+        // The journal holds no command for the completion id, or one that no response completes.
+        for completion_id in [result_completion_id, run_completion_id] {
+            let actions = test_env.apply(response(completion_id, "unknown")).await;
+            assert_that!(actions, empty());
+        }
+
+        // The caller makes the call and gets the response of its callee. The dropped responses
+        // have left nothing in its journal.
+        let callee_invocation_target = InvocationTarget::mock_service();
+        let callee_invocation_id = InvocationId::mock_generate(&callee_invocation_target);
+        let call_command = CallCommand {
+            request: CallRequest::mock(callee_invocation_id, callee_invocation_target),
+            invocation_id_completion_id,
+            result_completion_id,
+            name: Default::default(),
+        };
+        let _ = test_env
+            .apply_multiple([
+                fixtures::invoker_entry_effect(invocation_id, call_command.clone()),
+                response(result_completion_id, "new"),
+            ])
+            .await;
+        assert_that!(
+            test_env.read_journal_to_vec(invocation_id, 5).await,
+            elements_are![
+                property!(Entry.ty(), eq(EntryType::Command(CommandType::Input))),
+                matchers::entry_eq(run_command),
+                matchers::entry_eq(call_command),
+                matchers::entry_eq(CallInvocationIdCompletion {
+                    completion_id: invocation_id_completion_id,
+                    invocation_id: callee_invocation_id,
+                }),
+                matchers::entry_eq(CallCompletion {
+                    completion_id: result_completion_id,
+                    result: CallResult::Success(Bytes::from_static(b"new")),
+                }),
             ]
         );
 

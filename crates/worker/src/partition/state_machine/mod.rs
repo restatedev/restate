@@ -101,8 +101,8 @@ use restate_types::journal_v2;
 use restate_types::journal_v2::command::{OutputCommand, OutputResult, SleepCommand};
 use restate_types::journal_v2::raw::RawEntry;
 use restate_types::journal_v2::{
-    CommandIndex, CommandType, CompletionId, EntryMetadata, InputCommand, NotificationId, Signal,
-    SignalResult, UnresolvedFuture,
+    CommandIndex, CommandType, EntryMetadata, InputCommand, NotificationId, Signal, SignalResult,
+    UnresolvedFuture,
 };
 use restate_types::logs::Lsn;
 use restate_types::message::MessageIndex;
@@ -153,14 +153,6 @@ pub enum Error {
     EntryEncoding(#[from] journal_v2::encoding::DecodingError),
     #[error("failed to deserialize entry: {0}")]
     EntryDecoding(#[from] journal_v2::raw::RawEntryError),
-    #[error(
-        "error when trying to apply invocation response with completion id {1}, the entry type {0} is not expected to be completed through InvocationResponse command"
-    )]
-    BadCommandTypeForInvocationResponse(journal_v2::CommandType, CompletionId),
-    #[error(
-        "error when trying to apply invocation response with completion id {0}, because no command was found for given completion id"
-    )]
-    MissingCommandForInvocationResponse(CompletionId),
     #[error("failed to decode envelope(v2): {0}")]
     EnvelopeDecoding(#[from] StorageDecodeError),
     #[error("Bifrost envelope has unknown command kind")]
