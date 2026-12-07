@@ -328,6 +328,15 @@ impl<T: Table> PreparedRead<T> {
     pub fn request(&self) -> &Arc<T::Scan> {
         &self.request
     }
+
+    /// The same read of table `U`, which takes the same requests, such as a table
+    /// whose records extend this one's.
+    pub fn of<U: Table<Scan = T::Scan>>(self) -> PreparedRead<U> {
+        PreparedRead {
+            request: self.request,
+            precision: self.precision,
+        }
+    }
 }
 
 impl<T: Table> Clone for PreparedRead<T> {
