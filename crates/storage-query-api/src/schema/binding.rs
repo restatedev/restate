@@ -30,6 +30,12 @@
 //! - **Materializer**: a binding's owned continuation for one record that expands
 //!   into many rows, so the reader can yield between rows and resume later, even
 //!   on another thread ([`RecordProgress::More`]).
+//! - **Prefilter** ([`RowSink::admits`]): the query's conditions on the columns
+//!   a binding fills from a record before the costly part of building its row
+//!   ([`SchemaBinding::PREFILTER_COLUMNS`]). The binding checks each record
+//!   against them first, and builds rows only for the records that pass. The
+//!   caller still applies its whole predicate to the rows: a prefilter only
+//!   rejects records that the predicate rejects too, earlier.
 //!
 //! # The flow
 //!
@@ -50,6 +56,24 @@
 //! A sink driven by `materialize_next` has already reserved the row: it must
 //! write it or fail. A sink that stopped successfully instead would lose that
 //! row on resume, which is why [`row_written`] reports it as an error.
+//!
+//! # Prefilters
+//!
+//! The binding of `sys_journal` fills an entry's `content_blob_id` from the
+//! entry's header, while its `entry_json` needs the entry's content: decoded,
+//! and first read from the entry's blob if a blob stores it. With
+//!
+//! ```sql
+//! SELECT * FROM sys_journal WHERE content_blob_id = 'blob_1…'
+//! ```
+//!
+//! the sink's prefilter is `content_blob_id = 'blob_1…'`, and each other entry
+//! the read passes costs only the check of its header:
+//!
+//! ```text
+//! record ──decode──▶ header columns ──admits?──▶ yes: build the row (read the blob, decode, …)
+//!                                          └──▶ no:  no row
+//! ```
 
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
@@ -62,7 +86,7 @@ use crate::ordering::OrderInput;
 use crate::scan::{CursorScan, RecordKeys, RecordsOf, SCAN_SLICE, Scan, Table, yield_now};
 use crate::selection::{Selection, SelectionPrecision};
 
-use super::{LogicalSchema, RowBuilder};
+use super::{LogicalSchema, RowBuilder, SelectionSchema};
 
 /// Where materialized rows go. The sink carries the query's projection, which
 /// must include every column a residual filter needs as well as the output
@@ -96,6 +120,17 @@ pub trait RowSink<S: LogicalSchema> {
     ///
     /// [`OrderFunction::key_field`]: crate::ordering::OrderFunction::key_field
     fn set_record(&mut self, _id: &impl OrderInput) {}
+
+    /// Whether a binding builds the rows of the record it is reading. If the
+    /// sink has a prefilter, the query's conditions on the binding's
+    /// [`PREFILTER_COLUMNS`](SchemaBinding::PREFILTER_COLUMNS), `check` tests the
+    /// record against it, typically with the native row's `matches` on a row
+    /// that holds those columns: no condition reads the others. A record it
+    /// rejects yields no row. The default has no prefilter and admits every
+    /// record without calling `check`.
+    fn admits(&mut self, _check: impl FnOnce(&Selection<S>) -> bool) -> bool {
+        true
+    }
 }
 
 /// A projected sink that can await capacity before a materialization call.
@@ -139,6 +174,16 @@ pub trait SchemaBinding: Sized + 'static {
     /// that yields one row per record uses `()`; one that expands a record into
     /// many rows keeps what it decoded and how far it got.
     type Materializer: Default + Send + 'static;
+
+    /// The columns the binding fills from a record before the costly part of
+    /// building its row, such as decoding nested content or reading other
+    /// records, for a sink's prefilter ([`RowSink::admits`]). A binding that
+    /// lists any asks the sink before building a record's rows, with these
+    /// columns exactly as the rows would hold them. Leave out columns whose
+    /// conditions the table's request applies already, such as the key's:
+    /// checking them again would reject next to nothing. Empty, the default, for
+    /// a binding whose rows are cheap to build.
+    const PREFILTER_COLUMNS: &'static [<Self::Schema as SelectionSchema>::Column] = &[];
 
     /// Writes at most one row of `record` to `emit`, which has already reserved
     /// room for it. `Done` means the record is finished and `state` can be reset;

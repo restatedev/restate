@@ -100,7 +100,7 @@ where
 /// [`PartitionStoreSnapshot::prepare_budgeted_scan`](crate::PartitionStoreSnapshot::prepare_budgeted_scan).
 /// Running it says where its rows are read.
 #[must_use = "run the scan"]
-pub(crate) struct BudgetedScan<'a, C, D> {
+pub(crate) struct BudgetedScan<'a, C, D, U> {
     /// The gate the scan counts in, inside the database of `snapshot`.
     pub(crate) gate: &'a Arc<Gate>,
     pub(crate) snapshot: &'a PartitionReadSnapshot,
@@ -110,9 +110,10 @@ pub(crate) struct BudgetedScan<'a, C, D> {
     pub(crate) budget: ClaimedMemoryPool<'a>,
     pub(crate) cost: C,
     pub(crate) decode: D,
+    pub(crate) top_up: U,
 }
 
-impl<C, D> BudgetedScan<'_, C, D> {
+impl<C, D, U> BudgetedScan<'_, C, D, U> {
     /// Reads rows on the calling task while they are in memory and their budget
     /// is free. From the first row that would need disk I/O or waiting for
     /// budget, and after `max_inline_rows` at the latest, the scan continues on
@@ -133,7 +134,8 @@ impl<C, D> BudgetedScan<'_, C, D> {
     where
         T: Send + 'static,
         C: Fn(&[u8], &[u8]) -> usize + Send + 'static,
-        D: FnMut(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+        D: Fn(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+        U: Fn(&mut T) -> Option<(usize, &mut LocalMemoryLease)> + Send + 'static,
     {
         let Self {
             gate,
@@ -143,6 +145,7 @@ impl<C, D> BudgetedScan<'_, C, D> {
             budget,
             cost,
             decode,
+            top_up,
         } = self;
         let (pool, pins) = budget.lend();
         // Room for the rows read on the calling task, so that the reader being
@@ -153,6 +156,7 @@ impl<C, D> BudgetedScan<'_, C, D> {
             tx,
             cost,
             decode,
+            top_up,
         };
         let result = snapshot
             .prepare_scan(gate, scan, visitor)
@@ -192,24 +196,31 @@ fn scan_result<V>(
 /// row with its lease, and sends it to a [`RowStream`]. Fails the scan if the
 /// budget can't cover a row.
 ///
+/// Some rows need more budget than their stored `cost`, which is only known
+/// once they're decoded: `top_up` says how much more, and which lease of the
+/// row to add it to.
+///
 /// On its caller's task, it only takes a row that it can send without
 /// waiting: the reader isn't too far behind and the row's budget is free. On
 /// a storage worker, it waits for the reader and for the budget. `decode`
-/// runs on either, so it must not read anything itself.
+/// runs on either, so it must not read anything itself. A row whose top-up
+/// isn't free on the caller's task is decoded again on the storage worker.
 ///
 /// Dropping it gives the lent pool back.
-struct BudgetedVisitor<T, C, D> {
+struct BudgetedVisitor<T, C, D, U> {
     pool: LentMemoryPool,
     tx: mpsc::Sender<Row<T>>,
     cost: C,
     decode: D,
+    top_up: U,
 }
 
-impl<T, C, D> IteratorVisitor for BudgetedVisitor<T, C, D>
+impl<T, C, D, U> IteratorVisitor for BudgetedVisitor<T, C, D, U>
 where
     T: Send + 'static,
     C: Fn(&[u8], &[u8]) -> usize + Send + 'static,
-    D: FnMut(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+    D: Fn(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+    U: Fn(&mut T) -> Option<(usize, &mut LocalMemoryLease)> + Send + 'static,
 {
     type Error = OutOfMemory;
 
@@ -221,15 +232,33 @@ where
             return Ok(IterAction::Stop);
         };
         let lease = self.pool.reserve((self.cost)(key, value)).await?;
-        Ok(send(room, (self.decode)(key, value, lease)))
+        let mut decision = (self.decode)(key, value, lease);
+        if let Some((additional_bytes, lease)) = decoded_row(&mut decision).and_then(&self.top_up) {
+            match self.pool.try_reserve(additional_bytes) {
+                Some(extra) => lease.merge(extra),
+                None => {
+                    // Release the current reservation before waiting for the
+                    // combined size: the pool counts a held reservation as
+                    // reclaimable, and would wait for it.
+                    let held = lease.size();
+                    lease.shrink(held);
+                    *lease = self
+                        .pool
+                        .reserve(held.saturating_add(additional_bytes))
+                        .await?;
+                }
+            }
+        }
+        Ok(send(room, decision))
     }
 }
 
-impl<T, C, D> InlineVisitor for BudgetedVisitor<T, C, D>
+impl<T, C, D, U> InlineVisitor for BudgetedVisitor<T, C, D, U>
 where
     T: Send + 'static,
     C: Fn(&[u8], &[u8]) -> usize + Send + 'static,
-    D: FnMut(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+    D: Fn(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+    U: Fn(&mut T) -> Option<(usize, &mut LocalMemoryLease)> + Send + 'static,
 {
     fn try_visit(&mut self, key: &[u8], value: &[u8]) -> Option<Result<IterAction, OutOfMemory>> {
         let room = match self.tx.try_reserve() {
@@ -241,7 +270,21 @@ where
         // Without the budget, the storage worker waits for it, or fails the
         // scan if it can't cover the row.
         let lease = self.pool.try_reserve((self.cost)(key, value))?;
-        Some(Ok(send(room, (self.decode)(key, value, lease))))
+        let mut decision = (self.decode)(key, value, lease);
+        if let Some((additional_bytes, lease)) = decoded_row(&mut decision).and_then(&self.top_up) {
+            lease.merge(self.pool.try_reserve(additional_bytes)?);
+        }
+        Some(Ok(send(room, decision)))
+    }
+}
+
+/// The row that `decode` built, if there is one.
+fn decoded_row<T>(decision: &mut TableScanIterationDecision<T>) -> Option<&mut T> {
+    match decision {
+        TableScanIterationDecision::Emit(row) | TableScanIterationDecision::BreakWith(row) => {
+            row.as_mut().ok()
+        }
+        TableScanIterationDecision::Continue | TableScanIterationDecision::Break => None,
     }
 }
 

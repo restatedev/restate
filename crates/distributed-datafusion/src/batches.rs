@@ -21,7 +21,7 @@ use datafusion::arrow::array::{ArrayRef, FixedSizeBinaryBuilder};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::{DataFusionError, Result};
-use datafusion::physical_plan::metrics::Time;
+use datafusion::physical_plan::metrics::{Count, Time};
 use tokio::sync::mpsc;
 
 use restate_partition_store::lookup::{KeysOf, LookupBinding, LookupKeys};
@@ -30,6 +30,7 @@ use restate_storage_api::StorageError;
 use restate_storage_api::scan::{RowConsumer, ScanOutcome};
 use restate_storage_query_api::ordering::{OrderFunction, OrderInput};
 use restate_storage_query_api::scan::{CursorScan, Scan, Table};
+use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::{
     AsyncRowSink, LogicalSchema, PreparedRead, RecordsOf, RowBuilder, RowSink, SchemaBinding,
 };
@@ -47,6 +48,9 @@ pub(crate) struct Batches<S: LogicalSchema> {
     batch_size: usize,
     remaining: usize,
     elapsed_compute: Time,
+    /// The read's prefilter ([`RowSink::admits`]), and how many records it
+    /// rejected.
+    prefilter: Option<(Arc<Selection<S>>, Count)>,
 }
 
 impl<S: LogicalSchema> Batches<S> {
@@ -87,6 +91,16 @@ impl<S: LogicalSchema> Batches<S> {
             batch_size,
             remaining: limit.unwrap_or(usize::MAX),
             elapsed_compute,
+            prefilter: None,
+        }
+    }
+
+    /// Has bindings check each record against `prefilter` before building its
+    /// rows, counting the records it rejects in `rejected`.
+    pub(crate) fn with_prefilter(self, prefilter: Arc<Selection<S>>, rejected: Count) -> Self {
+        Self {
+            prefilter: Some((prefilter, rejected)),
+            ..self
         }
     }
 
@@ -176,6 +190,18 @@ impl<S: LogicalSchema> RowSink<S> for Batches<S> {
                 .is_some();
         }
     }
+
+    fn admits(&mut self, check: impl FnOnce(&Selection<S>) -> bool) -> bool {
+        let Some((prefilter, rejected)) = &self.prefilter else {
+            return true;
+        };
+        let _timer = self.elapsed_compute.timer();
+        let admitted = check(prefilter);
+        if !admitted {
+            rejected.add(1);
+        }
+        admitted
+    }
 }
 
 /// A key field of [`Batches`], and its value for the current record.
@@ -247,6 +273,10 @@ impl<S: LogicalSchema> RowSink<S> for BatchSink<S> {
 
     fn set_record(&mut self, id: &impl OrderInput) {
         self.batches.set_record(id);
+    }
+
+    fn admits(&mut self, check: impl FnOnce(&Selection<S>) -> bool) -> bool {
+        self.batches.admits(check)
     }
 }
 

@@ -15,8 +15,6 @@ use std::sync::Arc;
 use bilrost::{Message, OwnedMessage};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::physical_expr::conjunction_opt;
-use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::metrics::Count;
 use datafusion::physical_plan::stream::RecordBatchReceiverStream;
@@ -52,7 +50,7 @@ use crate::access::{
     PrimaryKeys, PrimaryRead, PrimarySelection, ViewReader, check_reader, covered_columns, covers,
 };
 use crate::batches::{BatchSink, Batches, scan_rows_into};
-use crate::distributed::emission::emission_filter;
+use crate::distributed::emission::prefilter;
 use crate::schema_scan::compile_selection;
 use crate::sharding::PartitionSource;
 use crate::table_providers::{
@@ -104,53 +102,21 @@ const STAGE_KEY_COLUMNS: &[VqueueEntryStatusColumn] = &[
 
 /// The query's conditions on columns a stage record holds exactly (those the
 /// stage tables cover, [`covered_columns`]), as a check of the record before
-/// its status is fetched:
-/// only the conjuncts that read no other column are checked, which every row
-/// the query keeps passes. `None` without such conditions, or if any part of
-/// the predicate, over `schema`, could fail: a rejected record must still reach
-/// a failing condition, as it does when every status is fetched (see
-/// [`emission`](crate::distributed::emission)). `None` too if none of them
-/// reads the record's value: navigation applies most conditions on the key
-/// (queue, stage, lock, run time, sequence, IDs), so such a check would decode
-/// every value to reject little more. One navigation doesn't apply, such as on
-/// the entry kind, is then left to the fetched statuses.
+/// its status is fetched: its [`prefilter`]. The stage key's columns are
+/// navigated: navigation applies most conditions on the key (queue, stage,
+/// lock, run time, sequence, IDs), so a check of only those would decode every
+/// value to reject little more. One navigation doesn't apply, such as on the
+/// entry kind, is then left to the fetched statuses.
 pub(super) fn covered_prefilter(
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     schema: &Schema,
 ) -> anyhow::Result<Option<StagePrefilter>> {
-    let Some(predicate) =
-        predicate.filter(|predicate| emission_filter(predicate, schema).is_some())
+    let covered = covered_columns::<StageIndex>();
+    let Some(selection) =
+        prefilter::<VqueueEntryStatus>(predicate, schema, &covered, STAGE_KEY_COLUMNS)?
     else {
         return Ok(None);
     };
-    let names = |columns: &[VqueueEntryStatusColumn]| -> Vec<&str> {
-        columns
-            .iter()
-            .filter_map(|&column| VqueueEntryStatus::sql_name(column))
-            .collect()
-    };
-    let (covered, keys) = (covered_columns::<StageIndex>(), names(STAGE_KEY_COLUMNS));
-    let conjuncts: Vec<_> = split_conjunction(predicate)
-        .into_iter()
-        .filter(|conjunct| {
-            collect_columns(conjunct)
-                .iter()
-                .all(|column| covered.contains(&column.name()))
-        })
-        .cloned()
-        .collect();
-    let reads_values = conjuncts.iter().any(|conjunct| {
-        collect_columns(conjunct)
-            .iter()
-            .any(|column| !keys.contains(&column.name()))
-    });
-    let Some(conjuncts) = conjunction_opt(conjuncts).filter(|_| reads_values) else {
-        return Ok(None);
-    };
-    let selection = compile_selection::<VqueueEntryStatus>(Some(&conjuncts))?;
-    if matches!(selection, Selection::All) {
-        return Ok(None);
-    }
     Ok(Some(Arc::new(move |id, row| {
         // Prefiltered reads always decode the value.
         let Some(value) = &row.value else {

@@ -583,13 +583,10 @@ fn covered<B: CompleteIndex>(covers: &[PrimaryColumnOf<B::Index>], projection: &
         })
 }
 
-/// The columns a read of `B` writes from the index alone, by SQL name, such as
-/// the stage tables' from their records.
-pub(crate) fn covered_columns<B: CompleteIndex>() -> Vec<&'static str> {
+/// The columns a read of `B` writes from the index alone, such as the stage
+/// tables' from their records.
+pub(crate) fn covered_columns<B: CompleteIndex>() -> Vec<PrimaryColumnOf<B::Index>> {
     rebuilt::<B::Index, B::Reader>()
-        .into_iter()
-        .filter_map(sql_name::<B>)
-        .collect()
 }
 
 impl Delivered<&'static str> {

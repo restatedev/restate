@@ -103,14 +103,19 @@ pub(crate) fn put_output(
 
 /// The rows the read of `table` in `analyzed`, an EXPLAIN ANALYZE, read.
 pub(crate) fn read_rows(analyzed: &str, table: &str) -> Option<u64> {
+    read_metric(analyzed, table, "read_rows")
+}
+
+/// The count `metric` of the read of `table` in `analyzed`, an EXPLAIN ANALYZE.
+pub(crate) fn read_metric(analyzed: &str, table: &str, metric: &str) -> Option<u64> {
     let read = analyzed
         .lines()
         .find(|line| line.contains(&format!("table={table}")))?;
-    let (_, read_rows) = read.split_once("read_rows=")?;
-    let digits = read_rows
+    let (_, value) = read.split_once(&format!("{metric}="))?;
+    let digits = value
         .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(read_rows.len());
-    read_rows[..digits].parse().ok()
+        .unwrap_or(value.len());
+    value[..digits].parse().ok()
 }
 
 /// A one-thread query IO pool for tests that read partition storage.
