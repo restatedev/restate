@@ -2922,10 +2922,12 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-json"
-version = "0.55.6"
-source = "git+https://github.com/restatedev/datafusion-functions-json?rev=a8b8371e22066a5e6690e91a290b6866aac99983#a8b8371e22066a5e6690e91a290b6866aac99983"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6028ab75d6ac3aecb1ff3bd1c0d126fdc91d8a2e569b8501654aabf774146826"
 dependencies = [
- "datafusion",
+ "datafusion-common",
+ "datafusion-expr",
  "jiter",
  "log",
  "paste",

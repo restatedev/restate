@@ -9,7 +9,8 @@ publish = false
 
 [features]
 default = []
-test-util = []
+# Tests that plan SQL through the re-exported `datafusion`.
+test-util = ["datafusion/sql"]
 
 [dependencies]
 restate-workspace-hack = { workspace = true }
@@ -33,6 +34,9 @@ paste = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+datafusion = { workspace = true, features = ["sql"] }
 
 [lints]
 workspace = true
