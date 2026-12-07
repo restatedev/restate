@@ -21,6 +21,7 @@ use restate_partition_store::PartitionDb;
 use restate_partition_store::journal_table::{InvocationsWithJournal, delete_journal_table};
 use restate_storage_api::Transaction;
 use restate_storage_api::invocation_status_table::InvocationStatus;
+use restate_storage_api::journal_table::{JournalEntry, ReadJournalTable};
 use restate_types::identifiers::InvocationId;
 use restate_types::logs::Lsn;
 use restate_types::service_protocol::ServiceProtocolVersion;
@@ -28,7 +29,9 @@ use restate_types::time::MillisSinceEpoch;
 
 use super::{ActionCollector, CommandHandler, Error, StateMachine, StateMachineApplyContext};
 use crate::partition::processor::ProcessorContext;
-use crate::partition::state_machine::lifecycle::OnPurgeJournalCommand;
+use crate::partition::state_machine::lifecycle::{
+    OnPurgeJournalCommand, VerifyOrMigrateJournalTableToV2Command,
+};
 
 /// The retirement commits whenever its transaction has grown to this size (1 MiB). Tests commit
 /// after every invocation.
@@ -39,14 +42,19 @@ const MAX_TRANSACTION_SIZE: usize = if cfg!(test) { 1 } else { 1024 * 1024 };
 pub struct JournalV1Retirement {
     /// Invocations killed because their journal was stored in journal v1.
     pub killed: usize,
+    /// Invocations not pinned to a deployment yet whose input was moved to journal v2.
+    pub migrated: usize,
     /// Completed invocations whose journal v1 was dropped.
     pub journals_dropped: usize,
 }
 
 impl StateMachine {
     /// Retires journal v1. It visits every invocation that has entries in the journal v1 table:
-    /// * invocations that haven't completed and whose journal is stored in journal v1 are killed,
-    ///   and lose their journal even if they retain it;
+    /// * invocations that haven't completed and aren't pinned to a deployment yet, whose journal
+    ///   is only their input stored in journal v1, get their input moved to journal v2, as pinning
+    ///   them to a deployment with service protocol V4 or newer would do;
+    /// * other invocations that haven't completed and whose journal is stored in journal v1 are
+    ///   killed, and lose their journal even if they retain it;
     /// * completed invocations whose journal is stored in journal v1 lose their journal.
     ///
     /// It then deletes the journal v1 table of the partition, and with it the entries that no
@@ -115,10 +123,32 @@ where
         invocation_id: InvocationId,
         retirement: &mut JournalV1Retirement,
     ) -> Result<(), Error> {
-        let status = self.get_invocation_status(&invocation_id).await?;
-        if !stores_journal_in_v1(&status) {
+        let mut status = self.get_invocation_status(&invocation_id).await?;
+        if !may_store_journal_in_v1(&status)
+            || !self.has_input_in_journal_v1(&invocation_id).await?
+        {
             // Its journal v1 entries belong to no journal, such as completions that never found
             // their entry.
+            return Ok(());
+        }
+
+        if let Some(metadata) = status.get_invocation_metadata_mut()
+            && metadata.pinned_deployment.is_none()
+            && metadata.journal_metadata.length == 1
+        {
+            // Its journal is only its input. It is moved to journal v2 as when the invocation gets
+            // pinned to a deployment with service protocol V4 or newer, so the invocation keeps
+            // running.
+            VerifyOrMigrateJournalTableToV2Command {
+                invocation_id,
+                metadata,
+            }
+            .apply(&mut *self)
+            .await?;
+            self.storage
+                .put_invocation_status(&invocation_id, &status)
+                .map_err(Error::Storage)?;
+            retirement.migrated += 1;
             return Ok(());
         }
 
@@ -141,10 +171,23 @@ where
         .apply(&mut *self)
         .await
     }
+
+    /// Whether journal v1 holds the invocation's input, the first entry of every journal. Without
+    /// it, the invocation's journal is in journal v2, even if it isn't pinned to a deployment yet.
+    async fn has_input_in_journal_v1(
+        &mut self,
+        invocation_id: &InvocationId,
+    ) -> Result<bool, Error> {
+        Ok(matches!(
+            ReadJournalTable::get_journal_entry(self.storage, invocation_id, 0).await?,
+            Some(JournalEntry::Entry(_))
+        ))
+    }
 }
 
-/// Whether an invocation that has entries in the journal v1 table stores its journal there.
-fn stores_journal_in_v1(status: &InvocationStatus) -> bool {
+/// Whether an invocation that has entries in the journal v1 table may store its journal there,
+/// judging by its status alone.
+fn may_store_journal_in_v1(status: &InvocationStatus) -> bool {
     let (journal_metadata, pinned_deployment) = match status {
         InvocationStatus::Invoked(metadata)
         | InvocationStatus::Suspended { metadata, .. }
@@ -161,8 +204,9 @@ fn stores_journal_in_v1(status: &InvocationStatus) -> bool {
     };
     // Deployments older than service protocol V4 store their journal in journal v1. An invocation
     // that isn't pinned to a deployment yet has its input there if it was started before journal
-    // v2 became the default (see `init_journal`), and hasn't run on a deployment since. An
-    // invocation without a journal, such as one whose journal was purged, has nothing to retire.
+    // v2 became the default (see `init_journal`), and hasn't proposed a command or notification
+    // since: the invoker reports the pinned deployment only with the first one. An invocation
+    // without a journal, such as one whose journal was purged, has nothing to retire.
     journal_metadata.length > 0
         && pinned_deployment.as_ref().is_none_or(|pinned_deployment| {
             pinned_deployment.service_protocol_version < ServiceProtocolVersion::V4
@@ -179,8 +223,8 @@ mod tests {
 
     use restate_partition_store::journal_table::InvocationsWithJournal;
     use restate_storage_api::invocation_status_table::{
-        CompletedInvocation, InvocationStatus, ReadInvocationStatusTable,
-        WriteInvocationStatusTable,
+        CompletedInvocation, InFlightInvocationMetadata, InvocationStatus,
+        ReadInvocationStatusTable, WriteInvocationStatusTable,
     };
     use restate_storage_api::journal_table::{JournalEntry, WriteJournalTable};
     use restate_storage_api::{Transaction, journal_table_v2};
@@ -191,6 +235,7 @@ mod tests {
         ServiceInvocation,
     };
     use restate_types::journal::CompletionResult;
+    use restate_types::journal_v2::{NotificationId, UnresolvedFuture};
     use restate_types::logs::Lsn;
     use restate_types::partitions::PersistedFeatures;
     use restate_types::service_protocol::ServiceProtocolVersion;
@@ -237,6 +282,36 @@ mod tests {
         Ok(retirement)
     }
 
+    /// Changes the status of a running invocation, keeping its metadata.
+    async fn put_in_flight_status(
+        env: &mut TestEnv,
+        invocation_id: InvocationId,
+        status: impl FnOnce(InFlightInvocationMetadata) -> InvocationStatus,
+    ) -> anyhow::Result<()> {
+        let InvocationStatus::Invoked(metadata) =
+            env.storage.get_invocation_status(&invocation_id).await?
+        else {
+            panic!("the invocation is running");
+        };
+        let mut txn = env.storage.transaction();
+        txn.put_invocation_status(&invocation_id, &status(metadata))?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    async fn has_journal_v2_input(
+        env: &mut TestEnv,
+        invocation_id: InvocationId,
+    ) -> anyhow::Result<bool> {
+        Ok(journal_table_v2::ReadJournalTable::get_journal_entry(
+            &mut env.storage,
+            invocation_id,
+            0,
+        )
+        .await?
+        .is_some())
+    }
+
     fn has_journal_v1_entries(env: &TestEnv) -> anyhow::Result<bool> {
         Ok(InvocationsWithJournal::new(env.storage.partition_db())?
             .next()
@@ -256,11 +331,29 @@ mod tests {
         .await;
         env.apply(pinned_deployment(pinned_to_v3, ServiceProtocolVersion::V3))
             .await;
-        let unpinned = mock_start_invocation_with_invocation_target(
-            &mut env,
-            InvocationTarget::mock_service(),
-        )
-        .await;
+        // An invocation that hasn't proposed a command or notification isn't pinned yet, whether
+        // it is running, paused or suspended. Its journal is only its input.
+        let mut unpinned = Vec::new();
+        for _ in 0..3 {
+            unpinned.push(
+                mock_start_invocation_with_invocation_target(
+                    &mut env,
+                    InvocationTarget::mock_service(),
+                )
+                .await,
+            );
+        }
+        let [unpinned_running, unpinned_paused, unpinned_suspended] = unpinned[..] else {
+            unreachable!()
+        };
+        put_in_flight_status(&mut env, unpinned_paused, InvocationStatus::Paused).await?;
+        put_in_flight_status(&mut env, unpinned_suspended, |metadata| {
+            InvocationStatus::Suspended {
+                metadata,
+                awaiting_on: UnresolvedFuture::Single(NotificationId::SignalIndex(17)),
+            }
+        })
+        .await?;
         let retained = start_retained_on_journal_v1(&mut env).await;
 
         let completed = InvocationId::mock_random();
@@ -296,21 +389,59 @@ mod tests {
             &JournalEntry::Completion(CompletionResult::Empty),
         )?;
         txn.commit().await?;
+        // An invocation that isn't pinned yet but stores its input in journal v2 gets the
+        // completions it receives stored in journal v1. It isn't touched either.
+        let unpinned_on_journal_v2 = mock_start_invocation_with_invocation_target(
+            &mut env,
+            InvocationTarget::mock_service(),
+        )
+        .await;
+        env.apply(commands::InvocationResponseCommand::test_envelope(
+            InvocationResponse {
+                target: JournalCompletionTarget::from_parts(unpinned_on_journal_v2, 3),
+                result: ResponseResult::Success(Bytes::new()),
+            },
+        ))
+        .await;
+        assert!(
+            InvocationsWithJournal::new(env.storage.partition_db())?
+                .any(|invocation_id| invocation_id.is_ok_and(|id| id == unpinned_on_journal_v2))
+        );
 
         assert_eq!(
             retire(&mut env).await?,
             JournalV1Retirement {
-                killed: 3,
+                killed: 2,
+                migrated: 3,
                 journals_dropped: 1,
             }
         );
         // Without completion retention, killed invocations are removed.
-        for killed in [pinned_to_v3, unpinned] {
-            assert_that!(
-                env.storage.get_invocation_status(&killed).await?,
-                pat!(InvocationStatus::Free)
-            );
+        assert_that!(
+            env.storage.get_invocation_status(&pinned_to_v3).await?,
+            pat!(InvocationStatus::Free)
+        );
+        // Unpinned invocations keep their status, and their input moves to journal v2.
+        for migrated in unpinned {
+            let status = env.storage.get_invocation_status(&migrated).await?;
+            let metadata = status
+                .get_invocation_metadata()
+                .expect("the invocation hasn't completed");
+            assert!(metadata.pinned_deployment.is_none());
+            assert_eq!(metadata.journal_metadata.length, 1);
+            assert_eq!(metadata.journal_metadata.commands, 1);
+            assert!(has_journal_v2_input(&mut env, migrated).await?);
         }
+        assert_that!(
+            env.storage.get_invocation_status(&unpinned_paused).await?,
+            pat!(InvocationStatus::Paused(_))
+        );
+        assert!(matches!(
+            env.storage
+                .get_invocation_status(&unpinned_suspended)
+                .await?,
+            InvocationStatus::Suspended { .. }
+        ));
         for without_journal in [retained, completed] {
             let InvocationStatus::Completed(status) =
                 env.storage.get_invocation_status(&without_journal).await?
@@ -319,23 +450,33 @@ mod tests {
             };
             assert_eq!(status.journal_metadata.length, 0);
         }
-        assert_that!(
-            env.storage.get_invocation_status(&on_journal_v2).await?,
-            pat!(InvocationStatus::Invoked(_))
-        );
-        assert!(
-            journal_table_v2::ReadJournalTable::get_journal_entry(
-                &mut env.storage,
-                on_journal_v2,
-                0
-            )
-            .await?
-            .is_some()
-        );
+        for on_journal_v2 in [on_journal_v2, unpinned_on_journal_v2] {
+            assert_that!(
+                env.storage.get_invocation_status(&on_journal_v2).await?,
+                pat!(InvocationStatus::Invoked(_))
+            );
+            assert!(has_journal_v2_input(&mut env, on_journal_v2).await?);
+        }
         assert!(!has_journal_v1_entries(&env)?);
 
         // Retiring again changes nothing.
         assert_eq!(retire(&mut env).await?, JournalV1Retirement::default());
+
+        // A migrated invocation runs on as usual once it is pinned to a deployment.
+        env.apply(pinned_deployment(
+            unpinned_running,
+            ServiceProtocolVersion::V5,
+        ))
+        .await;
+        let status = env.storage.get_invocation_status(&unpinned_running).await?;
+        assert_that!(status, pat!(InvocationStatus::Invoked(_)));
+        assert!(
+            status
+                .get_invocation_metadata()
+                .and_then(|metadata| metadata.pinned_deployment.as_ref())
+                .is_some()
+        );
+        assert!(has_journal_v2_input(&mut env, unpinned_running).await?);
 
         // Once journal v1 is retired, new invocations store their journal in journal v2.
         env.set_enabled_features(PersistedFeatures {
@@ -347,15 +488,7 @@ mod tests {
             InvocationTarget::mock_service(),
         )
         .await;
-        assert!(
-            journal_table_v2::ReadJournalTable::get_journal_entry(
-                &mut env.storage,
-                started_after,
-                0
-            )
-            .await?
-            .is_some()
-        );
+        assert!(has_journal_v2_input(&mut env, started_after).await?);
         assert!(!has_journal_v1_entries(&env)?);
 
         // A completion for an invocation that isn't pinned to a deployment yet has no entry to
