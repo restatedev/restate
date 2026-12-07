@@ -369,3 +369,72 @@ async fn blob_stored_entries_show_their_content_when_projected() {
         }
     }
 }
+
+/// A journal blob's ID holds its journal's partition key: the entry found by its
+/// blob is read with that key's entries, not with the partition's whole journal.
+/// Only the key: another entry may reference the blob at another index. An
+/// inline entry, NULL, can be on any key, and is read as before. The rows are
+/// V1's.
+#[restate_core::test]
+async fn blob_ids_narrow_journal_reads_to_their_entries() {
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    enable_journal_blobs(&mut store).await;
+    let invocation = |key, uuid| InvocationId::from_parts(key, InvocationUuid::from_u128(uuid));
+    let mut tx = store.transaction();
+    let blob = put_output(&mut tx, &invocation(7, 1), 0, 1024).expect("in a blob");
+    put_output(&mut tx, &invocation(7, 1), 1, 1);
+    // Another invocation of the same partition key, and one of another key.
+    for (id, index) in [
+        (invocation(7, 2), 0),
+        (invocation(7, 2), 1),
+        (invocation(7, 2), 2),
+    ]
+    .into_iter()
+    .chain((0..3).map(|index| (invocation(8, 3), index)))
+    {
+        put_output(&mut tx, &id, index, 1);
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let [old, new] = differential_sessions(&manager).await;
+    let read = async |sql: &str| {
+        let plan = rows(new.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        let scan = plan
+            .lines()
+            .find(|line| line.contains("table=sys_journal.v2"))
+            .unwrap_or_else(|| panic!("{plan}"));
+        let (_, rest) = scan.split_once("read_rows=").unwrap();
+        rest.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u64>()
+            .unwrap()
+    };
+    for (sql, entries, read_rows) in [
+        (
+            format!("SELECT id, index FROM sys_journal WHERE content_blob_id = '{blob}'"),
+            1,
+            5,
+        ),
+        (
+            "SELECT id, index FROM sys_journal WHERE content_blob_id IS NULL ORDER BY id, index"
+                .to_owned(),
+            7,
+            8,
+        ),
+    ] {
+        let expected = rows(old.as_ref(), &sql).await;
+        assert_eq!(expected.len(), entries, "{sql}");
+        assert_eq!(rows(new.as_ref(), &sql).await, expected, "{sql}");
+        assert_eq!(read(&sql).await, read_rows, "{sql}");
+    }
+}
