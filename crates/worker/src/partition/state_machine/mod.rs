@@ -4970,15 +4970,16 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
         };
         if pinned_protocol_version.is_none_or(|sp| sp >= ServiceProtocolVersion::V4) {
             if delete_pending_timers {
-                self.do_delete_pending_sleep_timers_v2(*invocation_id, journal_length)
+                self.do_drop_journal_and_pending_sleep_timers_v2(*invocation_id, journal_length)
                     .await?;
+            } else {
+                journal_table_v2::WriteJournalTable::delete_journal(
+                    self.storage,
+                    invocation_id,
+                    journal_length,
+                )
+                .map_err(Error::Storage)?
             }
-            journal_table_v2::WriteJournalTable::delete_journal(
-                self.storage,
-                invocation_id,
-                journal_length,
-            )
-            .map_err(Error::Storage)?
         };
         WriteJournalEventsTable::delete_journal_events(self.storage, invocation_id)
             .map_err(Error::Storage)?;
@@ -5027,32 +5028,31 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
         Ok(())
     }
 
-    /// Deletes the timers of all the sleep commands in the journal (v2) that have no completion yet.
+    /// Deletes the journal (v2) and the timers of all its sleep commands that have no completion
+    /// yet, reading the journal once.
     ///
     /// Note: This is mitigation for the lack of canonical invocation id (so far) and this should be removed
     /// once canonical IDs are used since this is a **heavy** process that requires reading the entire journal
     /// of an invocation.
-    async fn do_delete_pending_sleep_timers_v2(
+    async fn do_drop_journal_and_pending_sleep_timers_v2(
         &mut self,
         invocation_id: InvocationId,
         journal_length: EntryIndex,
     ) -> Result<(), Error>
     where
-        S: journal_table_v2::ReadJournalTable + WriteTimerTable,
+        S: journal_table_v2::ReadJournalTable
+            + journal_table_v2::WriteJournalTable
+            + WriteTimerTable,
     {
         let mut sleeps = HashMap::new();
-        {
-            let mut journal = std::pin::pin!(journal_table_v2::ReadJournalTable::get_journal(
-                self.storage,
-                invocation_id,
-                journal_length,
-            )?);
-
-            while let Some((_, entry)) = journal.try_next().await? {
+        journal_table_v2::WriteJournalTable::delete_journal_inspecting(
+            self.storage,
+            &invocation_id,
+            journal_length,
+            |storage, _, entry| -> Result<(), Error> {
                 match entry.ty() {
                     journal_v2::EntryType::Command(CommandType::Sleep) => {
-                        let sleep = self
-                            .storage
+                        let sleep = storage
                             .hydrate_journal_entry(entry)?
                             .decode::<ServiceProtocolV4Codec, SleepCommand>()?;
                         sleeps.insert(sleep.completion_id, sleep.wake_up_time);
@@ -5066,8 +5066,9 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     }
                     _ => {}
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
 
         for (completion_id, wake_up_time) in sleeps {
             let (timer_key, _) =

@@ -28,8 +28,8 @@ use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
 use restate_types::vqueues::Seq;
 use restate_util_bytecount::ByteCount;
 
-use crate::Result;
 use crate::protobuf_types::PartitionStoreProtobufValue;
+use crate::{Result, StorageError};
 
 /// A hydrated journal entry and the lease covering it.
 pub type BudgetedJournalItem = (EntryIndex, StoredRawEntry, LocalMemoryLease);
@@ -314,6 +314,17 @@ pub trait WriteJournalTable {
 
     /// When length is available, it is suggested to provide it as it makes the delete more efficient.
     fn delete_journal(&mut self, invocation_id: &InvocationId, length: EntryIndex) -> Result<()>;
+
+    /// Like [`Self::delete_journal`], but first passes each entry to `inspect` along with the
+    /// table to hydrate it, so a caller that needs the entries reads the journal only once.
+    fn delete_journal_inspecting<E: From<StorageError>>(
+        &mut self,
+        invocation_id: &InvocationId,
+        length: EntryIndex,
+        inspect: impl FnMut(&Self, EntryIndex, StoredUnhydratedRawEntry) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        Self: ReadJournalTable;
 }
 
 #[derive(Debug, Clone)]
