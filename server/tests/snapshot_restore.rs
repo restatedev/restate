@@ -24,6 +24,7 @@ use tonic::transport::Channel;
 use tracing::info;
 use url::Url;
 
+use mock_service_endpoint::handler::Gates;
 use restate_core::network::net_util::{DNSResolution, create_tonic_channel};
 use restate_core::protobuf::cluster_ctrl_svc::{
     ClusterStateRequest, CreatePartitionSnapshotRequest,
@@ -55,8 +56,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// A cluster is restored from the partition snapshots of another cluster, which were taken at
 /// different times while its partitions sent messages to each other, and continues from them:
 /// the state of every partition is the one of its snapshot, the registered deployment is known
-/// again, and new messages between all partitions arrive. A cluster restored from the restored
-/// cluster's snapshots works the same.
+/// again, and new messages between all partitions arrive. An invocation that answers a call
+/// which the caller's partition has no memory of doesn't stop that partition. A cluster restored
+/// from the restored cluster's snapshots works the same.
 #[test_log::test(tokio::test)]
 async fn restore_cluster_from_partition_snapshots() -> anyhow::Result<()> {
     let repositories = tempfile::tempdir()?;
@@ -65,10 +67,13 @@ async fn restore_cluster_from_partition_snapshots() -> anyhow::Result<()> {
             .unwrap()
             .to_string()
     };
-    let mock_svc_port = start_mock_service().await?;
+    let (mock_svc_port, gates) = start_mock_service().await?;
 
     // One counter per partition.
-    let keys = keys_per_partition();
+    let keys = keys_per_partition("key");
+    // The counter of partition 0 calls the one of partition 2, see below.
+    let gated_keys = keys_per_partition("gated");
+    let (caller, callee) = (&gated_keys[0], &gated_keys[2]);
     let mut expected = [0; NUM_PARTITIONS as usize];
     let all_pairs = || {
         (0..keys.len()).flat_map(|from| {
@@ -101,11 +106,36 @@ async fn restore_cluster_from_partition_snapshots() -> anyhow::Result<()> {
         expected[to] += 1;
     }
     source.await_counters(&keys, &expected).await?;
+    // An invocation of partition 0 has started when its partition is snapshotted, and makes a
+    // call to partition 2 afterwards. The callee is still running when its partition is
+    // snapshotted. The later snapshot holds an invocation that will answer a call which the
+    // earlier one doesn't know of.
+    let caller_invocation = source
+        .send(
+            caller,
+            "gated_call",
+            serde_json::json!({ "key": callee, "value": 10 }),
+        )
+        .await?;
+    within("the caller has started", async {
+        gates.arrived(caller, 1).await;
+        Ok(())
+    })
+    .await?;
+    source.await_pinned_deployment(&caller_invocation).await?;
     // Partitions 0 and 1 are snapshotted now, 2 and 3 after more messages. The later
     // snapshots have applied messages that the earlier ones have not sent yet.
     for partition in [0, 1] {
         source.snapshot(partition).await?;
     }
+    gates.open(caller);
+    within("the callee has started", async {
+        gates.arrived(callee, 1).await;
+        Ok(())
+    })
+    .await?;
+    // the restored caller waits again before it makes its call
+    gates.close(caller);
     let mut restored = expected;
     for (from, to) in all_pairs() {
         source.relay(&keys[from], &keys[to], 1).await?;
@@ -143,6 +173,22 @@ async fn restore_cluster_from_partition_snapshots() -> anyhow::Result<()> {
         // empty disks. Reading it invokes the deployment, which is known from the restored
         // schema: it's not registered again.
         cluster.await_counters(&keys, &expected).await?;
+
+        if name == "restored" {
+            // The callee finishes and answers the call that the caller's partition doesn't
+            // know of.
+            gates.open(callee);
+            assert_eq!(cluster.get(callee).await?, 10);
+            // Partition 0 has dropped the answer and carries on: it applies a message that
+            // partition 2 sent afterwards.
+            cluster.relay(&keys[2], &keys[0], 1).await?;
+            expected[0] += 1;
+            cluster.await_counters(&keys, &expected).await?;
+            // The caller makes its call again, and gets the answer of its new callee.
+            gates.open(caller);
+            assert_eq!(cluster.get(caller).await?, 20);
+            assert_eq!(cluster.get(callee).await?, 20);
+        }
 
         // New messages arrive between all partitions, also at the partitions whose snapshot
         // had applied more messages of the sender than the sender's snapshot had sent.
@@ -249,13 +295,13 @@ fn log_provider() -> ProviderConfiguration {
 }
 
 /// A key of the `Counter` service for every partition, ordered by partition.
-fn keys_per_partition() -> Vec<String> {
+fn keys_per_partition(prefix: &str) -> Vec<String> {
     let partition_table =
         PartitionTable::with_equally_sized_partitions(Version::MIN, NUM_PARTITIONS);
     (0..NUM_PARTITIONS)
         .map(|partition| {
             (0..)
-                .map(|i| format!("key-{i}"))
+                .map(|i| format!("{prefix}-{i}"))
                 .find(|key| {
                     let partition_key =
                         ServiceId::new(None, "Counter", key.as_str()).partition_key();
@@ -267,22 +313,29 @@ fn keys_per_partition() -> Vec<String> {
         .collect()
 }
 
-async fn start_mock_service() -> anyhow::Result<u16> {
+/// Starts the deployment of the `Counter` service, and returns its port and the gates that
+/// hold back its gated handlers.
+async fn start_mock_service() -> anyhow::Result<(u16, Gates)> {
     let (running_tx, running_rx) = oneshot::channel();
     let addr: SocketAddr = ([127, 0, 0, 1], 0).into();
     let listener = TcpListener::bind(addr).await?;
     let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        if let Err(e) = mock_service_endpoint::listener::run_listener(listener, || {
-            let _ = running_tx.send(());
-        })
-        .await
-        {
-            panic!("Error running listener: {e:?}");
+    let gates = Gates::default();
+    tokio::spawn({
+        let gates = gates.clone();
+        async move {
+            if let Err(e) =
+                mock_service_endpoint::listener::run_listener_with_gates(listener, gates, || {
+                    let _ = running_tx.send(());
+                })
+                .await
+            {
+                panic!("Error running listener: {e:?}");
+            }
         }
     });
     running_rx.await?;
-    Ok(port)
+    Ok((port, gates))
 }
 
 async fn within<T>(
@@ -509,6 +562,67 @@ impl TestCluster {
                         response.text().await.unwrap_or_default()
                     ),
                     Err(err) => info!("{url} failed: {err}"),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+    }
+
+    /// Starts a handler of the counter `key` without waiting for it, and returns the id of the
+    /// invocation.
+    async fn send(
+        &mut self,
+        key: &str,
+        handler: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<String> {
+        self.requests += 1;
+        let response = self
+            .ingress()?
+            .post(format!("http://localhost/Counter/{key}/{handler}/send"))
+            .header(
+                "idempotency-key",
+                format!("{}-{}", self.cluster.cluster_name(), self.requests),
+            )
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        ensure!(status.is_success(), "sending {handler} failed: {body}");
+        let body: serde_json::Value = serde_json::from_str(&body)?;
+        body["invocationId"]
+            .as_str()
+            .map(str::to_owned)
+            .with_context(|| format!("sending {handler} returned no invocation id: {body}"))
+    }
+
+    /// Waits until the invocation has run on its deployment, which is when it can make calls.
+    async fn await_pinned_deployment(&self, invocation_id: &str) -> anyhow::Result<()> {
+        let address = self.cluster.nodes[0]
+            .admin_address()
+            .clone()
+            .map(|address| address.into_address())
+            .transpose()?;
+        let admin = Self::http_client(address, "admin")?;
+        let query = format!(
+            "SELECT id FROM sys_invocation WHERE id = '{invocation_id}' AND pinned_deployment_id IS NOT NULL"
+        );
+        within("the invocation has run on its deployment", async {
+            loop {
+                let response = admin
+                    .post("http://localhost/query")
+                    .header("accept", "application/json")
+                    .json(&serde_json::json!({ "query": query }))
+                    .send()
+                    .await?;
+                let status = response.status();
+                let body = response.text().await?;
+                ensure!(status.is_success(), "'{query}' failed: {body}");
+                let body: serde_json::Value = serde_json::from_str(&body)?;
+                if body["rows"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                    return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }

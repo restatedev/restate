@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use restate_limiter::RuleBook;
 use restate_partition_store::PartitionStore;
 use restate_storage_api::fsm_table::{
-    CachedEpochMetadata, PartitionDurability, ReadFsmTable, WriteFsmTable,
+    CachedEpochMetadata, PartitionDurability, ReadFsmTable, RestoreMarker, WriteFsmTable,
 };
 use restate_storage_api::{StorageError, Transaction};
 use restate_types::logs::{Lsn, SequenceNumber};
@@ -58,6 +58,10 @@ pub(super) struct Fsm {
     /// path also pushes the same value into the node-level
     /// `RuleBookCache` (one allocation, cheap clones).
     rule_book: Arc<RuleBook>,
+    /// The marker of the restore that the store descends from. It is written before a
+    /// processor uses the store, and doesn't change while one runs.
+    /// *Since v1.8.2*
+    restore_marker: Option<RestoreMarker>,
 }
 
 impl Fsm {
@@ -73,7 +77,15 @@ impl Fsm {
             durable_point: None,
             enabled_features,
             rule_book: Arc::new(RuleBook::default()),
+            restore_marker: None,
         }
+    }
+
+    /// Makes the partition one of a cluster that was restored from partition snapshots,
+    /// without persisting it.
+    #[cfg(test)]
+    pub fn set_restore_marker_in_memory(&mut self, restore_marker: RestoreMarker) {
+        self.restore_marker = Some(restore_marker);
     }
 
     /// Overwrites the in-memory feature set without persisting it, mirroring the
@@ -83,10 +95,7 @@ impl Fsm {
         self.enabled_features = enabled_features;
     }
 
-    pub async fn create<S>(storage: &mut S) -> Result<Self, StorageError>
-    where
-        S: ReadFsmTable,
-    {
+    pub async fn create(storage: &mut PartitionStore) -> Result<Self, StorageError> {
         let min_restate_version = storage.get_min_restate_version().await?;
         let inbox_seq_number = storage.get_inbox_seq_number().await?;
         let enabled_features = storage.get_state_machine_features().await?;
@@ -101,6 +110,7 @@ impl Fsm {
         let rule_book = Arc::new(storage.get_rule_book().await?.unwrap_or_default());
         // Load persisted partition configuration state (since v1.6)
         let epoch_metadata = storage.get_partition_config_state().await?;
+        let restore_marker = storage.get_restore_marker()?;
 
         let last_applied_lsn_watch = watch::Sender::new(last_applied_lsn);
         Ok(Self {
@@ -113,6 +123,7 @@ impl Fsm {
             epoch_metadata,
             durable_point,
             rule_book,
+            restore_marker,
         })
     }
 
@@ -228,6 +239,11 @@ impl FsmAccess for Fsm {
     #[inline]
     fn min_restate_version(&self) -> &SemanticRestateVersion {
         &self.min_restate_version
+    }
+
+    #[inline]
+    fn restore_marker(&self) -> Option<&RestoreMarker> {
+        self.restore_marker.as_ref()
     }
 
     #[inline]

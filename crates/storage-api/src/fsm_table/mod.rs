@@ -102,7 +102,7 @@ pub trait WriteFsmTable {
 /// value, and snapshots taken afterwards carry it.
 ///
 /// *Since v1.8.2*
-#[derive(Debug, Clone, Copy, PartialEq, Eq, bilrost::Message)]
+#[derive(Debug, Clone, PartialEq, Eq, bilrost::Message)]
 pub struct RestoreMarker {
     /// The restore that the store descends from.
     #[bilrost(tag(1))]
@@ -111,9 +111,34 @@ pub struct RestoreMarker {
     /// the snapshot it was restored from, plus one.
     #[bilrost(tag(2), encoding(fixed))]
     pub restore_lsn: Lsn,
+    /// The outbox indexes that the restores of this store skipped, oldest restore first. The
+    /// last one belongs to `restore_id`.
+    #[bilrost(tag(3))]
+    pub outbox_gaps: Vec<OutboxGap>,
 }
 
 bilrost_storage_encode_decode!(RestoreMarker);
+
+/// The outbox indexes that a restore skipped, from `start` up to but excluding `end`.
+///
+/// `start` is the next outbox index of the snapshot that the partition was restored from, and
+/// `end` the one it continued with. The partition may have sent messages with these indexes
+/// after the snapshot was taken. It has no memory of them or of what it did to send them, but
+/// partitions with a later snapshot may have applied them. No message that the store knows of
+/// has one of these indexes.
+///
+/// Nothing reads the gaps yet. They are recorded because they can't be derived once the
+/// partition has moved on, and they are what tells a message that refers to forgotten state
+/// from one that refers to state the partition must have.
+///
+/// *Since v1.8.2*
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bilrost::Message)]
+pub struct OutboxGap {
+    #[bilrost(tag(1), encoding(fixed))]
+    pub start: MessageIndex,
+    #[bilrost(tag(2), encoding(fixed))]
+    pub end: MessageIndex,
+}
 
 #[derive(Debug, Clone, Copy, derive_more::From, derive_more::Into)]
 pub struct SequenceNumber(pub u64);

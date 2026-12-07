@@ -32,6 +32,10 @@ missing:
 - Invocations and state changes after a partition's snapshot are lost.
 - Messages between partitions that were under way are lost. An invocation that waits for the
   response to such a message does not complete.
+- A handler can run twice for one call. If the caller's partition was snapshotted before the
+  call and the callee's partition after it, the caller makes the call again when it continues.
+  The response of the first run is dropped, with a warning in the node's log, unless the caller
+  has made the call again by then.
 - Requests from Kafka subscriptions and the ingestion API that the other cluster had consumed
   after a partition's snapshot are not consumed again.
 - Callers that waited for a response from the other cluster get none. Timers that are due fire

@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use restate_limiter::RuleBook;
-use restate_storage_api::fsm_table::{CachedEpochMetadata, PartitionDurability, WriteFsmTable};
+use restate_storage_api::fsm_table::{
+    CachedEpochMetadata, PartitionDurability, RestoreMarker, WriteFsmTable,
+};
 use restate_types::logs::Lsn;
 use restate_types::message::MessageIndex;
 use restate_types::partitions::PersistedFeatures;
@@ -46,6 +48,9 @@ pub trait FsmAccess {
     fn epoch_metadata(&self) -> Option<&CachedEpochMetadata>;
     fn epoch_metadata_version(&self) -> Version;
     fn min_restate_version(&self) -> &SemanticRestateVersion;
+    /// The marker of the restore that this partition's store descends from, if the cluster was
+    /// restored from partition snapshots.
+    fn restore_marker(&self) -> Option<&RestoreMarker>;
     // Legacy/Deprecated. Will be removed after vqueue's migration.
     fn inbox_seq_number(&self) -> MessageIndex;
 }
@@ -195,6 +200,10 @@ impl<T: FsmAccess> FsmAccess for &T {
         (**self).min_restate_version()
     }
     #[inline]
+    fn restore_marker(&self) -> Option<&RestoreMarker> {
+        (**self).restore_marker()
+    }
+    #[inline]
     fn inbox_seq_number(&self) -> MessageIndex {
         (**self).inbox_seq_number()
     }
@@ -240,6 +249,10 @@ impl<T: FsmAccess> FsmAccess for &mut T {
     #[inline]
     fn min_restate_version(&self) -> &SemanticRestateVersion {
         (**self).min_restate_version()
+    }
+    #[inline]
+    fn restore_marker(&self) -> Option<&RestoreMarker> {
+        (**self).restore_marker()
     }
     #[inline]
     fn inbox_seq_number(&self) -> MessageIndex {
