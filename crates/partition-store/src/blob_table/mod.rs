@@ -12,6 +12,7 @@ use bilrost::Message;
 use bytes::{Bytes, BytesMut};
 
 use restate_core::io::IoExecutor;
+use restate_memory::{LocalMemoryLease, ReserveMemory};
 use restate_rocksdb::RocksDbReadPerfGuard;
 use restate_storage_api::blob_table::{
     Blob, BlobDecoder, BlobEncode, Header, ReadBlobTable, WriteBlobTable,
@@ -20,6 +21,7 @@ use restate_storage_api::{Result, StorageError};
 use restate_types::blob::BlobId;
 
 use crate::TableKind;
+use crate::budgeted_reads::{Row, budgeted_get};
 use crate::keys::{FixedLengthTableKey, KeyKind, define_table_key};
 use crate::offloaded_reads::OffloadedRead;
 use crate::{PartitionStore, PartitionStoreTransaction, ReadSnapshot, StorageAccess, StorageRead};
@@ -134,6 +136,35 @@ pub(crate) async fn get_blob_payload_cached_or_offload<S: OffloadedRead>(
         .await?;
     let value = value.as_ref().map(AsRef::as_ref);
     Ok(live_value_payload(value)?.map(Bytes::copy_from_slice))
+}
+
+/// Like [`get_blob_payload_cached_or_offload`], but budgeted. Releases `held`, then reserves
+/// `held.size()` plus the blob's stored length from `budget` before copying the payload out. For
+/// a live blob, returns its payload with a lease covering both.
+pub(crate) async fn get_blob_payload_budgeted<S: OffloadedRead, B: ReserveMemory>(
+    storage: &S,
+    blob_id: BlobId,
+    held: LocalMemoryLease,
+    budget: &mut B,
+    executor: &(impl IoExecutor + Sync),
+) -> Row<Option<(Bytes, LocalMemoryLease)>> {
+    let key = BlobKey { blob_id }.to_bytes();
+    let held_size = held.size();
+    drop(held);
+    let read = budgeted_get(
+        storage,
+        "get-blob-budgeted",
+        KeyKind::Blob,
+        &key,
+        budget,
+        executor,
+        |value| held_size.saturating_add(value.len()),
+        |value, lease| {
+            Ok(live_payload(value)?.map(|payload| (Bytes::copy_from_slice(payload), lease)))
+        },
+    )
+    .await?;
+    Ok(read.flatten())
 }
 
 /// The payload of an encoded blob, if there is one and it isn't marked for deletion.

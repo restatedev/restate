@@ -433,6 +433,7 @@ impl PartitionStoreSnapshot<'_> {
                     decode_user_state_key_value(key, value).map(|(key, value)| (key, value, lease)),
                 )
             },
+            |_| None,
         )
         .run_cached_then_offload(MAX_INLINE_ROWS, executor)
     }
