@@ -69,11 +69,6 @@ pub struct LogServerOptions {
     /// Default is 1
     rocksdb_max_sub_compactions: u32,
 
-    /// The number of messages that can queue up on input network stream while request processor is busy.
-    #[deprecated = "Memory-based flow control is now managed through memory pools"]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub incoming_network_queue_length: Option<NonZeroUsize>,
-
     /// Enable storing large values in separate blob files
     ///
     /// [Experimental]
@@ -482,8 +477,6 @@ impl Default for LogServerOptions {
             rocksdb_disable_wal: false,
             rocksdb_disable_wal_fsync: false,
             rocksdb_disable_paranoid_checks: false,
-            #[allow(deprecated)]
-            incoming_network_queue_length: None,
             rocksdb_enable_blob_separation: false,
             rocksdb_blob_min_size: None,
             rocksdb_disable_blob_compression: false,

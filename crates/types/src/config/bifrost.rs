@@ -327,13 +327,6 @@ pub struct ReplicatedLogletOptions {
     /// Note that this will be increased to fit the biggest batch of records being enqueued.
     pub maximum_inflight_records: NonZeroUsize,
 
-    /// Sequencer retry policy
-    ///
-    /// Backoff introduced when sequencer fail to find a suitable spread of log servers
-    #[deprecated(since = "1.7.0", note = "Use `rpc_timeout` instead")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sequencer_retry_policy: Option<RetryPolicy>,
-
     /// Adaptive timeout for LogServer RPC
     ///
     /// This configures the adaptive timeout range for RPC operations from this node to log servers.
@@ -354,20 +347,6 @@ pub struct ReplicatedLogletOptions {
     ///
     /// The sequencer is also allowed to use this value as interval to send seal/release checks even if it's not quiescent.
     pub sequencer_inactivity_timeout: NonZeroFriendlyDuration,
-
-    /// Log Server RPC timeout
-    ///
-    /// Timeout waiting on log server response
-    #[deprecated(since = "1.7.0", note = "Use `rpc_timeout` instead")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    log_server_rpc_timeout: Option<NonZeroFriendlyDuration>,
-
-    /// Log Server RPC retry policy
-    ///
-    /// Retry policy for log server RPCs
-    #[deprecated(since = "1.7.0", note = "Use `rpc_timeout` instead")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    log_server_retry_policy: Option<RetryPolicy>,
 
     /// Maximum number of records to prefetch from log servers
     ///
@@ -442,11 +421,9 @@ fn nodeset_size_is_zero(i: &NodeSetSize) -> bool {
 
 impl Default for ReplicatedLogletOptions {
     fn default() -> Self {
-        #[allow(deprecated)]
         Self {
             maximum_inflight_records: NonZeroUsize::new(1000).unwrap(),
 
-            sequencer_retry_policy: None,
             rpc_timeout: BackoffInterval {
                 min_ms: NonZeroU32::new(250).unwrap(),
                 max_ms: NonZeroU32::new(60_000).unwrap(),
@@ -459,8 +436,6 @@ impl Default for ReplicatedLogletOptions {
             read_batch_size: NonZeroByteCount::new(
                 NonZeroUsize::new(128 * 1024).expect("Non zero number"),
             ),
-            log_server_rpc_timeout: None,
-            log_server_retry_policy: None,
             readahead_records: NonZeroU16::new(512).unwrap(),
             readahead_bytes: NonZeroByteCount::new(
                 NonZeroUsize::new(1024 * 1024).expect("Non zero number"),
