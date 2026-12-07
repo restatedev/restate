@@ -295,7 +295,7 @@ impl PartitionStoreSnapshot<'_> {
         if journal_length == 0 {
             return Ok(stream::empty().left_stream());
         }
-        let mut remaining = journal_length;
+        let last = journal_length - 1;
         let scan = self.prepare_budgeted_scan(
             "get-journal-budgeted",
             journal_physical_scan(invocation_id),
@@ -304,14 +304,13 @@ impl PartitionStoreSnapshot<'_> {
             move |key, value, lease| {
                 let row =
                     decode_journal_entry(key, value).map(|(index, entry)| (index, entry, lease));
-                remaining -= 1;
                 // Stop at the last entry rather than stepping past it.
-                if remaining == 0 {
-                    TableScanIterationDecision::BreakWith(row)
-                } else {
-                    TableScanIterationDecision::Emit(row)
+                match &row {
+                    Ok((index, ..)) if *index < last => TableScanIterationDecision::Emit(row),
+                    _ => TableScanIterationDecision::BreakWith(row),
                 }
             },
+            |_| None,
         );
         let rows = scan.run_cached_then_offload(MAX_INLINE_ROWS, executor)?;
         Ok(rows.right_stream())

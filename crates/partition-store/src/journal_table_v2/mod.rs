@@ -43,7 +43,9 @@ use restate_types::journal_v2::{
 use restate_types::storage::StoredRawEntry;
 
 use crate::TableKind::Journal;
-use crate::blob_table::{BLOB_OVERHEAD, get_blob_payload, get_blob_payload_cached_or_offload};
+use crate::blob_table::{
+    BLOB_OVERHEAD, get_blob_payload, get_blob_payload_budgeted, get_blob_payload_cached_or_offload,
+};
 use crate::budgeted_reads::{MAX_INLINE_ROWS, budgeted_get};
 use crate::keys::{DecodeTableKey, EncodeTableKey, KeyKind, define_table_key};
 use crate::offloaded_reads::OffloadedRead;
@@ -276,18 +278,14 @@ fn hydrate_journal_entry<S: StorageRead>(
     Ok(entry.hydrate_with(content))
 }
 
-/// What a budgeted read reserves for a journal entry: its stored value and, if its content is
-/// stored in a blob, that content too. Reserving both up front lets the read hydrate the entry
-/// under one lease, without waiting for budget in between.
-fn budgeted_entry_cost(mut value: &[u8]) -> usize {
-    let stored = value.len();
-    // A value that doesn't decode here fails when the entry is decoded.
-    let content = StoredEntryLite::decode(&mut value)
-        .ok()
-        .and_then(|entry| entry.content_blob)
-        // A size that doesn't fit in memory fails the reservation with `OutOfMemory`.
-        .map_or(0, |blob| usize::try_from(blob.size).unwrap_or(usize::MAX));
-    stored.saturating_add(content)
+/// What a budgeted scan reserves for an entry's content stored in a blob, on top of its stored
+/// value, so that the entry is hydrated under the same lease.
+fn blob_top_up(
+    (_, entry, lease): &mut (EntryIndex, StoredUnhydratedRawEntry, LocalMemoryLease),
+) -> Option<(usize, &mut LocalMemoryLease)> {
+    let blob = entry.content_blob()?;
+    // A size that doesn't fit in memory fails the reservation with `OutOfMemory`.
+    Some((usize::try_from(blob.size).unwrap_or(usize::MAX), lease))
 }
 
 fn get_journal<'a, S: StorageRead>(
@@ -817,8 +815,7 @@ impl PartitionStore {
             &key,
             budget,
             executor,
-            // Reserved for the hydrated entry.
-            budgeted_entry_cost,
+            |value| value.len(),
             |mut value, lease| {
                 let entry =
                     StoredEntry::decode(&mut value).map_err(|e| StorageError::Generic(e.into()))?;
@@ -829,8 +826,16 @@ impl PartitionStore {
         let Some((entry, lease)) = entry else {
             return Ok(None);
         };
-        let entry = hydrate_cached_or_offload(storage, entry, executor).await?;
-        Ok(Some((entry, lease)))
+        let entry = match entry.try_into_inline() {
+            Ok(entry) => return Ok(Some((entry, lease))),
+            Err(entry) => entry,
+        };
+        let blob = entry.content_blob().expect("the content is in a blob");
+        // The blob outlives the journal entries referencing it
+        let (content, lease) = get_blob_payload_budgeted(storage, blob.id, lease, budget, executor)
+            .await?
+            .ok_or(StorageError::DataIntegrityError)?;
+        Ok(Some((entry.hydrate_with(content), lease)))
     }
 }
 
@@ -880,26 +885,24 @@ impl PartitionStoreSnapshot<'_> {
         if journal_length == 0 {
             return Ok(stream::empty().left_stream());
         }
-        let mut remaining = journal_length;
+        let last = journal_length - 1;
         // The scan doesn't hydrate its entries: that reads their blobs, which a
         // scan must not do on its caller's task.
         let scan = self.prepare_budgeted_scan(
             "get-journal-v2-budgeted",
             journal_physical_scan(&invocation_id),
             budget,
-            // Reserved for the hydrated entry.
-            |_key, value| budgeted_entry_cost(value),
+            |_key, value| value.len(),
             move |key, value, lease| {
                 let row =
                     decode_journal_entry_v2(key, value).map(|(index, entry)| (index, entry, lease));
-                remaining -= 1;
                 // Stop at the last entry rather than stepping past it.
-                if remaining == 0 {
-                    TableScanIterationDecision::BreakWith(row)
-                } else {
-                    TableScanIterationDecision::Emit(row)
+                match &row {
+                    Ok((index, ..)) if *index < last => TableScanIterationDecision::Emit(row),
+                    _ => TableScanIterationDecision::BreakWith(row),
                 }
             },
+            blob_top_up,
         );
         let rows = scan.run_cached_then_offload(MAX_INLINE_ROWS, executor)?;
         // An entry's blob is read from memory, or by a storage worker.

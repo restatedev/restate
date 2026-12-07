@@ -80,20 +80,26 @@ impl<'a> PartitionStoreSnapshot<'a> {
     ///
     /// Each row's `cost` is reserved from `budget` before `decode` gets the row
     /// with its lease. `decode` builds the row to stream and decides whether
-    /// the scan goes on.
+    /// the scan goes on, and may run more than once for a row. If the decoded
+    /// row needs more budget, `top_up` returns how much more and the row's own
+    /// lease; the extra is merged into that lease before the row is streamed.
+    /// While waiting for the extra, the lease may be released and reserved
+    /// again for the combined size.
     ///
     /// `name` labels the scan's RocksDB perf metrics.
-    pub(crate) fn prepare_budgeted_scan<'s, T, C, D>(
+    pub(crate) fn prepare_budgeted_scan<'s, T, C, D, U>(
         &'s self,
         name: &'static str,
         scan: PhysicalScan<Bytes>,
         budget: ClaimedMemoryPool<'s>,
         cost: C,
         decode: D,
-    ) -> BudgetedScan<'s, C, D>
+        top_up: U,
+    ) -> BudgetedScan<'s, C, D, U>
     where
         C: Fn(&[u8], &[u8]) -> usize + Send + 'static,
-        D: FnMut(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+        D: Fn(&[u8], &[u8], LocalMemoryLease) -> TableScanIterationDecision<T> + Send + 'static,
+        U: Fn(&mut T) -> Option<(usize, &mut LocalMemoryLease)> + Send + 'static,
     {
         BudgetedScan {
             gate: self.gate,
@@ -103,6 +109,7 @@ impl<'a> PartitionStoreSnapshot<'a> {
             budget,
             cost,
             decode,
+            top_up,
         }
     }
 }
