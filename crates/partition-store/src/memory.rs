@@ -402,7 +402,7 @@ async fn rebalance_memory(
         if !usage.is_open() {
             // 512KiB threshold for closed partitions. This is primarily a heuristic to avoid
             // re-flushing the same partitions over and over again.
-            if usage.total_bytes > 512 * 1024 * 1024 {
+            if usage.total_bytes > 512 * 1024 {
                 reclaim_candidates.push((usage, partition_db));
             }
         }
