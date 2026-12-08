@@ -41,6 +41,20 @@ pub struct RocksDbOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     rocksdb_disable_direct_io_for_flush_and_compactions: Option<bool>,
 
+    /// # Disable Direct IO for compaction reads
+    ///
+    /// Use O_DIRECT for the files that compactions read, while other reads stay
+    /// buffered, so that compactions don't evict the data that reads use from the OS
+    /// page cache. Has no effect when `rocksdb-disable-direct-io-for-reads` is false,
+    /// because compactions then read with O_DIRECT already. Requires a file system
+    /// that supports O_DIRECT, such as ext4 or XFS but not tmpfs.
+    ///
+    /// Default: true (compactions read through the OS page cache)
+    ///
+    /// Since v1.8.2
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rocksdb_disable_direct_io_for_compaction_reads: Option<bool>,
+
     /// Disable rocksdb statistics collection
     ///
     /// Default: False (statistics enabled)
@@ -183,6 +197,13 @@ impl RocksDbOptions {
             self.rocksdb_disable_direct_io_for_flush_and_compactions =
                 Some(common.rocksdb_disable_direct_io_for_flush_and_compaction());
         }
+        if self
+            .rocksdb_disable_direct_io_for_compaction_reads
+            .is_none()
+        {
+            self.rocksdb_disable_direct_io_for_compaction_reads =
+                Some(common.rocksdb_disable_direct_io_for_compaction_reads());
+        }
         if self.rocksdb_disable_statistics.is_none() {
             self.rocksdb_disable_statistics = Some(common.rocksdb_disable_statistics());
         }
@@ -226,6 +247,13 @@ impl RocksDbOptions {
 
     pub fn rocksdb_disable_direct_io_for_flush_and_compaction(&self) -> bool {
         self.rocksdb_disable_direct_io_for_flush_and_compactions
+            .unwrap_or(true)
+    }
+
+    pub fn rocksdb_disable_direct_io_for_compaction_reads(&self) -> bool {
+        // TODO(v1.9): Enable direct I/O for compaction reads by default (`unwrap_or(false)`), and
+        // update the `Default:` line in the option's docs and the release notes.
+        self.rocksdb_disable_direct_io_for_compaction_reads
             .unwrap_or(true)
     }
 
