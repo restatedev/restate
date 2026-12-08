@@ -539,6 +539,15 @@ fn read_errors_are_reported_per_key_and_by_iterators() -> anyhow::Result<()> {
     let reader = snapshot.reader().with_read_tier(ReadTier::BlockCache);
     let flushed = reader.get(Cf::Data, b"flushed");
     assert!(is_error(&flushed, ErrorKind::Incomplete), "{flushed:?}");
+    // Neither can a multi-get, which reports it for that key alone.
+    let batch = reader.multi_get_pinned(Cf::Data, [&b"flushed"[..], b"memtable-1"], true)?;
+    assert!(
+        is_error(&batch.get(0), ErrorKind::Incomplete),
+        "{:?}",
+        batch.get(0)
+    );
+    assert_eq!(batch.get(1)?, Some(&b"1"[..]));
+    drop(batch);
     // An owned reader keeps its settings.
     let flushed = reader.into_owned().get(Cf::Data, b"flushed");
     assert!(is_error(&flushed, ErrorKind::Incomplete), "{flushed:?}");
