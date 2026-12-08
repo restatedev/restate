@@ -123,7 +123,8 @@ impl DataRecordEncoder<'_> {
     ///    [1 byte]        [If Flags::ExtendedHeader] The number of extra bytes occupied by future header fields.
     ///    [...]           Additional header fields
     ///    [remaining]     Serialized Payload
-    #[tracing::instrument(skip_all)]
+    // Hot path, called for every record on the log-server's writer thread: avoid adding tracing
+    // spans here, they are expensive at this rate.
     pub fn encode_to_disk_format(self, scratch: &mut BytesMut) -> bytes::buf::Chain<Bytes, Bytes> {
         // header is 1 + 1 + 8 + 8 + 2 + 8 = 28 bytes at most
         scratch.reserve(self.header_size());

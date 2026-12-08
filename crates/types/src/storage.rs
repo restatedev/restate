@@ -190,7 +190,10 @@ impl PolyBytes {
         self.estimated_memory_size()
     }
 
-    #[tracing::instrument(skip_all)]
+    /// Returns the body's bytes: a reference-counted clone when they exist, otherwise the typed
+    /// value serialized into `scratch`.
+    // Hot path, called for every record a log-server stores: avoid adding tracing spans here,
+    // they cost far more than the work they would wrap.
     pub fn encode_to_bytes(&self, scratch: &mut BytesMut) -> Result<Bytes, StorageEncodeError> {
         match self {
             PolyBytes::Bytes(bytes) => Ok(bytes.clone()),
