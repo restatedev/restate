@@ -48,6 +48,9 @@ pub trait DbConfigurator {
         db_options.set_use_direct_io_for_flush_and_compaction(
             !config.rocksdb_disable_direct_io_for_flush_and_compaction(),
         );
+        db_options.set_use_direct_io_for_compaction_reads(
+            !config.rocksdb_disable_direct_io_for_compaction_reads(),
+        );
 
         // Configure info logs
         db_options.set_keep_log_file_num(config.rocksdb_log_keep_file_num());
