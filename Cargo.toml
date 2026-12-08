@@ -31,7 +31,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.8.2-preview.1"
+version = "1.8.2-rc.1"
 authors = ["restate.dev"]
 edition = "2024"
 rust-version = "1.100.0"

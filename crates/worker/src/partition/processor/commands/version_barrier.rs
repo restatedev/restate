@@ -206,8 +206,9 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                     // Only affects transitions applied after this point; entries keep what they
                     // recorded before.
                     PartitionFeatureChange::EnableVqLifecycleRefined => {}
-                    // Kills the invocations whose journal is stored in journal v1 and deletes the
-                    // journal v1 table.
+                    // Moves the input of invocations not pinned to a deployment yet to journal
+                    // v2, kills the other invocations whose journal is stored in journal v1, and
+                    // deletes the journal v1 table.
                     PartitionFeatureChange::RetireJournalV1 => {
                         // The retirement runs the regular kill path, which depends on the
                         // features this barrier enabled before, such as vqueues. Their migrations
@@ -238,6 +239,7 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                         info!(
                             partition_id = %self.processor.partition_id(),
                             killed = retirement.killed,
+                            migrated = retirement.migrated,
                             journals_dropped = retirement.journals_dropped,
                             "Retired journal v1",
                         );
