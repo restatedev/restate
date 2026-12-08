@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use crate::identifiers::{
-    InvocationId, PartitionId, PartitionKey, PartitionProcessorRpcRequestId, WithPartitionKey,
+    InvocationId, PartitionKey, PartitionProcessorRpcRequestId, WithPartitionKey,
 };
 use crate::invocation::client::{
     AttachInvocationResponse, CancelInvocationResponse, GetInvocationOutputResponse,
@@ -32,9 +32,9 @@ use crate::net::RpcRequest;
 use crate::net::partition_processor::{
     AppendInvocationReplyOn, AppendInvocationResponseRpcRequest,
     AppendInvocationResponseRpcResponse, AppendInvocationRpcRequest, AppendSignalRpcRequest,
-    AppendSignalRpcResponse, CanaryRpcRequest, CanaryRpcResponse, CancelInvocationRpcRequest,
-    GetInvocationOutputResponseMode, GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest,
-    KillInvocationRpcRequest, PartitionProcessorRpcError, PartitionProcessorRpcRequestHeader,
+    AppendSignalRpcResponse, CancelInvocationRpcRequest, GetInvocationOutputResponseMode,
+    GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest, KillInvocationRpcRequest,
+    PartitionProcessorRpcError, PartitionProcessorRpcRequestHeader,
     PartitionProcessorRpcRequestInner, PartitionProcessorRpcResponse, PauseInvocationRpcRequest,
     PurgeInvocationRpcRequest, PurgeJournalRpcRequest, RestartAsNewInvocationRpcRequest,
     ResumeInvocationRpcRequest,
@@ -253,34 +253,6 @@ impl PartitionProcessorRpc for GetInvocationOutput {
             }
             _ => return Err(WireResponseError::UnexpectedResponse),
         })
-    }
-}
-
-/// A canary for the leader of a partition. Only sent as a dedicated message.
-///
-/// *Since v1.8.2*
-#[derive(Debug, Clone)]
-pub struct Canary {
-    pub partition_id: PartitionId,
-    /// Any key of the partition; routes the canary to its leader.
-    pub partition_key: PartitionKey,
-}
-
-impl WithPartitionKey for Canary {
-    fn partition_key(&self) -> PartitionKey {
-        self.partition_key
-    }
-}
-
-impl PartitionProcessorRpc for Canary {
-    type Response = CanaryRpcResponse;
-    type Wire = CanaryRpcRequest;
-
-    fn into_wire(self, header: PartitionProcessorRpcRequestHeader) -> Self::Wire {
-        CanaryRpcRequest {
-            header,
-            partition_id: self.partition_id,
-        }
     }
 }
 

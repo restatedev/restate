@@ -8635,7 +8635,6 @@ dependencies = [
  "restate-storage-query-datafusion",
  "restate-tracing-instrumentation",
  "restate-types",
- "restate-util-time",
  "restate-wal-protocol",
  "restate-worker",
  "restate-worker-api",

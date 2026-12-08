@@ -10,6 +10,7 @@
 
 extern crate core;
 
+mod canary;
 mod error;
 mod handle;
 mod metric_definitions;
@@ -62,6 +63,7 @@ use restate_types::schema::subscriptions::SubscriptionResolver;
 use restate_wal_protocol::v2::{Envelope, Raw};
 use restate_worker_api::ProcessorsManagerHandle;
 
+use crate::canary::CanaryTask;
 use crate::partition_processor_manager::PartitionProcessorManager;
 
 pub use self::error::*;
@@ -100,6 +102,7 @@ pub enum BuildError {
 }
 
 pub struct Worker<T> {
+    canary: Option<CanaryTask<T>>,
     ingress_kafka: IngressKafkaService<T>,
     subscription_controller_handle: SubscriptionControllerHandle,
     partition_processor_manager: PartitionProcessorManager<T>,
@@ -166,6 +169,10 @@ where
             None => {}
         }
 
+        let canary = config.common.canary_interval().map(|interval| {
+            CanaryTask::new(networking.clone(), replica_set_states.clone(), interval)
+        });
+
         // A dedicated ingestion client for PPM that uses
         // BifrostData swimlane
         let ppm_ingestion_client = IngestionClient::new(
@@ -205,6 +212,7 @@ where
         );
 
         Ok(Self {
+            canary,
             ingress_kafka,
             subscription_controller_handle,
             partition_processor_manager,
@@ -228,6 +236,10 @@ where
             "kafka-ingress",
             self.ingress_kafka.run(),
         )?;
+
+        if let Some(canary) = self.canary {
+            TaskCenter::spawn_child(TaskKind::Disposable, "canary", canary.run())?;
+        }
 
         self.partition_processor_manager.run().await?;
         info!("Worker role has stopped");

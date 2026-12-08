@@ -82,7 +82,46 @@ pub const SELF_PROPOSER_CONGESTION_CONTROL_LIMIT: &str =
 pub const SELF_PROPOSER_CONGESTION_CONTROL_GATED: &str =
     "restate.partition.self_proposer.congestion_control_gated_micros.total";
 
+// Canary metrics, dimensioned by "partition_id"
+/// dimensioned by "error_kind" (ERROR_KIND_*)
+pub const CANARY_ERRORS: &str = "restate.canary.errors.total";
+pub const CANARY_RPC_DEQUEUE: &str = "restate.canary.rpc_dequeue.us";
+pub const CANARY_WRITE_TO_READ: &str = "restate.canary.write_to_read.us";
+pub const CANARY_COMMIT: &str = "restate.canary.commit.us";
+pub const CANARY_TOTAL: &str = "restate.canary.total.us";
+
+pub const ERROR_KIND_NOT_LEADER: &str = "not_leader";
+pub const ERROR_KIND_INTERNAL: &str = "internal";
+pub const ERROR_KIND_DISABLED: &str = "disabled";
+pub const ERROR_KIND_TIMEOUT: &str = "timeout";
+
 pub(crate) fn describe_metrics() {
+    describe_counter!(
+        CANARY_ERRORS,
+        Unit::Count,
+        "Number of failed canaries per partition, dimensioned by error_kind"
+    );
+    describe_histogram!(
+        CANARY_RPC_DEQUEUE,
+        Unit::Microseconds,
+        "Canary time from the leader's node receiving it to its processor dequeuing it"
+    );
+    describe_histogram!(
+        CANARY_WRITE_TO_READ,
+        Unit::Microseconds,
+        "Canary time from the leader proposing it to applying it"
+    );
+    describe_histogram!(
+        CANARY_COMMIT,
+        Unit::Microseconds,
+        "Canary time from being applied to the leader's reply, mostly the commit"
+    );
+    describe_histogram!(
+        CANARY_TOTAL,
+        Unit::Microseconds,
+        "Canary time from the leader receiving it to its reply"
+    );
+
     describe_gauge!(
         SELF_PROPOSER_INFLIGHT,
         Unit::Count,

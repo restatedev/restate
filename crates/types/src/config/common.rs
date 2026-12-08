@@ -926,10 +926,11 @@ pub struct CommonOptions {
 
     /// # Canary interval
     ///
-    /// How often this node sends a canary to the leader of each partition. A canary writes a small
+    /// How often this node sends a canary to each partition it leads. A canary writes a small
     /// record to the partition's log and measures how long each step takes; the results are
     /// exported as `restate.canary.*` metrics, labeled by partition. Partitions answer canaries
-    /// only once they have enabled them, see `experimental-enable-canary`.
+    /// only once they have enabled them, see `experimental-enable-canary`. Only nodes with the
+    /// worker role send canaries.
     ///
     /// Set to `0` to disable canaries on this node. Changes require a restart.
     ///
@@ -1282,7 +1283,7 @@ experimental! {
 
     /// # Accept synthetic canaries
     ///
-    /// When enabled, partitions accept the canaries that nodes send them every
+    /// When enabled, partitions accept the canaries that their leader's node sends them every
     /// `canary-interval`. A partition turns this on when it next elects a leader with this option enabled.
     /// Any leader turns it on regardless of this option once the partition requires v1.8.2
     /// anyway, for example for byte offsets.
