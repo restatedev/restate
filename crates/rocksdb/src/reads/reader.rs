@@ -52,13 +52,10 @@ impl<'a, H: ReadSource> Reader<'a, H> {
     }
 
     /// Limits where lookups may read from. For example, with
-    /// [`ReadTier::BlockCache`], [`Self::get`] and [`Self::get_pinned`] only read
-    /// what is already in memory, and fail with an `Incomplete` error instead of
-    /// reading from disk.
-    ///
-    /// Don't rely on it for [`Self::multi_get_pinned`]: in a test without a block
-    /// cache, a multi-get with [`ReadTier::BlockCache`] still returned a key that
-    /// had been flushed to disk.
+    /// [`ReadTier::BlockCache`], [`Self::get`], [`Self::get_pinned`] and
+    /// [`Self::multi_get_pinned`] only read what is already in memory, and fail
+    /// with an `Incomplete` error instead of reading from disk. A multi-get
+    /// reports that error for each key it couldn't read.
     pub fn with_read_tier(mut self, tier: ReadTier) -> Self {
         self.options.set_read_tier(tier);
         self

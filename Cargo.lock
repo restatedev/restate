@@ -1259,25 +1259,24 @@ dependencies = [
  "itertools 0.15.0",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.6",
 ]
 
 [[package]]
 name = "bindgen"
-version = "0.72.1"
+version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
 dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "regex",
  "rustc-hash",
- "shlex 1.3.0",
- "syn 2.0.119",
+ "shlex",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -1625,7 +1624,7 @@ dependencies = [
  "find-msvc-tools",
  "jobserver",
  "libc",
- "shlex 2.0.1",
+ "shlex",
 ]
 
 [[package]]
@@ -9622,7 +9621,6 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
- "itertools 0.13.0",
  "itertools 0.14.0",
  "itertools 0.15.0",
  "jemalloc_pprof",
@@ -9840,8 +9838,8 @@ dependencies = [
 
 [[package]]
 name = "rust-librocksdb-sys"
-version = "0.48.1+11.8.1"
-source = "git+https://github.com/restatedev/rust-rocksdb?rev=fd48cdc81008507ac9216ca40c79e84c1ec452a4#fd48cdc81008507ac9216ca40c79e84c1ec452a4"
+version = "0.50.0+11.14.0"
+source = "git+https://github.com/restatedev/rust-rocksdb?rev=30e863576e064900c5d9bb043db5b8bb5dc0011c#30e863576e064900c5d9bb043db5b8bb5dc0011c"
 dependencies = [
  "bindgen",
  "bzip2-sys",
@@ -9858,14 +9856,12 @@ dependencies = [
 
 [[package]]
 name = "rust-rocksdb"
-version = "0.53.0"
-source = "git+https://github.com/restatedev/rust-rocksdb?rev=fd48cdc81008507ac9216ca40c79e84c1ec452a4#fd48cdc81008507ac9216ca40c79e84c1ec452a4"
+version = "0.55.0"
+source = "git+https://github.com/restatedev/rust-rocksdb?rev=30e863576e064900c5d9bb043db5b8bb5dc0011c#30e863576e064900c5d9bb043db5b8bb5dc0011c"
 dependencies = [
  "libc",
  "parking_lot 0.12.5",
  "rust-librocksdb-sys",
- "smallvec",
- "smartstring",
 ]
 
 [[package]]
@@ -10389,12 +10385,6 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shlex"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
-
-[[package]]
-name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
@@ -10606,17 +10596,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "smartstring"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
-dependencies = [
- "autocfg",
- "static_assertions",
- "version_check",
 ]
 
 [[package]]
@@ -10852,7 +10831,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
