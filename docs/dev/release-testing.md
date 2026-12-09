@@ -53,7 +53,11 @@ Use automated results where they cover the scenario; test the remaining gaps. Ex
 
 - In Restate Cloud, test the candidate with the UI, load, and introspection queries, and [restore a Cloud control plane snapshot](https://github.com/restatedev/restate-cloud/blob/main/scripts/restate-upgrade-test/README.md).
 - With the [Kubernetes operator](https://github.com/restatedev/restate-operator), check deployment, upgrade, scaling, and recovery.
-- Check existing probes, dashboards, and operational queries after upgrade.
+- Check probes, dashboards, alerts, operational queries, and Restate Cloud's tooling and automation against the candidate's breaking changes and changed defaults. Prepare the changes they need before the release.
+- Work out the configuration Restate Cloud runs the release with: changes per cluster profile, which experimental features to enable, and how existing environments move to it. Decide on features that prevent a rollback at the end of testing.
+- List the new features Restate Cloud should use once the release is rolled out, such as new operational commands, metrics and alerts. This is follow-up work for the Cloud team, not a test.
+
+The [Restate Cloud runbook for adopting a Restate release](https://github.com/restatedev/restate-cloud/blob/main/docs/runbooks/adopting-a-restate-release.md) describes these three tasks.
 
 ### Time-boxed Claude/Codex Exploration
 
