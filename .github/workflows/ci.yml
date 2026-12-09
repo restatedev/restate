@@ -29,7 +29,7 @@ concurrency:
 jobs:
   workspace-hack-check:
     name: Check workspace-hack
-    runs-on: nscloud-ubuntu-24.04-amd64-4x16
+    runs-on: nscloud-ubuntu-24.04-amd64-4x8
     env:
       RUSTFLAGS: -D warnings
     steps:
