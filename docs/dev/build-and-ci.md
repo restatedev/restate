@@ -335,11 +335,12 @@ The Helm chart (`charts/restate-helm/`) is published to GHCR as an OCI artifact.
 
 ## Namespace Runners
 
-The `workspace-hack-check` and `build-and-test` jobs in `ci.yml` and the `deps.yml` jobs run on [Namespace](https://namespace.so/) runners. Everything else, including the Docker builds and the jobs that use their images, still runs on [WarpBuild runners](#warpbuild-runners).
+Jobs that check the code but don't build anything that ships run on [Namespace](https://namespace.so/) runners: `workspace-hack-check` and `build-and-test` in `ci.yml`, the `deps.yml` jobs and `hack-clippy.yml`. Everything that builds release artifacts or images, and the jobs that use those images, still runs on [WarpBuild runners](#warpbuild-runners).
 
 - `nscloud-ubuntu-24.04-amd64-<cpu>x<mem>`: Linux x64, e.g. `4x16` is 4 vCPUs and 16 GB
 - `build-and-test` uses the `restate-ci` runner profile (`namespace-profile-restate-ci`), configured in the Namespace workspace: 16x64 with a 100 GB cache volume whose protected branches are set to `main`. Inspect it with `nsc github profile describe restate-ci`
 - `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from that volume. Every run starts from the volume's last committed state, but only `main` commits back (when the job succeeds), so PRs and other branches start from `main`'s cache and their changes are discarded. Namespace enforces this in the profile, so a workflow change can't lift it
+- `hack-clippy.yml` picks its cache volume by label (`-with-cache`, `nscloud-cache-size-100gb`, `nscloud-cache-tag-restate-hack-clippy-v1`) and restricts commits with `nscloud-cache-allow-commit-from-main`. Labels come from the workflow file, which a pull request can change, so that restriction only guards against mistakes. Only `hack-clippy` itself reads that volume
 - `.github/actions/prune-rust-target` empties `target/` when the Rust toolchain changed since the last build. Nothing else prunes the volume, and a volume that outgrows its size is not cloned for the next job, which then starts empty
 
 ## WarpBuild Runners

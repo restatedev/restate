@@ -61,8 +61,8 @@ workflows:
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'
         - 'extractions/setup-just@v2.0.0'
+        - 'namespacelabs/nscloud-cache-action@v1.7.0'
         - 'taiki-e/install-action@v2.88.0'
-        - 'warpbuilds/rust-cache@v2.9.1'
     '.github/workflows/helm.yml':
         - 'actions/checkout@v4.4.0'
         - 'appany/helm-oci-chart-releaser@v0.4.2'
