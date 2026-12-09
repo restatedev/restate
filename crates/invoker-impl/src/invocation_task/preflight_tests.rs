@@ -13,6 +13,7 @@
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -37,7 +38,7 @@ use restate_types::config::{
 };
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{DeploymentId, InvocationId};
-use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType};
+use restate_types::invocation::{FencingToken, InvocationTarget, VirtualObjectHandlerType};
 use restate_types::journal_v2::raw::RawCommandSpecificMetadata;
 use restate_types::live::Live;
 use restate_types::service_protocol::ServiceProtocolVersion;
@@ -46,6 +47,7 @@ use restate_worker_api::invoker::invocation_reader::InvocationReader;
 
 use super::{InvocationTask, InvocationTaskOutputInner};
 use crate::error::{InvokerError, RequestedErrorBehavior};
+use crate::fair_channel;
 use crate::test_util::{EmptyStorageReader, PinnedStorageReader};
 
 const PREFLIGHT_CONTENT_TYPE: &str = "application/vnd.restate.invocation.preflight.v1";
@@ -218,14 +220,16 @@ async fn run_attempt<IR: InvocationReader + Clone>(
     invocation_id: InvocationId,
     reader: IR,
 ) -> Vec<Output> {
-    let (invoker_tx, mut invoker_rx) = mpsc::unbounded_channel();
+    let invoker_rx = fair_channel::Receiver::default();
+    let invoker_tx = invoker_rx.sender(NonZeroUsize::MAX);
     let (_notifications_tx, notifications_rx) = mpsc::unbounded_channel();
     let task = InvocationTask::new(
         ServiceClient::from_options(&ServiceClientOptions::default(), AssumeRoleCacheMode::None)
             .unwrap(),
         invocation_id,
-        0,
+        FencingToken::default(),
         invocation_target,
+        Duration::from_secs(60),
         Duration::from_secs(60),
         Duration::from_secs(60),
         1024,
@@ -239,11 +243,13 @@ async fn run_attempt<IR: InvocationReader + Clone>(
         LimitKey::None,
         None,
         100,
+        false,
     );
     task.run(reader, LocalMemoryPool::unlimited()).await;
 
     let mut outputs = vec![];
-    while let Ok(output) = invoker_rx.try_recv() {
+    let mut cx = Context::from_waker(Waker::noop());
+    while let Poll::Ready(output) = invoker_rx.poll_recv(&mut cx) {
         outputs.push(match output.inner {
             InvocationTaskOutputInner::PinnedDeployment(pin, has_changed) => {
                 Output::Pinned(pin, has_changed)

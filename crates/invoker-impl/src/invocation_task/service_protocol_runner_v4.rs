@@ -394,6 +394,8 @@ where
         S: Stream<Item = Result<DecoderStreamItem, InvokerError>> + Unpin,
     {
         let target = &self.invocation_task.invocation_target;
+        let max_protocol_version =
+            preflight_max_protocol_version(self.invocation_task.allow_protocol_v8, pin);
         let preflight_request = proto::PreflightRequestMessage {
             service_name: target.service_name().to_string(),
             handler_name: target.handler_name().to_string(),
@@ -401,7 +403,7 @@ where
             scope: target.scope().map(ToString::to_string),
             invocation_id: self.invocation_task.invocation_id.to_string(),
             min_protocol_version: MIN_DISCOVERABLE_SERVICE_PROTOCOL_VERSION.as_repr() as u32,
-            max_protocol_version: MAX_DISCOVERABLE_SERVICE_PROTOCOL_VERSION.as_repr() as u32,
+            max_protocol_version: max_protocol_version.as_repr() as u32,
             pinned_deployment_id: pin.map(|pin| pin.deployment_id.to_string()),
             pinned_protocol_version: pin.map(|pin| pin.service_protocol_version.as_repr() as u32),
             // The durable attempt count is not plumbed to the invoker: the relay counts the failed
@@ -432,7 +434,7 @@ where
         match shortcircuit!(first_frame.map_err(|_| InvokerError::PreflightTimeout(timeout.into())))
         {
             Ok(Some(Message::PreflightResponse(response))) => {
-                validate_preflight_response(response, pin).into()
+                validate_preflight_response(response, pin, max_protocol_version).into()
             }
             // The relay couldn't run the attempt: same handling as an SDK error, no pinning.
             Ok(Some(Message::Error(error))) => {
@@ -1941,9 +1943,25 @@ struct NegotiatedPreflight {
 /// Validates the relay's [`proto::PreflightResponseMessage`] against what the invoker sent: the
 /// version must be within the advertised range, and both the deployment and the version must
 /// match the pin, if any.
+/// The highest protocol version the runtime offers in a preflight: V8 only when enabled, like
+/// [`ServiceProtocolVersion::pick`] for registered deployments, unless the invocation is already
+/// pinned to it.
+fn preflight_max_protocol_version(
+    allow_protocol_v8: bool,
+    pin: Option<&PinnedDeployment>,
+) -> ServiceProtocolVersion {
+    let max = if allow_protocol_v8 {
+        MAX_DISCOVERABLE_SERVICE_PROTOCOL_VERSION
+    } else {
+        ServiceProtocolVersion::V7
+    };
+    pin.map_or(max, |pin| max.max(pin.service_protocol_version))
+}
+
 fn validate_preflight_response(
     response: proto::PreflightResponseMessage,
     pin: Option<&PinnedDeployment>,
+    max_protocol_version: ServiceProtocolVersion,
 ) -> Result<NegotiatedPreflight, InvokerError> {
     let bad = |reason: String| InvokerError::BadPreflightResponse(reason);
 
@@ -1956,16 +1974,13 @@ fn validate_preflight_response(
     let service_protocol_version = i32::try_from(response.protocol_version)
         .ok()
         .and_then(|v| ServiceProtocolVersion::try_from(v).ok())
-        .filter(|v| {
-            (MIN_DISCOVERABLE_SERVICE_PROTOCOL_VERSION..=MAX_DISCOVERABLE_SERVICE_PROTOCOL_VERSION)
-                .contains(v)
-        })
+        .filter(|v| (MIN_DISCOVERABLE_SERVICE_PROTOCOL_VERSION..=max_protocol_version).contains(v))
         .ok_or_else(|| {
             bad(format!(
                 "protocol version {} is outside the advertised range [{}, {}]",
                 response.protocol_version,
                 MIN_DISCOVERABLE_SERVICE_PROTOCOL_VERSION.as_repr(),
-                MAX_DISCOVERABLE_SERVICE_PROTOCOL_VERSION.as_repr()
+                max_protocol_version.as_repr()
             ))
         })?;
     let protocol_type = match preflight::ProtocolType::try_from(response.protocol_type) {
@@ -2283,17 +2298,20 @@ mod tests {
     struct StalledJournalTransaction;
 
     impl InvocationReaderTransaction for StalledJournalTransaction {
-        type LocalMemoryPooledJournalStream<'a> =
-            futures::stream::Pending<Result<(JournalEntry, LocalMemoryLease), Self::Error>>;
+        type LocalMemoryPooledJournalStream<'a> = futures::stream::Pending<
+            std::result::Result<(JournalEntry, LocalMemoryLease), Self::Error>,
+        >;
         type LocalMemoryPooledStateStream<'a> = IgnorePinnableMemoryStream<
-            futures::stream::Empty<Result<(Bytes, Bytes, LocalMemoryLease), Self::Error>>,
+            futures::stream::Empty<
+                std::result::Result<(Bytes, Bytes, LocalMemoryLease), Self::Error>,
+            >,
         >;
         type Error = Infallible;
 
         async fn read_journal_metadata(
             &mut self,
             _invocation_id: &InvocationId,
-        ) -> Result<Option<JournalMetadata>, Self::Error> {
+        ) -> std::result::Result<Option<JournalMetadata>, Self::Error> {
             Ok(None)
         }
 
@@ -2303,7 +2321,7 @@ mod tests {
             _length: EntryIndex,
             _journal_kind: JournalKind,
             _budget: ClaimedMemoryPool<'a>,
-        ) -> Result<Self::LocalMemoryPooledJournalStream<'a>, Self::Error> {
+        ) -> std::result::Result<Self::LocalMemoryPooledJournalStream<'a>, Self::Error> {
             Ok(futures::stream::pending())
         }
 
@@ -2312,7 +2330,8 @@ mod tests {
             _service_id: &ServiceId,
             _eager_state_config: &StatePreloadPolicy,
             _budget: ClaimedMemoryPool<'a>,
-        ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error> {
+        ) -> std::result::Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error>
+        {
             Ok(EagerState::new_complete(IgnorePinnableMemoryStream::new(
                 futures::stream::empty(),
             )))
@@ -2363,7 +2382,7 @@ mod tests {
         let mut runner = ServiceProtocolRunner::new(
             &mut invocation_task,
             ServiceProtocolVersion::V5,
-            &deployment_type,
+            deployment_type.as_static_str(),
             1000,
         );
 
@@ -2672,7 +2691,8 @@ mod tests {
         assert_eq!(
             validate_preflight_response(
                 preflight_response(deployment_id, 6, preflight::ProtocolType::RequestResponse),
-                None
+                None,
+                ServiceProtocolVersion::V7,
             )
             .unwrap(),
             NegotiatedPreflight {
@@ -2691,7 +2711,8 @@ mod tests {
         assert_that!(
             validate_preflight_response(
                 preflight_response(deployment_id, 6, preflight::ProtocolType::BidiStream),
-                Some(&pin)
+                Some(&pin),
+                ServiceProtocolVersion::V7,
             ),
             ok(anything())
         );
@@ -2702,7 +2723,7 @@ mod tests {
         pin: Option<&PinnedDeployment>,
     ) {
         assert_that!(
-            validate_preflight_response(response, pin),
+            validate_preflight_response(response, pin, ServiceProtocolVersion::V7),
             err(pat!(InvokerError::BadPreflightResponse(_)))
         );
     }
@@ -2745,6 +2766,27 @@ mod tests {
         assert_bad_preflight_response(
             preflight_response(DeploymentId::new(), 6, preflight::ProtocolType::BidiStream),
             Some(&pin),
+        );
+    }
+
+    #[test]
+    fn preflight_offers_v8_only_when_enabled_or_pinned() {
+        let pinned_v8 = PinnedDeployment::new(DeploymentId::new(), ServiceProtocolVersion::V8);
+        assert_eq!(
+            preflight_max_protocol_version(false, None),
+            ServiceProtocolVersion::V7
+        );
+        assert_eq!(
+            preflight_max_protocol_version(true, None),
+            ServiceProtocolVersion::V8
+        );
+        assert_eq!(
+            preflight_max_protocol_version(false, Some(&pinned_v8)),
+            ServiceProtocolVersion::V8
+        );
+        assert_bad_preflight_response(
+            preflight_response(DeploymentId::new(), 8, preflight::ProtocolType::BidiStream),
+            None,
         );
     }
 
