@@ -399,7 +399,7 @@ mod pb {
                 builder = builder.future(UnresolvedFuture::try_from(fut)?);
             }
 
-            builder.build()
+            Ok(builder.build())
         }
     }
 
