@@ -29,7 +29,7 @@ concurrency:
 jobs:
   workspace-hack-check:
     name: Check workspace-hack
-    runs-on: warp-ubuntu-latest-x64-4x
+    runs-on: nscloud-ubuntu-24.04-amd64-4x16
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -48,6 +48,9 @@ jobs:
         run: cargo hakari manage-deps --dry-run
   build-and-test:
     name: Build and test (${{ matrix.os }})
+    # The Namespace runner profile (16x64) attaches a cache volume. Every run forks its last
+    # committed state, but the profile only lets main commit back (when the job succeeds).
+    # That rule lives in the profile, so a workflow change can't lift it.
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -56,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [warp-ubuntu-latest-x64-16x]
+        os: [namespace-profile-restate-ci]
     env:
       RUST_BACKTRACE: full
     steps:
@@ -73,14 +76,17 @@ jobs:
           rustflags: ""
           cache: false
 
+      # Mounts ~/.cargo/{registry,git} and ./target from the job's cache volume
       - name: Setup Rust Caching
-        uses: WarpBuilds/rust-cache@v2.9.1 # a fork of Swatinem/rust-cache@v2 that uses warpbuild cache
+        uses: namespacelabs/nscloud-cache-action@v1.7.0
         with:
-          prefix-key: "v1-rust"
-          cache-on-failure: "true"
+          cache: rust
+
+      - name: Prune Rust target
+        uses: $/.github/actions/prune-rust-target
 
       - name: Disk usage after cache restore
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
       - name: Install cargo-hakari
         uses: taiki-e/install-action@v2.88.0
@@ -114,7 +120,7 @@ jobs:
           CARGO_BUILD_WARNINGS: deny
 
       - name: Disk usage after lint
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
       - name: Run test
         run: just test
@@ -125,7 +131,7 @@ jobs:
 
       - name: Disk usage after test
         if: always()
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
       - name: Run doctest
         run: just doctest
@@ -147,7 +153,7 @@ jobs:
 
       - name: Disk usage before cache save
         if: always()
-        run: df -h / && du -sh target/ 2>/dev/null || true
+        run: df -h / /cache && du -sh target/ 2>/dev/null || true
 
   docker:
     name: Create docker image
