@@ -3681,7 +3681,6 @@ mod explicit_recovery {
     use restate_test_util::{assert, assert_eq};
     use test_log::test;
 
-    use crate::config::Configuration;
     use crate::schema::invocation_target::DeploymentStatus;
     use crate::schema::metadata::SchemaUnindexedLite;
 
@@ -3703,27 +3702,8 @@ mod explicit_recovery {
         request
     }
 
-    fn set_flag(enable: bool) {
-        let mut config = Configuration::default();
-        config
-            .common
-            .experimental
-            .set_explicit_recovery_protocol(enable);
-        Configuration::set(config);
-    }
-
-    // All the explicit recovery registration tests are in one function: they toggle the global
-    // configuration.
     #[test]
     fn register_validate_and_change_family() {
-        // Flag off: refused.
-        set_flag(false);
-        assert!(let Err(SchemaError::Service(ServiceError::ExplicitRecoveryDisabled(_))) =
-            SchemaUpdater::new(Schema::default())
-                .add_deployment(er_request("http://localhost:9080", vec![er_virtual_object()])));
-
-        set_flag(true);
-
         // (a) Registers, without a durable execution range, and resolves the family and both
         // preload policies.
         let mut request = er_request("http://localhost:9080", vec![er_virtual_object()]);

@@ -161,11 +161,6 @@ pub(in crate::schema) enum ServiceError {
         limit: usize,
     },
     #[error(
-        "the handler '{0}' uses the explicit recovery protocol, which is disabled. Enable it with the experimental option 'experimental-enable-explicit-recovery-protocol'"
-    )]
-    #[code(unknown)]
-    ExplicitRecoveryDisabled(String),
-    #[error(
         "the handler '{0}' uses the explicit recovery protocol, which is not supported on workflows"
     )]
     #[code(unknown)]
@@ -1674,7 +1669,6 @@ fn invocation_state_preload_policy_discovery(
 
 /// Validates the use of the explicit recovery protocol family in a discovered deployment.
 fn validate_explicit_recovery(discovery_response: &DiscoveryResponse) -> Result<(), ServiceError> {
-    let mut enabled = None;
     for service in &discovery_response.services {
         let service_family = service.protocol_family.map(ProtocolFamily::from);
         let mut any_explicit_recovery = false;
@@ -1696,14 +1690,6 @@ fn validate_explicit_recovery(discovery_response: &DiscoveryResponse) -> Result<
             }
             any_explicit_recovery = true;
 
-            if !*enabled.get_or_insert_with(|| {
-                Configuration::pinned()
-                    .common
-                    .experimental
-                    .is_explicit_recovery_protocol_enabled()
-            }) {
-                return Err(ServiceError::ExplicitRecoveryDisabled(target));
-            }
             if service.ty == endpoint_manifest::ServiceType::Workflow {
                 return Err(ServiceError::ExplicitRecoveryOnWorkflow(target));
             }
