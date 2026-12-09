@@ -1,19 +1,37 @@
 name: "Prune Rust target"
 description: >-
-  Empties ./target when the Rust toolchain changed since it was last built. The
-  Namespace cache volume keeps target/ across runs and nothing else prunes it, so
-  without this every toolchain bump adds a full set of artifacts until the volume
-  outgrows its size, and Namespace then hands the next job an empty volume.
+  Empties ./target when the Rust toolchain changed since it was last built, or when
+  it grew past `max-size-gb`. The Namespace cache volume keeps target/ across runs
+  and nothing else prunes it: Cargo leaves the artifacts of old dependency versions
+  and old toolchains behind. If the volume outgrows its size, Namespace hands the
+  next job an empty volume, so this resets it earlier and on our terms.
+inputs:
+  max-size-gb:
+    description: "Empty target/ when it is larger than this. Keep it below the cache volume size minus one full build."
+    required: false
+    default: "60"
 runs:
   using: "composite"
   steps:
     - name: Prune Rust target
       shell: bash
+      env:
+        MAX_SIZE_GB: ${{ inputs.max-size-gb }}
       run: |
         stamp_file=target/.rustc-version
         current="$(rustc -vV)"
+        reason=""
         if [[ -f "$stamp_file" && "$(cat "$stamp_file")" != "$current" ]]; then
-          echo "Rust toolchain changed, emptying target/"
+          reason="Rust toolchain changed"
+        elif [[ -d target ]]; then
+          size_gb=$(( $(du -sk target | cut -f1) / 1024 / 1024 ))
+          echo "target/ is ${size_gb}G (limit ${MAX_SIZE_GB}G)"
+          if (( size_gb > MAX_SIZE_GB )); then
+            reason="target/ is ${size_gb}G, over the ${MAX_SIZE_GB}G limit"
+          fi
+        fi
+        if [[ -n "$reason" ]]; then
+          echo "::notice title=Pruned Rust target::${reason}, emptying target/"
           # target/ is a mount point of the cache volume, so empty it instead of removing it
           find target -mindepth 1 -maxdepth 1 -exec rm -rf {} +
         fi
