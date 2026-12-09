@@ -723,27 +723,16 @@ pub mod v1 {
                         ))
                     }
                     invocation_status_v2::Status::Suspended => {
+                        // A suspended explicit recovery invocation waits on nothing in
+                        // particular: anything that arrives wakes it, so its future is empty.
                         let awaiting_on = Future {
                             waiting_completions: waiting_for_completions,
                             waiting_signals: waiting_for_signal_indexes,
                             waiting_named_signals: waiting_for_signal_names,
                             combinator_type,
                             nested_futures,
-                        };
-                        // A suspended explicit recovery invocation waits on nothing in
-                        // particular: anything that arrives wakes it, so its future is empty.
-                        let awaiting_on = if explicit_recovery.is_some()
-                            && awaiting_on.waiting_completions.is_empty()
-                            && awaiting_on.waiting_signals.is_empty()
-                            && awaiting_on.waiting_named_signals.is_empty()
-                            && awaiting_on.nested_futures.is_empty()
-                        {
-                            UnresolvedFuture::unknown_from_iter(std::iter::empty::<
-                                restate_types::journal_v2::NotificationId,
-                            >())
-                        } else {
-                            awaiting_on.try_into()?
-                        };
+                        }
+                        .try_into()?;
 
                         Ok(
                             crate::invocation_status_table::InvocationStatus::Suspended {
@@ -4644,7 +4633,7 @@ pub mod v1 {
                     builder = builder.future(UnresolvedFuture::try_from(fut)?);
                 }
 
-                builder.build().map_err(ConversionError::invalid_data)
+                Ok(builder.build())
             }
         }
 
@@ -5626,9 +5615,14 @@ mod tests {
                 restate_types::journal_v2::NotificationId,
             >()),
         };
-        let decoded = roundtrip(suspended);
+        let encoded = v1::InvocationStatusV2::from(suspended.clone()).encode_to_vec();
+        let decoded = roundtrip(suspended.clone());
         assert_eq!(decoded.explicit_recovery(), Some(&explicit_recovery_status));
-        assert!(matches!(decoded, InvocationStatus::Suspended { .. }));
+        assert_eq!(decoded, suspended);
+        // So must it through the lazy reader of the query tables.
+        let mut lazy = v1::lazy::InvocationStatusV2Lazy::default();
+        lazy.merge(&encoded).unwrap();
+        assert!(lazy.awaiting_on().unwrap().is_empty());
 
         let completed = InvocationStatus::Completed(CompletedInvocation {
             explicit_recovery: Some(explicit_recovery_status),

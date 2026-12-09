@@ -182,7 +182,7 @@ pub mod proto {
                     builder = builder.future(UnresolvedFuture::try_from(fut)?);
                 }
 
-                builder.build().map_err(ConversionError::invalid_data)
+                Ok(builder.build())
             }
         }
     }
