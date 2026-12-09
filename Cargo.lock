@@ -8491,7 +8491,6 @@ dependencies = [
  "restate-workspace-hack",
  "serde",
  "serde_json",
- "strum",
  "test-log",
  "thiserror 2.0.20",
  "tokio",
