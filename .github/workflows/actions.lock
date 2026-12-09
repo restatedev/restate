@@ -6,12 +6,15 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'
+        - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v4.6.2'
+        - 'docker/setup-docker-action@v4.7.0'
         - 'dtolnay/rust-toolchain@master'
         - 'extractions/setup-just@v3.1.0'
         - 'namespacelabs/nscloud-cache-action@v1.7.0'
         - 'restatedev/e2e@main'
         - 'taiki-e/install-action@v2.88.0'
+        - 'warpbuilds/cache@v1.4.13'
     '.github/workflows/cla.yml':
         - 'actions/create-github-app-token@v3.3.0'
         - 'contributor-assistant/github-action@v2.6.1'
@@ -46,12 +49,14 @@ workflows:
     '.github/workflows/docker.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/upload-artifact@v4.6.2'
+        - 'depot/use-containerd-snapshotter-action@v1.1.1'
         - 'docker/build-push-action@v6.19.2'
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
-        - 'docker/setup-qemu-action@v4.4.0'
-        - 'namespacelabs/nscloud-cache-action@v1.7.0'
+        - 'docker/setup-buildx-action@v3.12.0'
+        - 'reproducible-containers/buildkit-cache-dance@v3.1.2'
         - 'taiki-e/install-action@v2.88.0'
+        - 'warpbuilds/cache@v1.4.13'
     '.github/workflows/hack-clippy.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'
@@ -186,11 +191,6 @@ dependencies:
         commit: 'sha1-e43656e248c0bd0647d3f5c195d116aacf6fcaf4'
         owner_id: 5429470
         repo_id: 398780917
-    'docker/setup-qemu-action@v4.4.0':
-        ref: 'v4.4.0'
-        commit: 'sha1-99012661954931238ded8c8b007157a8430204e1'
-        owner_id: 5429470
-        repo_id: 288487894
     'dtolnay/rust-toolchain@master':
         ref: 'master'
         commit: 'sha1-df2a88e9fe4098bad09cb42c3dec7187f15861fc'

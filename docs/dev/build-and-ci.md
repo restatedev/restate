@@ -135,8 +135,8 @@ Triggered on: PRs, pushes to `main`, `release/*`, and `hotfix/*` branches, and a
 |-----|--------|---------|
 | `workspace-hack-check` | nscloud-ubuntu-24.04-amd64-4x16 | Verifies `cargo-hakari` workspace-hack is up to date |
 | `build-and-test` | namespace-profile-restate-ci (16x64) | Runs `just verify` (lint + test + doctest) and checks that `cli/src/commands/sql_tables.rs` is up to date |
-| `docker` | namespace-profile-restate-docker / -release-lite (16x64) | Builds Docker image, uploads as tarball artifact and pushes it to the Namespace registry |
-| `docker-pr-cache` | namespace-profile-restate-docker-release-lite (16x64) | On `main` only: builds the PR configuration (`release-lite`, amd64, `metadata-api`) without exporting it, so PR docker builds start from a warm cache |
+| `docker` | warp-ubuntu-latest-x64-16x | Builds Docker image, uploads as tarball artifact |
+| `docker-pr-cache` | warp-ubuntu-latest-x64-16x | Main pushes only. Builds the `release-lite` dependency layer (the `builder` stage) that PR `docker` builds restore from the cache |
 
 **Integration Tests** (run after docker build):
 
@@ -176,7 +176,8 @@ Integration tests need a Docker image of the Restate server built from the PR/co
 │  e2e job                                                                │
 │       │                                                                 │
 │       ▼                                                                 │
-│  docker pull <namespaceImage> (Namespace registry, pushed by docker)    │
+│  downloads artifact directly (same workflow)                            │
+│  docker load --input restate.tar                                        │
 │  docker tag ... localhost/restatedev/restate-commit-download:latest     │
 │  calls restatedev/e2e action                                            │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -184,19 +185,20 @@ Integration tests need a Docker image of the Restate server built from the PR/co
 
 **How it works:**
 
-1. The `docker` job builds the image and saves it as an OCI tarball artifact named `restate.tar`. It also pushes the image to the Namespace registry (nscr.io) under a per-run tag (`ci-<run_id>`), returned as the `namespaceImage` output
-2. **Image transfer**: The e2e jobs pull the image from the Namespace registry, which is much faster than the artifact download (artifact downloads use a single connection and took from seconds to over 6 minutes). The artifact is what the SDK integration workflows, Jepsen and manual SDK integration runs fetch by PR or commit
-3. **For SDK tests**: The workflow calls the SDK repo's `integration.yaml` with `restateCommit: ${{ github.sha }}`. The SDK workflow uses `actions/download-artifact` to fetch the tarball from the *calling* workflow
-4. **For e2e tests**: The e2e job pulls the image and re-tags it to a known name
+1. The `docker` job builds the image and saves it as an OCI tarball artifact named `restate.tar`. It also saves the same file to the WarpBuild cache under a per-run key (`docker-image-restate.tar-<run_id>`), returned as the `tarballCacheKey` output
+2. **Image transfer**: Test jobs restore `restate.tar` from the WarpBuild cache, which is much faster than the artifact download (artifact downloads use a single connection and took from seconds to over 6 minutes). They fall back to the artifact if the cache has no entry, e.g. if saving failed. The artifact is also what Jepsen and manual SDK integration runs fetch by PR or commit
+3. **For SDK tests**: The workflow calls the SDK repo's `integration.yaml` with `restateCommit: ${{ github.sha }}` and `restateImageCacheKey`. The SDK workflow restores the tarball from the WarpBuild cache, or falls back to `actions/download-artifact` to fetch it from the *calling* workflow. A reusable workflow runs with the caller's repository and ref, so it finds the cache entry the `docker` job saved
+4. **For e2e tests**: The e2e job restores (or downloads) the tarball directly, loads it, and re-tags it to a known name
 
 **Fragility points:**
 
 - **Cross-workflow artifact access**: SDK integration workflows download artifacts from the restate workflow using `actions/download-artifact`. This relies on GitHub's artifact sharing between `workflow_call` caller and callee, which can be brittle across GitHub Actions updates
-- **SDK workflow inputs**: Passing an input that a called workflow doesn't define fails the run, so an SDK repo must accept a new input before ci.yml passes it
+- **WarpBuild cache path**: The cache version includes the cached `path`, so every restore must use `path: restate.tar`, exactly as the save in `docker.yml`. Entries expire 7 days after last use
+- **SDK workflow inputs**: Passing an input that a called workflow doesn't define fails the run, so an SDK repo must accept `restateImageCacheKey` before ci.yml passes it
 - **Artifact naming**: The artifact must be named exactly `restate.tar` - both the upload in `docker.yml` and downloads in SDK workflows must agree
 - **Artifact retention**: Artifacts are retained for 1 day (`retention-days: 1`). Long-running or queued jobs may fail if artifacts expire
 - **Image tagging**: e2e tests re-tag the image to `localhost/restatedev/restate-commit-download:latest`. If this tag format changes, e2e tests break
-- **Docker containerd snapshotter**: OCI-format tarballs require the containerd snapshotter feature enabled in Docker. Jobs that load the tarball must configure this explicitly
+- **Docker containerd snapshotter**: OCI-format tarballs require the containerd snapshotter feature enabled in Docker. Jobs must configure this explicitly
 
 ### Jepsen Tests
 
@@ -208,7 +210,7 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 
 **Inputs:**
 - `uploadImageAsTarball`: Save image as artifact for downstream jobs
-- `pushToNamespaceRegistry`: Also push the image to the Namespace registry under a per-run tag; the reference is the `namespaceImage` output
+- `cacheImageTarball`: Also save that tarball to the WarpBuild cache; the key is the `tarballCacheKey` output
 - `platforms`: Target platforms (default: `linux/arm64,linux/amd64`)
 - `parca`: Split debug symbols and upload to Polar Signals
 - `buildIndividually`: Build binaries separately to avoid feature unification
@@ -216,9 +218,10 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 - `pushToDockerHub`: Push to Docker Hub in addition to GHCR
 - `profile`: Select which Cargo profile to build
 - `runnerSize`: Select a `16x` or `32x` runner; `auto` uses `32x` for Parca builds and `16x` otherwise
-- `cacheOnly`: Build without exporting the image, to warm the build cache of the given profile
+- `cacheOnly`: Only build the `builder` stage (dependencies) and export it to the build cache. No image is built or pushed
+- `cacheReadOnly`: Read the build cache without exporting to it
 
-`pushToNamespaceRegistry` and `cacheOnly` can only be set through `workflow_call`. `workflow_dispatch` is at GitHub's 10-input limit.
+`cacheOnly` and `cacheReadOnly` can only be set through `workflow_call`. `workflow_dispatch` is at GitHub's 10-input limit.
 
 **Image tags** (non-`release` profiles prefix each tag with `<profile>-`):
 - Branch builds are tagged with the branch name (`/` becomes `-`). The tag moves with every rebuild of that branch.
@@ -226,14 +229,11 @@ A **reusable workflow** called by this repo and many others in the restatedev or
 - Any other git tag becomes the image tag as is. Use this for a custom build that must stay identifiable: push a tag and dispatch the workflow on it, e.g. `gh workflow run docker.yml --ref my-build.2` publishes `restate:my-build.2`. Such tags must not start with `v` (no image tag would be produced) and must not contain `X.Y.Z`, because that would trigger `release.yml`.
 
 **Build optimizations:**
-- Builds run on a BuildKit builder inside the runner, not on Namespace's shared Remote Builders. Every build in the workspace, PRs included, can write to the Remote Builders' cache, so a PR could plant artifacts that a later `main` or release build picks up
-- The builder keeps its layer cache and the Dockerfile's `sccache` cache mount (`/var/cache/sccache`) in the cache volume of the job's Namespace runner profile, one volume per profile and repository. The profiles only let `main` commit, so release and `main` builds only reuse what `main` built:
-  - `restate-docker` (16x64): `release` and other Cargo profiles
-  - `restate-docker-release-lite` (16x64): PR builds, warmed on `main` by `docker-pr-cache`. A separate volume keeps it from overwriting the `release` builds' commits, since both run on every `main` push
-  - `restate-docker-32x` (32x128): Parca (release) builds and `runnerSize: 32x`. Nothing builds these on `main`, so they start cold
-- `~/.cargo/registry` and `~/.cargo/git` come from the same volume, because `cargo hakari disable` resolves the workspace and downloads every crate
-- The Dockerfile cross-compiles the binaries on the build platform, so a multi-platform build only emulates (QEMU) the arm64 runtime stage's package installs
-- PRs build with `release-lite`. Main's `docker` job builds `release`, so `docker-pr-cache` warms the `release-lite` cache on `main`
+- Uses `sccache` with WarpBuild cache, keyed by Cargo profile and `Cargo.lock`
+- Multi-platform builds via Docker Buildx
+- Caches layers via WarpBuild's GHA cache proxy. Each Cargo profile has its own cache scope. `release` uses the default `buildkit` scope, and other profiles use `buildkit-<profile>`
+- PRs build with `release-lite` and only read the layer cache. `docker-pr-cache` keeps their dependency layer warm on `main`
+- Manually dispatched runs only read the layer cache. That includes CI runs started by hand, since `docker.yml` sees its caller's event. Parca builds don't export it either
 
 ### Release Workflow (`release.yml`)
 
@@ -335,23 +335,16 @@ The Helm chart (`charts/restate-helm/`) is published to GHCR as an OCI artifact.
 
 ## Namespace Runners
 
-The workflows that run on pull requests (`ci.yml`, `docker.yml` and `deps.yml`) use [Namespace](https://namespace.so/) runners instead of GitHub-hosted runners. The other workflows still use [WarpBuild runners](#warpbuild-runners). Most jobs select a machine shape directly by label. Jobs whose caches feed `main` and release builds use runner profiles (`namespace-profile-<name>`) configured in the Namespace workspace: `restate-ci`, `restate-docker`, `restate-docker-release-lite` and `restate-docker-32x`. Each has a 100 GB cache volume with protected branches set to `main`. Inspect them with `nsc github profile list -o json`.
+The `workspace-hack-check` and `build-and-test` jobs in `ci.yml` and the `deps.yml` jobs run on [Namespace](https://namespace.so/) runners. Everything else, including the Docker builds and the jobs that use their images, still runs on [WarpBuild runners](#warpbuild-runners).
 
-**Runner naming:**
-- `nscloud-ubuntu-24.04-amd64-<cpu>x<mem>`: Linux x64, e.g. `16x64` is 16 vCPUs and 64 GB
-- `nscloud-ubuntu-24.04-arm64-<cpu>x<mem>`: Linux ARM64
-- Appending `-with-cache` attaches a cache volume. `nscloud-cache-size-<n>gb` sets its size and `nscloud-cache-tag-<tag>` selects which volume. A job forks the volume's last committed state and commits it back when it succeeds; the last write wins
-- Labels come from the workflow file, which a pull request can change, so commit restrictions set by label (`nscloud-cache-allow-commit-from-<branch>`) only guard against mistakes. A profile's protected branches are enforced by Namespace, and a label job can't reach a profile's volume even by naming its tag
-
-**Cache integration:**
-- `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from the cache volume. `build-and-test` uses the `restate-ci` profile's volume, which only `main` commits. PRs and other branches start from `main`'s cache and their changes are discarded
+- `nscloud-ubuntu-24.04-amd64-<cpu>x<mem>`: Linux x64, e.g. `4x16` is 4 vCPUs and 16 GB
+- `build-and-test` uses the `restate-ci` runner profile (`namespace-profile-restate-ci`), configured in the Namespace workspace: 16x64 with a 100 GB cache volume whose protected branches are set to `main`. Inspect it with `nsc github profile describe restate-ci`
+- `namespacelabs/nscloud-cache-action` with `cache: rust` mounts `~/.cargo/registry`, `~/.cargo/git` and `./target` from that volume. Every run starts from the volume's last committed state, but only `main` commits back (when the job succeeds), so PRs and other branches start from `main`'s cache and their changes are discarded. Namespace enforces this in the profile, so a workflow change can't lift it
 - `.github/actions/prune-rust-target` empties `target/` when the Rust toolchain changed since the last build. Nothing else prunes the volume, and a volume that outgrows its size is not cloned for the next job, which then starts empty
-- Docker builds (`docker.yml`) run on the runner's own builder, whose layer and cache-mount caches live in a profile cache volume that only `main` commits; see [Docker Build Workflow](#docker-build-workflow-dockeryml)
-- The Namespace registry (nscr.io) is used to pass the CI image to the e2e jobs. Runners are already logged in, and `$NSC_CONTAINER_REGISTRY` holds the registry address. CI images (`restate:ci-<run_id>`) don't expire unless an expiry policy is set on the repository (`nsc registry policy set`)
 
 ## WarpBuild Runners
 
-The release workflow (`release.yml` and the workflows it calls, except `ci.yml` and `docker.yml`), `docker-tools.yml`, `hack-clippy.yml` and `pullfrog.yml` still use [WarpBuild](https://warpbuild.com/) runners:
+All other CI jobs use [WarpBuild](https://warpbuild.com/) runners instead of GitHub-hosted runners:
 
 **Benefits:**
 - Larger machines at lower cost (up to 32x runners for release builds)
