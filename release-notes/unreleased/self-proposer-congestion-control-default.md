@@ -27,8 +27,12 @@ Each flow belongs to a class, which sets how much of the limit it may use:
 - **Regular** flows, the ones in neither list, may use what the latency share leaves (400
   commands), together with the background flows.
 - **Background** flows may use up to `background-share` of the limit (7%, i.e. 35 commands).
+  Within that cap, they are automatically paced by how long they take to apply and how busy the
+  partition is—keeping only a few milliseconds of work in flight at once, slowing down under
+  foreground load to protect latency while still making steady progress, and speeding up when the
+  partition has spare capacity.
 
-The cleanup of completed invocations is now paced by this limit, and
+The cleanup of completed invocations is now paced this way, and
 `worker.cleanup-max-in-flight-purges` is deprecated and ignored. Nodes log a warning when they load
 a configuration that sets it.
 
@@ -42,23 +46,26 @@ other work, for example while cleanup purges a large backlog of completed invoca
 
 ### Impact on Users
 
-- A leader only holds work back while the limit is reached; otherwise nothing changes.
+- Regular and latency flows are only held back while the limit is reached; otherwise their behavior
+  is unchanged.
 - Deployments with high log latency, such as clusters spanning regions, may see lower peak
   throughput per partition: with 100 ms between writing a command and applying it, the regular and
   background flows of a partition apply at most about 4,000 commands per second together. These
   deployments will want to raise the limit, as explained under "Throughput" in the next section.
-- Cleanup keeps up to 35 purges in flight per partition, instead of the previous default of 32.
-  Deployments that raised `worker.cleanup-max-in-flight-purges` fall back to 35 until they set
-  `background-share` (see below).
+- Cleanup keeps at most 35 purges in flight per partition (up from 32), and fewer when purges are
+  slow to apply or the partition is busy. Cleaning up a large backlog of completed invocations may
+  take longer than before, in exchange for lower latency on active traffic. Deployments that raised
+  `worker.cleanup-max-in-flight-purges` fall back to a cap of 35 until they set `background-share`
+  (see below).
 
 ### Migration Guidance
 
 All options are under `[worker.self-proposer-congestion-control]`, and take effect when a
 partition gets a new leader, e.g. after restarting its node.
 
-**Cleanup.** If you set `worker.cleanup-max-in-flight-purges`, remove it and set the share of the
-limit that background flows may use instead. For example, 64 purges in flight with the default
-limit of 500:
+**Cleanup.** If you set `worker.cleanup-max-in-flight-purges`, remove it and set `background-share`
+to raise the upper bound on in-flight background commands instead. For example, up to 64 purges in
+flight with the default limit of 500:
 
 ```toml
 [worker.self-proposer-congestion-control]

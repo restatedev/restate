@@ -80,6 +80,7 @@ impl StateMachine {
             action_collector: &mut action_collector,
             leader: None,
             encoding_arena: &mut encoding_arena,
+            is_cleaner_purge: false,
         };
 
         // The scan and the deletion of the table work on the partition, not on the transaction.

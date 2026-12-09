@@ -81,6 +81,8 @@ pub const SELF_PROPOSER_CONGESTION_CONTROL_LIMIT: &str =
     "restate.partition.self_proposer.congestion_control_limit";
 pub const SELF_PROPOSER_CONGESTION_CONTROL_GATED: &str =
     "restate.partition.self_proposer.congestion_control_gated_micros.total";
+pub const SELF_PROPOSER_CONGESTION_CONTROL_BACKGROUND_LIMIT: &str =
+    "restate.partition.self_proposer.congestion_control_background_limit";
 
 pub(crate) fn describe_metrics() {
     describe_gauge!(
@@ -107,6 +109,11 @@ pub(crate) fn describe_metrics() {
         SELF_PROPOSER_CONGESTION_CONTROL_GATED,
         Unit::Microseconds,
         "Time a self-proposer flow was queued to propose but held back by congestion control, including flows that turn out to have nothing to propose"
+    );
+    describe_gauge!(
+        SELF_PROPOSER_CONGESTION_CONTROL_BACKGROUND_LIMIT,
+        Unit::Count,
+        "Current maximum number of records background self-proposer flows may keep in flight, dynamically paced by their apply time and partition load"
     );
 
     describe_gauge!(

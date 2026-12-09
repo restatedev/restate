@@ -69,6 +69,7 @@ use restate_worker_api::{
     LeaderQueryCommand, LeaderQueryRequest, LeaderQueryResponse, LeaderQuerySender,
 };
 
+pub(crate) use self::congestion_control::{ApplyBatchFeedback, proposing_flow};
 use self::durability_tracker::DurabilityTracker;
 use self::rpc::PendingReply;
 pub(crate) use self::rpc::{CommitCallback, FromRpcReply, RpcReciprocal};
@@ -967,6 +968,23 @@ where
         }
 
         Ok(())
+    }
+
+    /// Returns a timing collector for the next apply batch if leading and any background flow is
+    /// paced.
+    pub fn apply_feedback(&self) -> Option<ApplyBatchFeedback> {
+        match &self.state {
+            State::Leader(leader_state) => leader_state.apply_feedback(),
+            _ => None,
+        }
+    }
+
+    /// Updates background pacing with the apply and commit times of the completed batch, if
+    /// leading.
+    pub fn on_apply_batch(&mut self, feedback: &ApplyBatchFeedback) {
+        if let State::Leader(leader_state) = &mut self.state {
+            leader_state.on_apply_batch(feedback);
+        }
     }
 
     /// Runs the leadership state tasks. This depends on the current state value:

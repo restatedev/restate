@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 /// - Latency flows may use the whole limit, and `latency-share` of it is kept free for them.
 /// - Regular flows, the ones in neither list, and background flows together may use what the
 ///   latency share leaves.
-/// - Background flows may use up to `background-share` of the limit.
+/// - Background flows may use up to `background-share` of the limit, and are further paced by
+///   their apply time and partition load.
 ///
 /// A flow is checked before it proposes, so a single batch may exceed these by up to its size.
 ///
@@ -128,7 +129,9 @@ struct SelfProposerCongestionControlShadow {
     latency_flows: Vec<SelfProposerFlow>,
     /// # Background flows
     ///
-    /// Flows whose work can be deferred, limited to the background share.
+    /// Flows whose work can be deferred. They are capped at `background-share` of the limit and
+    /// automatically paced based on how long their commands take to apply and how busy the
+    /// partition is.
     ///
     /// Default: `["cleaner"]`
     ///

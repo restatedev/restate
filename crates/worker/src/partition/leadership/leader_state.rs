@@ -71,7 +71,7 @@ use crate::partition::state_machine::{Action, LeaderContext};
 use crate::partition::types::InvokerEffect;
 use crate::partition_processor_manager::LeaderQueryGuard;
 
-use super::congestion_control::CongestionControl;
+use super::congestion_control::{ApplyBatchFeedback, CongestionControl};
 use super::durability_tracker::DurabilityTracker;
 use super::rpc::{CommitCallback, PendingReply};
 use super::self_proposer_scheduler::{
@@ -238,6 +238,16 @@ impl LeaderState {
             cmd.keys(),
             cmd.inner(),
         );
+    }
+
+    /// Returns a timing collector for the next apply batch if any background flow is paced.
+    pub fn apply_feedback(&self) -> Option<ApplyBatchFeedback> {
+        self.self_proposer_scheduler.apply_feedback()
+    }
+
+    /// Updates background pacing with the apply and commit times of the completed batch.
+    pub fn on_apply_batch(&mut self, feedback: &ApplyBatchFeedback) {
+        self.self_proposer_scheduler.on_apply_batch(feedback);
     }
 
     pub fn contains_vqueue(&self, handle: VQueueHandle) -> bool {

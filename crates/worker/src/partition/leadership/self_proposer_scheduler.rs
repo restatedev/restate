@@ -18,7 +18,7 @@ use enum_map::{Array, Enum, EnumMap};
 use futures::FutureExt;
 use futures::task::AtomicWaker;
 use metrics::{gauge, histogram};
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 use tracing::{debug, warn};
 
 use restate_bifrost::{CommitToken, WrittenRecords};
@@ -26,7 +26,7 @@ use restate_types::config::SelfProposerFlow;
 use restate_types::logs::Lsn;
 use restate_types::sharding::PartitionId;
 
-use super::congestion_control::{CongestionControl, FlowClass};
+use super::congestion_control::{ApplyBatchFeedback, CongestionControl, FlowClass};
 use crate::metric_definitions::{
     PARTITION_LABEL, SELF_PROPOSER_INFLIGHT, SELF_PROPOSER_PENDING,
     SELF_PROPOSER_RECEIVE_TO_PROPOSE,
@@ -420,6 +420,9 @@ pub(crate) struct SelfProposerScheduler {
 
     // None when congestion control is disabled.
     congestion_control: Option<CongestionControl>,
+    // Wakes the scheduler when a held back flow may be admitted with no other event than time
+    // passing. Created on first use.
+    wakeup: Option<Pin<Box<Sleep>>>,
 
     pending: PendingMetrics,
 }
@@ -459,6 +462,7 @@ impl SelfProposerScheduler {
                     .unwrap_or_default(),
             ),
             congestion_control,
+            wakeup: None,
             pending: PendingMetrics::new(partition_id),
         }
     }
@@ -511,6 +515,40 @@ impl SelfProposerScheduler {
                     self.inflight.total_inflight,
                 );
             }
+        }
+    }
+
+    /// Returns a timing collector for the next apply batch if any background flow is paced.
+    pub fn apply_feedback(&self) -> Option<ApplyBatchFeedback> {
+        self.congestion_control.as_ref()?.apply_feedback()
+    }
+
+    /// Updates background pacing with the apply and commit times of the completed batch.
+    pub fn on_apply_batch(&mut self, feedback: &ApplyBatchFeedback) {
+        if let Some(cc) = &mut self.congestion_control {
+            cc.on_apply_batch(feedback);
+        }
+    }
+
+    /// Arms a timer to wake the scheduler when a gated flow's rest period ends.
+    fn arm_wakeup(&mut self, cx: &mut Context<'_>) {
+        let Some(at) = self.congestion_control.as_ref().and_then(|cc| {
+            cc.next_wakeup(
+                &self.inflight.total_per_class_inflight,
+                self.inflight.total_inflight,
+            )
+        }) else {
+            return;
+        };
+        let wakeup = self
+            .wakeup
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if wakeup.deadline() != at {
+            wakeup.as_mut().reset(at);
+        }
+        if wakeup.poll_unpin(cx).is_ready() {
+            // The time passed already.
+            cx.waker().wake_by_ref();
         }
     }
 
@@ -579,7 +617,9 @@ impl SelfProposerScheduler {
             }
 
             if closest_deficit == i64::MIN {
-                // Every ready flow is gated. Commit/apply progress wakes the processor.
+                // Every ready flow is gated. Commit/apply progress wakes the processor, and so
+                // does the wakeup once time alone lifts a gate.
+                self.arm_wakeup(cx);
                 return None;
             }
 
@@ -606,6 +646,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Wake, Waker};
+    use std::time::Duration;
 
     use restate_bifrost::{CommitToken, Committed, WrittenRecords};
     use restate_types::config::{SelfProposerCongestionControl, SelfProposerCongestionControlMode};
@@ -872,6 +913,49 @@ mod tests {
             }
             dec.on_pending();
         }
+    }
+
+    #[restate_core::test(start_paused = true)]
+    async fn wakes_up_when_background_rest_ends() {
+        let test_waker = Arc::new(TestWaker {
+            woken: AtomicBool::new(false),
+        });
+        let waker = Waker::from(Arc::clone(&test_waker));
+        let mut cx = Context::from_waker(&waker);
+        let partition_id = PartitionId::new_unchecked(1);
+        let mut scheduler = super::SelfProposerScheduler::new(
+            partition_id,
+            super::CongestionControl::new(&SelfProposerCongestionControl::default(), partition_id),
+        );
+
+        // A purge took 10 ms to apply while the processor was otherwise idle, so the cleaner rests
+        // 10 ms.
+        let mut feedback = scheduler.apply_feedback().expect("the cleaner is paced");
+        feedback.on_applied(
+            Some(SelfProposerSchedulerFlow::Cleaner),
+            Duration::from_millis(10),
+        );
+        scheduler.on_apply_batch(&feedback);
+
+        // The other flows have nothing to propose, and nothing but time lifts the cleaner's gate.
+        while let Some(dec) = scheduler.poll_next_ready(&mut cx) {
+            assert_ne!(dec.flow, SelfProposerSchedulerFlow::Cleaner);
+            dec.on_pending();
+        }
+        let cc = scheduler.congestion_control.as_ref().expect("enabled");
+        assert!(cc.is_gated(SelfProposerSchedulerFlow::Cleaner));
+        tokio::time::advance(Duration::from_millis(9)).await;
+        assert!(!test_waker.woken.load(Ordering::Relaxed));
+
+        // The end of the rest wakes the scheduler's task, which admits the cleaner and stops
+        // accounting its gated time.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(test_waker.woken.load(Ordering::Relaxed));
+        let dec = scheduler.poll_next_ready(&mut cx).expect("the cleaner");
+        assert_eq!(dec.flow, SelfProposerSchedulerFlow::Cleaner);
+        dec.on_pending();
+        let cc = scheduler.congestion_control.as_ref().expect("enabled");
+        assert!(!cc.is_gated(SelfProposerSchedulerFlow::Cleaner));
     }
 
     #[test]

@@ -282,6 +282,8 @@ pub(crate) struct StateMachineApplyContext<'a, S, P> {
     action_collector: &'a mut ActionCollector,
     leader: Option<&'a mut LeaderContext>,
     encoding_arena: &'a mut BytesMut,
+    // Whether the applied command was one of the cleaner's purges.
+    is_cleaner_purge: bool,
 }
 
 impl<S, P> StateMachineApplyContext<'_, S, P> {
@@ -294,7 +296,16 @@ trait CommandHandler<CTX> {
     async fn apply(self, ctx: CTX) -> Result<(), Error>;
 }
 
+/// A command the state machine applied.
+pub struct AppliedCommand {
+    /// Whether it was one of the cleaner's purges.
+    pub is_cleaner_purge: bool,
+    /// The time applying it took.
+    pub duration: Duration,
+}
+
 impl StateMachine {
+    /// Applies the command in `envelope`.
     pub async fn apply<TransactionType: restate_storage_api::Transaction + Send>(
         processor: impl ProcessorContext,
         txn: &mut TransactionType,
@@ -302,7 +313,7 @@ impl StateMachine {
         action_collector: &mut ActionCollector,
         leader: Option<&mut LeaderContext>,
         encoding_arena: &mut BytesMut,
-    ) -> Result<(), Error> {
+    ) -> Result<AppliedCommand, Error> {
         let is_leader = leader.is_some();
         let span = utils::state_machine_apply_command_span(is_leader, envelope.inner().kind());
         async {
@@ -311,7 +322,7 @@ impl StateMachine {
             let record_kind: &'static str = envelope.inner().kind().into();
             let record_created_at = envelope.created_at().into();
             let record_lsn = envelope.seq();
-            let res = StateMachineApplyContext {
+            let mut ctx = StateMachineApplyContext {
                 processor,
                 storage: txn,
                 record_created_at,
@@ -319,11 +330,15 @@ impl StateMachine {
                 action_collector,
                 leader,
                 encoding_arena,
-            }
-            .on_apply(envelope.into_inner())
-            .await;
-            histogram!(PARTITION_APPLY_COMMAND, "command" => record_kind, LEADER_LABEL => if is_leader { LEADER_LABEL_LEADER } else { LEADER_LABEL_FOLLOWER }).record(start.elapsed());
-            res
+                is_cleaner_purge: false,
+            };
+            let res = ctx.on_apply(envelope.into_inner()).await;
+            let duration = start.elapsed();
+            histogram!(PARTITION_APPLY_COMMAND, "command" => record_kind, LEADER_LABEL => if is_leader { LEADER_LABEL_LEADER } else { LEADER_LABEL_FOLLOWER }).record(duration);
+            res.map(|()| AppliedCommand {
+                is_cleaner_purge: ctx.is_cleaner_purge,
+                duration,
+            })
         }
         .instrument(span)
         .await
@@ -599,6 +614,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 let is_cleaner_purge = self.is_leader()
                     && is_self_proposal
                     && purge_invocation_request.response_sink.is_none();
+                self.is_cleaner_purge = is_cleaner_purge;
 
                 lifecycle::OnPurgeCommand {
                     invocation_id: &purge_invocation_request.invocation_id,
@@ -618,6 +634,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 let is_cleaner_purge = self.is_leader()
                     && is_self_proposal
                     && purge_invocation_request.response_sink.is_none();
+                self.is_cleaner_purge = is_cleaner_purge;
 
                 lifecycle::OnPurgeJournalCommand {
                     invocation_id: &purge_invocation_request.invocation_id,

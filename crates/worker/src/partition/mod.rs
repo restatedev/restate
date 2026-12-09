@@ -114,7 +114,7 @@ use crate::metric_definitions::{
     LEADER_LABEL, LEADER_LABEL_FOLLOWER, LEADER_LABEL_LEADER, PARTITION_APPLY_COMMAND,
     PARTITION_RECORD_COMMITTED_TO_READ_LATENCY_SECONDS, PARTITION_WRITE_BATCH_SIZE_BYTES,
 };
-use crate::partition::leadership::LeadershipState;
+use crate::partition::leadership::{ApplyBatchFeedback, LeadershipState, proposing_flow};
 use crate::partition::processor::leadership::LeadershipContext;
 use crate::partition::state_machine::ActionCollector;
 
@@ -726,6 +726,7 @@ where
                     });
                     // clear buffers used when applying the next record
                     action_collector.clear();
+                    let mut apply_feedback = self.leadership_state.apply_feedback();
 
                     // Apply the batch one record at a time, seeded with the record we just awaited.
                     // The first record is always applied, which guarantees forward progress even
@@ -762,6 +763,7 @@ where
                             &mut txn,
                             &mut action_collector,
                             &leader_record_write_to_read_latency,
+                            apply_feedback.as_mut(),
                         )
                         .await? {
                             NextStep::AdvanceLastAppliedLsn { lsn, ref dedup, scope } => {
@@ -805,7 +807,12 @@ where
                     }
 
                     // Commit our changes and notify actuators about actions if we are the leader
+                    let commit_started = Instant::now();
                     txn.commit().await?;
+                    if let Some(feedback) = &mut apply_feedback {
+                        feedback.on_committed(commit_started.elapsed());
+                        self.leadership_state.on_apply_batch(feedback);
+                    }
                     self.ctx.refresh_fsm_position(&txn);
                     self.ctx.release_applied_lsn();
                     self.leadership_state.handle_actions(&mut self.ctx, action_collector.drain(..))?;
@@ -1225,12 +1232,14 @@ where
     /// Applies a single log entry to the in-flight `transaction`, advancing the FSM and, when the
     /// entry announces a new leader, committing the batch so far and reacting to the leadership
     /// change. Filtered gaps only advance the applied LSN and return without applying a record.
+    /// Notes the time applying the entry's command took in `apply_feedback`, if any.
     async fn apply_log_entry(
         &mut self,
         entry: LogEntry,
         txn: &mut PartitionStoreTransaction<'_>,
         action_collector: &mut ActionCollector,
         leader_record_write_to_read_latency: &metrics::Histogram,
+        apply_feedback: Option<&mut ApplyBatchFeedback>,
     ) -> Result<NextStep, ProcessorError> {
         trace!(
             "Processing {} record at lsn {}",
@@ -1291,15 +1300,19 @@ where
             REQUIRED_PARTITION_FEATURES,
         )?;
 
+        let kind = envelope.as_ref().kind();
+        let self_proposed = matches!(envelope.as_ref().dedup(), v2::Dedup::SelfProposal { .. });
         let scope = envelope.as_ref().scope();
-        match scope {
+        let (next_step, is_cleaner_purge, duration) = match scope {
             CommandScope::PartitionScoped => {
-                self.apply_partition_command(envelope, txn, action_collector)
-                    .await
+                let (next_step, duration) = self
+                    .apply_partition_command(envelope, txn, action_collector)
+                    .await?;
+                (next_step, false, duration)
             }
             CommandScope::KeyScoped => {
                 let dedup = envelope.as_ref().dedup().clone();
-                StateMachine::apply(
+                let applied = StateMachine::apply(
                     &mut self.ctx,
                     txn,
                     envelope,
@@ -1308,9 +1321,20 @@ where
                     &mut self.encoding_arena,
                 )
                 .await?;
-                Ok(NextStep::AdvanceLastAppliedLsn { lsn, dedup, scope })
+                (
+                    NextStep::AdvanceLastAppliedLsn { lsn, dedup, scope },
+                    applied.is_cleaner_purge,
+                    applied.duration,
+                )
             }
+        };
+        if let Some(feedback) = apply_feedback {
+            feedback.on_applied(
+                proposing_flow(kind, self_proposed, is_cleaner_purge),
+                duration,
+            );
         }
+        Ok(next_step)
     }
 
     async fn apply_partition_command<'a, 'b>(
@@ -1318,7 +1342,7 @@ where
         record: DataRecord<v2::Envelope<v2::Raw>>,
         txn: &'a mut PartitionStoreTransaction<'b>,
         action_collector: &'a mut ActionCollector,
-    ) -> Result<NextStep, ProcessorError> {
+    ) -> Result<(NextStep, Duration), ProcessorError> {
         let start = Instant::now();
         let record_kind = record.as_ref().kind();
         let command: &'static str = record_kind.into();
@@ -1394,13 +1418,14 @@ where
                 ))
             }
         };
+        let took = start.elapsed();
         histogram!(
             PARTITION_APPLY_COMMAND,
             "command" => command,
             LEADER_LABEL => if is_leader { LEADER_LABEL_LEADER } else { LEADER_LABEL_FOLLOWER },
         )
-        .record(start.elapsed());
-        res
+        .record(took);
+        res.map(|next_step| (next_step, took))
     }
 }
 
