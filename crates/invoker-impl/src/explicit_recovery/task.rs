@@ -19,6 +19,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -95,6 +96,10 @@ pub(crate) struct ErTask<Schemas> {
     /// Non-terminal effects go here, in order.
     effects: EffectSink,
     notifications: mpsc::UnboundedReceiver<ErNotification>,
+    /// `Some` for a query of the object's state (`InvokerHandle::er_query`): the input of the
+    /// hidden `__query` handler. Not an invocation: nothing of it is in storage, and any action
+    /// or signal read fails it.
+    query: Option<Bytes>,
 
     // -- Set by the preflight, from the status of the invocation.
     span_context: ServiceInvocationSpanContext,
@@ -145,6 +150,7 @@ impl<Schemas> ErTask<Schemas> {
             message_size_limit,
             effects,
             notifications,
+            query: None,
             span_context: ServiceInvocationSpanContext::empty(),
             state: AttemptState::new(1, false),
             body: None,
@@ -154,6 +160,12 @@ impl<Schemas> ErTask<Schemas> {
             crossed: false,
             notified_after_close: false,
         }
+    }
+
+    /// Makes the attempt a query of the object's state, with `input` for `__query`.
+    pub(crate) fn query(mut self, input: Bytes) -> Self {
+        self.query = Some(input);
+        self
     }
 }
 
@@ -251,26 +263,45 @@ where
         let service_name = self.invocation_target.service_name();
         let handler_name = self.invocation_target.handler_name();
 
-        let metadata = txn
-            .read_er_metadata(&self.invocation_id)
-            .await
-            .map_err(InvokerError::from_journal_reader)?
-            .filter(|m| m.attempt == self.attempt)
-            .ok_or(InvokerError::NotInvoked)?;
-
-        // The deployment: pinned by the first attempt (D7), else the latest.
         let schemas = self.schemas.live_load();
-        let deployment = match metadata.pinned_deployment_id {
-            Some(id) => schemas
-                .get_deployment(&id)
-                .ok_or(InvokerError::UnknownDeployment(id))?,
-            None => schemas
-                .resolve_latest_deployment_for_service(service_name)
-                .ok_or(InvokerError::NoDeploymentForService)?,
+        let (metadata, deployment, options) = if self.query.is_some() {
+            // A query is in no storage nor schema: the latest deployment, the service's options.
+            let (deployment_id, options) = schemas
+                .resolve_er_query_target(service_name)
+                .ok_or(InvokerError::NoDeploymentForService)?;
+            let deployment = schemas
+                .get_deployment(&deployment_id)
+                .ok_or(InvokerError::UnknownDeployment(deployment_id))?;
+            let metadata = ErAttemptMetadata {
+                attempt: self.attempt,
+                pinned_deployment_id: None,
+                next_result_id: NonZeroU32::MIN,
+                cancelled: false,
+                span_context: ServiceInvocationSpanContext::empty(),
+            };
+            (metadata, deployment, options)
+        } else {
+            let metadata = txn
+                .read_er_metadata(&self.invocation_id)
+                .await
+                .map_err(InvokerError::from_journal_reader)?
+                .filter(|m| m.attempt == self.attempt)
+                .ok_or(InvokerError::NotInvoked)?;
+
+            // The deployment: pinned by the first attempt (D7), else the latest.
+            let deployment = match metadata.pinned_deployment_id {
+                Some(id) => schemas
+                    .get_deployment(&id)
+                    .ok_or(InvokerError::UnknownDeployment(id))?,
+                None => schemas
+                    .resolve_latest_deployment_for_service(service_name)
+                    .ok_or(InvokerError::NoDeploymentForService)?,
+            };
+            let options = schemas
+                .resolve_invocation_attempt_options(&deployment.id, service_name, handler_name)
+                .ok_or(InvokerError::NoDeploymentForService)?;
+            (metadata, deployment, options)
         };
-        let options = schemas
-            .resolve_invocation_attempt_options(&deployment.id, service_name, handler_name)
-            .ok_or(InvokerError::NoDeploymentForService)?;
         // D36: the family is fixed at creation; the handler must still be on it.
         if options.protocol_family != ProtocolFamily::ExplicitRecovery {
             return Err(InvokerError::WrongProtocolFamily {
@@ -370,11 +401,18 @@ where
     {
         // The input and the preloaded state: invocation scope first, then object scope, in one
         // size limit. Each read takes its memory from the budget before it copies anything.
-        let (headers, input, mut start_lease) = txn
-            .read_er_input_budgeted(&self.invocation_id, budget.claim().await.into_mut())
-            .await
-            .map_err(InvokerError::from_journal_reader)?
-            .ok_or(InvokerError::ErMissingInput)?;
+        let (headers, input, mut start_lease) = match &self.query {
+            Some(input) => (
+                Vec::new(),
+                input.clone(),
+                budget.claim().await.empty_lease(),
+            ),
+            None => txn
+                .read_er_input_budgeted(&self.invocation_id, budget.claim().await.into_mut())
+                .await
+                .map_err(InvokerError::from_journal_reader)?
+                .ok_or(InvokerError::ErMissingInput)?,
+        };
         let limit = self.eager_state_size_limit.min(self.message_size_limit);
         let entry = |scope: StateScope| {
             move |(key, value): (Bytes, Bytes)| start_message::StateEntry {
@@ -383,19 +421,21 @@ where
                 value: Some(proto::Value { content: value }),
             }
         };
-        let invocation_state =
-            if limit > 0 && options.invocation_state_preload_policy.preload_any_state() {
-                Some(
-                    txn.read_er_invocation_state_budgeted(
-                        &self.invocation_id,
-                        &options.invocation_state_preload_policy,
-                        budget.claim().await,
-                    )
-                    .map_err(InvokerError::from_state_reader)?,
+        let invocation_state = if self.query.is_none()
+            && limit > 0
+            && options.invocation_state_preload_policy.preload_any_state()
+        {
+            Some(
+                txn.read_er_invocation_state_budgeted(
+                    &self.invocation_id,
+                    &options.invocation_state_preload_policy,
+                    budget.claim().await,
                 )
-            } else {
-                None
-            };
+                .map_err(InvokerError::from_state_reader)?,
+            )
+        } else {
+            None
+        };
         let (invocation_partial, mut state_map, lease) =
             collect_eager_state(invocation_state, limit, entry(StateScope::Invocation)).await?;
         merge(&mut start_lease, lease);
@@ -658,6 +698,15 @@ where
                 .classify(action, &mut self.state, self.schemas.live_load());
                 match classified {
                     Err(v) => Some(ErTaskOutput::Failed(InvokerError::ErProtocolViolation(v.0))),
+                    Ok(Classified::Propose { .. }) if self.query.is_some() => Some(
+                        ErTaskOutput::Failed(InvokerError::ErQueryRefused("an action")),
+                    ),
+                    Ok(Classified::Read {
+                        read: Read::Signal { .. },
+                        ..
+                    }) if self.query.is_some() => Some(ErTaskOutput::Failed(
+                        InvokerError::ErQueryRefused("a signal read"),
+                    )),
                     Ok(Classified::Propose {
                         action,
                         internal,

@@ -1242,6 +1242,39 @@ impl InvocationTargetResolver for Schema {
         })
     }
 
+    fn resolve_er_query_target(
+        &self,
+        service_name: impl AsRef<str>,
+    ) -> Option<(DeploymentId, InvocationAttemptOptions)> {
+        let ActiveServiceRevision {
+            service_revision,
+            deployment_id,
+        } = self.active_service_revisions.get(service_name.as_ref())?;
+        let is_session_object = service_revision.ty == ServiceType::VirtualObject
+            && service_revision
+                .handlers
+                .values()
+                .any(|h| h.protocol_family == Some(ProtocolFamily::ExplicitRecovery));
+        if !is_session_object {
+            return None;
+        }
+        Some((
+            *deployment_id,
+            InvocationAttemptOptions {
+                abort_timeout: service_revision.abort_timeout,
+                inactivity_timeout: service_revision.inactivity_timeout,
+                state_preload_policy: service_revision
+                    .state_preload_policy
+                    .clone()
+                    .unwrap_or_default(),
+                preemptable: false,
+                protocol_family: ProtocolFamily::ExplicitRecovery,
+                // A query has no invocation state.
+                invocation_state_preload_policy: StatePreloadPolicy::lazy(),
+            },
+        ))
+    }
+
     fn resolve_latest_service_type(&self, service_name: impl AsRef<str>) -> Option<ServiceType> {
         self.active_service_revisions
             .get(service_name.as_ref())

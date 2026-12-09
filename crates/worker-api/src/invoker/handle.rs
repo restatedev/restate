@@ -13,11 +13,15 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 
+use bytes::Bytes;
 use restate_errors::NotRunningError;
+use tokio::sync::oneshot;
+
 use restate_limiter::Level;
-use restate_types::identifiers::{EntryIndex, InvocationId};
+use restate_types::identifiers::{EntryIndex, InvocationId, ServiceId};
 use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
 use restate_types::journal_v2::{CommandIndex, NotificationId, SignalId};
+use restate_types::net::partition_processor::QuerySessionObjectRpcResponse;
 use restate_types::vqueues::VQueueId;
 use restate_types::{LimitKey, Scope};
 use restate_util_string::ReString;
@@ -232,6 +236,18 @@ pub trait InvokerHandle {
         invocation_id: InvocationId,
         signal_id: SignalId,
         index: u32,
+    ) -> Result<(), NotRunningError>;
+
+    /// Runs a query on the state of the session object `service_id`: an attempt of its hidden
+    /// `__query` handler with `input`, which is not an invocation. Nothing of it reaches the
+    /// partition processor: the answer goes to `reply`, which is dropped if the invoker stops
+    /// before it. The attempt takes an invoker concurrency slot and its initial memory, or is
+    /// answered `Busy` at once; it is never retried, and it fails if the SDK changes anything.
+    fn er_query(
+        &mut self,
+        service_id: ServiceId,
+        input: Bytes,
+        reply: oneshot::Sender<QuerySessionObjectRpcResponse>,
     ) -> Result<(), NotRunningError>;
 
     /// Aborts the running task for `invocation_id`.

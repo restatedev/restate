@@ -19,13 +19,15 @@ mod task;
 pub(crate) use task::ErTask;
 
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytestring::ByteString;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
-use restate_memory::NonZeroByteCount;
+use restate_futures_util::concurrency::{Concurrency, Permit};
+use restate_memory::{MemoryLease, MemoryPool, NonZeroByteCount};
 use restate_service_protocol_explicit_recovery::codec::Message;
 use restate_types::clock::RoughTimestamp;
 use restate_types::errors::InvocationError;
@@ -33,10 +35,12 @@ use restate_types::identifiers::{DeploymentId, InvocationId};
 use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
 use restate_types::journal_events::{Event, Payload, RecordedAction, RecordedResult};
 use restate_types::journal_v2::SignalResult;
+use restate_types::net::partition_processor::QuerySessionObjectRpcResponse;
 use restate_types::retries::RetryIter;
 use restate_types::schema::invocation_target::OnMaxAttempts;
 use restate_types::time::MillisSinceEpoch;
 use restate_worker_api::invoker::ErAction;
+use restate_worker_api::invoker::capacity::InvokerCapacity;
 use restate_worker_api::resources::ReservedResources;
 
 use crate::error::{InvokerError, RequestedErrorBehavior};
@@ -244,6 +248,57 @@ pub(crate) enum FailureOutcome {
     YieldForMemory {
         needed: NonZeroByteCount,
     },
+}
+
+/// The handler a query of a session object runs. It is in no discovery manifest, so only the
+/// runtime calls it, through [`restate_worker_api::invoker::InvokerHandle::er_query`].
+pub(crate) const ER_QUERY_HANDLER: &str = "__query";
+
+/// The invoker's state of a running query of a session object.
+pub(crate) struct ErQuery {
+    pub reply: oneshot::Sender<QuerySessionObjectRpcResponse>,
+    pub abort_handle: AbortHandle,
+    pub _notifications: mpsc::UnboundedSender<ErNotification>,
+    /// Released when the query ends. Its initial memory is in the task's budget.
+    pub _concurrency: Permit,
+}
+
+/// What a query takes before it starts, from what the scheduler gives invocations: a slot of
+/// the node's invoker concurrency, and the initial memory of an invocation.
+pub(crate) struct ErQueryCapacity {
+    concurrency: Concurrency,
+    memory_pool: MemoryPool,
+    initial_memory: NonZeroByteCount,
+}
+
+impl ErQueryCapacity {
+    pub(crate) fn new(capacity: &InvokerCapacity) -> Self {
+        Self {
+            concurrency: capacity.concurrency.clone(),
+            memory_pool: capacity.memory_pool.clone(),
+            initial_memory: capacity.initial_invocation_memory,
+        }
+    }
+
+    /// Both, or `None` and nothing taken: a query never waits for capacity.
+    pub(crate) fn try_reserve(&mut self) -> Option<(Permit, MemoryLease)> {
+        let permit = match self
+            .concurrency
+            .poll_acquire(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(permit) => permit,
+            Poll::Pending => {
+                // A pending acquisition would keep its place in the queue, and withhold the
+                // permits released to it.
+                self.concurrency.cancel_pending_acquire();
+                return None;
+            }
+        };
+        let memory = self
+            .memory_pool
+            .try_reserve(self.initial_memory.as_usize())?;
+        Some((permit, memory))
+    }
 }
 
 /// The invoker's state of a running attempt.

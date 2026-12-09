@@ -242,6 +242,17 @@ impl InvokerHandle for MockInvokerHandle {
         Ok(())
     }
 
+    fn er_query(
+        &mut self,
+        _service_id: restate_types::identifiers::ServiceId,
+        _input: Bytes,
+        _reply: tokio::sync::oneshot::Sender<
+            restate_types::net::partition_processor::QuerySessionObjectRpcResponse,
+        >,
+    ) -> Result<(), NotRunningError> {
+        Ok(())
+    }
+
     fn pause_invocation(&mut self, _invocation_id: InvocationId) -> Result<(), NotRunningError> {
         Ok(())
     }

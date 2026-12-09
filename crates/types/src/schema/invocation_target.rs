@@ -65,6 +65,17 @@ pub trait InvocationTargetResolver {
         service_name: impl AsRef<str>,
         handler_name: impl AsRef<str>,
     ) -> (RetryIter<'static>, OnMaxAttempts);
+
+    /// For a query of a session object, which runs its hidden `__query` handler: the latest
+    /// deployment of `service_name`, and the options of the service, as the handler is in no
+    /// schema. `None` unless the service is a virtual object with a handler on the explicit
+    /// recovery family.
+    fn resolve_er_query_target(
+        &self,
+        _service_name: impl AsRef<str>,
+    ) -> Option<(DeploymentId, InvocationAttemptOptions)> {
+        None
+    }
 }
 
 #[derive(

@@ -213,6 +213,11 @@ pub(crate) enum InvokerError {
     #[code(unknown)]
     ErMissingSignal { name: String, index: u32 },
     #[error(
+        "a query of a session object only reads its state, but the SDK sent {0}: the query is refused"
+    )]
+    #[code(unknown)]
+    ErQueryRefused(&'static str),
+    #[error(
         "the handler was shut down for inactivity and did not send its last message within {0:?}"
     )]
     #[code(unknown)]

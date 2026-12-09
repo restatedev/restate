@@ -56,7 +56,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::identifiers::{
-    DeploymentId, EntryIndex, InvocationId, PartitionId, PartitionProcessorRpcRequestId,
+    DeploymentId, EntryIndex, InvocationId, PartitionId, PartitionProcessorRpcRequestId, ServiceId,
 };
 use crate::invocation::client::{
     AttachInvocationResponse, CancelInvocationResponse, GetInvocationOutputResponse,
@@ -1158,6 +1158,54 @@ impl From<AppendSignalRpcResponse> for PartitionProcessorRpcResponse {
     }
 }
 
+/// Runs a query on the state of a session object: the leader's invoker calls the object's hidden
+/// `__query` handler, on the explicit recovery protocol, and answers with what it returned. The
+/// query is not an invocation: nothing of it is stored, and it is refused if it changes anything.
+/// `input` is the handler's input, which the runtime does not read.
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct QuerySessionObjectRpcRequest {
+    #[bilrost(tag(1))]
+    pub header: PartitionProcessorRpcRequestHeader,
+    #[bilrost(tag(2))]
+    pub service_id: ServiceId,
+    #[bilrost(tag(3))]
+    pub input: bytes::Bytes,
+}
+bilrost_wire_codec!(QuerySessionObjectRpcRequest);
+
+#[derive(Debug, Clone, PartialEq, Eq, bilrost::Oneof, bilrost::Message)]
+pub enum QuerySessionObjectRpcResponse {
+    #[bilrost(empty)]
+    Unknown,
+    /// What `__query` returned.
+    #[bilrost(tag(1), message)]
+    Output {
+        #[bilrost(1)]
+        body: bytes::Bytes,
+    },
+    /// `__query` returned a failure: the SDK refused the query.
+    #[bilrost(tag(2), message)]
+    Failure {
+        #[bilrost(1)]
+        code: u32,
+        #[bilrost(2)]
+        message: String,
+    },
+    /// The service is unknown, or is not a session object.
+    #[bilrost(tag(3), message)]
+    NotSessionObject,
+    /// The node has no invoker concurrency slot, or no memory, for it now. Safe to retry.
+    #[bilrost(tag(4), message)]
+    Busy,
+    /// The query did not run to its end: the SDK asked to change something, the attempt failed,
+    /// or it was shut down before it returned.
+    #[bilrost(tag(5), message)]
+    Failed {
+        #[bilrost(1)]
+        message: String,
+    },
+}
+
 /// TODO: Remove in 1.9 when all RPCs are using the dedicated messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PartitionProcessorRpcResponse {
@@ -1219,4 +1267,5 @@ define_partition_processor_rpcs! {
     RestartAsNewInvocationRpcRequest => RestartAsNewInvocationRpcResponse,
     ResumeInvocationRpcRequest => ResumeInvocationRpcResponse,
     PauseInvocationRpcRequest => PauseInvocationRpcResponse,
+    QuerySessionObjectRpcRequest => QuerySessionObjectRpcResponse,
 }

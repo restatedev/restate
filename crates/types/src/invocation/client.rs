@@ -15,10 +15,11 @@ use bytes::Bytes;
 use futures::FutureExt;
 
 use crate::errors::InvocationError;
-use crate::identifiers::{DeploymentId, InvocationId, PartitionProcessorRpcRequestId};
+use crate::identifiers::{DeploymentId, InvocationId, PartitionProcessorRpcRequestId, ServiceId};
 use crate::invocation::{InvocationQuery, InvocationRequest, InvocationResponse, InvocationTarget};
 use crate::journal::EntryIndex;
 use crate::journal_v2::Signal;
+use crate::net::partition_processor::QuerySessionObjectRpcResponse;
 use crate::partition_processor::client::{PartitionProcessorClient, PartitionProcessorClientError};
 use crate::partition_processor::requests;
 use crate::time::MillisSinceEpoch;
@@ -361,6 +362,20 @@ pub trait InvocationClient: PartitionProcessorClient {
     ) -> impl Future<Output = Result<PauseInvocationResponse, PartitionProcessorClientError>> + Send
     {
         self.send(request_id, requests::PauseInvocation { invocation_id })
+    }
+
+    /// Run a query on the state of a session object: its hidden `__query` handler, with `input`.
+    fn query_session_object(
+        &self,
+        request_id: PartitionProcessorRpcRequestId,
+        service_id: ServiceId,
+        input: Bytes,
+    ) -> impl Future<Output = Result<QuerySessionObjectRpcResponse, PartitionProcessorClientError>> + Send
+    {
+        self.send(
+            request_id,
+            requests::QuerySessionObject { service_id, input },
+        )
     }
 }
 

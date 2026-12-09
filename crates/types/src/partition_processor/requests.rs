@@ -16,8 +16,10 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use crate::identifiers::{
-    InvocationId, PartitionKey, PartitionProcessorRpcRequestId, WithPartitionKey,
+    InvocationId, PartitionKey, PartitionProcessorRpcRequestId, ServiceId, WithPartitionKey,
 };
 use crate::invocation::client::{
     AttachInvocationResponse, CancelInvocationResponse, GetInvocationOutputResponse,
@@ -36,8 +38,8 @@ use crate::net::partition_processor::{
     GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest, KillInvocationRpcRequest,
     PartitionProcessorRpcError, PartitionProcessorRpcRequestHeader,
     PartitionProcessorRpcRequestInner, PartitionProcessorRpcResponse, PauseInvocationRpcRequest,
-    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, RestartAsNewInvocationRpcRequest,
-    ResumeInvocationRpcRequest,
+    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, QuerySessionObjectRpcRequest,
+    QuerySessionObjectRpcResponse, RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
 };
 
 use super::client::{PartitionProcessorRpc, WireResponseError};
@@ -669,6 +671,32 @@ impl PartitionProcessorRpc for PauseInvocation {
         match response? {
             PartitionProcessorRpcResponse::PauseInvocation(res) => Ok(res.try_into()?),
             _ => Err(WireResponseError::UnexpectedResponse),
+        }
+    }
+}
+
+/// Run a query on the state of a session object. See [`QuerySessionObjectRpcRequest`].
+#[derive(Debug, Clone)]
+pub struct QuerySessionObject {
+    pub service_id: ServiceId,
+    pub input: Bytes,
+}
+
+impl WithPartitionKey for QuerySessionObject {
+    fn partition_key(&self) -> PartitionKey {
+        self.service_id.partition_key()
+    }
+}
+
+impl PartitionProcessorRpc for QuerySessionObject {
+    type Response = QuerySessionObjectRpcResponse;
+    type Wire = QuerySessionObjectRpcRequest;
+
+    fn into_wire(self, header: PartitionProcessorRpcRequestHeader) -> Self::Wire {
+        QuerySessionObjectRpcRequest {
+            header,
+            service_id: self.service_id,
+            input: self.input,
         }
     }
 }

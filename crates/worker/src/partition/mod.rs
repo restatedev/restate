@@ -44,7 +44,7 @@ use anyhow::Context;
 use bytes::BytesMut;
 use futures::{FutureExt, StreamExt};
 use metrics::histogram;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, error, instrument, trace, warn};
 
@@ -80,13 +80,14 @@ use restate_types::net::partition_processor::{
     CancelInvocationRpcRequest, GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest,
     KillInvocationRpcRequest, PartitionLeaderService, PartitionProcessorRpcError,
     PartitionProcessorRpcRequest, PartitionProcessorWireRpc, PauseInvocationRpcRequest,
-    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, RestartAsNewInvocationRpcRequest,
-    ResumeInvocationRpcRequest,
+    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, QuerySessionObjectRpcRequest,
+    QuerySessionObjectRpcResponse, RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
 };
 use restate_types::partitions::{PartitionFeatureChange, REQUIRED_PARTITION_FEATURES};
 use restate_types::protobuf::cluster::DetailedRunMode;
 use restate_types::retries::RetryPolicy;
 use restate_types::schema::Schema;
+use restate_types::schema::invocation_target::InvocationTargetResolver;
 use restate_types::storage::{
     PolyBytes, StorageCodec, StorageDecode, StorageDecodeError, StorageEncode,
 };
@@ -954,6 +955,44 @@ where
         }
     }
 
+    /// A query of a session object is answered by the invoker, not by the state machine: it is
+    /// handed to the invoker, and its answer is sent from a task of its own, so that the loop
+    /// never waits for it.
+    fn on_query_session_object(
+        &mut self,
+        msg: Incoming<RawSvcRpc<PartitionLeaderService>>,
+        schemas: &Schema,
+    ) {
+        let (response_tx, request, _lease) = msg
+            .into_typed::<QuerySessionObjectRpcRequest>()
+            .split_with_reservation();
+        if schemas
+            .resolve_er_query_target(&request.service_id.service_name)
+            .is_none()
+        {
+            response_tx.send(QuerySessionObjectRpcRequest::wrap_response(Ok(
+                QuerySessionObjectRpcResponse::NotSessionObject,
+            )));
+            return;
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Err(err) =
+            self.leadership_state
+                .er_query(request.service_id, request.input, reply_tx)
+        {
+            response_tx.send(QuerySessionObjectRpcRequest::wrap_response(Err(err)));
+            return;
+        }
+        let partition_id = self.leadership_state.partition_id();
+        let _ = TaskCenter::spawn_unmanaged(TaskKind::Disposable, "er-query-reply", async move {
+            // The invoker drops the reply when it stops: the leadership was lost.
+            let reply = reply_rx
+                .await
+                .map_err(|_| PartitionProcessorRpcError::LostLeadership(partition_id));
+            response_tx.send(QuerySessionObjectRpcRequest::wrap_response(reply));
+        });
+    }
+
     fn refresh_status(
         &mut self,
         durable_lsn_watch: &mut watch::Receiver<Lsn>,
@@ -1095,6 +1134,9 @@ where
                     rpc_proposal_sender,
                 )
                 .await;
+            }
+            ServiceMessage::Rpc(msg) if msg.msg_type() == QuerySessionObjectRpcRequest::TYPE => {
+                self.on_query_session_object(msg, schemas);
             }
             ServiceMessage::Rpc(msg) if msg.msg_type() == ReceivedIngestRequest::TYPE => {
                 self.on_pp_ingest_request(msg.into_typed(), rpc_proposal_sender);

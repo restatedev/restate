@@ -26,9 +26,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use std::{cmp, panic};
 
+use bytes::Bytes;
 use futures::StreamExt;
 use metrics::counter;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_util::time::DelayQueue;
 use tokio_util::time::delay_queue::Key as RetryTimerKey;
@@ -44,8 +45,10 @@ use restate_types::clock::RoughTimestamp;
 use restate_types::config::{Configuration, InvokerOptions, ServiceClientOptions};
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::PartitionId;
-use restate_types::identifiers::{DeploymentId, InvocationId, WithPartitionKey};
-use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
+use restate_types::identifiers::{DeploymentId, InvocationId, ServiceId, WithPartitionKey};
+use restate_types::invocation::{
+    FencingToken, InvocationTarget, ResponseResult, VirtualObjectHandlerType,
+};
 use restate_types::journal::EntryIndex;
 use restate_types::journal_events::raw::RawEvent;
 use restate_types::journal_events::{Event, PausedEvent, TransientErrorEvent};
@@ -55,12 +58,13 @@ use restate_types::journal_v2::{
     UnresolvedFuture,
 };
 use restate_types::live::{Live, LiveLoad};
+use restate_types::net::partition_processor::QuerySessionObjectRpcResponse;
 use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::invocation_target::InvocationTargetResolver;
 use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
 use restate_util_time::DurationExt;
-use restate_worker_api::invoker::capacity::TokenBucket;
+use restate_worker_api::invoker::capacity::{InvokerCapacity, TokenBucket};
 use restate_worker_api::invoker::invocation_reader::InvocationReader;
 use restate_worker_api::invoker::{
     Effect, EffectKind, ErAction, FencedEffect, InvocationStatusReport, SuspensionDemand,
@@ -68,8 +72,8 @@ use restate_worker_api::invoker::{
 };
 
 use crate::explicit_recovery::{
-    EffectSink, ErInvocationStateMachine, ErNotification, ErTask, ErTaskEffect, ErTaskMessage,
-    ErTaskOutput, FailureOutcome,
+    ER_QUERY_HANDLER, EffectSink, ErInvocationStateMachine, ErNotification, ErQuery,
+    ErQueryCapacity, ErTask, ErTaskEffect, ErTaskMessage, ErTaskOutput, FailureOutcome,
 };
 
 use crate::error::InvocationMemoryExhausted;
@@ -159,6 +163,8 @@ trait InvocationTaskRunner<SR> {
         notifications: mpsc::UnboundedReceiver<ErNotification>,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
+        // `Some` for a query of a session object: the input of `__query`.
+        query: Option<Bytes>,
     ) -> AbortHandle;
 }
 
@@ -251,26 +257,31 @@ where
         notifications: mpsc::UnboundedReceiver<ErNotification>,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
+        query: Option<Bytes>,
     ) -> AbortHandle {
+        let task = ErTask::new(
+            self.client.clone(),
+            self.schemas.clone(),
+            invocation_id,
+            invocation_target,
+            attempt.get(),
+            (!limit_key.is_none()).then(|| limit_key.to_string().into()),
+            idempotency_key,
+            opts.inactivity_timeout.into(),
+            opts.explicit_recovery_shutdown_timeout.into(),
+            opts.eager_state_size_limit(),
+            opts.message_size_limit().get(),
+            effects,
+            notifications,
+        );
+        let task = match query {
+            Some(input) => task.query(input),
+            None => task,
+        };
         spawn_invocation_task(
             task_pool,
             "explicit-recovery-task",
-            ErTask::new(
-                self.client.clone(),
-                self.schemas.clone(),
-                invocation_id,
-                invocation_target,
-                attempt.get(),
-                (!limit_key.is_none()).then(|| limit_key.to_string().into()),
-                idempotency_key,
-                opts.inactivity_timeout.into(),
-                opts.explicit_recovery_shutdown_timeout.into(),
-                opts.eager_state_size_limit(),
-                opts.message_size_limit().get(),
-                effects,
-                notifications,
-            )
-            .run(storage_reader, budget),
+            task.run(storage_reader, budget),
         )
     }
 }
@@ -339,7 +350,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
         sender: mpsc::Sender<FencedEffect>,
         schemas: Live<Schemas>,
         client: ServiceClient,
-        action_token_bucket: Option<TokenBucket>,
+        capacity: &InvokerCapacity,
     ) -> Service<StorageReader, Schemas>
     where
         StorageReader: InvocationReader + Clone + Send + Sync + 'static,
@@ -357,13 +368,15 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
             inner: ServiceInner {
                 er_state_machines: Default::default(),
                 er_task_outputs: Default::default(),
+                er_queries: Default::default(),
+                er_query_capacity: ErQueryCapacity::new(capacity),
                 input_rx,
                 status_rx,
                 task_outputs: Default::default(),
                 invocation_task_runner: DefaultInvocationTaskRunner {
                     client,
                     schemas: Live::clone(&schemas),
-                    action_token_bucket,
+                    action_token_bucket: capacity.action_token_bucket.clone(),
                     allow_protocol_v8: Configuration::pinned()
                         .common
                         .experimental
@@ -392,7 +405,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
         sender: mpsc::Sender<FencedEffect>,
         service_client_options: &ServiceClientOptions,
         schemas: Live<Schemas>,
-        action_token_bucket: Option<TokenBucket>,
+        capacity: &InvokerCapacity,
     ) -> Result<Service<StorageReader, Schemas>, BuildError>
     where
         StorageReader: InvocationReader + Clone + Send + Sync + 'static,
@@ -409,7 +422,7 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
             sender,
             schemas,
             client,
-            action_token_bucket,
+            capacity,
         ))
     }
 }
@@ -489,6 +502,10 @@ struct ServiceInner<InvocationTaskRunner, Schemas, StorageReader> {
     er_state_machines: HashMap<InvocationId, ErInvocationStateMachine>,
     // Output of the explicit recovery tasks, one bounded queue per attempt
     er_task_outputs: fair_channel::Receiver<ErTaskMessage>,
+    // The running queries of session objects, by the invocation id made up for each. They share
+    // the task channel; nothing of them reaches the partition processor.
+    er_queries: HashMap<InvocationId, ErQuery>,
+    er_query_capacity: ErQueryCapacity,
 }
 
 impl<ITR, Schemas, IR> ServiceInner<ITR, Schemas, IR>
@@ -546,6 +563,9 @@ where
                     }
                     InputCommand::ErNotification { invocation_id, notification } => {
                         self.handle_er_notification(invocation_id, notification);
+                    }
+                    InputCommand::ErQuery { service_id, input, reply } => {
+                        self.handle_er_query(options, service_id, input, reply);
                     }
                 }
             },
@@ -635,9 +655,14 @@ where
                     fencing_token,
                     effect
                 } = er_task_msg;
+                if self.er_queries.contains_key(&invocation_id) {
+                    // A query: only how it ended leaves the invoker, as the answer.
+                    if let ErTaskEffect::Ended(output) = effect {
+                        self.handle_er_query_end(invocation_id, output);
+                    }
                 // Fence stale task output, as above: no attempt runs for the invocation, or a
                 // newer one does.
-                if self.er_state_machines.get(&invocation_id).is_none_or(|sm| sm.fencing_token != fencing_token) {
+                } else if self.er_state_machines.get(&invocation_id).is_none_or(|sm| sm.fencing_token != fencing_token) {
                     trace!(restate.invocation.id = %invocation_id, "Dropping stale explicit recovery task output from a previous attempt");
                 } else {
                 match effect {
@@ -1485,6 +1510,10 @@ where
             sm.abort_handle.abort();
             self.status_store.on_end(&invocation_id);
         }
+        // Their replies are dropped: the partition processor answers that it lost leadership.
+        for (_, query) in self.er_queries.drain() {
+            query.abort_handle.abort();
+        }
         let invocation_state_machines = self.invocation_state_machine_manager.remove_all();
 
         for (fid, mut ism) in invocation_state_machines.into_iter() {
@@ -1565,6 +1594,7 @@ where
             notifications_rx,
             &mut self.invocation_tasks,
             budget,
+            None,
         );
         debug!(
             restate.invocation.id = %invocation_id,
@@ -1856,6 +1886,115 @@ where
                 received_at: None,
             })
             .await;
+    }
+
+    /// Starts a query of the session object `service_id`: an attempt of its `__query` handler
+    /// under an invocation id made up for it, as a shared handler. It takes an invoker
+    /// concurrency slot and its initial memory now, or is answered `Busy`.
+    #[instrument(
+        level = "trace",
+        skip_all,
+        fields(
+            rpc.service = %service_id.service_name,
+            restate.invocation.target = %service_id,
+        )
+    )]
+    fn handle_er_query(
+        &mut self,
+        options: &InvokerOptions,
+        service_id: ServiceId,
+        input: Bytes,
+        reply: oneshot::Sender<QuerySessionObjectRpcResponse>,
+    ) {
+        let Some((concurrency, memory)) = self.er_query_capacity.try_reserve() else {
+            trace!("No invoker capacity for a query of {service_id}");
+            let _ = reply.send(QuerySessionObjectRpcResponse::Busy);
+            return;
+        };
+        let invocation_target = InvocationTarget::VirtualObject {
+            name: service_id.service_name,
+            key: service_id.key,
+            handler: ER_QUERY_HANDLER.into(),
+            handler_ty: VirtualObjectHandlerType::Shared,
+            scope: service_id.scope,
+        };
+        let invocation_id = InvocationId::generate(&invocation_target, None);
+        let effects = EffectSink {
+            tx: Rc::new(
+                self.er_task_outputs
+                    .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
+            ),
+            invocation_id,
+            // Queries are found by their invocation id alone.
+            fencing_token: 0,
+        };
+        // Nothing is ever forwarded to a query; the sender only keeps the channel open.
+        let (notifications_tx, notifications_rx) = mpsc::unbounded_channel();
+        let reader = self
+            .invocation_state_machine_manager
+            .storage_reader()
+            .clone();
+        let budget = self.create_outbound_budget(options, memory);
+        let abort_handle = self.invocation_task_runner.start_er_task(
+            options,
+            invocation_id,
+            invocation_target,
+            NonZeroU32::MIN,
+            LimitKey::None,
+            None,
+            reader,
+            effects,
+            notifications_rx,
+            &mut self.invocation_tasks,
+            budget,
+            Some(input),
+        );
+        debug!(restate.invocation.id = %invocation_id, "Started a query");
+        self.er_queries.insert(
+            invocation_id,
+            ErQuery {
+                reply,
+                abort_handle,
+                _notifications: notifications_tx,
+                _concurrency: concurrency,
+            },
+        );
+    }
+
+    /// Answers a query with how its attempt ended, and releases what it held.
+    fn handle_er_query_end(&mut self, invocation_id: InvocationId, output: ErTaskOutput) {
+        let Some(query) = self.er_queries.remove(&invocation_id) else {
+            return;
+        };
+        let response = match output {
+            ErTaskOutput::End(ResponseResult::Success(body)) => {
+                QuerySessionObjectRpcResponse::Output { body }
+            }
+            ErTaskOutput::End(ResponseResult::Failure(error)) => {
+                QuerySessionObjectRpcResponse::Failure {
+                    code: u16::from(error.code()).into(),
+                    message: error.message().to_owned(),
+                }
+            }
+            ErTaskOutput::Restart | ErTaskOutput::Suspend { .. } => {
+                QuerySessionObjectRpcResponse::Failed {
+                    message: "the query was shut down before it returned".to_owned(),
+                }
+            }
+            ErTaskOutput::Failed(InvokerError::NoDeploymentForService) => {
+                QuerySessionObjectRpcResponse::NotSessionObject
+            }
+            ErTaskOutput::Failed(InvokerError::OutOfMemory(_)) => {
+                QuerySessionObjectRpcResponse::Busy
+            }
+            ErTaskOutput::Failed(error) => {
+                debug!(restate.invocation.id = %invocation_id, %error, "Query failed");
+                QuerySessionObjectRpcResponse::Failed {
+                    message: error.to_string(),
+                }
+            }
+        };
+        let _ = query.reply.send(response);
     }
 
     // --- Helpers
@@ -2372,6 +2511,8 @@ mod tests {
                 ),
                 er_state_machines: Default::default(),
                 er_task_outputs: Default::default(),
+                er_queries: Default::default(),
+                er_query_capacity: ErQueryCapacity::new(&InvokerCapacity::new_unlimited()),
             };
             service_inner
                 .invocation_state_machine_manager
@@ -2490,6 +2631,7 @@ mod tests {
             _notifications: mpsc::UnboundedReceiver<ErNotification>,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
+            _query: Option<Bytes>,
         ) -> AbortHandle {
             // Explicit recovery attempts are not mocked: just pending.
             task_pool.spawn(pending())
@@ -2532,6 +2674,7 @@ mod tests {
             _notifications: mpsc::UnboundedReceiver<ErNotification>,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
+            _query: Option<Bytes>,
         ) -> AbortHandle {
             // Explicit recovery attempts are not mocked: just pending.
             task_pool.spawn(pending())
@@ -2574,6 +2717,7 @@ mod tests {
             _notifications: mpsc::UnboundedReceiver<ErNotification>,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
+            _query: Option<Bytes>,
         ) -> AbortHandle {
             // Explicit recovery attempts are not mocked: just pending.
             task_pool.spawn(pending())
@@ -2698,7 +2842,7 @@ mod tests {
                 AssumeRoleCacheMode::None,
             )
             .unwrap(),
-            None,
+            &InvokerCapacity::new_unlimited(),
         );
 
         let mut handle = service.handle();
