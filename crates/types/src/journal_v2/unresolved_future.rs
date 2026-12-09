@@ -482,8 +482,10 @@ impl UnresolvedFutureBuilder {
         self
     }
 
-    pub fn build(self) -> anyhow::Result<UnresolvedFuture> {
-        let result = match self.combinator {
+    /// Builds the future. It may be empty: decoders accept what was encoded, and the callers
+    /// that refuse an empty future check [`UnresolvedFuture::is_empty`] themselves.
+    pub fn build(self) -> UnresolvedFuture {
+        match self.combinator {
             CombinatorType::Unknown => UnresolvedFuture::Unknown(self.inner),
             CombinatorType::FirstCompleted => UnresolvedFuture::FirstCompleted(self.inner),
             CombinatorType::AllCompleted => UnresolvedFuture::AllCompleted(self.inner),
@@ -493,17 +495,7 @@ impl UnresolvedFutureBuilder {
             CombinatorType::AllSucceededOrFirstFailed => {
                 UnresolvedFuture::AllSucceededOrFirstFailed(self.inner)
             }
-        };
-
-        if result.is_empty() {
-            anyhow::bail!("UnresolvedFuture cannot be empty")
         }
-        Ok(result)
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn must_build(self) -> UnresolvedFuture {
-        self.build().unwrap()
     }
 }
 
