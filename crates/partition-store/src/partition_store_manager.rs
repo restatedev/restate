@@ -1514,7 +1514,7 @@ mod tests {
 
             let mut store = timeout(DEADLINE, manager.open(&partition, None)).await??;
             assert_ne!(store.cf_for_key_kind(KeyKind::Fsm).id(), original_cf_id);
-            let fresh_watch = store.get_durable_lsn().await?;
+            let mut fresh_watch = store.get_durable_lsn().await?;
             assert_eq!(*fresh_watch.borrow(), Lsn::INVALID);
             drop(resume);
             timeout(DEADLINE, completed).await??;
@@ -1538,8 +1538,13 @@ mod tests {
                 )
                 .await?;
             write_applied_lsn(&mut store, 400).await?;
+            // A flush can return before its completion listener publishes the LSN.
             store.partition_db().flush_memtables(true).await?;
-            assert_eq!(*fresh_watch.borrow(), Lsn::new(400));
+            drop(
+                timeout(DEADLINE, fresh_watch.wait_for(|lsn| *lsn == Lsn::new(400)))
+                    .await
+                    .context("waiting for durable LSN 400 before replacement")??,
+            );
             write_applied_lsn(&mut store, 500).await?;
             let replaced_cf_id = store.cf_for_key_kind(KeyKind::Fsm).id();
             // Resume the callback before dropping its retired CF on unwind.
@@ -1557,7 +1562,7 @@ mod tests {
             let mut store =
                 timeout(DEADLINE, manager.open_from_snapshot(&partition, snapshot)).await??;
             assert_ne!(store.cf_for_key_kind(KeyKind::Fsm).id(), replaced_cf_id);
-            let imported_watch = store.get_durable_lsn().await?;
+            let mut imported_watch = store.get_durable_lsn().await?;
             assert_eq!(
                 *fresh_watch.borrow(),
                 Lsn::INVALID,
@@ -1578,7 +1583,14 @@ mod tests {
 
             write_applied_lsn(&mut store, 600).await?;
             store.partition_db().flush_memtables(true).await?;
-            assert_eq!(*imported_watch.borrow(), Lsn::new(600));
+            drop(
+                timeout(
+                    DEADLINE,
+                    imported_watch.wait_for(|lsn| *lsn == Lsn::new(600)),
+                )
+                .await
+                .context("waiting for durable LSN 600 after import")??,
+            );
             assert_eq!(*fresh_watch.borrow(), Lsn::INVALID);
             assert_eq!(*original_watch.borrow(), Lsn::INVALID);
             drop(store);
