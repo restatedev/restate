@@ -20,6 +20,7 @@ mod query;
 mod rules;
 mod serdes;
 mod services;
+mod session_objects;
 mod subscriptions;
 mod version;
 mod vqueues;
@@ -178,6 +179,10 @@ where
         .route(
             "/vqueues/{vqueue_id}/resume",
             axum::routing::post(vqueues::resume_vqueue),
+        )
+        .route(
+            "/internal/services/{service}/query/{*key}",
+            axum::routing::post(session_objects::query),
         )
         .route(
             "/internal/services/{service}/serdes/decode/{*serde_name}",

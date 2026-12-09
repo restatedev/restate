@@ -16,17 +16,20 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
 use futures::future::OptionFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use metrics::counter;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_stream::wrappers::{UnboundedReceiverStream, WatchStream};
 use tracing::{debug, trace};
 
 use restate_bifrost::{CommitToken, WrittenRecords};
 use restate_core::{Metadata, MetadataKind, TaskCenter, TaskHandle, TaskId};
+use restate_errors::NotRunningError;
 use restate_invoker_impl::InvokerHandle as InvokerChannelServiceHandle;
 use restate_limiter::RuleBook;
 use restate_memory::PollMemoryPool;
@@ -34,13 +37,16 @@ use restate_partition_store::PartitionDb;
 use restate_storage_api::vqueue_table::scheduler::SchedulerDecisionsCommand;
 use restate_types::config::Configuration;
 use restate_types::identifiers::{
-    InvocationId, LeaderEpoch, PartitionId, PartitionProcessorRpcRequestId, WithPartitionKey,
+    InvocationId, LeaderEpoch, PartitionId, PartitionProcessorRpcRequestId, ServiceId,
+    WithPartitionKey,
 };
 use restate_types::invocation::PurgeInvocationRequest;
 use restate_types::logs::BodyWithKeys;
 use restate_types::logs::Keys;
 use restate_types::net::ingest::IngestRecord;
-use restate_types::net::partition_processor::PartitionProcessorRpcError;
+use restate_types::net::partition_processor::{
+    PartitionProcessorRpcError, QuerySessionObjectRpcResponse,
+};
 use restate_types::schema::SchemaUnindexedLite;
 use restate_types::sharding::KeyRange;
 use restate_types::{RESTATE_VERSION_1_7_0, SemanticRestateVersion, Version, Versioned, vqueues};
@@ -242,6 +248,16 @@ impl LeaderState {
 
     pub fn contains_vqueue(&self, handle: VQueueHandle) -> bool {
         self.scheduler.contains_vqueue(handle)
+    }
+
+    /// Hands a query of a session object to the invoker. See [`InvokerHandle::er_query`].
+    pub(crate) fn er_query(
+        &mut self,
+        service_id: ServiceId,
+        input: Bytes,
+        reply: oneshot::Sender<QuerySessionObjectRpcResponse>,
+    ) -> Result<(), NotRunningError> {
+        self.invoker_handle.er_query(service_id, input, reply)
     }
 
     pub fn read_scheduler_status(

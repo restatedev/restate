@@ -10,13 +10,15 @@
 
 use std::num::NonZeroU32;
 
-use tokio::sync::mpsc;
+use bytes::Bytes;
+use tokio::sync::{mpsc, oneshot};
 
 use restate_errors::NotRunningError;
 use restate_types::LimitKey;
-use restate_types::identifiers::{EntryIndex, InvocationId};
+use restate_types::identifiers::{EntryIndex, InvocationId, ServiceId};
 use restate_types::invocation::{FencingToken, InvocationTarget, ResponseResult};
 use restate_types::journal_v2::{BuiltInSignal, CommandIndex, NotificationId, SignalId};
+use restate_types::net::partition_processor::QuerySessionObjectRpcResponse;
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
@@ -73,6 +75,12 @@ pub(crate) enum InputCommand {
     ErNotification {
         invocation_id: InvocationId,
         notification: ErNotification,
+    },
+    /// Run a query on the state of a session object, answered on `reply`.
+    ErQuery {
+        service_id: ServiceId,
+        input: Bytes,
+        reply: oneshot::Sender<QuerySessionObjectRpcResponse>,
     },
 }
 
@@ -204,6 +212,21 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
     ) -> Result<(), NotRunningError> {
         self.input
             .send(InputCommand::CheckSuspensionDemand(resource))
+            .map_err(|_| NotRunningError)
+    }
+
+    fn er_query(
+        &mut self,
+        service_id: ServiceId,
+        input: Bytes,
+        reply: oneshot::Sender<QuerySessionObjectRpcResponse>,
+    ) -> Result<(), NotRunningError> {
+        self.input
+            .send(InputCommand::ErQuery {
+                service_id,
+                input,
+                reply,
+            })
             .map_err(|_| NotRunningError)
     }
 }

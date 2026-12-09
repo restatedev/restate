@@ -23,8 +23,9 @@ use std::mem;
 use std::str::FromStr;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, info, instrument, warn};
@@ -44,13 +45,13 @@ use restate_timer::TokioClock;
 use restate_types::cluster::cluster_state::RunMode;
 use restate_types::config::Configuration;
 use restate_types::errors::GenericError;
-use restate_types::identifiers::{LeaderEpoch, PartitionId};
+use restate_types::identifiers::{LeaderEpoch, PartitionId, ServiceId};
 use restate_types::live::LiveLoadExt;
 use restate_types::logs::Keys;
 use restate_types::message::MessageIndex;
 use restate_types::net::ingest::IngestRecord;
 use restate_types::net::partition_processor::{
-    PartitionProcessorRpcError, PartitionProcessorWireRpc,
+    PartitionProcessorRpcError, PartitionProcessorWireRpc, QuerySessionObjectRpcResponse,
 };
 use restate_types::partitions::PartitionFeatureChange;
 use restate_types::protobuf::cluster::DetailedRunMode;
@@ -742,7 +743,7 @@ where
                     invoker_tx,
                     &config.worker.invoker.service_client,
                     schema,
-                    node_ctx.invoker_capacity.action_token_bucket.clone(),
+                    &node_ctx.invoker_capacity,
                 )?;
 
             let invoker_handle = invoker.handle();
@@ -1033,6 +1034,24 @@ impl<T> LeadershipState<T> {
         match &self.state {
             State::Leader(leader_state) => leader_state.contains_vqueue(handle),
             State::Follower | State::Candidate { .. } | State::BecomingLeader { .. } => false,
+        }
+    }
+
+    /// Hands a query of the session object `service_id` to this leader's invoker, which answers
+    /// on `reply`. `Err` when this partition is not the leader.
+    pub fn er_query(
+        &mut self,
+        service_id: ServiceId,
+        input: Bytes,
+        reply: oneshot::Sender<QuerySessionObjectRpcResponse>,
+    ) -> Result<(), PartitionProcessorRpcError> {
+        match &mut self.state {
+            State::Leader(leader_state) => leader_state
+                .er_query(service_id, input, reply)
+                .map_err(|_| PartitionProcessorRpcError::LostLeadership(self.partition_id)),
+            State::Follower | State::Candidate { .. } | State::BecomingLeader { .. } => {
+                Err(PartitionProcessorRpcError::NotLeader(self.partition_id))
+            }
         }
     }
 
