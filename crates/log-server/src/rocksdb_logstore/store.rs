@@ -20,7 +20,7 @@ use restate_rocksdb::reads::{ColumnFamilies, ReadSnapshot, ScopedReads};
 use restate_rocksdb::{CfHandles, IoMode, Priority, RocksDb, RocksError};
 use restate_types::GenerationalNodeId;
 use restate_types::config::Configuration;
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber};
+use restate_types::logs::{LogletId, LogletOffset, OffsetRange, SequenceNumber};
 use restate_types::net::log_server::{
     Digest, DigestEntry, Gap, GetDigest, GetRecords, LogServerResponseHeader, MaybeRecord,
     Payloads, RecordStatus, Records, Status,
@@ -156,11 +156,7 @@ impl RocksDbLogStore {
         after_snapshot();
         // Appends and a trim after step 1 can move the trim point to or past
         // our tail. The read stops before that tail, so its trim gap must too.
-        let trim_point = loglet_state
-            .local_progress()
-            .trim_point()
-            .min(local.tail_offset().prev_unchecked());
-        local.update_trim_point(trim_point);
+        local.update_trim_point(local.cap_trim_point(loglet_state.local_progress().trim_point()));
         Ok(RocksDbLogStoreReadSnapshot {
             inner,
             local,
@@ -446,33 +442,31 @@ impl LogStore for RocksDbLogStore {
     ) -> Result<Records, OperationError> {
         block_in_place(|| {
             let loglet_id = msg.header.loglet_id;
+            let local = snapshot.local;
             // Read only what the snapshot covers: after the trim point, before the tail.
-            let local_tail = *snapshot.local.tail();
-            let trim_point = snapshot.local.trim_point();
-
-            let read_from = msg.from_offset.max(trim_point.next());
-            let read_to = msg.to_offset.min(local_tail.offset().prev_unchecked());
+            let read = OffsetRange::from_inclusive(msg.from_offset, msg.to_offset)
+                .intersect(local.readable());
 
             let mut size_budget = msg.total_limit_in_bytes.unwrap_or(usize::MAX);
 
             // why +1? to have enough room for the initial trim_gap if we have one.
-            let mut records = Vec::with_capacity(
-                usize::try_from(read_to.saturating_sub(*read_from)).expect("no overflow") + 1,
-            );
+            let mut records =
+                Vec::with_capacity(usize::try_from(read.len()).expect("no overflow") + 1);
 
-            // Issue a trim gap until the known head
-            if read_from > msg.from_offset {
+            // Everything from `from_offset` through the trim point is trimmed. The gap
+            // may end past `to_offset`.
+            if msg.from_offset <= local.trim_point() {
                 records.push((
                     msg.from_offset,
                     MaybeRecord::TrimGap(Gap {
-                        to: read_from.prev_unchecked(),
+                        to: local.trim_point(),
                     }),
                 ));
             }
 
             // setup the iterator
             let mut readopts = rocksdb::ReadOptions::default();
-            let oldest_key = DataRecordKey::new(loglet_id, read_from);
+            let oldest_key = DataRecordKey::new(loglet_id, read.start());
             let upper_bound = DataRecordKey::exclusive_upper_bound(loglet_id);
 
             readopts.set_prefix_same_as_start(true);
@@ -487,11 +481,11 @@ impl LogStore for RocksDbLogStore {
             let mut iterator = snapshot.inner.iterator(Cf::Data, readopts);
 
             // read_pointer points to the next offset we should attempt to read (or expect to read)
-            let mut read_pointer = read_from;
+            let mut read_pointer = read.start();
             iterator.seek(&oldest_key_bytes);
             let mut first_record_inserted = false;
 
-            while read_pointer <= read_to {
+            while read_pointer < read.end() {
                 let Some((key, value)) = iterator.item().map_err(|e| {
                     error!("Failed to iterate over log store: {}", e);
                     self.store_state
@@ -504,9 +498,9 @@ impl LogStore for RocksDbLogStore {
                 let loaded_key = DataRecordKey::from_slice(key);
                 let offset = loaded_key.offset();
                 // We found a record but it's beyond what we want to read
-                if offset > read_to {
+                if offset >= read.end() {
                     // reset the pointer
-                    read_pointer = read_to.next();
+                    read_pointer = read.end();
                     break;
                 }
 
@@ -528,14 +522,14 @@ impl LogStore for RocksDbLogStore {
                 }
 
                 read_pointer = offset.next();
-                if read_pointer > read_to {
+                if read_pointer >= read.end() {
                     break;
                 }
                 iterator.next();
             }
 
             Ok(Records {
-                header: LogServerResponseHeader::new(local_tail, snapshot.known_global_tail),
+                header: LogServerResponseHeader::new(*local.tail(), snapshot.known_global_tail),
                 next_offset: read_pointer,
                 records,
             })
@@ -549,37 +543,30 @@ impl LogStore for RocksDbLogStore {
     ) -> Result<Digest, OperationError> {
         block_in_place(|| {
             let loglet_id = msg.header.loglet_id;
+            let local = snapshot.local;
             // Read only what the snapshot covers: after the trim point, before the tail.
-            let local_tail = *snapshot.local.tail();
-            let trim_point = snapshot.local.trim_point();
-
-            // inclusive
-            let read_from = msg.from_offset.max(trim_point.next());
-            let read_to = msg.to_offset.min(local_tail.offset().prev_unchecked());
+            let read = OffsetRange::from_inclusive(msg.from_offset, msg.to_offset)
+                .intersect(local.readable());
 
             // allocate for near-worst-case.
-            let mut entries = Vec::with_capacity(
-                usize::try_from(read_to.saturating_sub(*read_from)).expect("no overflow") + 1,
-            );
+            let mut entries =
+                Vec::with_capacity(usize::try_from(read.len()).expect("no overflow") + 1);
 
-            // Issue a trim gap until the known head
-            if read_from > msg.from_offset {
+            // Everything from `from_offset` through the trim point is trimmed. The gap
+            // may end past `to_offset`.
+            if msg.from_offset <= local.trim_point() {
                 entries.push(DigestEntry {
                     from_offset: msg.from_offset,
-                    to_offset: read_from.prev_unchecked(),
+                    to_offset: local.trim_point(),
                     status: RecordStatus::Trimmed,
                 });
             }
 
             // setup the iterator
             let mut readopts = rocksdb::ReadOptions::default();
-            let oldest_key = DataRecordKey::new(loglet_id, read_from);
-            // the iterator has an exclusive upper bound
-            let upper_bound_bytes = if read_to == LogletOffset::MAX {
-                DataRecordKey::exclusive_upper_bound(loglet_id)
-            } else {
-                DataRecordKey::new(loglet_id, read_to.next()).to_binary_array()
-            };
+            let oldest_key = DataRecordKey::new(loglet_id, read.start());
+            // the iterator's upper bound is exclusive, like the range's end
+            let upper_bound_bytes = DataRecordKey::new(loglet_id, read.end()).to_binary_array();
 
             readopts.set_prefix_same_as_start(true);
             readopts.set_total_order_seek(false);
@@ -592,12 +579,12 @@ impl LogStore for RocksDbLogStore {
             let mut iterator = snapshot.inner.iterator(Cf::Data, readopts);
 
             // read_pointer points to the next offset we should attempt to read (or expect to read)
-            let mut read_pointer = read_from;
+            let mut read_pointer = read.start();
             iterator.seek(&oldest_key_bytes);
 
             let mut current_open_entry: Option<DigestEntry> = None;
 
-            while read_pointer <= read_to {
+            while read_pointer < read.end() {
                 let Some((key, _)) = iterator.item().map_err(|e| {
                     self.store_state
                         .update_health_status(LogServerStatus::Failsafe);
@@ -615,7 +602,7 @@ impl LogStore for RocksDbLogStore {
                         if let Some(open) = current_open_entry.take() {
                             entries.push(open);
                         }
-                        if offset > read_to {
+                        if offset >= read.end() {
                             // we are done.
                             break;
                         }
@@ -656,7 +643,7 @@ impl LogStore for RocksDbLogStore {
             }
 
             Ok(Digest {
-                header: LogServerResponseHeader::new(local_tail, snapshot.known_global_tail),
+                header: LogServerResponseHeader::new(*local.tail(), snapshot.known_global_tail),
                 entries,
             })
         })
@@ -1212,70 +1199,73 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::Unavailable);
 
         // Each snapshot still reads what the table in the test's doc says, both
-        // as records and as a digest.
+        // as records and as a digest. Reads start at the first offset, and at the
+        // trim point itself: a read from the last trimmed offset still gets a gap.
         for (snapshot, trim, tail, global_tail, sealed) in [
             (empty_tail, 0, 1, 4, false),
             (before_trim, 0, 4, 4, false),
             (logical_trim, 3, 4, 5, false),
             (after_writes, 4, 6, 6, true),
         ] {
-            let records = log_store
-                .read_records(
-                    GetRecords {
-                        header: header.clone(),
-                        total_limit_in_bytes: None,
-                        filter: KeyFilter::Any,
-                        from_offset: LogletOffset::OLDEST,
-                        to_offset: LogletOffset::new(10),
-                    },
-                    snapshot.clone(),
-                )
-                .await?;
-            let digest = log_store
-                .get_records_digest(
-                    GetDigest {
-                        header: header.clone(),
-                        from_offset: LogletOffset::OLDEST,
-                        to_offset: LogletOffset::new(10),
-                    },
-                    snapshot,
-                )
-                .await?;
-            for header in [&records.header, &digest.header] {
-                assert_eq!(header.status, Status::Ok);
-                assert_eq!(header.local_tail, LogletOffset::new(tail));
-                assert_eq!(header.known_global_tail, LogletOffset::new(global_tail));
-                assert_eq!(header.sealed, sealed);
+            for from in [1, trim.max(1)] {
+                let records = log_store
+                    .read_records(
+                        GetRecords {
+                            header: header.clone(),
+                            total_limit_in_bytes: None,
+                            filter: KeyFilter::Any,
+                            from_offset: LogletOffset::new(from),
+                            to_offset: LogletOffset::new(10),
+                        },
+                        snapshot.clone(),
+                    )
+                    .await?;
+                let digest = log_store
+                    .get_records_digest(
+                        GetDigest {
+                            header: header.clone(),
+                            from_offset: LogletOffset::new(from),
+                            to_offset: LogletOffset::new(10),
+                        },
+                        snapshot.clone(),
+                    )
+                    .await?;
+                for header in [&records.header, &digest.header] {
+                    assert_eq!(header.status, Status::Ok);
+                    assert_eq!(header.local_tail, LogletOffset::new(tail));
+                    assert_eq!(header.known_global_tail, LogletOffset::new(global_tail));
+                    assert_eq!(header.sealed, sealed);
+                }
+                assert_eq!(records.next_offset, LogletOffset::new(tail));
+                let mut entries = Vec::new();
+                let mut records = records.records.into_iter();
+                if trim > 0 {
+                    let (offset, record) = records.next().expect("trim gap");
+                    assert_eq!(offset, LogletOffset::new(from));
+                    assert!(
+                        matches!(record, MaybeRecord::TrimGap(gap) if gap.to == LogletOffset::new(trim))
+                    );
+                    entries.push(DigestEntry {
+                        from_offset: LogletOffset::new(from),
+                        to_offset: LogletOffset::new(trim),
+                        status: RecordStatus::Trimmed,
+                    });
+                }
+                for expected in (trim + 1)..tail {
+                    let (offset, record) = records.next().expect("snapshot record");
+                    assert_eq!(offset, LogletOffset::new(expected));
+                    assert!(matches!(record, MaybeRecord::Data(_)));
+                }
+                assert!(records.next().is_none());
+                if trim + 1 < tail {
+                    entries.push(DigestEntry {
+                        from_offset: LogletOffset::new(trim + 1),
+                        to_offset: LogletOffset::new(tail - 1),
+                        status: RecordStatus::Exists,
+                    });
+                }
+                assert_eq!(digest.entries, entries);
             }
-            assert_eq!(records.next_offset, LogletOffset::new(tail));
-            let mut entries = Vec::new();
-            let mut records = records.records.into_iter();
-            if trim > 0 {
-                let (offset, record) = records.next().expect("trim gap");
-                assert_eq!(offset, LogletOffset::OLDEST);
-                assert!(
-                    matches!(record, MaybeRecord::TrimGap(gap) if gap.to == LogletOffset::new(trim))
-                );
-                entries.push(DigestEntry {
-                    from_offset: LogletOffset::OLDEST,
-                    to_offset: LogletOffset::new(trim),
-                    status: RecordStatus::Trimmed,
-                });
-            }
-            for expected in (trim + 1)..tail {
-                let (offset, record) = records.next().expect("snapshot record");
-                assert_eq!(offset, LogletOffset::new(expected));
-                assert!(matches!(record, MaybeRecord::Data(_)));
-            }
-            assert!(records.next().is_none());
-            if trim + 1 < tail {
-                entries.push(DigestEntry {
-                    from_offset: LogletOffset::new(trim + 1),
-                    to_offset: LogletOffset::new(tail - 1),
-                    status: RecordStatus::Exists,
-                });
-            }
-            assert_eq!(digest.entries, entries);
         }
         // The finished reads dropped their snapshots, but the unpolled read still
         // holds one, so shutdown keeps waiting.
