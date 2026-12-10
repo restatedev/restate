@@ -251,7 +251,8 @@ async fn analyze_shows_what_each_owner_did() {
     assert!(json.contains("read_rows"), "{json}");
 
     // A lane that stops early, however far it got, counts only the captures
-    // it took: one per partition it opened.
+    // it took: one per partition it opened. A lane stopped before it opened
+    // any reports no captures at all.
     let (_, limited) = run(session.as_ref(), &format!("EXPLAIN ANALYZE {sql} LIMIT 1")).await;
     let lines = limited.lines().collect::<Vec<_>>();
     let mut stages = 0;
@@ -262,8 +263,8 @@ async fn analyze_shows_what_each_owner_did() {
                 .find(|line| line.trim_start().starts_with("PartitionReadExec"))
                 .unwrap();
             assert_eq!(
-                metric(line, "captures"),
-                metric(reads, "partition_scopes"),
+                metric(line, "captures").unwrap_or_else(|| "0".to_owned()),
+                metric(reads, "partition_scopes").unwrap(),
                 "{limited}"
             );
             stages += 1;
