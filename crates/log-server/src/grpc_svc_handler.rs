@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status};
 
+use restate_bifrost::loglet::OperationError;
 use restate_types::config::NetworkingOptions;
 use restate_types::logs::{LogletId, LogletOffset, SequenceNumber};
 use restate_types::net::connect_opts::GrpcConnectionOptions;
@@ -74,7 +75,7 @@ where
             .state_map
             .get_or_load(loglet_id, &self.log_store)
             .await
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(storage_error)?;
         let msg = GetDigest {
             header: restate_types::net::log_server::LogServerRequestHeader {
                 loglet_id: request.loglet_id.into(),
@@ -84,11 +85,15 @@ where
             to_offset: request.to_offset.into(),
         };
 
+        let snapshot = self
+            .log_store
+            .read_snapshot(&state)
+            .map_err(storage_error)?;
         let digest = self
             .log_store
-            .get_records_digest(msg, &state)
+            .get_records_digest(msg, snapshot)
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(storage_error)?;
         let response = GetDigestResponse {
             digest: Some(digest.into()),
         };
@@ -105,9 +110,10 @@ where
             .state_map
             .get_or_load(loglet_id, &self.log_store)
             .await
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(storage_error)?;
 
-        let header = LogServerResponseHeader::new(state.local_tail(), state.known_global_tail());
+        let header =
+            LogServerResponseHeader::new(*state.local_progress().tail(), state.known_global_tail());
         let info = LogletInfo {
             header,
             trim_point: state.trim_point(),
@@ -117,5 +123,14 @@ where
             info: Some(info.into()),
         };
         Ok(Response::new(response))
+    }
+}
+
+/// Shutdown becomes `Unavailable`, which tells callers they may retry later
+/// or elsewhere. Any other storage error is `Internal`.
+fn storage_error(error: OperationError) -> Status {
+    match error {
+        OperationError::Shutdown(_) => Status::unavailable(error.to_string()),
+        OperationError::Other(_) => Status::internal(error.to_string()),
     }
 }

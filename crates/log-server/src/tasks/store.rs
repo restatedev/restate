@@ -20,6 +20,7 @@ use restate_util_bytecount::ByteCount;
 use restate_util_time::DurationExt;
 
 use super::{OnComplete, WriteStorageTask};
+use crate::metadata::LocalLogletProgress;
 
 pub struct StoreStorageTask {
     loglet_id: LogletId,
@@ -76,11 +77,12 @@ impl Drop for StoreStorageTask {
 impl OnComplete for StoreStorageTask {
     fn on_complete(
         &mut self,
-        local_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         status: Status,
     ) {
         if let Some(reply_to) = self.reply_to.take() {
+            let local_tail = local.tail();
             let memory = self.memory.release();
             trace!(
                 loglet_id = %self.loglet_id,
@@ -91,7 +93,7 @@ impl OnComplete for StoreStorageTask {
                 Instant::now().duration_since(self.processing_started_at.unwrap_or_else(Instant::now)).friendly(),
 
             );
-            reply_to.send(Stored::new(local_tail, global_tail).with_status(status));
+            reply_to.send(Stored::new(*local_tail, global_tail).with_status(status));
         }
     }
 }

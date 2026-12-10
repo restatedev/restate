@@ -9,7 +9,6 @@
 // by the Apache License, Version 2.0.
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
 
 use rocksdb::{BlockBasedOptions, Cache, SliceTransform, SstPartitionerFactory};
 use tracing::{info, warn};
@@ -17,15 +16,17 @@ use tracing::{info, warn};
 use restate_platform::prelude::ToReString;
 use restate_rocksdb::configuration::create_empty_db_options;
 use restate_rocksdb::{
-    CfExactPattern, CfName, DbEnv, DbName, DbSpecBuilder, OpenMode, RocksDb, RocksDbManager,
+    CfExactPattern, CfName, DbEnv, DbName, DbSpecBuilder, OpenMode, RocksDbManager,
 };
 use restate_types::config::{Configuration, LogServerOptions, RocksDbCompaction};
 use restate_types::health::HealthStatus;
 use restate_types::logs::LogId;
 use restate_types::protobuf::common::{DatabaseKind, LogServerStatus};
 use restate_util_bytecount::ByteCount;
+use restate_util_lifecycle::Scope;
 
 use super::keys::KeyPrefixKind;
+use super::store::LogStoreColumnFamilies;
 use super::writer::LogStoreWriterBuilder;
 use super::{DATA_CF, METADATA_CF};
 use super::{RocksDbLogStore, RocksDbLogStoreError};
@@ -38,7 +39,7 @@ const BLOB_GC_FORCE_THRESHOLD: f64 = 0.5;
 
 #[derive(Clone)]
 pub struct RocksDbLogStoreBuilder {
-    rocksdb: Arc<RocksDb>,
+    read_scope: Scope<LogStoreColumnFamilies>,
 }
 
 impl RocksDbLogStoreBuilder {
@@ -77,23 +78,24 @@ impl RocksDbLogStoreBuilder {
         let (_, opening) = db_manager.open_db_with_env(db_spec, env)?;
         let rocksdb = opening.await?;
 
-        Ok(Self { rocksdb })
+        let read_scope = Scope::new("log-store", LogStoreColumnFamilies::new(&rocksdb)?);
+        Ok(Self { read_scope })
     }
 
     pub async fn start(
         self,
         health_status: HealthStatus<LogServerStatus>,
     ) -> std::io::Result<(RocksDbLogStore, super::RocksDbLogWriterOwner)> {
-        let RocksDbLogStoreBuilder { rocksdb } = self;
+        let RocksDbLogStoreBuilder { read_scope } = self;
         let store_state = LogStoreState::new(health_status);
         let (writer_handle, writer_owner) =
-            LogStoreWriterBuilder::new(rocksdb.clone(), store_state.clone())
+            LogStoreWriterBuilder::new(read_scope.clone(), store_state.clone())
                 .start()
                 .await?;
 
         Ok((
             RocksDbLogStore {
-                rocksdb,
+                read_scope,
                 store_state,
                 writer_handle,
             },
@@ -537,6 +539,7 @@ fn cf_metadata_options(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use test_log::test;
@@ -548,6 +551,7 @@ mod tests {
     };
     use restate_types::logs::metadata::SegmentIndex;
     use restate_types::logs::{LogletId, LogletOffset};
+    use restate_util_lifecycle::ScopePayload;
 
     use super::*;
     use crate::rocksdb_logstore::keys::DataRecordKey;
@@ -729,8 +733,9 @@ mod tests {
             }
 
             // Reopen the same database with the next style.
-            builder
-                .rocksdb
+            let rocksdb = Arc::clone(builder.read_scope.payload().parent());
+            drop(builder);
+            rocksdb
                 .close()
                 .await
                 .map_err(|_| anyhow::anyhow!("log-server database is still in use"))?;
@@ -740,7 +745,7 @@ mod tests {
 
     /// The data column family's options in the database's latest OPTIONS file.
     fn data_cf_options(builder: &RocksDbLogStoreBuilder) -> anyhow::Result<Vec<String>> {
-        let dir = builder.rocksdb.inner().path().clone();
+        let dir = builder.read_scope.payload().parent().inner().path().clone();
         let latest_options = std::fs::read_dir(&dir)?
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .filter(|name| name.starts_with("OPTIONS-"))

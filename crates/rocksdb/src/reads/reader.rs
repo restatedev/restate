@@ -51,6 +51,13 @@ impl<'a, H: ReadSource> Reader<'a, H> {
         }
     }
 
+    /// Whether lookups populate the block cache. Enabled by default; disable
+    /// for one-off reads that should not evict more frequently used data.
+    pub fn with_fill_cache(mut self, fill_cache: bool) -> Self {
+        self.options.fill_cache(fill_cache);
+        self
+    }
+
     /// Limits where lookups may read from. For example, with
     /// [`ReadTier::BlockCache`], [`Self::get`], [`Self::get_pinned`] and
     /// [`Self::multi_get_pinned`] only read what is already in memory, and fail

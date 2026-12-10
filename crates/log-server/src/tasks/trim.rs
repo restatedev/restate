@@ -13,6 +13,7 @@ use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailState};
 use restate_types::net::log_server::{Status, Trimmed};
 
 use super::{OnComplete, WriteStorageTask};
+use crate::metadata::LocalLogletProgress;
 
 pub struct TrimStorageTask {
     loglet_id: LogletId,
@@ -55,12 +56,12 @@ impl Drop for TrimStorageTask {
 impl OnComplete for TrimStorageTask {
     fn on_complete(
         &mut self,
-        local_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         status: Status,
     ) {
         if let Some(reply_to) = self.reply_to.take() {
-            reply_to.send(Trimmed::new(local_tail, global_tail).with_status(status));
+            reply_to.send(Trimmed::new(*local.tail(), global_tail).with_status(status));
         }
     }
 }

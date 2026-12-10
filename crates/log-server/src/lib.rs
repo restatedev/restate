@@ -33,5 +33,7 @@ mod service;
 mod tasks;
 
 pub use error::LogServerBuildError;
-pub use metadata::{ActiveWorkerMap, LogletState, LogletStateMap, LogletWorkerState};
+pub use metadata::{
+    ActiveWorkerMap, LocalLogletProgress, LogletState, LogletStateMap, LogletWorkerState,
+};
 pub use service::LogServerService;

@@ -12,31 +12,26 @@ use tokio::time::Instant;
 use tracing::trace;
 
 use restate_core::network::{Oneshot, Reciprocal};
-use restate_types::logs::{LogletId, LogletOffset, TailOffsetWatch, TailState};
+use restate_types::logs::{LogletId, LogletOffset};
 use restate_types::net::log_server::{Sealed, Status};
 use restate_util_time::DurationExt;
 
 use super::{OnComplete, WriteStorageTask};
+use crate::metadata::LocalLogletProgress;
 
 pub struct SealStorageTask {
     loglet_id: LogletId,
-    local_tail_watch: TailOffsetWatch,
     created_at: Instant,
     processing_started_at: Option<Instant>,
     reply_to: Option<Reciprocal<Oneshot<Sealed>>>,
 }
 
 impl SealStorageTask {
-    pub fn new(
-        loglet_id: LogletId,
-        local_tail_watch: TailOffsetWatch,
-        reply_to: Reciprocal<Oneshot<Sealed>>,
-    ) -> Self {
+    pub fn new(loglet_id: LogletId, reply_to: Reciprocal<Oneshot<Sealed>>) -> Self {
         Self {
             loglet_id,
             created_at: Instant::now(),
             processing_started_at: None,
-            local_tail_watch,
             reply_to: Some(reply_to),
         }
     }
@@ -45,13 +40,13 @@ impl SealStorageTask {
 impl OnComplete for SealStorageTask {
     fn on_complete(
         &mut self,
-        local_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         status: Status,
     ) {
         if let Some(reply_to) = self.reply_to.take() {
+            let local_tail = local.tail();
             if matches!(status, Status::Ok) {
-                self.local_tail_watch.notify_seal();
                 trace!(
                     loglet_id = %self.loglet_id,
                     "Seal request completed [{status}]. local_tail: {local_tail}, global_tail: {global_tail}, total={}, enqueue_duration: {}, commit_duration: {}.",
@@ -61,7 +56,7 @@ impl OnComplete for SealStorageTask {
 
                 );
             }
-            reply_to.send(Sealed::new(local_tail, global_tail).with_status(status));
+            reply_to.send(Sealed::new(*local_tail, global_tail).with_status(status));
         }
     }
 }

@@ -25,13 +25,15 @@ use restate_core::{ShutdownError, TaskCenter, TaskKind, cancellation_token};
 use restate_futures_util::waiter_queue::WaiterQueue;
 use restate_platform::memory::EstimatedMemorySize;
 use restate_types::GenerationalNodeId;
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailState};
+use restate_types::logs::{LogletId, LogletOffset, SequenceNumber};
 use restate_types::net::{RpcRequest, UnaryMessage, log_server::*};
 use restate_util_bytecount::ByteCount;
 use restate_util_time::DurationExt;
 
 use crate::logstore::{LogStore, LogletWriter, WriteDisableReason};
-use crate::metadata::{IntrospectLogletWorker, LogletState, LogletWorkerState};
+use crate::metadata::{
+    IntrospectLogletWorker, LocalLogletProgress, LogletState, LogletWorkerState,
+};
 use crate::metric_definitions::{
     LOG_SERVER_LOGLET_STARTED, LOG_SERVER_LOGLET_STOPPED, LOG_SERVER_STORE_BYTES,
     LOG_SERVER_STORE_RECORDS,
@@ -102,7 +104,7 @@ impl<S: LogStore> LogletWorker<S> {
         counter!(LOG_SERVER_LOGLET_STARTED).increment(1);
         let writer = log_store.new_loglet_writer(loglet_id, &loglet_state);
         let known_sequencer = loglet_state.sequencer().copied();
-        let staging_local_tail = loglet_state.local_tail().offset();
+        let staging_local_tail = loglet_state.local_progress().tail_offset();
         let global_tail = loglet_state.known_global_tail();
         let worker = Self {
             loglet_id,
@@ -144,7 +146,8 @@ impl<S: LogStore> LogletWorker<S> {
         mut meta_rx: ServiceStream<LogServerMetaService>,
         mut introspection_rx: mpsc::Receiver<IntrospectLogletWorker>,
     ) {
-        let mut local_tail_stream = WatchStream::new(self.loglet_state.subscribe_local_tail());
+        let mut local_progress_stream =
+            WatchStream::new(self.loglet_state.subscribe_local_progress());
         let mut global_tail_stream = WatchStream::new(self.loglet_state.subscribe_global_tail());
         let log_store_state = self.log_store.state().clone();
 
@@ -185,8 +188,8 @@ impl<S: LogStore> LogletWorker<S> {
                 Some(msg) = meta_rx.next() => {
                     self.process_info_svc_op(msg);
                 }
-                Some(current_tail) = local_tail_stream.next() => {
-                    self.on_local_tail_change(current_tail);
+                Some(local) = local_progress_stream.next() => {
+                    self.on_local_progress_change(&local);
                 }
                 Some(global_tail) = global_tail_stream.next(), if self.pending.has_waiting_for_global_tail_updates() => {
                     self.on_global_tail_change(global_tail);
@@ -242,12 +245,12 @@ impl<S: LogStore> LogletWorker<S> {
                     break;
                 }
                 // We only enable this branch for seals. We will not wait for "wait-for-tail" rpcs at drain time.
-                Some(current_tail) = local_tail_stream.next(), if self.pending.has_pending_seal() => {
-                    self.on_local_tail_change(current_tail);
+                Some(local) = local_progress_stream.next(), if self.pending.has_pending_seal() => {
+                    self.on_local_progress_change(&local);
                 }
                 _ = tokio::time::sleep(Duration::from_secs(20)), if self.pending.has_pending_seal() => {
                     info!(loglet_id = %self.loglet_id, "Loglet worker (local-tail: {}, staging-local-tail: {}, global-tail: {}) still waiting for {}",
-                        self.loglet_state.local_tail(),
+                        self.loglet_state.local_progress().tail(),
                         self.staging_local_tail,
                         self.global_tail,
                         self.pending.debug_string()
@@ -263,25 +266,25 @@ impl<S: LogStore> LogletWorker<S> {
         // This step is important in case we are quiescent and have received wait-for-tail requests
         // during the drain loop above. Since we are quiescent (sealed), we'd want to notify
         // those waiting that we are sealed before we stop the worker.
-        self.on_local_tail_change(self.loglet_state.local_tail());
+        self.on_local_progress_change(&self.loglet_state.local_progress());
         self.persist_global_tail();
         counter!(LOG_SERVER_LOGLET_STOPPED).increment(1);
 
         debug!(loglet_id = %self.loglet_id, "loglet worker stopped");
     }
 
-    fn on_local_tail_change(&mut self, new_tail: TailState<LogletOffset>) {
-        if new_tail.is_sealed() && self.seal_enqueued {
+    fn on_local_progress_change(&mut self, local: &LocalLogletProgress) {
+        if local.is_sealed() && self.seal_enqueued {
             self.seal_enqueued = false;
-            self.staging_local_tail = new_tail.offset();
+            self.staging_local_tail = local.tail_offset();
         }
         self.pending
-            .on_local_tail_change(new_tail, self.global_tail);
+            .on_local_progress_change(local, self.global_tail);
     }
 
     fn on_global_tail_change(&mut self, new_global: LogletOffset) {
         self.pending
-            .on_global_tail_change(self.loglet_state.local_tail(), new_global);
+            .on_global_tail_change(&self.loglet_state.local_progress(), new_global);
     }
 
     fn on_introspection_command(&mut self, cmd: IntrospectLogletWorker) {
@@ -305,7 +308,7 @@ impl<S: LogStore> LogletWorker<S> {
     fn is_quiescent(&self) -> bool {
         !self.seal_enqueued
             && self.pending.is_empty()
-            && self.loglet_state.is_sealed()
+            && self.loglet_state.local_progress().is_sealed()
             && self.last_request.elapsed() >= Duration::from_secs(60)
     }
 
@@ -326,25 +329,24 @@ impl<S: LogStore> LogletWorker<S> {
         // them and don't check this branch again.
         self.accepting_writes = false;
 
-        let current_tail = self.loglet_state.local_tail();
+        let local = self.loglet_state.local_progress();
+        self.pending.on_global_tail_change(&local, self.global_tail);
         self.pending
-            .on_global_tail_change(current_tail, self.global_tail);
-        self.pending
-            .on_local_tail_change(current_tail, self.global_tail);
+            .on_local_progress_change(&local, self.global_tail);
         // Transition to read-only mode.
         // Reset staging to match durable state. We know that no more writes will be durable after
         // the current tail.
-        self.staging_local_tail = current_tail.offset();
+        self.staging_local_tail = local.tail_offset();
         self.seal_enqueued = false;
 
         // Drain all waiting for seal
         self.pending
-            .drain_waiting_seal(current_tail, self.global_tail, Status::Disabled);
+            .drain_waiting_seal(&local, self.global_tail, Status::Disabled);
 
         // We expect no more local-tail changes to happen, close all pending wait-for-local-tail
         // Since global tail can still change, we keep those who are waiting for global tail changes.
         self.pending
-            .drain_local_tail_waiters(current_tail, self.global_tail, Status::Disabled);
+            .drain_local_tail_waiters(&local, self.global_tail, Status::Disabled);
 
         // Do not accept any more writes.
         self.writer.close();
@@ -385,12 +387,13 @@ impl<S: LogStore> LogletWorker<S> {
                 let peer = msg.peer();
                 let (reciprocal, msg) = msg.split();
                 let known_global_tail = self.update_global_tail(msg.header.known_global_tail);
+                let local = self.loglet_state.local_progress();
                 reciprocal.send(LogletInfo::new(
-                    self.loglet_state.local_tail(),
+                    *local.tail(),
                     self.loglet_state.trim_point(),
                     known_global_tail,
                 ));
-                trace!(%peer, %self.loglet_id, local_tail = ?self.loglet_state.local_tail(), %known_global_tail, "GetLogletInfo response");
+                trace!(%peer, %self.loglet_id, local_tail = ?local.tail(), %known_global_tail, "GetLogletInfo response");
             }
             // WAIT_FOR_TAIL
             ServiceMessage::Rpc(msg) if msg.msg_type() == WaitForTail::TYPE => {
@@ -409,7 +412,8 @@ impl<S: LogStore> LogletWorker<S> {
     }
 
     fn process_store(&mut self, msg: Incoming<Rpc<Store>>) {
-        let local_tail = self.loglet_state.local_tail();
+        let local = self.loglet_state.local_progress();
+        let local_tail = local.tail();
 
         let peer = msg.peer();
         let (reciprocal, body, memory) = msg.split_with_reservation();
@@ -430,33 +434,33 @@ impl<S: LogStore> LogletWorker<S> {
 
         let Some(last_offset) = body.last_offset() else {
             update_store_stats(count, bytes, "malformed");
-            task.on_complete(local_tail, known_global_tail, Status::Malformed);
+            task.on_complete(&local, known_global_tail, Status::Malformed);
             return;
         };
 
         if body.payloads.is_empty() || body.first_offset == LogletOffset::INVALID {
             update_store_stats(count, bytes, "malformed");
-            task.on_complete(local_tail, known_global_tail, Status::Malformed);
+            task.on_complete(&local, known_global_tail, Status::Malformed);
             return;
         }
 
         // Is this a sealed loglet?
         if !is_repair && local_tail.is_sealed() {
             update_store_stats(count, bytes, "sealed");
-            task.on_complete(local_tail, known_global_tail, Status::Sealed);
+            task.on_complete(&local, known_global_tail, Status::Sealed);
             return;
         }
 
         if !self.accepting_writes {
             update_store_stats(count, bytes, "disabled");
-            task.on_complete(local_tail, known_global_tail, Status::Disabled);
+            task.on_complete(&local, known_global_tail, Status::Disabled);
             return;
         }
 
         // Reject writes that refer to a different sequencer.
         if self.known_sequencer.is_some_and(|s| s != body.sequencer) {
             update_store_stats(count, bytes, "malformed");
-            task.on_complete(local_tail, known_global_tail, Status::SequencerMismatch);
+            task.on_complete(&local, known_global_tail, Status::SequencerMismatch);
             return;
         }
         let next_ok_offset = std::cmp::max(self.staging_local_tail, known_global_tail);
@@ -467,7 +471,7 @@ impl<S: LogStore> LogletWorker<S> {
             && !body.flags.contains(StoreFlags::IgnoreSeal)
         {
             update_store_stats(count, bytes, "malformed");
-            task.on_complete(local_tail, known_global_tail, Status::SequencerMismatch);
+            task.on_complete(&local, known_global_tail, Status::SequencerMismatch);
             return;
         }
 
@@ -478,14 +482,14 @@ impl<S: LogStore> LogletWorker<S> {
                 next_ok_offset,
             );
             update_store_stats(count, bytes, "malformed");
-            task.on_complete(local_tail, known_global_tail, Status::OutOfBounds);
+            task.on_complete(&local, known_global_tail, Status::OutOfBounds);
             return;
         }
 
         // We have been holding this record for too long.
         if body.expired() {
             update_store_stats(count, bytes, "expired");
-            task.on_complete(local_tail, known_global_tail, Status::Dropped);
+            task.on_complete(&local, known_global_tail, Status::Dropped);
             return;
         }
 
@@ -496,7 +500,7 @@ impl<S: LogStore> LogletWorker<S> {
             // local tail doesn't mean we have them).
             if local_tail.offset() > last_offset {
                 // Already durable — respond immediately.
-                task.on_complete(local_tail, known_global_tail, Status::Ok);
+                task.on_complete(&local, known_global_tail, Status::Ok);
                 return;
             } else if self.staging_local_tail > last_offset {
                 // 1. staging_local_tail is always >= local_tail.
@@ -527,7 +531,7 @@ impl<S: LogStore> LogletWorker<S> {
                 // Because the seal might revert the staging_local_tail to a smaller value
                 // and the staging_local_tail was the basis of accepting this as a repair.
                 update_store_stats(count, bytes, "sealing");
-                task.on_complete(local_tail, known_global_tail, Status::Sealing);
+                task.on_complete(&local, known_global_tail, Status::Sealing);
                 return;
             } else {
                 // if it's a normal write, we know that it will be rejected but we don't need to go
@@ -554,7 +558,7 @@ impl<S: LogStore> LogletWorker<S> {
         }
 
         // Send store to log-store. The writer advances the registered loglet's
-        // tail watch after durable commit.
+        // local progress after durable commit.
         if self
             .writer
             .enqueue_store(body.first_offset, last_offset, body.payloads, task)
@@ -576,14 +580,14 @@ impl<S: LogStore> LogletWorker<S> {
             reply_to: Some(reciprocal),
         };
 
-        let current_tail = self.loglet_state.local_tail();
+        let local = self.loglet_state.local_progress();
         match msg.query {
             TailUpdateQuery::Unknown => {
-                notify.on_complete(current_tail, self.global_tail, Status::Malformed);
+                notify.on_complete(&local, self.global_tail, Status::Malformed);
             }
             TailUpdateQuery::LocalTail(target) => {
-                if current_tail.offset() >= target || current_tail.is_sealed() {
-                    notify.on_complete(current_tail, self.global_tail, Status::Ok);
+                if local.tail_offset() >= target || local.is_sealed() {
+                    notify.on_complete(&local, self.global_tail, Status::Ok);
                 } else {
                     self.pending
                         .local_tail_waiters
@@ -591,11 +595,11 @@ impl<S: LogStore> LogletWorker<S> {
                 }
             }
             TailUpdateQuery::GlobalTail(target) => {
-                if self.global_tail >= target || current_tail.is_sealed() {
+                if self.global_tail >= target || local.is_sealed() {
                     notify.on_complete(
-                        current_tail,
+                        &local,
                         self.global_tail,
-                        if current_tail.is_sealed() {
+                        if local.is_sealed() {
                             Status::Sealed
                         } else {
                             Status::Ok
@@ -608,11 +612,9 @@ impl<S: LogStore> LogletWorker<S> {
                 }
             }
             TailUpdateQuery::LocalOrGlobal(target) => {
-                if current_tail.offset() >= target
-                    || self.global_tail >= target
-                    || current_tail.is_sealed()
+                if local.tail_offset() >= target || self.global_tail >= target || local.is_sealed()
                 {
-                    notify.on_complete(current_tail, self.global_tail, Status::Ok);
+                    notify.on_complete(&local, self.global_tail, Status::Ok);
                 } else {
                     self.pending
                         .local_or_global_tail_waiters
@@ -634,15 +636,22 @@ impl<S: LogStore> LogletWorker<S> {
             reciprocal.send(Records::empty(from_offset).with_status(Status::Malformed));
             return;
         }
-        // fails on shutdown, in this case, we ignore the request
+        // Take the snapshot here, not in the task: the read then sees the loglet
+        // as of this request, and database shutdown waits for the task.
+        let snapshot = self.log_store.read_snapshot(&self.loglet_state);
+        // Spawning fails on shutdown, and the request is then dropped.
         let _ = TaskCenter::spawn_unmanaged(
             TaskKind::Disposable,
             "logserver-get-records",
             async move {
-                let records = match log_store.read_records(msg, &loglet_state).await {
+                let result = match snapshot {
+                    Ok(snapshot) => log_store.read_records(msg, snapshot).await,
+                    Err(e) => Err(e),
+                };
+                let records = match result {
                     Ok(records) => records,
                     Err(_) => Records::new(
-                        loglet_state.local_tail(),
+                        *loglet_state.local_progress().tail(),
                         loglet_state.known_global_tail(),
                         from_offset,
                     )
@@ -665,13 +674,19 @@ impl<S: LogStore> LogletWorker<S> {
             reciprocal.send(Digest::empty().with_status(Status::Malformed));
             return;
         }
-        // fails on shutdown, in this case, we ignore the request
+        // Take the snapshot here, not in the task (see `process_get_records`).
+        let snapshot = self.log_store.read_snapshot(&self.loglet_state);
+        // Spawning fails on shutdown, and the request is then dropped.
         let _ =
             TaskCenter::spawn_unmanaged(TaskKind::Disposable, "logserver-get-digest", async move {
-                let digest = match log_store.get_records_digest(msg, &loglet_state).await {
+                let result = match snapshot {
+                    Ok(snapshot) => log_store.get_records_digest(msg, snapshot).await,
+                    Err(e) => Err(e),
+                };
+                let digest = match result {
                     Ok(digest) => digest,
                     Err(_) => Digest::new(
-                        loglet_state.local_tail(),
+                        *loglet_state.local_progress().tail(),
                         loglet_state.known_global_tail(),
                         Default::default(),
                     )
@@ -687,23 +702,24 @@ impl<S: LogStore> LogletWorker<S> {
         let known_global_tail = self.update_global_tail(msg.header.known_global_tail);
 
         let new_trim_point = msg.trim_point;
-        let local_tail = self.loglet_state.local_tail();
-        let high_watermark = known_global_tail.max(local_tail.offset());
+        let local = self.loglet_state.local_progress();
+        let high_watermark = known_global_tail.max(local.tail_offset());
 
         // cannot trim beyond the global known tail (if known) or the local_tail whichever is higher.
         if new_trim_point < LogletOffset::OLDEST || new_trim_point >= high_watermark {
             let mut task = TrimStorageTask::new(self.loglet_id, new_trim_point, reciprocal);
-            task.on_complete(local_tail, known_global_tail, Status::Malformed);
+            task.on_complete(&local, known_global_tail, Status::Malformed);
             return;
         }
 
-        // Clip the trim point so it doesn't exceed local_tail - 1.
-        let clipped_trim_point = msg.trim_point.min(local_tail.offset().prev());
+        // Clip below the local tail, allowing INVALID when the local log is empty.
+        // prev() saturates at OLDEST, which would make trim equal to the empty tail.
+        let clipped_trim_point = msg.trim_point.min(local.tail_offset().prev_unchecked());
         let mut task = TrimStorageTask::new(self.loglet_id, clipped_trim_point, reciprocal);
 
         // If the durable trim point already covers this request, respond immediately.
         if self.loglet_state.trim_point() >= clipped_trim_point {
-            task.on_complete(local_tail, known_global_tail, Status::Ok);
+            task.on_complete(&local, known_global_tail, Status::Ok);
             return;
         }
 
@@ -717,23 +733,19 @@ impl<S: LogStore> LogletWorker<S> {
 
     /// Enqueues a seal if one hasn't been enqueued yet for this worker.
     /// The seal is fire-and-forget: the writer will advance the seal flag
-    /// on the tail watch after durable commit. Callers (seal-waiters) are
+    /// on the local-progress watch after durable commit. Callers (seal-waiters) are
     /// held in `pending_seals` and drained when `is_sealed()` becomes true.
     fn process_seal(&mut self, msg: Incoming<Rpc<Seal>>) {
         let (reciprocal, msg) = msg.split();
         let known_global_tail = self.update_global_tail(msg.header.known_global_tail);
 
-        let mut task = SealStorageTask::new(
-            self.loglet_id,
-            self.loglet_state.get_local_tail_watch(),
-            reciprocal,
-        );
+        let mut task = SealStorageTask::new(self.loglet_id, reciprocal);
 
         // Already sealed (durably) or already enqueued — nothing to do.
-        let local_tail = self.loglet_state.local_tail();
-        if local_tail.is_sealed() {
+        let local = self.loglet_state.local_progress();
+        if local.is_sealed() {
             self.seal_enqueued = false;
-            task.on_complete(local_tail, known_global_tail, Status::Ok);
+            task.on_complete(&local, known_global_tail, Status::Ok);
             return;
         }
 
@@ -788,12 +800,12 @@ struct NotifyTailUpdate {
 impl OnComplete for NotifyTailUpdate {
     fn on_complete(
         &mut self,
-        local_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         status: Status,
     ) {
         if let Some(reply_to) = self.reply_to.take() {
-            reply_to.send(TailUpdated::new(local_tail, global_tail).with_status(status));
+            reply_to.send(TailUpdated::new(*local.tail(), global_tail).with_status(status));
         }
     }
 }
@@ -831,46 +843,46 @@ impl PendingWaiters {
         !self.seals.is_empty()
     }
 
-    /// Called when the local tail watch fires. Drains stores, seals, and
+    /// Called when the local progress watch fires. Drains stores, seals, and
     /// tail-update waiters that depend on local tail or sealed state.
-    pub fn on_local_tail_change(
+    pub fn on_local_progress_change(
         &mut self,
-        current_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
     ) {
         // Drain seals if the loglet is now sealed.
-        if current_tail.is_sealed() {
+        if local.is_sealed() {
             for mut notify in self.seals.drain(..) {
-                notify.on_complete(current_tail, global_tail, Status::Ok);
+                notify.on_complete(local, global_tail, Status::Ok);
             }
             // Sealed resolves all local-tail and global-tail waiters.
             Self::drain_tail_waiters_all(
-                current_tail,
+                local,
                 global_tail,
                 &mut self.local_tail_waiters,
                 Status::Sealed,
             );
             Self::drain_tail_waiters_all(
-                current_tail,
+                local,
                 global_tail,
                 &mut self.global_tail_waiters,
                 Status::Sealed,
             );
             Self::drain_tail_waiters_all(
-                current_tail,
+                local,
                 global_tail,
                 &mut self.local_or_global_tail_waiters,
                 Status::Sealed,
             );
         } else {
             self.local_tail_waiters
-                .drain_up_to(current_tail.offset(), |mut notify| {
-                    notify.on_complete(current_tail, global_tail, Status::Ok);
+                .drain_up_to(local.tail_offset(), |mut notify| {
+                    notify.on_complete(local, global_tail, Status::Ok);
                 });
             // Local-or-global waiters: resolve if local_tail >= target.
             self.local_or_global_tail_waiters
-                .drain_up_to(current_tail.offset(), |mut notify| {
-                    notify.on_complete(current_tail, global_tail, Status::Ok);
+                .drain_up_to(local.tail_offset(), |mut notify| {
+                    notify.on_complete(local, global_tail, Status::Ok);
                 });
         }
     }
@@ -878,16 +890,16 @@ impl PendingWaiters {
     /// Called when the global tail watch fires.
     pub fn on_global_tail_change(
         &mut self,
-        current_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
     ) {
         // Global-tail waiters: resolve if global_tail >= target.
         self.global_tail_waiters
             .drain_up_to(global_tail, |mut notify| {
                 notify.on_complete(
-                    current_tail,
+                    local,
                     global_tail,
-                    if current_tail.is_sealed() {
+                    if local.is_sealed() {
                         Status::Sealed
                     } else {
                         Status::Ok
@@ -899,9 +911,9 @@ impl PendingWaiters {
         self.local_or_global_tail_waiters
             .drain_up_to(global_tail, |mut notify| {
                 notify.on_complete(
-                    current_tail,
+                    local,
                     global_tail,
-                    if current_tail.is_sealed() {
+                    if local.is_sealed() {
                         Status::Sealed
                     } else {
                         Status::Ok
@@ -912,37 +924,32 @@ impl PendingWaiters {
 
     pub fn drain_local_tail_waiters(
         &mut self,
-        current_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         status: Status,
     ) {
-        Self::drain_tail_waiters_all(
-            current_tail,
-            global_tail,
-            &mut self.local_tail_waiters,
-            status,
-        );
+        Self::drain_tail_waiters_all(local, global_tail, &mut self.local_tail_waiters, status);
     }
 
     pub fn drain_waiting_seal(
         &mut self,
-        current_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         status: Status,
     ) {
         for mut notify in self.seals.drain(..) {
-            notify.on_complete(current_tail, global_tail, status);
+            notify.on_complete(local, global_tail, status);
         }
     }
 
     fn drain_tail_waiters_all(
-        current_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         queue: &mut WaiterQueue<LogletOffset, Box<dyn OnComplete>>,
         status: Status,
     ) {
         queue.drain_all(|mut hook| {
-            hook.on_complete(current_tail, global_tail, status);
+            hook.on_complete(local, global_tail, status);
         });
     }
 }
@@ -1503,7 +1510,10 @@ mod tests {
         let worker = LogletWorker::start(LOGLET, log_store.clone(), loglet_state.clone())?;
 
         assert_that!(loglet_state.trim_point(), eq(LogletOffset::INVALID));
-        assert_that!(loglet_state.local_tail().offset(), eq(LogletOffset::OLDEST));
+        assert_that!(
+            loglet_state.local_progress().tail_offset(),
+            eq(LogletOffset::OLDEST)
+        );
         // The loglet has no knowledge of global commits, it shouldn't accept trims.
         let (msg, msg_reply) = ServiceMessage::fake_rpc(
             Trim {
@@ -1538,6 +1548,22 @@ mod tests {
         assert_that!(trimmed.status, eq(Status::Ok));
         assert_that!(trimmed.local_tail, eq(LogletOffset::OLDEST));
         assert_that!(trimmed.sealed, eq(false));
+
+        // Trimming an empty local log must not move trim to OLDEST or make
+        // recovery advance the tail past an offset that was never stored.
+        let recovered = log_store.load_loglet_state(LOGLET).await?;
+        assert_that!(
+            (
+                loglet_state.trim_point(),
+                recovered.trim_point(),
+                recovered.local_progress().tail_offset(),
+            ),
+            eq((
+                LogletOffset::INVALID,
+                LogletOffset::INVALID,
+                LogletOffset::OLDEST,
+            ))
+        );
 
         // let's store some records at offsets (5, 6)
         let (msg, msg_reply) = ServiceMessage::fake_rpc(
@@ -1670,7 +1696,10 @@ mod tests {
         let loglet_state_map = LogletStateMap::default();
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
         assert_that!(loglet_state.trim_point(), eq(LogletOffset::new(6)));
-        assert_that!(loglet_state.local_tail().offset(), eq(LogletOffset::new(7)));
+        assert_that!(
+            loglet_state.local_progress().tail_offset(),
+            eq(LogletOffset::new(7))
+        );
 
         Ok(())
     }

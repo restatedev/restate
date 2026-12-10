@@ -22,18 +22,20 @@ use smallvec::SmallVec;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, trace};
 
+use restate_rocksdb::reads::ColumnFamilies;
 use restate_rocksdb::{IoMode, Priority, RocksDb, RocksError};
 use restate_types::GenerationalNodeId;
 use restate_types::config::{Configuration, LogServerOptions};
 use restate_types::logs::{LogletId, LogletOffset, SequenceNumber};
 use restate_types::net::log_server::{Payloads, Status};
+use restate_util_lifecycle::Scope;
 
 use super::keys::{DataRecordKey, KeyPrefixKind, MetadataKey};
 use super::record_format::DataRecordEncoder;
-use super::{DATA_CF, METADATA_CF};
+use super::store::{Cf, LogStoreColumnFamilies};
 
 use crate::logstore::{LogStoreState, WriteDisableReason};
-use crate::metadata::LogletState;
+use crate::metadata::{LocalLogletProgress, LogletState};
 use crate::metric_definitions::LOG_SERVER_WRITE_BATCH_SIZE_BYTES;
 use crate::tasks::{
     SealStorageTask, StoreStorageTask, SyncGlobalTailStorageTask, TrimStorageTask, WriteStorageTask,
@@ -88,7 +90,8 @@ impl std::fmt::Debug for LogStoreWriteCommand {
                 loglet_id,
                 loglet_state,
             } => {
-                let tail = loglet_state.local_tail();
+                let local = loglet_state.local_progress();
+                let tail = local.tail();
                 write!(
                     f,
                     "Register(loglet={loglet_id}, local_tail={tail}, global_tail={})",
@@ -99,7 +102,8 @@ impl std::fmt::Debug for LogStoreWriteCommand {
                 loglet_id,
                 loglet_state,
             } => {
-                let tail = loglet_state.local_tail();
+                let local = loglet_state.local_progress();
+                let tail = local.tail();
                 write!(
                     f,
                     "Unregister(loglet={loglet_id}, local_tail={tail}, global_tail={})",
@@ -147,16 +151,20 @@ enum MetadataUpdate {
 }
 
 pub(crate) struct LogStoreWriterBuilder {
-    rocksdb: Arc<RocksDb>,
+    /// The column families the writer writes to, shared with the store's reads.
+    scope: Scope<LogStoreColumnFamilies>,
     /// Store-level state shared with loglet workers. The writer sets the
     /// disable reason on failsafe to unblock all store waiters.
     log_store_state: LogStoreState,
 }
 
 impl LogStoreWriterBuilder {
-    pub(crate) fn new(rocksdb: Arc<RocksDb>, log_store_state: LogStoreState) -> Self {
+    pub(super) fn new(
+        scope: Scope<LogStoreColumnFamilies>,
+        log_store_state: LogStoreState,
+    ) -> Self {
         Self {
-            rocksdb,
+            scope,
             log_store_state,
         }
     }
@@ -217,21 +225,11 @@ impl LogStoreWriterBuilder {
     }
 
     async fn run(self, mut rx: mpsc::UnboundedReceiver<LogStoreWriteCommand>) -> WriterExit {
-        let data_cf = self
-            .rocksdb
-            .inner()
-            .cf_handle(DATA_CF)
-            .expect("data cf exists");
-        let metadata_cf = self
-            .rocksdb
-            .inner()
-            .cf_handle(METADATA_CF)
-            .expect("metadata cf exists");
-
+        let cfs = self.scope.payload().handles();
         let mut writer = LogStoreWriter {
-            rocksdb: &self.rocksdb,
-            data_cf,
-            metadata_cf,
+            rocksdb: cfs.database(),
+            data_cf: cfs.get(Cf::Data),
+            metadata_cf: cfs.get(Cf::Metadata),
             state_map: HashMap::default(),
             arena: BytesMut::default(),
             log_store_state: self.log_store_state.clone(),
@@ -409,8 +407,8 @@ impl Batch {
 
 struct LogStoreWriter<'a> {
     rocksdb: &'a Arc<RocksDb>,
-    data_cf: Arc<BoundColumnFamily<'a>>,
-    metadata_cf: Arc<BoundColumnFamily<'a>>,
+    data_cf: &'a Arc<BoundColumnFamily<'a>>,
+    metadata_cf: &'a Arc<BoundColumnFamily<'a>>,
     /// Registered loglet states. The writer uses these to advance tail watches
     /// after durable commit.
     state_map: HashMap<LogletId, LogletState>,
@@ -445,9 +443,7 @@ impl LogStoreWriter<'_> {
                 // a stale unregister from Worker A removing Worker B's fresh
                 // registration.
                 if let Some(existing) = self.state_map.get(&loglet_id)
-                    && existing
-                        .get_local_tail_watch()
-                        .same_watch(&loglet_state.get_local_tail_watch())
+                    && existing.same_state(&loglet_state)
                 {
                     if batch.loglets.contains_key(&loglet_id) {
                         // mark this loglet for unregistration at the end of the batch
@@ -479,7 +475,7 @@ impl LogStoreWriter<'_> {
                         loglet_batch.notify_seal = true;
                     }
                     Self::update_metadata(
-                        &self.metadata_cf,
+                        self.metadata_cf,
                         &mut batch.write_batch,
                         loglet_id,
                         &metadata_update,
@@ -495,22 +491,22 @@ impl LogStoreWriter<'_> {
                     }) => {
                         // Track the max committed offset per loglet in this batch.
                         // Multiple stores for the same loglet coalesce into a single
-                        // notify_offset_update with the highest offset. The tail watch
-                        // itself is monotonic (combine() ignores backward moves), so
-                        // we only need to track the batch-local max here.
+                        // local-progress notification with the highest offset. Progress
+                        // merges monotonically, so we only need to track the
+                        // batch-local max here.
                         loglet_batch.max_offset = loglet_batch.max_offset.max(Some(last_offset));
                         Self::process_store_message(
                             loglet_id,
                             first_offset,
                             payloads,
-                            &self.data_cf,
+                            self.data_cf,
                             &mut batch.write_batch,
                             &mut self.arena,
                         );
                     }
                     Some(DataUpdate::TrimLogRecords { trim_point }) => {
                         Self::trim_log_records(
-                            &self.data_cf,
+                            self.data_cf,
                             &mut batch.write_batch,
                             loglet_id,
                             trim_point,
@@ -658,20 +654,23 @@ impl LogStoreWriter<'_> {
                         continue;
                     };
 
-                    // Advance tail watches — one notification per loglet with the max offset.
+                    // Publish local progress before completing any requests.
                     if let Some(max_offset) = loglet_batch.max_offset {
-                        loglet_state
-                            .local_tail_watch()
-                            .notify(loglet_batch.notify_seal, max_offset.next());
+                        loglet_state.notify_local_progress(LocalLogletProgress::new(
+                            max_offset.next(),
+                            loglet_batch.notify_seal,
+                        ));
                     } else if loglet_batch.notify_seal {
-                        loglet_state.local_tail_watch().notify_seal();
+                        loglet_state.notify_local_progress(LocalLogletProgress::new(
+                            LogletOffset::INVALID,
+                            true,
+                        ));
                     }
 
-                    // the updated local tail
-                    let local_tail = loglet_state.local_tail();
+                    let local = loglet_state.local_progress();
                     // Notify tasks
                     for mut task in loglet_batch.tasks {
-                        task.on_complete(local_tail, loglet_state.known_global_tail(), Status::Ok);
+                        task.on_complete(&local, loglet_state.known_global_tail(), Status::Ok);
                     }
 
                     // perform unregistration if it was requested
@@ -708,8 +707,8 @@ pub struct RocksDbLogWriterHandle {
 }
 
 impl RocksDbLogWriterHandle {
-    /// Registers a loglet's state with the writer so it can advance the tail
-    /// watch after durable commits.
+    /// Registers a loglet's state with the writer so it can publish local progress
+    /// after durable commits.
     pub fn register_loglet(&self, loglet_id: LogletId, loglet_state: LogletState) -> bool {
         self.tx
             .send(LogStoreWriteCommand::Register {
@@ -719,7 +718,7 @@ impl RocksDbLogWriterHandle {
             .is_ok()
     }
 
-    /// Unregisters a loglet's state. Uses identity check (`same_watch()`) to
+    /// Unregisters a loglet's state. Uses identity check (`same_state()`) to
     /// prevent a stale unregister from removing a fresh registration.
     pub fn unregister_loglet(&self, loglet_id: LogletId, loglet_state: LogletState) -> bool {
         // Using the normal channel to ensure unregistration happens after processing all

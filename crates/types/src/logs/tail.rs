@@ -10,6 +10,8 @@
 
 use std::fmt::Display;
 
+use crate::Merge;
+
 use super::{Lsn, SequenceNumber};
 
 /// Represents the state of the tail of the loglet.
@@ -32,7 +34,7 @@ impl<O: Display> Display for TailState<O> {
 }
 
 impl<Offset: SequenceNumber> TailState<Offset> {
-    pub fn new(sealed: bool, offset: Offset) -> Self {
+    pub const fn new(sealed: bool, offset: Offset) -> Self {
         if sealed {
             TailState::Sealed(offset)
         } else {
@@ -77,6 +79,12 @@ impl<Offset: SequenceNumber> TailState<Offset> {
     }
 }
 
+impl<Offset: SequenceNumber> Merge for TailState<Offset> {
+    fn merge(&mut self, other: Self) -> bool {
+        self.combine(other.is_sealed(), other.offset())
+    }
+}
+
 impl<Offset: SequenceNumber> TailState<Offset> {
     pub fn map<F, T>(self, f: F) -> TailState<T>
     where
@@ -89,12 +97,12 @@ impl<Offset: SequenceNumber> TailState<Offset> {
     }
 
     #[inline(always)]
-    pub fn is_sealed(&self) -> bool {
+    pub const fn is_sealed(&self) -> bool {
         matches!(self, TailState::Sealed(_))
     }
 
     #[inline(always)]
-    pub fn offset(&self) -> Offset {
+    pub const fn offset(&self) -> Offset {
         match self {
             TailState::Open(offset) | TailState::Sealed(offset) => *offset,
         }

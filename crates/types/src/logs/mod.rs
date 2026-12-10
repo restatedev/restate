@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use restate_encoding::{BilrostNewType, NetSerde};
 
+use crate::Merge;
 use crate::identifiers::PartitionId;
 use crate::storage::StorageEncode;
 
@@ -133,6 +134,60 @@ impl From<Lsn> for crate::protobuf::common::Lsn {
     fn from(lsn: Lsn) -> Self {
         let value: u64 = lsn.into();
         Self { value }
+    }
+}
+
+/// A log offset that monotonically combines observations through [`Self::combine`]
+/// and [`Merge::merge`].
+///
+/// Both operations retain the greater offset and report whether the value changed.
+/// Bilrost encoding and empty-state handling delegate directly to the inner offset.
+#[derive(
+    Clone, Copy, Debug, derive_more::Display, Eq, PartialEq, Hash, Ord, PartialOrd, BilrostNewType,
+)]
+#[repr(transparent)]
+pub struct MonotonicOffset<Offset = Lsn>(Offset);
+
+impl<Offset> MonotonicOffset<Offset> {
+    /// Creates an offset with an explicit initial value, which may be
+    /// [`SequenceNumber::INVALID`].
+    pub const fn new(offset: Offset) -> Self {
+        Self(offset)
+    }
+
+    /// Returns a copy of the current offset.
+    pub const fn offset(&self) -> Offset
+    where
+        Offset: Copy,
+    {
+        self.0
+    }
+
+    /// Combines the current value with `offset`, retaining the greater offset.
+    ///
+    /// Returns true if the value changed. Equal or lower offsets are ignored.
+    pub fn combine(&mut self, offset: Offset) -> bool
+    where
+        Offset: Ord,
+    {
+        if offset > self.0 {
+            self.0 = offset;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<Offset> From<Offset> for MonotonicOffset<Offset> {
+    fn from(offset: Offset) -> Self {
+        Self::new(offset)
+    }
+}
+
+impl<Offset: Ord> Merge for MonotonicOffset<Offset> {
+    fn merge(&mut self, other: Self) -> bool {
+        self.combine(other.0)
     }
 }
 
@@ -478,7 +533,47 @@ impl SequenceNumber for LogletOffset {
 
 #[cfg(test)]
 mod tests {
+    use bilrost::{Message, OwnedMessage};
+
     use super::*;
+
+    #[test]
+    fn monotonic_offset_wire_compatibility() {
+        #[derive(Debug, PartialEq, bilrost::Message)]
+        struct Raw {
+            lsn: Lsn,
+            loglet_offset: LogletOffset,
+        }
+
+        #[derive(Debug, PartialEq, bilrost::Message)]
+        struct Wrapped {
+            lsn: MonotonicOffset,
+            loglet_offset: MonotonicOffset<LogletOffset>,
+        }
+
+        for (lsn, loglet_offset) in [
+            (Lsn::INVALID, LogletOffset::INVALID),
+            (Lsn::OLDEST, LogletOffset::OLDEST),
+            (Lsn::new(128), LogletOffset::new(128)),
+            (Lsn::MAX, LogletOffset::MAX),
+        ] {
+            let raw = Raw { lsn, loglet_offset };
+            let wrapped = Wrapped {
+                lsn: lsn.into(),
+                loglet_offset: loglet_offset.into(),
+            };
+            let bytes = raw.encode_to_bytes();
+
+            assert_eq!(wrapped.encode_to_bytes(), bytes);
+            assert_eq!(wrapped.encode_fast().into_vec(), bytes);
+            assert_eq!(Wrapped::decode(bytes).unwrap(), wrapped);
+            assert_eq!(Raw::decode(wrapped.encode_to_bytes()).unwrap(), raw);
+        }
+
+        let empty = Wrapped::decode(&[][..]).unwrap();
+        assert_eq!(empty.lsn.offset(), Lsn::INVALID);
+        assert_eq!(empty.loglet_offset.offset(), LogletOffset::INVALID);
+    }
 
     struct Data {
         src_key: u64,

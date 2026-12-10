@@ -122,9 +122,9 @@ fn append_loglet_worker_row(
     }
 
     // Fields from LogletState (always available)
-    let tail = loglet_state.local_tail();
-    row.local_tail(*tail.offset());
-    row.is_sealed(tail.is_sealed());
+    let local = loglet_state.local_progress();
+    row.local_tail(*local.tail_offset());
+    row.is_sealed(local.is_sealed());
     row.trim_point(u32::from(loglet_state.trim_point()));
     row.known_global_tail(u32::from(loglet_state.known_global_tail()));
 

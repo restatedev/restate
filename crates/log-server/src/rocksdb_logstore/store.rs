@@ -11,19 +11,22 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use rocksdb::{BoundColumnFamily, DB, ReadOptions, WriteBatch, WriteOptions};
+use rocksdb::{ReadOptions, WriteBatch, WriteOptions};
 use tracing::{error, trace};
 
 use restate_bifrost::loglet::OperationError;
-use restate_rocksdb::{IoMode, Priority, RocksDb};
+use restate_core::io::{AdmissionClosed, Lease};
+use restate_rocksdb::reads::{ColumnFamilies, ReadSnapshot, ScopedReads};
+use restate_rocksdb::{CfHandles, IoMode, Priority, RocksDb, RocksError};
 use restate_types::GenerationalNodeId;
 use restate_types::config::Configuration;
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailState};
+use restate_types::logs::{LogletId, LogletOffset, SequenceNumber};
 use restate_types::net::log_server::{
     Digest, DigestEntry, Gap, GetDigest, GetRecords, LogServerResponseHeader, MaybeRecord,
     Payloads, RecordStatus, Records, Status,
 };
 use restate_types::protobuf::common::LogServerStatus;
+use restate_util_lifecycle::{KeepAlive, Scope, ScopePayload};
 
 use super::keys::{KeyPrefixKind, MARKER_KEY, MetadataKey};
 use super::record_format::DataRecordDecoder;
@@ -31,7 +34,7 @@ use super::writer::RocksDbLogWriterHandle;
 use super::{DATA_CF, METADATA_CF, RocksDbLogStoreError};
 
 use crate::logstore::{LogStore, LogStoreState, LogletWriter};
-use crate::metadata::{LogStoreMarker, LogletState};
+use crate::metadata::{LocalLogletProgress, LogStoreMarker, LogletState};
 use crate::rocksdb_logstore::keys::DataRecordKey;
 use crate::tasks::{
     OnComplete, SealStorageTask, StoreStorageTask, SyncGlobalTailStorageTask, TrimStorageTask,
@@ -39,34 +42,137 @@ use crate::tasks::{
 
 #[derive(Clone)]
 pub struct RocksDbLogStore {
-    pub(super) rocksdb: Arc<RocksDb>,
+    /// The store's column families. Reads take their leases and snapshots from
+    /// its gate, so database shutdown waits for them. The writer uses the same
+    /// handles.
+    pub(super) read_scope: Scope<LogStoreColumnFamilies>,
     pub(super) store_state: LogStoreState,
     pub(super) writer_handle: RocksDbLogWriterHandle,
 }
 
+/// One of the log store's two column families.
+#[derive(Clone, Copy, enum_map::Enum)]
+pub(super) enum Cf {
+    /// Log records, keyed by loglet and offset.
+    Data,
+    /// Per-loglet metadata (tail, trim point, seal, ...) and the store marker.
+    Metadata,
+}
+
+/// The store's column family handles, looked up once when the store opens and
+/// shared by reads and the writer. Holding them keeps the database open.
+pub(super) struct LogStoreColumnFamilies {
+    cfs: CfHandles<Cf>,
+}
+
+impl LogStoreColumnFamilies {
+    pub(super) fn new(rocksdb: &Arc<RocksDb>) -> Result<Self, RocksError> {
+        Ok(Self {
+            cfs: CfHandles::new(rocksdb, [DATA_CF, METADATA_CF], |cf| cf as usize)?,
+        })
+    }
+}
+
+impl ScopePayload for LogStoreColumnFamilies {
+    type Parent = RocksDb;
+
+    fn parent(&self) -> &KeepAlive<RocksDb> {
+        self.cfs.database()
+    }
+}
+
+// SAFETY: `cfs` is never replaced and keeps the database and its column families alive.
+unsafe impl ColumnFamilies for LogStoreColumnFamilies {
+    type Cf = Cf;
+
+    fn handles(&self) -> &CfHandles<Cf> {
+        &self.cfs
+    }
+}
+
+/// What one read of a loglet sees. See [`LogStore::read_snapshot`].
+///
+/// Database shutdown waits until every snapshot is dropped, so drop it as soon
+/// as the read is done.
+#[derive(Clone)]
+pub struct RocksDbLogStoreReadSnapshot {
+    /// The stored records and metadata.
+    inner: ReadSnapshot<LogStoreColumnFamilies>,
+    /// The read stops before this tail, and reports this seal flag.
+    local: LocalLogletProgress,
+    /// The read reports offsets up to here as trimmed. Kept below the tail.
+    trim_point: LogletOffset,
+    /// Only reported in the response header; it may move ahead while the read runs.
+    known_global_tail: LogletOffset,
+}
+
 impl RocksDbLogStore {
-    pub fn data_cf(&self) -> Arc<BoundColumnFamily<'_>> {
-        self.rocksdb
-            .inner()
-            .cf_handle(DATA_CF)
-            .expect("DATA_CF exists")
+    /// Lets one read in, or fails once the database is shutting down. Shutdown
+    /// waits until the returned lease is dropped.
+    fn admit_read(&self) -> Result<Lease<'_>, RocksDbLogStoreError> {
+        self.read_scope
+            .gate()
+            .try_acquire()
+            .ok_or(AdmissionClosed)
+            .map_err(RocksError::from)
+            .map_err(RocksDbLogStoreError::from)
     }
 
-    pub fn metadata_cf(&self) -> Arc<BoundColumnFamily<'_>> {
-        self.rocksdb
-            .inner()
-            .cf_handle(METADATA_CF)
-            .expect("METADATA_CF exists")
+    /// A RocksDB snapshot of the store. Like [`Self::admit_read`], it fails once
+    /// the database is shutting down, and shutdown waits for it.
+    fn storage_snapshot(
+        &self,
+    ) -> Result<ReadSnapshot<LogStoreColumnFamilies>, RocksDbLogStoreError> {
+        ReadSnapshot::new(&self.read_scope, self.read_scope.gate())
+            .map_err(RocksError::from)
+            .map_err(RocksDbLogStoreError::from)
     }
 
-    pub fn db(&self) -> &DB {
-        self.rocksdb.inner().as_raw_db()
+    /// Implements [`LogStore::read_snapshot`]. Tests use `before_snapshot` and
+    /// `after_snapshot` to write between its steps.
+    ///
+    /// The order of the steps is what makes the snapshot consistent:
+    ///
+    /// 1. Tail first. The writer moves the tail only after a write is stored,
+    ///    so the snapshot taken next holds every record below it.
+    /// 2. Then the RocksDB snapshot.
+    /// 3. Trim point last. The loglet worker moves it before deleting records,
+    ///    so it covers every deletion the snapshot holds.
+    ///
+    /// For example, with records 1..=3 stored, a trim to 2 runs between steps 1
+    /// and 3. Whether or not records 1 and 2 are gone from the snapshot, step 3
+    /// sees trim point 2, and the read reports them as a trim gap. Reading the
+    /// trim point first could see 0 and a snapshot without records 1 and 2: the
+    /// read would skip them without a gap.
+    fn capture_read_snapshot(
+        &self,
+        loglet_state: &LogletState,
+        #[cfg(test)] before_snapshot: impl FnOnce(),
+        #[cfg(test)] after_snapshot: impl FnOnce(),
+    ) -> Result<RocksDbLogStoreReadSnapshot, OperationError> {
+        let local = loglet_state.local_progress();
+        #[cfg(test)]
+        before_snapshot();
+        let inner = self.storage_snapshot()?;
+        #[cfg(test)]
+        after_snapshot();
+        // Appends and a trim after step 1 can move the trim point to or past
+        // our tail. The read stops before that tail, so its trim gap must too.
+        let trim_point = loglet_state
+            .trim_point()
+            .min(local.tail_offset().prev_unchecked());
+        Ok(RocksDbLogStoreReadSnapshot {
+            inner,
+            local,
+            trim_point,
+            known_global_tail: loglet_state.known_global_tail(),
+        })
     }
 }
 
 /// Per-loglet write handle for the RocksDB log store.
 ///
-/// Created via [`RocksDbLogStore::create_loglet_writer`]. Automatically
+/// Created via [`RocksDbLogStore::new_loglet_writer`]. Automatically
 /// registers the loglet with the writer on creation and unregisters when dropped.
 pub struct RocksDbLogletWriter {
     inner: LogletWriterState,
@@ -121,7 +227,7 @@ impl LogletWriter for RocksDbLogletWriter {
             } => writer_handle.enqueue_seal(task),
             LogletWriterState::Disabled => {
                 task.on_complete(
-                    TailState::invalid(),
+                    &LocalLogletProgress::new(LogletOffset::INVALID, false),
                     LogletOffset::INVALID,
                     Status::Disabled,
                 );
@@ -155,12 +261,13 @@ impl LogletWriter for RocksDbLogletWriter {
 
 impl LogStore for RocksDbLogStore {
     type Writer = RocksDbLogletWriter;
+    type ReadSnapshot = RocksDbLogStoreReadSnapshot;
 
     async fn load_marker(&self) -> Result<Option<LogStoreMarker>, OperationError> {
-        let metadata_cf = self.metadata_cf();
-        let value = self
-            .db()
-            .get_pinned_cf(&metadata_cf, MARKER_KEY)
+        let _lease = self.admit_read()?;
+        let reader = self.read_scope.reader();
+        let value = reader
+            .get_pinned(Cf::Metadata, MARKER_KEY)
             .map_err(RocksDbLogStoreError::from)?;
 
         let marker = value
@@ -183,9 +290,10 @@ impl LogStore for RocksDbLogStore {
         let mut write_opts = WriteOptions::default();
         write_opts.disable_wal(false);
         write_opts.set_sync(true);
-        batch.put_cf(&self.metadata_cf(), MARKER_KEY, marker.to_bytes());
+        let cfs = self.read_scope.payload().handles();
+        batch.put_cf(cfs.get(Cf::Metadata), MARKER_KEY, marker.to_bytes());
 
-        self.rocksdb
+        cfs.database()
             .write_batch(
                 "logstore-metadata-batch",
                 Priority::High,
@@ -200,9 +308,10 @@ impl LogStore for RocksDbLogStore {
     }
 
     async fn load_loglet_state(&self, loglet_id: LogletId) -> Result<LogletState, OperationError> {
+        let _lease = self.admit_read()?;
         block_in_place(|| {
-            let metadata_cf = self.metadata_cf();
-            let data_cf = self.data_cf();
+            // No snapshot needed: the state map loads this state before the loglet's
+            // worker starts, so nothing writes to the loglet while we read.
             let keys = [
                 // keep byte-wise sorted
                 &MetadataKey::new(KeyPrefixKind::LastKnownGlobalTail, loglet_id).to_binary_array(),
@@ -211,44 +320,35 @@ impl LogStore for RocksDbLogStore {
                 &MetadataKey::new(KeyPrefixKind::TrimPoint, loglet_id).to_binary_array(),
                 &MetadataKey::new(KeyPrefixKind::Seal, loglet_id).to_binary_array(),
             ];
-            let mut readopts = ReadOptions::default();
             // no need to cache those metadata records since we won't read them again.
-            readopts.fill_cache(false);
-            let mut results = self.rocksdb.inner().as_raw_db().batched_multi_get_cf_opt(
-                &metadata_cf,
-                keys,
-                true,
-                &readopts,
-            );
+            let reader = self.read_scope.reader().with_fill_cache(false);
+            let results = reader
+                .multi_get_pinned(Cf::Metadata, keys, true)
+                .map_err(RocksDbLogStoreError::from)?;
             debug_assert_eq!(5, results.len());
             // If the key exists, it means a seal is set.
             let is_sealed = results
-                .pop()
-                .unwrap()
+                .get(4)
                 .map_err(RocksDbLogStoreError::from)?
                 .is_some();
             let trim_point = results
-                .pop()
-                .unwrap()
+                .get(3)
                 .map_err(RocksDbLogStoreError::from)?
-                .map(|raw_slice| LogletOffset::decode(raw_slice.as_ref()))
+                .map(LogletOffset::decode)
                 .unwrap_or(LogletOffset::INVALID);
             let sequencer = results
-                .pop()
-                .unwrap()
+                .get(2)
                 .map_err(RocksDbLogStoreError::from)?
-                .map(|raw_slice| GenerationalNodeId::decode(raw_slice.as_ref()));
+                .map(GenerationalNodeId::decode);
             let local_tail = results
-                .pop()
-                .unwrap()
+                .get(1)
                 .map_err(RocksDbLogStoreError::from)?
-                .map(|raw_slice| LogletOffset::decode(raw_slice.as_ref()));
+                .map(LogletOffset::decode);
 
             let known_global_tail = results
-                .pop()
-                .unwrap()
+                .get(0)
                 .map_err(RocksDbLogStoreError::from)?
-                .map(|raw_slice| LogletOffset::decode(raw_slice.as_ref()))
+                .map(LogletOffset::decode)
                 .unwrap_or(LogletOffset::OLDEST);
 
             let mut local_tail = match local_tail {
@@ -258,21 +358,18 @@ impl LogStore for RocksDbLogStore {
                     let oldest_key = DataRecordKey::new(loglet_id, LogletOffset::INVALID);
                     let max_legal_record = DataRecordKey::new(loglet_id, LogletOffset::MAX);
                     let upper_bound = DataRecordKey::exclusive_upper_bound(loglet_id);
+                    let mut readopts = ReadOptions::default();
                     readopts.fill_cache(false);
                     readopts.set_total_order_seek(false);
                     readopts.set_prefix_same_as_start(true);
                     readopts.set_iterate_lower_bound(oldest_key.to_binary_array());
                     // upper bound is exclusive
                     readopts.set_iterate_upper_bound(upper_bound);
-                    let mut iterator = self
-                        .rocksdb
-                        .inner()
-                        .as_raw_db()
-                        .raw_iterator_cf_opt(&data_cf, readopts);
+                    let mut iterator = self.read_scope.iterator(Cf::Data, readopts);
                     // see to the max key that exists
-                    iterator.seek_for_prev(max_legal_record.to_binary_array());
-                    if iterator.valid() {
-                        let decoded_key = DataRecordKey::from_slice(iterator.key().unwrap());
+                    iterator.seek_for_prev(&max_legal_record.to_binary_array());
+                    if let Some((key, _)) = iterator.item().map_err(RocksDbLogStoreError::from)? {
+                        let decoded_key = DataRecordKey::from_slice(key);
                         trace!(
                             %loglet_id,
                             "Found last record of loglet {} is {}",
@@ -281,7 +378,6 @@ impl LogStore for RocksDbLogStore {
                         );
                         decoded_key.offset().next()
                     } else {
-                        iterator.status().map_err(RocksDbLogStoreError::from)?;
                         trace!(
                             %loglet_id,
                             "No data records for loglet {}", loglet_id
@@ -302,8 +398,7 @@ impl LogStore for RocksDbLogStore {
 
             Ok(LogletState::new(
                 sequencer,
-                local_tail,
-                is_sealed,
+                LocalLogletProgress::new(local_tail, is_sealed),
                 trim_point,
                 known_global_tail,
             ))
@@ -333,27 +428,32 @@ impl LogStore for RocksDbLogStore {
         }
     }
 
+    fn read_snapshot(
+        &self,
+        loglet_state: &LogletState,
+    ) -> Result<Self::ReadSnapshot, OperationError> {
+        self.capture_read_snapshot(
+            loglet_state,
+            #[cfg(test)]
+            || {},
+            #[cfg(test)]
+            || {},
+        )
+    }
+
     async fn read_records(
         &self,
         msg: GetRecords,
-        loglet_state: &LogletState,
+        snapshot: Self::ReadSnapshot,
     ) -> Result<Records, OperationError> {
         block_in_place(|| {
-            let data_cf = self.data_cf();
             let loglet_id = msg.header.loglet_id;
-            // The order of operations is important to remain correct.
-            // The scenario that we want to avoid is the silent data loss. Although the
-            // replicated-loglet reader can ensure contiguous offset range and detect trim-point
-            // detection errors or data loss, we try to structure this to reduce the possibilities for
-            // errors as much as possible.
-            //
-            // If we are reading beyond the tail, the first thing we do is to clip to the
-            // local_tail.
-            let local_tail = loglet_state.local_tail();
-            let trim_point = loglet_state.trim_point();
+            // Read only what the snapshot covers: after the trim point, before the tail.
+            let local_tail = *snapshot.local.tail();
+            let trim_point = snapshot.trim_point;
 
             let read_from = msg.from_offset.max(trim_point.next());
-            let read_to = msg.to_offset.min(local_tail.offset().prev());
+            let read_to = msg.to_offset.min(local_tail.offset().prev_unchecked());
 
             let mut size_budget = msg.total_limit_in_bytes.unwrap_or(usize::MAX);
 
@@ -377,35 +477,33 @@ impl LogStore for RocksDbLogStore {
             let oldest_key = DataRecordKey::new(loglet_id, read_from);
             let upper_bound = DataRecordKey::exclusive_upper_bound(loglet_id);
 
-            // If we ever switch to using a tailing iterator, be aware that these can fail on
-            // encountering a `RangeDelete` tombstone. Doing so might also require us to
-            // set_ignore_range_deletions(true).
-            readopts.set_tailing(false);
-
             readopts.set_prefix_same_as_start(true);
             readopts.set_total_order_seek(false);
-            // don't fill up the cache as the reader we often don't read the same record multiple times
-            // from disk. It still can happen if multiple nodes are back-filling from disk, and in that
-            // case we'd still want to favor the most recent data.
+            // Don't fill the block cache: readers rarely read the same record twice.
+            // Several nodes back-filling from disk might, but even then we'd rather
+            // keep the most recent data cached.
             readopts.fill_cache(false);
-            readopts.set_async_io(true);
             let oldest_key_bytes = oldest_key.to_binary_array();
             readopts.set_iterate_lower_bound(oldest_key_bytes);
             readopts.set_iterate_upper_bound(upper_bound);
-            let mut iterator = self
-                .rocksdb
-                .inner()
-                .as_raw_db()
-                .raw_iterator_cf_opt(&data_cf, readopts);
+            let mut iterator = snapshot.inner.iterator(Cf::Data, readopts);
 
             // read_pointer points to the next offset we should attempt to read (or expect to read)
             let mut read_pointer = read_from;
-            iterator.seek(oldest_key_bytes);
+            iterator.seek(&oldest_key_bytes);
             let mut first_record_inserted = false;
 
-            while iterator.valid() && iterator.key().is_some() && read_pointer <= read_to {
-                let loaded_key =
-                    DataRecordKey::from_slice(iterator.key().expect("log record exists"));
+            while read_pointer <= read_to {
+                let Some((key, value)) = iterator.item().map_err(|e| {
+                    error!("Failed to iterate over log store: {}", e);
+                    self.store_state
+                        .update_health_status(LogServerStatus::Failsafe);
+                    RocksDbLogStoreError::from(e)
+                })?
+                else {
+                    break;
+                };
+                let loaded_key = DataRecordKey::from_slice(key);
                 let offset = loaded_key.offset();
                 // We found a record but it's beyond what we want to read
                 if offset > read_to {
@@ -414,31 +512,8 @@ impl LogStore for RocksDbLogStore {
                     break;
                 }
 
-                if offset > read_pointer {
-                    // we skipped records. Either because they got trimmed or we don't have copies for
-                    // those offsets
-                    let potentially_different_trim_point = loglet_state.trim_point();
-                    if potentially_different_trim_point >= offset {
-                        // drop the set of accumulated records and start over with a a fresh trim-gap
-                        records.clear();
-                        records.push((
-                            msg.from_offset,
-                            MaybeRecord::TrimGap(Gap {
-                                to: potentially_different_trim_point,
-                            }),
-                        ));
-                        read_pointer = potentially_different_trim_point.next();
-                        iterator
-                            .seek(DataRecordKey::new(loglet_id, read_pointer).to_binary_array());
-                        continue;
-                    }
-                    // Another possibility is that we don't have a copy of that offset. In this case,
-                    // it's safe to resume.
-                }
-
                 // Is this a filtered record?
-                let decoder = DataRecordDecoder::new(iterator.value().expect("log record exists"))
-                    .map_err(RocksDbLogStoreError::from)?;
+                let decoder = DataRecordDecoder::new(value).map_err(RocksDbLogStoreError::from)?;
 
                 if !decoder.matches_key_query(&msg.filter) {
                     records.push((offset, MaybeRecord::FilteredGap(Gap { to: offset })));
@@ -461,16 +536,8 @@ impl LogStore for RocksDbLogStore {
                 iterator.next();
             }
 
-            // we reached the end (or an error)
-            if let Err(e) = iterator.status() {
-                error!("Failed to iterate over log store: {}", e);
-                self.store_state
-                    .update_health_status(LogServerStatus::Failsafe);
-                return Err(RocksDbLogStoreError::Rocksdb(e).into());
-            }
-
             Ok(Records {
-                header: LogServerResponseHeader::new(local_tail, loglet_state.known_global_tail()),
+                header: LogServerResponseHeader::new(local_tail, snapshot.known_global_tail),
                 next_offset: read_pointer,
                 records,
             })
@@ -480,19 +547,17 @@ impl LogStore for RocksDbLogStore {
     async fn get_records_digest(
         &self,
         msg: GetDigest,
-        loglet_state: &LogletState,
+        snapshot: Self::ReadSnapshot,
     ) -> Result<Digest, OperationError> {
         block_in_place(|| {
-            let data_cf = self.data_cf();
             let loglet_id = msg.header.loglet_id;
-            // If we are reading beyond the tail, the first thing we do is to clip to the
-            // local_tail.
-            let local_tail = loglet_state.local_tail();
-            let trim_point = loglet_state.trim_point();
+            // Read only what the snapshot covers: after the trim point, before the tail.
+            let local_tail = *snapshot.local.tail();
+            let trim_point = snapshot.trim_point;
 
             // inclusive
             let read_from = msg.from_offset.max(trim_point.next());
-            let read_to = msg.to_offset.min(local_tail.offset().prev());
+            let read_to = msg.to_offset.min(local_tail.offset().prev_unchecked());
 
             // allocate for near-worst-case.
             let mut entries = Vec::with_capacity(
@@ -518,35 +583,32 @@ impl LogStore for RocksDbLogStore {
                 DataRecordKey::new(loglet_id, read_to.next()).to_binary_array()
             };
 
-            // If we ever switch to using a tailing iterator, be aware that these can fail on
-            // encountering a `RangeDelete` tombstone. Doing so might also require us to
-            // set_ignore_range_deletions(true).
-            readopts.set_tailing(false);
-
             readopts.set_prefix_same_as_start(true);
             readopts.set_total_order_seek(false);
             // don't fill up the cache as the reader might actually end up reading very few records and
             // we don't want to evict more important records from the cache.
             readopts.fill_cache(false);
-            readopts.set_async_io(true);
             let oldest_key_bytes = oldest_key.to_binary_array();
             readopts.set_iterate_lower_bound(oldest_key_bytes);
             readopts.set_iterate_upper_bound(upper_bound_bytes);
-            let mut iterator = self
-                .rocksdb
-                .inner()
-                .as_raw_db()
-                .raw_iterator_cf_opt(&data_cf, readopts);
+            let mut iterator = snapshot.inner.iterator(Cf::Data, readopts);
 
             // read_pointer points to the next offset we should attempt to read (or expect to read)
             let mut read_pointer = read_from;
-            iterator.seek(oldest_key_bytes);
+            iterator.seek(&oldest_key_bytes);
 
             let mut current_open_entry: Option<DigestEntry> = None;
 
-            while iterator.valid() && iterator.key().is_some() && read_pointer <= read_to {
-                let loaded_key =
-                    DataRecordKey::from_slice(&mut iterator.key().expect("log record exists"));
+            while read_pointer <= read_to {
+                let Some((key, _)) = iterator.item().map_err(|e| {
+                    self.store_state
+                        .update_health_status(LogServerStatus::Failsafe);
+                    RocksDbLogStoreError::from(e)
+                })?
+                else {
+                    break;
+                };
+                let loaded_key = DataRecordKey::from_slice(key);
                 let offset = loaded_key.offset();
                 match offset.cmp(&read_pointer) {
                     Ordering::Greater => {
@@ -590,22 +652,13 @@ impl LogStore for RocksDbLogStore {
                 iterator.next();
             }
 
-            // we reached the end due to an error
-            if read_pointer <= read_to
-                && let Err(e) = iterator.status()
-            {
-                self.store_state
-                    .update_health_status(LogServerStatus::Failsafe);
-                return Err(RocksDbLogStoreError::Rocksdb(e).into());
-            }
-
             if let Some(last) = current_open_entry.take() {
                 // close the last entry
                 entries.push(last);
             }
 
             Ok(Digest {
-                header: LogServerResponseHeader::new(local_tail, loglet_state.known_global_tail()),
+                header: LogServerResponseHeader::new(local_tail, snapshot.known_global_tail),
                 entries,
             })
         })
@@ -626,23 +679,38 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
+    use bytes::{Buf, BytesMut};
     use googletest::prelude::*;
+    use rocksdb::{WriteBatch, WriteOptions};
     use test_log::test;
 
+    use restate_bifrost::loglet::OperationError;
+    use restate_core::network::Reciprocal;
     use restate_memory::MemoryLease;
     use restate_rocksdb::RocksDbManager;
+    use restate_rocksdb::reads::{ColumnFamilies, ScopedReads};
     use restate_types::config::{Configuration, set_current_config};
-    use restate_types::logs::{LogletId, LogletOffset, Record, SequenceNumber};
+    use restate_types::logs::{KeyFilter, LogletId, LogletOffset, Record, SequenceNumber};
     use restate_types::net::log_server::{
-        DigestEntry, GetDigest, LogServerRequestHeader, RecordStatus, Status, Store, StoreFlags,
+        DigestEntry, GetDigest, GetRecords, LogServerRequestHeader, MaybeRecord, RecordStatus,
+        Status, Store, StoreFlags,
     };
     use restate_types::{GenerationalNodeId, PlainNodeId};
 
-    use super::RocksDbLogStore;
+    use super::{Cf, RocksDbLogStore};
+    use crate::grpc_svc_handler::LogServerSvcHandler;
     use crate::logstore::{LogStore, LogletWriter};
-    use crate::metadata::{LogStoreMarker, LogletState};
+    use crate::metadata::{LocalLogletProgress, LogStoreMarker, LogletState, LogletStateMap};
+    use crate::protobuf::log_server_svc_server::LogServerSvc;
+    use crate::protobuf::{GetDigestRequest, GetLogletInfoRequest};
+    use crate::rocksdb_logstore::keys::DataRecordKey;
+    use crate::rocksdb_logstore::record_format::DataRecordEncoder;
     use crate::rocksdb_logstore::{RocksDbLogStoreBuilder, RocksDbLogWriterOwner, WriterExit};
-    use crate::tasks::StoreStorageTask;
+    use crate::tasks::{SealStorageTask, StoreStorageTask, TrimStorageTask};
 
     async fn setup() -> Result<(RocksDbLogStore, RocksDbLogWriterOwner)> {
         RocksDbManager::init();
@@ -654,7 +722,7 @@ mod tests {
     /// Helper: enqueue a store and wait for it to be durably committed.
     ///
     /// Creates a temporary `LogletState` and writer handle, enqueues the
-    /// store, and waits for the tail watch to advance. The writer handle is
+    /// store, and waits for local progress to advance. The writer handle is
     /// dropped at the end, which auto-unregisters.
     async fn enqueue_store_and_wait(
         log_store: &RocksDbLogStore,
@@ -665,8 +733,7 @@ mod tests {
         let committed_up_to = store_msg.last_offset().expect("non-empty store").next();
         let loglet_state = LogletState::new(
             Some(store_msg.sequencer),
-            LogletOffset::OLDEST,
-            false,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false),
             LogletOffset::INVALID,
             LogletOffset::OLDEST,
         );
@@ -686,8 +753,8 @@ mod tests {
             "writer channel open"
         );
         loglet_state
-            .get_local_tail_watch()
-            .wait_for_offset(committed_up_to)
+            .subscribe_local_progress()
+            .wait_for(|local| local.tail_offset() >= committed_up_to)
             .await
             .map_err(|_| {
                 restate_bifrost::loglet::OperationError::Shutdown(restate_core::ShutdownError)
@@ -703,8 +770,7 @@ mod tests {
         let loglet_id = LogletId::new_unchecked(91);
         let loglet_state = LogletState::new(
             None,
-            LogletOffset::OLDEST,
-            false,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false),
             LogletOffset::INVALID,
             LogletOffset::OLDEST,
         );
@@ -726,12 +792,12 @@ mod tests {
                 .register_loglet(loglet_id, loglet_state.clone())
         );
         assert_that!(
-            loglet_state.local_tail().offset(),
+            loglet_state.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST.next())
         );
         let loaded = log_store.load_loglet_state(loglet_id).await?;
         assert_that!(
-            loaded.local_tail().offset(),
+            loaded.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST.next())
         );
         writer.close();
@@ -764,8 +830,7 @@ mod tests {
         let loglet_id = LogletId::new_unchecked(93);
         let loglet_state = LogletState::new(
             None,
-            LogletOffset::OLDEST,
-            false,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false),
             LogletOffset::INVALID,
             LogletOffset::OLDEST,
         );
@@ -861,8 +926,11 @@ mod tests {
         let sequencer_2 = GenerationalNodeId::new(2, 212);
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::OLDEST));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::OLDEST)
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
 
         // store records
@@ -881,8 +949,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg_1.clone(), false).await?;
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(2)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(2))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert!(state.sequencer().is_none());
 
@@ -895,8 +966,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg_2, true).await?;
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(u32::MAX)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(u32::MAX))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert_that!(
             state.sequencer(),
@@ -915,8 +989,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg_3, true).await?;
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(u32::MAX)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(u32::MAX))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert_that!(
             state.sequencer(),
@@ -927,14 +1004,275 @@ mod tests {
         let state = log_store
             .load_loglet_state((*loglet_id_1 + 1).into())
             .await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(2)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(2))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert_that!(
             state.sequencer(),
             some(eq(&GenerationalNodeId::new(2, 212)))
         );
 
+        Ok(())
+    }
+
+    /// Snapshots keep what they saw, while trims, appends and a seal change the
+    /// loglet, and while the database shuts down:
+    ///
+    /// | snapshot       | taken                                    | trimmed | records | tail |
+    /// |----------------|------------------------------------------|---------|---------|------|
+    /// | `empty_tail`   | while the first append races capture     | -       | -       | 1    |
+    /// | `before_trim`  | with records 1..=3 stored                | -       | 1..=3   | 4    |
+    /// | `logical_trim` | while an append and two trims race it    | 1..=3   | -       | 4    |
+    /// | `after_writes` | after trimming 1..=4, storing 5, sealing | 1..=4   | 5       | 6    |
+    ///
+    /// Shutdown then refuses new reads, and waits for these snapshots.
+    #[test(restate_core::test(start_paused = true))]
+    async fn admitted_reads_survive_trim_append_seal_and_admission_close() -> Result<()> {
+        let (log_store, mut writer_owner) = setup().await?;
+        let loglet_id = LogletId::new_unchecked(94);
+        let header = LogServerRequestHeader::new(loglet_id, LogletOffset::INVALID);
+        let state_map = LogletStateMap::default();
+        let state = state_map.get_or_load(loglet_id, &log_store).await?;
+        let grpc = LogServerSvcHandler::new(log_store.clone(), state_map);
+        let empty_tail = log_store.capture_read_snapshot(
+            &state,
+            || {
+                // After capturing the empty tail (1), commit records 1..=3.
+                // The native snapshot contains them, but both read APIs must
+                // exclude every record at or beyond the captured tail.
+                let cfs = log_store.read_scope.payload().handles();
+                let mut batch = WriteBatch::default();
+                let mut scratch = BytesMut::new();
+                for offset in 1..=3 {
+                    let record = Record::from(format!("record {offset}"));
+                    let mut value =
+                        DataRecordEncoder::from(&record).encode_to_disk_format(&mut scratch);
+                    batch.put_cf(
+                        cfs.get(Cf::Data),
+                        DataRecordKey::new(loglet_id, LogletOffset::new(offset)).to_binary_array(),
+                        value.copy_to_bytes(value.remaining()),
+                    );
+                }
+                let mut opts = WriteOptions::default();
+                opts.set_sync(true);
+                cfs.database().inner().write_batch(&batch, &opts).unwrap();
+                state.notify_local_progress(LocalLogletProgress::new(LogletOffset::new(4), false));
+                state.notify_known_global_tail(LogletOffset::new(4));
+            },
+            || {},
+        )?;
+        let mut writer = log_store.new_loglet_writer(loglet_id, &state);
+        let before_trim = log_store.read_snapshot(&state)?;
+        // A read holds its snapshot from the start, before it is first polled.
+        // This one is never polled; dropping it at the end lets shutdown finish.
+        let abandoned_read = log_store.read_records(
+            GetRecords {
+                header: header.clone(),
+                total_limit_in_bytes: None,
+                filter: KeyFilter::Any,
+                from_offset: LogletOffset::OLDEST,
+                to_offset: LogletOffset::new(10),
+            },
+            before_trim.clone(),
+        );
+
+        let mut before_snapshot_state = state.clone();
+        let mut after_snapshot_state = state.clone();
+        let logical_trim = log_store.capture_read_snapshot(
+            &state,
+            || {
+                // After the tail (4) is read, before the snapshot: store record 4,
+                // trim and delete record 1, and move the tail to 5. Writing straight
+                // to RocksDB puts these writes exactly here.
+                let cfs = log_store.read_scope.payload().handles();
+                let reader = log_store.read_scope.reader();
+                let value = reader
+                    .get_pinned(
+                        Cf::Data,
+                        &DataRecordKey::new(loglet_id, LogletOffset::new(3)).to_binary_array(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let mut batch = WriteBatch::default();
+                batch.put_cf(
+                    cfs.get(Cf::Data),
+                    DataRecordKey::new(loglet_id, LogletOffset::new(4)).to_binary_array(),
+                    value.as_ref(),
+                );
+                before_snapshot_state.update_trim_point(LogletOffset::OLDEST);
+                batch.delete_range_cf(
+                    cfs.get(Cf::Data),
+                    DataRecordKey::new(loglet_id, LogletOffset::OLDEST).to_binary_array(),
+                    DataRecordKey::new(loglet_id, LogletOffset::new(2)).to_binary_array(),
+                );
+                let mut opts = WriteOptions::default();
+                opts.set_sync(true);
+                cfs.database().inner().write_batch(&batch, &opts).unwrap();
+                before_snapshot_state
+                    .notify_local_progress(LocalLogletProgress::new(LogletOffset::new(5), false));
+                before_snapshot_state.notify_known_global_tail(LogletOffset::new(5));
+            },
+            || {
+                // After the snapshot: trim to 4, without deleting yet. That reaches
+                // the tail read earlier (4), so the snapshot caps the trim point at 3.
+                after_snapshot_state.update_trim_point(LogletOffset::new(4));
+            },
+        )?;
+
+        // Trim and delete records 1..=4, before any read through the earlier
+        // snapshots has started.
+        let (reciprocal, reply) = Reciprocal::mock();
+        assert!(writer.enqueue_trim(TrimStorageTask::new(
+            loglet_id,
+            LogletOffset::new(4),
+            reciprocal,
+        )));
+        assert_eq!(reply.recv().await.status, Status::Ok);
+
+        let (reciprocal, reply) = Reciprocal::mock();
+        assert!(writer.enqueue_store(
+            LogletOffset::new(5),
+            LogletOffset::new(5),
+            vec![Record::from("record 5".to_owned())].into(),
+            StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal),
+        ));
+        assert_eq!(reply.recv().await.status, Status::Ok);
+        let (reciprocal, reply) = Reciprocal::mock();
+        assert!(writer.enqueue_seal(SealStorageTask::new(loglet_id, reciprocal)));
+        assert_eq!(reply.recv().await.status, Status::Ok);
+        state.notify_known_global_tail(LogletOffset::new(6));
+        let after_writes = log_store.read_snapshot(&state)?;
+
+        // As in node shutdown, stop the writer before shutting down the database.
+        drop(writer);
+        writer_owner.shutdown().await.expect("writer shutdown");
+        let mut shutdown = pin!(RocksDbManager::get().shutdown());
+        assert!(
+            shutdown
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        // Shutdown refuses new reads, but waits for the snapshots already taken.
+        let gate = log_store.read_scope.gate();
+        assert!(matches!(
+            log_store.read_snapshot(&state),
+            Err(OperationError::Shutdown(_))
+        ));
+        assert!(matches!(
+            log_store.load_loglet_state(loglet_id).await,
+            Err(OperationError::Shutdown(_))
+        ));
+        assert!(matches!(
+            log_store.load_marker().await,
+            Err(OperationError::Shutdown(_))
+        ));
+        assert!(!gate.is_idle());
+
+        // gRPC reports shutdown as `Unavailable`, whether the loglet state is
+        // cached (taking the snapshot fails) or must be loaded (loading fails).
+        for loglet_id in [*loglet_id, *loglet_id + 1] {
+            let error = grpc
+                .get_digest(tonic::Request::new(GetDigestRequest {
+                    loglet_id,
+                    from_offset: 1,
+                    to_offset: 10,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+        }
+        let error = grpc
+            .get_loglet_info(tonic::Request::new(GetLogletInfoRequest {
+                loglet_id: *loglet_id + 1,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+
+        // Each snapshot still reads what the table in the test's doc says, both
+        // as records and as a digest.
+        for (snapshot, trim, tail, global_tail, sealed) in [
+            (empty_tail, 0, 1, 4, false),
+            (before_trim, 0, 4, 4, false),
+            (logical_trim, 3, 4, 5, false),
+            (after_writes, 4, 6, 6, true),
+        ] {
+            let records = log_store
+                .read_records(
+                    GetRecords {
+                        header: header.clone(),
+                        total_limit_in_bytes: None,
+                        filter: KeyFilter::Any,
+                        from_offset: LogletOffset::OLDEST,
+                        to_offset: LogletOffset::new(10),
+                    },
+                    snapshot.clone(),
+                )
+                .await?;
+            let digest = log_store
+                .get_records_digest(
+                    GetDigest {
+                        header: header.clone(),
+                        from_offset: LogletOffset::OLDEST,
+                        to_offset: LogletOffset::new(10),
+                    },
+                    snapshot,
+                )
+                .await?;
+            for header in [&records.header, &digest.header] {
+                assert_eq!(header.status, Status::Ok);
+                assert_eq!(header.local_tail, LogletOffset::new(tail));
+                assert_eq!(header.known_global_tail, LogletOffset::new(global_tail));
+                assert_eq!(header.sealed, sealed);
+            }
+            assert_eq!(records.next_offset, LogletOffset::new(tail));
+            let mut entries = Vec::new();
+            let mut records = records.records.into_iter();
+            if trim > 0 {
+                let (offset, record) = records.next().expect("trim gap");
+                assert_eq!(offset, LogletOffset::OLDEST);
+                assert!(
+                    matches!(record, MaybeRecord::TrimGap(gap) if gap.to == LogletOffset::new(trim))
+                );
+                entries.push(DigestEntry {
+                    from_offset: LogletOffset::OLDEST,
+                    to_offset: LogletOffset::new(trim),
+                    status: RecordStatus::Trimmed,
+                });
+            }
+            for expected in (trim + 1)..tail {
+                let (offset, record) = records.next().expect("snapshot record");
+                assert_eq!(offset, LogletOffset::new(expected));
+                assert!(matches!(record, MaybeRecord::Data(_)));
+            }
+            assert!(records.next().is_none());
+            if trim + 1 < tail {
+                entries.push(DigestEntry {
+                    from_offset: LogletOffset::new(trim + 1),
+                    to_offset: LogletOffset::new(tail - 1),
+                    status: RecordStatus::Exists,
+                });
+            }
+            assert_eq!(digest.entries, entries);
+        }
+        // The finished reads dropped their snapshots, but the unpolled read still
+        // holds one, so shutdown keeps waiting.
+        assert!(!gate.is_idle());
+        assert!(
+            shutdown
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        // Dropping it releases its snapshot, and shutdown finishes.
+        drop(abandoned_read);
+        assert!(gate.is_idle());
+        shutdown.await;
         Ok(())
     }
 
@@ -947,8 +1285,11 @@ mod tests {
         let sequencer_2 = GenerationalNodeId::new(2, 212);
 
         let mut state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::OLDEST));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::OLDEST)
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
 
         // get digest for empty log.
@@ -958,7 +1299,8 @@ mod tests {
             from_offset: LogletOffset::new(5),
             to_offset: LogletOffset::new(200),
         };
-        let digest = log_store.get_records_digest(msg, &state).await?;
+        let snapshot = log_store.read_snapshot(&state)?;
+        let digest = log_store.get_records_digest(msg, snapshot).await?;
         assert_that!(digest.header.status, eq(Status::Ok));
         assert_that!(digest.header.local_tail, eq(LogletOffset::OLDEST));
         assert!(digest.entries.is_empty());
@@ -985,12 +1327,13 @@ mod tests {
         }
 
         // the store doesn't update local-state, so we update it manually here to 20
-        state
-            .get_local_tail_watch()
-            .notify_offset_update(LogletOffset::new(20));
+        state.notify_local_progress(LocalLogletProgress::new(LogletOffset::new(20), false));
 
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(20)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(20))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         // add records to the adjacent log just to validate we are not spilling over.
         let store_msg = Store {
@@ -1005,8 +1348,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg, true).await?;
         // the adjacent log is at 2
         let state2 = log_store.load_loglet_state(loglet_id_2).await?;
-        assert!(!state2.is_sealed());
-        assert_that!(state2.local_tail().offset(), eq(LogletOffset::new(2)));
+        assert!(!state2.local_progress().is_sealed());
+        assert_that!(
+            state2.local_progress().tail_offset(),
+            eq(LogletOffset::new(2))
+        );
         assert_that!(state2.trim_point(), eq(LogletOffset::INVALID));
 
         // Get the digest of loglet_1
@@ -1017,7 +1363,8 @@ mod tests {
             from_offset: LogletOffset::new(1),
             to_offset: LogletOffset::new(200),
         };
-        let digest = log_store.get_records_digest(msg, &state).await?;
+        let snapshot = log_store.read_snapshot(&state)?;
+        let digest = log_store.get_records_digest(msg, snapshot).await?;
         assert_that!(digest.header.status, eq(Status::Ok));
         assert_that!(digest.header.local_tail, eq(LogletOffset::new(20)));
         // we expect [5..5] X,[7..7] X, [10..13] X, [18..18] X
@@ -1064,7 +1411,8 @@ mod tests {
             from_offset: LogletOffset::new(5),
             to_offset: LogletOffset::new(200),
         };
-        let digest = log_store.get_records_digest(msg, &state).await?;
+        let snapshot = log_store.read_snapshot(&state)?;
+        let digest = log_store.get_records_digest(msg, snapshot).await?;
         assert_that!(digest.header.status, eq(Status::Ok));
         assert_that!(digest.header.local_tail, eq(LogletOffset::new(20)));
         // we expect [5..11] T, [12..13] X, [18..18] X

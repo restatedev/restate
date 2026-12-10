@@ -15,12 +15,13 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use crate::logstore::LogStore;
 use restate_bifrost::loglet::OperationError;
 use restate_clock::time::MillisSinceEpoch;
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailOffsetWatch, TailState};
+use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailState};
 use restate_types::storage::StorageMarker;
-use restate_types::{GenerationalNodeId, PlainNodeId};
+use restate_types::{GenerationalNodeId, Merge, PlainNodeId};
+
+use crate::logstore::LogStore;
 
 /// A marker stored in log-server-level loglet storage
 pub type LogStoreMarker = StorageMarker<PlainNodeId>;
@@ -60,6 +61,50 @@ impl LogletStateMap {
     }
 }
 
+/// A loglet's local tail and seal status.
+///
+/// The tail only moves forward and sealing is irreversible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalLogletProgress {
+    tail: TailState<LogletOffset>,
+}
+
+impl LocalLogletProgress {
+    pub const fn new(tail: LogletOffset, sealed: bool) -> Self {
+        Self {
+            tail: TailState::new(sealed, tail),
+        }
+    }
+
+    /// Returns whether the tail moved forward.
+    pub fn update_tail(&mut self, tail: LogletOffset) -> bool {
+        self.tail.combine(false, tail)
+    }
+
+    /// Returns whether this changed an open tail to sealed.
+    pub fn seal(&mut self) -> bool {
+        self.tail.seal()
+    }
+
+    pub const fn tail_offset(&self) -> LogletOffset {
+        self.tail.offset()
+    }
+
+    pub const fn tail(&self) -> &TailState<LogletOffset> {
+        &self.tail
+    }
+
+    pub const fn is_sealed(&self) -> bool {
+        self.tail.is_sealed()
+    }
+}
+
+impl Merge for LocalLogletProgress {
+    fn merge(&mut self, other: Self) -> bool {
+        self.tail.merge(other.tail)
+    }
+}
+
 /// Metadata stored for every loglet-id known to this node.
 /// Cheap to clone. Clones share the state.
 #[derive(Clone)]
@@ -67,7 +112,7 @@ pub struct LogletState {
     /// The sequence remains unknown until the first incoming operation that
     /// informs us what the sequencer is.
     sequencer: Arc<OnceLock<GenerationalNodeId>>,
-    local_tail: TailOffsetWatch,
+    local: watch::Sender<LocalLogletProgress>,
     trim_point: watch::Sender<LogletOffset>,
     known_global_tail: GlobalTailTracker,
 }
@@ -75,12 +120,11 @@ pub struct LogletState {
 impl LogletState {
     pub fn new(
         sequencer_node: Option<GenerationalNodeId>,
-        local_tail: LogletOffset,
-        sealed: bool,
+        local: LocalLogletProgress,
         trim_point: LogletOffset,
         known_global_tail: LogletOffset,
     ) -> Self {
-        let local_tail = TailOffsetWatch::new(TailState::new(sealed, local_tail));
+        let local = watch::Sender::new(local);
         let trim_point = watch::Sender::new(trim_point);
         let sequencer = Arc::new(OnceLock::new());
         let known_global_tail = GlobalTailTracker::new(known_global_tail);
@@ -89,7 +133,7 @@ impl LogletState {
         }
         Self {
             sequencer,
-            local_tail,
+            local,
             trim_point,
             known_global_tail,
         }
@@ -104,34 +148,32 @@ impl LogletState {
         self.sequencer.set(sequencer).is_ok()
     }
 
-    pub fn notify_seal(&self) {
-        self.local_tail.notify_seal();
+    /// Copies durable local progress, releasing the watch's read lock before returning.
+    pub fn local_progress(&self) -> LocalLogletProgress {
+        *self.local.borrow()
     }
 
-    pub fn local_tail_watch(&self) -> &TailOffsetWatch {
-        &self.local_tail
+    /// Merges progress after a successful storage commit.
+    pub fn notify_local_progress(&self, progress: LocalLogletProgress) -> bool {
+        self.local.send_if_modified(|local| local.merge(progress))
     }
 
-    pub fn get_local_tail_watch(&self) -> TailOffsetWatch {
-        self.local_tail.clone()
+    /// Whether both handles share the same local-progress channel.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        self.local.same_channel(&other.local)
     }
 
-    pub fn subscribe_local_tail(&self) -> watch::Receiver<TailState<LogletOffset>> {
-        self.local_tail.subscribe()
+    /// Subscribes to durable progress, with the initial value marked as changed.
+    pub fn subscribe_local_progress(&self) -> watch::Receiver<LocalLogletProgress> {
+        let mut rx = self.local.subscribe();
+        rx.mark_changed();
+        rx
     }
 
     pub fn subscribe_global_tail(&self) -> watch::Receiver<LogletOffset> {
         let mut rx = self.known_global_tail.subscribe();
         rx.mark_changed();
         rx
-    }
-
-    pub fn is_sealed(&self) -> bool {
-        self.local_tail.is_sealed()
-    }
-
-    pub fn local_tail(&self) -> TailState<LogletOffset> {
-        *self.local_tail.get()
     }
 
     pub fn known_global_tail(&self) -> LogletOffset {
@@ -262,5 +304,56 @@ impl ActiveWorkerMap {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_progress_notifications_and_identity() {
+        let initial = LocalLogletProgress::new(LogletOffset::OLDEST, false);
+        let state = LogletState::new(None, initial, LogletOffset::INVALID, LogletOffset::OLDEST);
+        let cloned = state.clone();
+        assert!(state.same_state(&cloned));
+        let independent =
+            LogletState::new(None, initial, LogletOffset::INVALID, LogletOffset::OLDEST);
+        assert!(!state.same_state(&independent));
+
+        // Progress must be retained even without any subscribers.
+        let mut committed = initial;
+        committed.update_tail(LogletOffset::new(10));
+        assert!(cloned.notify_local_progress(committed));
+        let snapshot = state.local_progress();
+        let mut rx = state.subscribe_local_progress();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), committed);
+
+        // Stale updates neither regress progress nor wake subscribers.
+        assert!(!state.notify_local_progress(initial));
+        assert!(!rx.has_changed().unwrap());
+
+        // A seal-only update preserves the higher tail and notifies subscribers.
+        let mut sealed = initial;
+        sealed.seal();
+        assert!(state.notify_local_progress(sealed));
+        let sealed = LocalLogletProgress::new(LogletOffset::new(10), true);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), sealed);
+        assert!(!state.notify_local_progress(committed));
+        assert!(!rx.has_changed().unwrap());
+
+        // Repair can advance a sealed tail, but cannot reopen it.
+        committed.update_tail(LogletOffset::new(12));
+        assert!(state.notify_local_progress(committed));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            *rx.borrow_and_update(),
+            LocalLogletProgress::new(LogletOffset::new(12), true),
+        );
+        assert_eq!(snapshot.tail_offset(), LogletOffset::new(10));
+        assert!(!snapshot.is_sealed());
+        assert_eq!(independent.local_progress(), initial);
     }
 }
