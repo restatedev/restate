@@ -100,22 +100,27 @@ impl LogStoreState {
 /// Storage backend for the log-server.
 ///
 /// `LogStore` provides setup and read operations. All write operations go
-/// through a [`LogletWriter`] handle obtained via [`create_loglet_writer`].
+/// through a [`LogletWriter`] handle obtained via [`new_loglet_writer`].
 /// This ensures that every writer is registered with the underlying writer
 /// task and automatically unregistered when the handle is dropped.
 ///
-/// [`create_loglet_writer`]: LogStore::create_loglet_writer
+/// [`new_loglet_writer`]: LogStore::new_loglet_writer
 pub trait LogStore: Clone + Send + 'static {
-    /// A per-loglet write handle. Created via [`LogStore::create_loglet_writer`].
+    /// A per-loglet write handle. Created via [`LogStore::new_loglet_writer`].
     type Writer: LogletWriter;
+
+    /// What one read of a loglet sees. Taken with [`LogStore::read_snapshot`].
+    type ReadSnapshot: Send + 'static;
 
     /// Loads the [`LogStoreMarker`] for this node
     fn load_marker(&self) -> impl Future<Output = Result<Option<LogStoreMarker>>> + Send + '_;
     /// Unconditionally stores this marker value on this node
     fn store_marker(&self, marker: LogStoreMarker) -> impl Future<Output = Result<()>> + Send;
-    /// Reads the loglet state from storage and returns a new [`LogletState`] value.
-    /// Note that this value will only be connected to its own clones, any previously loaded
-    /// [`LogletState`] will not observe the values in this one.
+    /// Loads a loglet's state from storage, as a new [`LogletState`].
+    ///
+    /// Nothing may write to the loglet during the load: it reads several keys
+    /// without a snapshot. The new state is shared only with its own clones; a
+    /// state loaded earlier won't see its updates.
     fn load_loglet_state(
         &self,
         loglet_id: LogletId,
@@ -130,22 +135,40 @@ pub trait LogStore: Clone + Send + 'static {
     /// dropped, the loglet is automatically unregistered.
     fn new_loglet_writer(&self, loglet_id: LogletId, loglet_state: &LogletState) -> Self::Writer;
 
+    /// Takes a snapshot of a loglet for one read, on the calling thread. Take it
+    /// before handing the read to a background task.
+    ///
+    /// The snapshot holds the stored records together with the loglet's local
+    /// tail and trim point, all from the same moment. A read through it reports
+    /// everything up to the trim point as trimmed, and returns every stored
+    /// record after it and below the tail. Writes and trims that happen later,
+    /// even while the read runs, don't change what it sees.
+    ///
+    /// The response header reports the known global tail as of this call. It
+    /// may be behind by the time the response is sent.
+    ///
+    /// Fails with [`OperationError::Shutdown`] once the store is shutting down.
+    fn read_snapshot(&self, loglet_state: &LogletState) -> Result<Self::ReadSnapshot>;
+
+    /// Reads the requested records, as `snapshot` sees them.
     fn read_records(
         &self,
         get_records_message: GetRecords,
-        loglet_state: &LogletState,
+        snapshot: Self::ReadSnapshot,
     ) -> impl Future<Output = Result<Records, OperationError>> + Send;
 
+    /// Lists, as ranges, which of the requested offsets this node stores and
+    /// which were trimmed, as `snapshot` sees them.
     fn get_records_digest(
         &self,
         get_records_message: GetDigest,
-        loglet_state: &LogletState,
+        snapshot: Self::ReadSnapshot,
     ) -> impl Future<Output = Result<Digest, OperationError>> + Send;
 }
 
 /// Per-loglet write handle.
 ///
-/// Created via [`LogStore::create_loglet_writer`]. Provides all write
+/// Created via [`LogStore::new_loglet_writer`]. Provides all write
 /// operations (store, seal, trim) and exposes the store-level state.
 ///
 /// All write methods are fire-and-forget: they enqueue the operation and

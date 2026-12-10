@@ -22,15 +22,17 @@ use smallvec::SmallVec;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, trace};
 
+use restate_rocksdb::reads::ColumnFamilies;
 use restate_rocksdb::{IoMode, Priority, RocksDb, RocksError};
 use restate_types::GenerationalNodeId;
 use restate_types::config::{Configuration, LogServerOptions};
 use restate_types::logs::{LogletId, LogletOffset, SequenceNumber};
 use restate_types::net::log_server::{Payloads, Status};
+use restate_util_lifecycle::Scope;
 
 use super::keys::{DataRecordKey, KeyPrefixKind, MetadataKey};
 use super::record_format::DataRecordEncoder;
-use super::{DATA_CF, METADATA_CF};
+use super::store::{Cf, LogStoreColumnFamilies};
 
 use crate::logstore::{LogStoreState, WriteDisableReason};
 use crate::metadata::{LocalLogletProgress, LogletState};
@@ -149,16 +151,20 @@ enum MetadataUpdate {
 }
 
 pub(crate) struct LogStoreWriterBuilder {
-    rocksdb: Arc<RocksDb>,
+    /// The column families the writer writes to, shared with the store's reads.
+    scope: Scope<LogStoreColumnFamilies>,
     /// Store-level state shared with loglet workers. The writer sets the
     /// disable reason on failsafe to unblock all store waiters.
     log_store_state: LogStoreState,
 }
 
 impl LogStoreWriterBuilder {
-    pub(crate) fn new(rocksdb: Arc<RocksDb>, log_store_state: LogStoreState) -> Self {
+    pub(super) fn new(
+        scope: Scope<LogStoreColumnFamilies>,
+        log_store_state: LogStoreState,
+    ) -> Self {
         Self {
-            rocksdb,
+            scope,
             log_store_state,
         }
     }
@@ -219,21 +225,11 @@ impl LogStoreWriterBuilder {
     }
 
     async fn run(self, mut rx: mpsc::UnboundedReceiver<LogStoreWriteCommand>) -> WriterExit {
-        let data_cf = self
-            .rocksdb
-            .inner()
-            .cf_handle(DATA_CF)
-            .expect("data cf exists");
-        let metadata_cf = self
-            .rocksdb
-            .inner()
-            .cf_handle(METADATA_CF)
-            .expect("metadata cf exists");
-
+        let cfs = self.scope.payload().handles();
         let mut writer = LogStoreWriter {
-            rocksdb: &self.rocksdb,
-            data_cf,
-            metadata_cf,
+            rocksdb: cfs.database(),
+            data_cf: cfs.get(Cf::Data),
+            metadata_cf: cfs.get(Cf::Metadata),
             state_map: HashMap::default(),
             arena: BytesMut::default(),
             log_store_state: self.log_store_state.clone(),
@@ -411,8 +407,8 @@ impl Batch {
 
 struct LogStoreWriter<'a> {
     rocksdb: &'a Arc<RocksDb>,
-    data_cf: Arc<BoundColumnFamily<'a>>,
-    metadata_cf: Arc<BoundColumnFamily<'a>>,
+    data_cf: &'a Arc<BoundColumnFamily<'a>>,
+    metadata_cf: &'a Arc<BoundColumnFamily<'a>>,
     /// Registered loglet states. The writer uses these to advance tail watches
     /// after durable commit.
     state_map: HashMap<LogletId, LogletState>,
@@ -479,7 +475,7 @@ impl LogStoreWriter<'_> {
                         loglet_batch.notify_seal = true;
                     }
                     Self::update_metadata(
-                        &self.metadata_cf,
+                        self.metadata_cf,
                         &mut batch.write_batch,
                         loglet_id,
                         &metadata_update,
@@ -503,14 +499,14 @@ impl LogStoreWriter<'_> {
                             loglet_id,
                             first_offset,
                             payloads,
-                            &self.data_cf,
+                            self.data_cf,
                             &mut batch.write_batch,
                             &mut self.arena,
                         );
                     }
                     Some(DataUpdate::TrimLogRecords { trim_point }) => {
                         Self::trim_log_records(
-                            &self.data_cf,
+                            self.data_cf,
                             &mut batch.write_batch,
                             loglet_id,
                             trim_point,

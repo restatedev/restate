@@ -12,10 +12,9 @@ use std::sync::Arc;
 
 use restate_bifrost::loglet::OperationError;
 use restate_core::ShutdownError;
+use restate_rocksdb::RocksError;
 use restate_types::errors::MaybeRetryableError;
 use restate_types::logs::LogletOffset;
-
-use restate_rocksdb::RocksError;
 
 use super::record_format::RecordDecodeError;
 
@@ -54,7 +53,14 @@ impl MaybeRetryableError for RocksDbLogStoreError {
 impl From<RocksDbLogStoreError> for OperationError {
     fn from(value: RocksDbLogStoreError) -> Self {
         match value {
-            RocksDbLogStoreError::Shutdown(e) => OperationError::Shutdown(e),
+            RocksDbLogStoreError::Shutdown(e)
+            | RocksDbLogStoreError::RocksDbManager(RocksError::Shutdown(e)) => {
+                OperationError::Shutdown(e)
+            }
+            // The database refuses new reads once it starts shutting down.
+            RocksDbLogStoreError::RocksDbManager(RocksError::AdmissionClosed(_)) => {
+                OperationError::Shutdown(ShutdownError)
+            }
             e => OperationError::Other(Arc::new(e)),
         }
     }

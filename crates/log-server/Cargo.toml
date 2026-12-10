@@ -27,6 +27,7 @@ restate-metadata-store = { workspace = true }
 restate-platform = { workspace = true }
 restate-rocksdb = { workspace = true }
 restate-util-bytecount = { workspace = true, features = ["serde"] }
+restate-util-lifecycle = { workspace = true }
 restate-util-time = { workspace = true }
 restate-types = { workspace = true }
 
@@ -38,6 +39,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 codederror = { workspace = true }
 derive_more = { workspace = true, features = ["from", "try_from"] }
+enum-map = { workspace = true }
 libc = { workspace = true }
 metrics = { workspace = true }
 rocksdb = { workspace = true }

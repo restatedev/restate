@@ -636,12 +636,19 @@ impl<S: LogStore> LogletWorker<S> {
             reciprocal.send(Records::empty(from_offset).with_status(Status::Malformed));
             return;
         }
-        // fails on shutdown, in this case, we ignore the request
+        // Take the snapshot here, not in the task: the read then sees the loglet
+        // as of this request, and database shutdown waits for the task.
+        let snapshot = self.log_store.read_snapshot(&self.loglet_state);
+        // Spawning fails on shutdown, and the request is then dropped.
         let _ = TaskCenter::spawn_unmanaged(
             TaskKind::Disposable,
             "logserver-get-records",
             async move {
-                let records = match log_store.read_records(msg, &loglet_state).await {
+                let result = match snapshot {
+                    Ok(snapshot) => log_store.read_records(msg, snapshot).await,
+                    Err(e) => Err(e),
+                };
+                let records = match result {
                     Ok(records) => records,
                     Err(_) => Records::new(
                         *loglet_state.local_progress().tail(),
@@ -667,10 +674,16 @@ impl<S: LogStore> LogletWorker<S> {
             reciprocal.send(Digest::empty().with_status(Status::Malformed));
             return;
         }
-        // fails on shutdown, in this case, we ignore the request
+        // Take the snapshot here, not in the task (see `process_get_records`).
+        let snapshot = self.log_store.read_snapshot(&self.loglet_state);
+        // Spawning fails on shutdown, and the request is then dropped.
         let _ =
             TaskCenter::spawn_unmanaged(TaskKind::Disposable, "logserver-get-digest", async move {
-                let digest = match log_store.get_records_digest(msg, &loglet_state).await {
+                let result = match snapshot {
+                    Ok(snapshot) => log_store.get_records_digest(msg, snapshot).await,
+                    Err(e) => Err(e),
+                };
+                let digest = match result {
                     Ok(digest) => digest,
                     Err(_) => Digest::new(
                         *loglet_state.local_progress().tail(),
