@@ -22,12 +22,14 @@ use crate::storage::StorageEncode;
 pub mod builder;
 mod loglet;
 pub mod metadata;
+mod offset_range;
 mod offset_watch;
 mod record;
 mod record_cache;
 mod tail;
 
 pub use loglet::*;
+pub use offset_range::OffsetRange;
 pub use offset_watch::*;
 pub use record::{CustomRecordEncoding, Record, RecordDecodeError};
 pub use record_cache::RecordCache;

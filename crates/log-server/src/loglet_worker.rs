@@ -712,9 +712,8 @@ impl<S: LogStore> LogletWorker<S> {
             return;
         }
 
-        // Clip below the local tail, allowing INVALID when the local log is empty.
-        // prev() saturates at OLDEST, which would make trim equal to the empty tail.
-        let clipped_trim_point = msg.trim_point.min(local.tail_offset().prev_unchecked());
+        // Clip below the local tail; INVALID if nothing is below it.
+        let clipped_trim_point = local.cap_trim_point(msg.trim_point);
         let mut task = TrimStorageTask::new(self.loglet_id, clipped_trim_point, reciprocal);
 
         // Already covered by logical trim; overlapping trims may still be in flight.

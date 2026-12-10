@@ -17,7 +17,9 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use restate_bifrost::loglet::OperationError;
 use restate_clock::time::MillisSinceEpoch;
-use restate_types::logs::{LogletId, LogletOffset, MonotonicOffset, SequenceNumber, TailState};
+use restate_types::logs::{
+    LogletId, LogletOffset, MonotonicOffset, OffsetRange, SequenceNumber, TailState,
+};
 use restate_types::storage::StorageMarker;
 use restate_types::{GenerationalNodeId, Merge, PlainNodeId};
 
@@ -124,6 +126,19 @@ impl LocalLogletProgress {
 
     pub const fn trim_point(&self) -> LogletOffset {
         self.trim_point.offset()
+    }
+
+    /// The offsets a read can return: after the trim point and before the tail.
+    pub fn readable(&self) -> OffsetRange<LogletOffset> {
+        OffsetRange::new(self.trim_point().next(), self.tail_offset())
+    }
+
+    /// Caps `trim_point` at the last offset below the tail, the highest trim point
+    /// this progress accepts. `INVALID` if no offset is below the tail.
+    pub fn cap_trim_point(&self, trim_point: LogletOffset) -> LogletOffset {
+        OffsetRange::new(LogletOffset::OLDEST, self.tail_offset())
+            .last()
+            .map_or(LogletOffset::INVALID, |last| trim_point.min(last))
     }
 }
 
@@ -345,6 +360,20 @@ mod tests {
         let mut committed = initial;
         committed.update_tail(LogletOffset::new(10));
         committed.update_trim_point(LogletOffset::new(3));
+        // Reads see offsets after trim and before the tail; trims are capped below it.
+        assert_eq!(
+            committed.readable(),
+            OffsetRange::new(LogletOffset::new(4), LogletOffset::new(10))
+        );
+        assert_eq!(
+            committed.cap_trim_point(LogletOffset::new(20)),
+            LogletOffset::new(9)
+        );
+        assert!(initial.readable().is_empty());
+        assert_eq!(
+            initial.cap_trim_point(LogletOffset::new(20)),
+            LogletOffset::INVALID
+        );
         assert!(cloned.notify_local_progress(committed));
         let snapshot = state.local_progress();
         let mut rx = state.subscribe_local_progress();
