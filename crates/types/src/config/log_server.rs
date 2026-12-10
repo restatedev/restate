@@ -17,7 +17,10 @@ use tracing::warn;
 
 use restate_util_bytecount::NonZeroByteCount;
 
-use super::{BackgroundWorkBudget, CommonOptions, RocksDbCompaction, RocksDbOptions};
+use super::{
+    BackgroundWorkBudget, CommonOptions, RocksDbCompaction, RocksDbCompression,
+    RocksDbCompressionType, RocksDbOptions,
+};
 
 const MIN_ROCKSDB_MEMORY: NonZeroByteCount =
     NonZeroByteCount::new(NonZeroUsize::new(32 * 1024 * 1024).unwrap());
@@ -288,7 +291,18 @@ pub struct LogServerOptions {
 
 impl LogServerOptions {
     pub fn apply_common(&mut self, common: &CommonOptions) {
-        self.rocksdb.apply_common(&common.rocksdb);
+        // Lz4 on every level, Zstd included: records are trimmed minutes after they're written, so
+        // little stays in the bottommost level, and RocksDB never moves a file down into a level
+        // with another compression. With Zstd there, every file reaching it would be rewritten.
+        let lz4 = RocksDbCompressionType::Lz4;
+        self.rocksdb.apply_common_with_default_compression(
+            &common.rocksdb,
+            RocksDbCompression {
+                l0: lz4,
+                middle: lz4,
+                bottommost: lz4,
+            },
+        );
         if self.rocksdb_memory_budget.is_none() {
             self.rocksdb_memory_budget = Some(
                 NonZeroByteCount::try_from(
