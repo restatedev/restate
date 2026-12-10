@@ -8,17 +8,20 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{Instrument, debug, error, info, warn};
 
-use restate_core::network::{NetworkSender, Networking, Swimlane, TransportConnect};
+use restate_core::network::{NetworkSender, Networking, RpcError, Swimlane, TransportConnect};
 use restate_core::{Metadata, ShutdownError, TaskCenterFutureExt};
+use restate_types::PlainNodeId;
 use restate_types::logs::{KeyFilter, LogletOffset, RecordCache, TailOffsetWatch};
-use restate_types::net::log_server::{GetDigest, LogServerRequestHeader};
+use restate_types::net::log_server::{Digest, GetDigest, LogServerRequestHeader};
 use restate_types::replicated_loglet::{LogNodeSetExt, ReplicatedLogletParams};
 
-use crate::providers::replicated_loglet::read_path::ReadStreamTask;
+use crate::loglet::OperationError;
+use crate::providers::replicated_loglet::read_path::{ReadAheadEntry, ReadStreamTask};
 
 use super::digests::Digests;
 
@@ -271,37 +274,7 @@ impl<T: TransportConnect> RepairTail<T> {
             return RepairTailResult::Shutdown(ShutdownError);
         };
 
-        'replication_phase: loop {
-            if self.digests.is_finished() {
-                break;
-            }
-            tokio::select! {
-                // we fail the readstream during shutdown only, in that case, there is not much
-                // we can do but to stop.
-                Some(Ok((entry, _memory))) = rx.recv() => {
-                    // we received a record. Should we replicate it?
-                    if let Err(e) = self.digests.replicate_record_and_advance(
-                        entry,
-                        self.my_params.sequencer,
-                        &self.networking,
-                    ).await {
-                        warn!(error=%e, "Failed to replicate record while repairing the tail");
-                        break 'replication_phase;
-                    }
-                }
-                Some(Ok(Ok((peer_node, digest_message)))) = get_digest_requests.join_next() => {
-                    self.digests.on_digest_message(
-                        peer_node,
-                        digest_message,
-                        &self.known_global_tail,
-                    );
-                    self.digests.advance(&metadata.nodes_config_ref());
-
-                }
-                    // we have no more work to do. We'll likely fail.
-                else => {}
-            }
-        }
+        self.replicate(&mut rx, &mut get_digest_requests).await;
 
         read_stream_task.abort();
         get_digest_requests.abort_all();
@@ -331,5 +304,136 @@ impl<T: TransportConnect> RepairTail<T> {
             self.digests.num_fixups(),
         );
         RepairTailResult::ReplicationFailed
+    }
+
+    /// Replicates the records that the read stream delivers, while still applying digests that
+    /// arrive late, until the repair finishes or can no longer make progress.
+    async fn replicate(
+        &mut self,
+        rx: &mut mpsc::Receiver<Result<ReadAheadEntry, OperationError>>,
+        get_digest_requests: &mut JoinSet<Result<(PlainNodeId, Digest), RpcError>>,
+    ) {
+        let metadata = Metadata::current();
+        let mut read_stream_open = true;
+        while !self.digests.is_finished() {
+            if !read_stream_open && get_digest_requests.is_empty() {
+                // Neither records nor digests can arrive anymore.
+                warn!(
+                    loglet_id = %self.my_params.loglet_id,
+                    "Read stream ended before the tail repair finished",
+                );
+                return;
+            }
+            tokio::select! {
+                entry = rx.recv(), if read_stream_open => match entry {
+                    Some(Ok((entry, _memory))) => {
+                        // we received a record. Should we replicate it?
+                        if let Err(e) = self.digests.replicate_record_and_advance(
+                            entry,
+                            self.my_params.sequencer,
+                            &self.networking,
+                        ).await {
+                            warn!(error=%e, "Failed to replicate record while repairing the tail");
+                            return;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        warn!(
+                            loglet_id = %self.my_params.loglet_id,
+                            error = %e,
+                            "Read stream failed while repairing the tail",
+                        );
+                        return;
+                    }
+                    // The read stream closes after the last offset under repair, or earlier if it
+                    // fails. A pending digest can still finish the repair.
+                    None => read_stream_open = false,
+                },
+                // Disabled while no digest request is pending.
+                Some(response) = get_digest_requests.join_next() => {
+                    // ignore nodes that we can't get digest from
+                    if let Ok(Ok((peer_node, digest_message))) = response {
+                        self.digests.on_digest_message(
+                            peer_node,
+                            digest_message,
+                            &self.known_global_tail,
+                        );
+                        self.digests.advance(&metadata.nodes_config_ref());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU8;
+    use std::time::Duration;
+
+    use restate_core::TestCoreEnvBuilder;
+    use restate_types::GenerationalNodeId;
+    use restate_types::logs::{LogletId, TailState};
+    use restate_types::replication::{NodeSet, ReplicationProperty};
+
+    use super::*;
+
+    /// A successful digest from a node with no records, which knows the given global tail.
+    fn digest(known_global_tail: LogletOffset) -> Digest {
+        Digest::new(
+            TailState::Open(LogletOffset::new(8)),
+            known_global_tail,
+            Vec::new(),
+        )
+    }
+
+    /// A repair of `[3, 8)` on a single-node loglet.
+    fn repair_3_to_8<T: TransportConnect>(
+        networking: &Networking<T>,
+        known_global_tail: &TailOffsetWatch,
+    ) -> RepairTail<T> {
+        let params = ReplicatedLogletParams {
+            loglet_id: LogletId::new_unchecked(1),
+            sequencer: GenerationalNodeId::new(1, 1),
+            replication: ReplicationProperty::new(NonZeroU8::new(1).unwrap()),
+            nodeset: NodeSet::from_single(PlainNodeId::new(1)),
+        };
+        RepairTail::new(
+            params,
+            networking.clone(),
+            RecordCache::new(0),
+            known_global_tail.clone(),
+            LogletOffset::new(3),
+            LogletOffset::new(8),
+        )
+    }
+
+    #[restate_core::test(start_paused = true)]
+    async fn replication_after_read_stream_ends() {
+        let env = TestCoreEnvBuilder::with_incoming_only_connector()
+            .add_mock_nodes_config()
+            .build()
+            .await;
+        let known_global_tail = TailOffsetWatch::new(TailState::Open(LogletOffset::new(3)));
+
+        // The read stream ends without delivering anything, and no digests are pending: the
+        // repair stops unfinished instead of waiting forever.
+        let mut repair = repair_3_to_8(&env.networking, &known_global_tail);
+        let (_, mut rx) = mpsc::channel(1);
+        repair.replicate(&mut rx, &mut JoinSet::new()).await;
+        assert_eq!(LogletOffset::new(3), repair.digests.start_offset());
+        assert!(!repair.digests.is_finished());
+
+        // A digest that arrives after the read stream ended still counts: its known global tail
+        // of 8 covers the whole range under repair.
+        let mut repair = repair_3_to_8(&env.networking, &known_global_tail);
+        let (_, mut rx) = mpsc::channel(1);
+        let mut digests = JoinSet::new();
+        digests.spawn(async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok((PlainNodeId::new(1), digest(LogletOffset::new(8))))
+        });
+        repair.replicate(&mut rx, &mut digests).await;
+        assert!(repair.digests.is_finished());
     }
 }
