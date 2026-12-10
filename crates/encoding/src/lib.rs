@@ -45,4 +45,54 @@ mod test {
 
         assert_eq!(x.id.0, y.id);
     }
+
+    #[test]
+    fn generic_new_type() {
+        #[derive(Debug, PartialEq, BilrostNewType)]
+        struct GenericId<B = u64>(B)
+        where
+            B: Copy;
+
+        #[derive(Debug, PartialEq, bilrost::Message)]
+        struct Wrapped {
+            id: GenericId,
+            optional: Option<GenericId<u32>>,
+            #[bilrost(encoding(packed))]
+            ids: Vec<GenericId<u32>>,
+        }
+
+        #[derive(Debug, PartialEq, bilrost::Message)]
+        struct Raw {
+            id: u64,
+            optional: Option<u32>,
+            #[bilrost(encoding(packed))]
+            ids: Vec<u32>,
+        }
+
+        for id in [0, 1, 127, 128, u64::MAX] {
+            let raw = Raw {
+                id,
+                optional: Some(0),
+                ids: vec![0, 1, u32::MAX],
+            };
+            let wrapped = Wrapped {
+                id: GenericId(id),
+                optional: raw.optional.map(GenericId),
+                ids: raw.ids.iter().copied().map(GenericId).collect(),
+            };
+            let bytes = raw.encode_to_bytes();
+
+            assert_eq!(wrapped.encode_to_bytes(), bytes);
+            assert_eq!(wrapped.encoded_len(), bytes.len());
+            assert_eq!(wrapped.encode_fast().into_vec(), bytes);
+            assert_eq!(Wrapped::decode(bytes).unwrap(), wrapped);
+            assert_eq!(Raw::decode(wrapped.encode_to_bytes()).unwrap(), raw);
+        }
+
+        let empty = Wrapped::decode(&[][..]).unwrap();
+        assert_eq!(empty.id.0, 0);
+        assert_eq!(empty.optional, None);
+        assert!(empty.ids.is_empty());
+        assert!(empty.encode_to_bytes().is_empty());
+    }
 }

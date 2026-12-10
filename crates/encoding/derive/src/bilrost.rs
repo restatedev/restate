@@ -42,28 +42,66 @@ pub fn new_type(item: TokenStream) -> TokenStream {
 
     let name = &input.ident;
     let inner_ty = &inner.ty;
+    let (_, ty_generics, _) = input.generics.split_for_impl();
+
+    let with_bound = |generics: &syn::Generics, bound: syn::WherePredicate| {
+        let mut generics = generics.clone();
+        generics.make_where_clause().predicates.push(bound);
+        generics
+    };
+    let mut encoding_generics = input.generics.clone();
+    encoding_generics
+        .params
+        .push(syn::parse_quote!(const __P: u8));
+    let encoder_generics = with_bound(
+        &encoding_generics,
+        syn::parse_quote!((): ::bilrost::encoding::ValueEncoder<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>),
+    );
+    let decoder_generics = with_bound(
+        &encoding_generics,
+        syn::parse_quote!((): ::bilrost::encoding::ValueDecoder<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>),
+    );
+    let wiretyped_generics = with_bound(
+        &encoding_generics,
+        syn::parse_quote!((): ::bilrost::encoding::Wiretyped<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>),
+    );
+    let empty_generics = with_bound(
+        &input.generics,
+        syn::parse_quote!((): ::bilrost::encoding::EmptyState<(), #inner_ty>),
+    );
+    let overwrite_generics = with_bound(
+        &input.generics,
+        syn::parse_quote!((): ::bilrost::encoding::ForOverwrite<(), #inner_ty>),
+    );
+    let (encoder_impl_generics, _, encoder_where_clause) = encoder_generics.split_for_impl();
+    let (decoder_impl_generics, _, decoder_where_clause) = decoder_generics.split_for_impl();
+    let (wiretyped_impl_generics, _, wiretyped_where_clause) = wiretyped_generics.split_for_impl();
+    let (empty_impl_generics, _, empty_where_clause) = empty_generics.split_for_impl();
+    let (overwrite_impl_generics, _, overwrite_where_clause) = overwrite_generics.split_for_impl();
 
     let output = quote! {
         #[allow(clippy::all)]
-        impl<const __P: u8> ::bilrost::encoding::ValueEncoder<::bilrost::encoding::GeneralGeneric<__P>, #name> for () {
-            fn encode_value<B: ::bytes::BufMut + ?Sized>(value: &#name, buf: &mut B) {
+        impl #encoder_impl_generics ::bilrost::encoding::ValueEncoder<::bilrost::encoding::GeneralGeneric<__P>, #name #ty_generics> for ()
+        #encoder_where_clause {
+            fn encode_value<__Buf: ::bytes::BufMut + ?Sized>(value: &#name #ty_generics, buf: &mut __Buf) {
                 <() as ::bilrost::encoding::ValueEncoder<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>>::encode_value(&value.0, buf)
             }
 
-            fn value_encoded_len(value: &#name) -> usize {
+            fn value_encoded_len(value: &#name #ty_generics) -> usize {
                 <() as ::bilrost::encoding::ValueEncoder<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>>::value_encoded_len(&value.0)
             }
 
-            fn prepend_value<B: bilrost::buf::ReverseBuf + ?Sized>(value: &#name, buf: &mut B) {
+            fn prepend_value<__Buf: ::bilrost::buf::ReverseBuf + ?Sized>(value: &#name #ty_generics, buf: &mut __Buf) {
                 <() as ::bilrost::encoding::ValueEncoder<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>>::prepend_value(&value.0, buf);
             }
         }
 
         #[allow(clippy::all)]
-        impl<const __P: u8> ::bilrost::encoding::ValueDecoder<::bilrost::encoding::GeneralGeneric<__P>, #name> for () {
-            fn decode_value<B: ::bytes::Buf + ?Sized>(
-                value: &mut #name,
-                buf: ::bilrost::encoding::Capped<B>,
+        impl #decoder_impl_generics ::bilrost::encoding::ValueDecoder<::bilrost::encoding::GeneralGeneric<__P>, #name #ty_generics> for ()
+        #decoder_where_clause {
+            fn decode_value<__Buf: ::bytes::Buf + ?Sized>(
+                value: &mut #name #ty_generics,
+                buf: ::bilrost::encoding::Capped<__Buf>,
                 ctx: ::bilrost::encoding::DecodeContext,
             ) -> ::std::result::Result<(), ::bilrost::DecodeError> {
                 <() as ::bilrost::encoding::ValueDecoder<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>>::decode_value(&mut value.0, buf, ctx)
@@ -71,31 +109,34 @@ pub fn new_type(item: TokenStream) -> TokenStream {
         }
 
         #[allow(clippy::all)]
-        impl<const __P: u8> ::bilrost::encoding::Wiretyped<::bilrost::encoding::GeneralGeneric<__P>, #name> for () {
+        impl #wiretyped_impl_generics ::bilrost::encoding::Wiretyped<::bilrost::encoding::GeneralGeneric<__P>, #name #ty_generics> for ()
+        #wiretyped_where_clause {
             const WIRE_TYPE: ::bilrost::encoding::WireType =
                 <() as ::bilrost::encoding::Wiretyped<::bilrost::encoding::GeneralGeneric<__P>, #inner_ty>>::WIRE_TYPE;
         }
 
         #[allow(clippy::all)]
-        impl ::bilrost::encoding::EmptyState<(), #name> for () {
-            fn clear(val: &mut #name) {
+        impl #empty_impl_generics ::bilrost::encoding::EmptyState<(), #name #ty_generics> for ()
+        #empty_where_clause {
+            fn clear(val: &mut #name #ty_generics) {
                 <() as ::bilrost::encoding::EmptyState<(), #inner_ty>>::clear(&mut val.0);
             }
-            fn empty() -> #name
+            fn empty() -> #name #ty_generics
             where
-                #name: Sized,
+                #name #ty_generics: Sized,
             {
                 #name(<() as ::bilrost::encoding::EmptyState<(), #inner_ty>>::empty())
             }
-            fn is_empty(val: &#name) -> bool {
+            fn is_empty(val: &#name #ty_generics) -> bool {
                 <() as ::bilrost::encoding::EmptyState<(), #inner_ty>>::is_empty(&val.0)
             }
         }
 
-        impl ::bilrost::encoding::ForOverwrite<(), #name> for () {
-            fn for_overwrite() -> #name
+        impl #overwrite_impl_generics ::bilrost::encoding::ForOverwrite<(), #name #ty_generics> for ()
+        #overwrite_where_clause {
+            fn for_overwrite() -> #name #ty_generics
             where
-                #name: Sized,
+                #name #ty_generics: Sized,
             {
                 #name(<() as ::bilrost::encoding::ForOverwrite<(), #inner_ty>>::for_overwrite())
             }
