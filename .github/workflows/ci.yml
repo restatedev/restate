@@ -201,7 +201,7 @@ jobs:
     with:
       restateCommit: ${{ github.event.pull_request.head.sha || github.sha }}
       restateImageCacheKey: ${{ needs.docker.outputs.tarballCacheKey }}
-      serviceImage: "ghcr.io/restatedev/test-services-java:main"
+      serviceImage: "ghcr.io/restatedev/test-services-java:main-jre25"
 
   sdk-python:
     name: Run SDK-Python integration tests
