@@ -68,6 +68,8 @@ pub async fn gapless_loglet_smoke_test(loglet: Arc<dyn Loglet>) -> googletest::R
         assert_eq!(Lsn::OLDEST, tail.offset());
         assert!(!tail.is_sealed());
     }
+    // nothing to read from an empty loglet
+    assert!(loglet.read_opt(Lsn::OLDEST).await?.is_none());
 
     let start: u64 = Lsn::OLDEST.into();
     let end: u64 = start + 3;
