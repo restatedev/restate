@@ -138,11 +138,13 @@ pub trait LogStore: Clone + Send + 'static {
     /// Takes a snapshot of a loglet for one read, on the calling thread. Take it
     /// before handing the read to a background task.
     ///
-    /// The snapshot holds the stored records together with the loglet's local
-    /// tail and trim point, all from the same moment. A read through it reports
-    /// everything up to the trim point as trimmed, and returns every stored
-    /// record after it and below the tail. Writes and trims that happen later,
-    /// even while the read runs, don't change what it sees.
+    /// The snapshot fixes the stored records, durable local tail, and logical
+    /// trim point for the read. Trim covers every deletion visible in the
+    /// storage snapshot below the captured tail, and stays below that tail.
+    /// It may include deletions not yet persisted. A read reports everything
+    /// up to trim as trimmed and reads stored records after it and below the
+    /// tail. Later writes and trims, even while the read runs, don't change
+    /// what it sees.
     ///
     /// The response header reports the known global tail as of this call. It
     /// may be behind by the time the response is sent.

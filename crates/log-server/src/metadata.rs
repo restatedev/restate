@@ -17,7 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use restate_bifrost::loglet::OperationError;
 use restate_clock::time::MillisSinceEpoch;
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailState};
+use restate_types::logs::{LogletId, LogletOffset, MonotonicOffset, SequenceNumber, TailState};
 use restate_types::storage::StorageMarker;
 use restate_types::{GenerationalNodeId, Merge, PlainNodeId};
 
@@ -61,24 +61,48 @@ impl LogletStateMap {
     }
 }
 
-/// A loglet's local tail and seal status.
+/// A loglet's durable tail and seal status, together with its logical trim point.
 ///
-/// The tail only moves forward and sealing is irreversible.
+/// Tail and trim only move forward, and sealing is irreversible. Trim is published
+/// before deletion is persisted; it must stay below the durable tail. An unknown
+/// (`INVALID`) tail can only carry an unknown trim point.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalLogletProgress {
     tail: TailState<LogletOffset>,
+    trim_point: MonotonicOffset<LogletOffset>,
 }
 
 impl LocalLogletProgress {
-    pub const fn new(tail: LogletOffset, sealed: bool) -> Self {
+    /// Creates progress with an explicit logical trim point.
+    ///
+    /// # Panics
+    /// Panics if a known trim point is at or beyond the tail.
+    pub fn new(tail: LogletOffset, sealed: bool, trim_point: LogletOffset) -> Self {
+        assert!(
+            trim_point == LogletOffset::INVALID || trim_point < tail,
+            "trim point must be below the local tail"
+        );
         Self {
             tail: TailState::new(sealed, tail),
+            trim_point: MonotonicOffset::new(trim_point),
         }
     }
 
     /// Returns whether the tail moved forward.
     pub fn update_tail(&mut self, tail: LogletOffset) -> bool {
         self.tail.combine(false, tail)
+    }
+
+    /// Advances logical trim without changing the durable tail.
+    ///
+    /// # Panics
+    /// Panics if a known trim point is at or beyond the tail.
+    pub fn update_trim_point(&mut self, trim_point: LogletOffset) -> bool {
+        assert!(
+            trim_point == LogletOffset::INVALID || trim_point < self.tail_offset(),
+            "trim point must be below the local tail"
+        );
+        self.trim_point.combine(trim_point)
     }
 
     /// Returns whether this changed an open tail to sealed.
@@ -97,11 +121,16 @@ impl LocalLogletProgress {
     pub const fn is_sealed(&self) -> bool {
         self.tail.is_sealed()
     }
+
+    pub const fn trim_point(&self) -> LogletOffset {
+        self.trim_point.offset()
+    }
 }
 
 impl Merge for LocalLogletProgress {
     fn merge(&mut self, other: Self) -> bool {
-        self.tail.merge(other.tail)
+        // Both fields must merge even when the tail or seal changes.
+        self.tail.merge(other.tail) | self.trim_point.merge(other.trim_point)
     }
 }
 
@@ -113,7 +142,6 @@ pub struct LogletState {
     /// informs us what the sequencer is.
     sequencer: Arc<OnceLock<GenerationalNodeId>>,
     local: watch::Sender<LocalLogletProgress>,
-    trim_point: watch::Sender<LogletOffset>,
     known_global_tail: GlobalTailTracker,
 }
 
@@ -121,11 +149,9 @@ impl LogletState {
     pub fn new(
         sequencer_node: Option<GenerationalNodeId>,
         local: LocalLogletProgress,
-        trim_point: LogletOffset,
         known_global_tail: LogletOffset,
     ) -> Self {
         let local = watch::Sender::new(local);
-        let trim_point = watch::Sender::new(trim_point);
         let sequencer = Arc::new(OnceLock::new());
         let known_global_tail = GlobalTailTracker::new(known_global_tail);
         if let Some(sequencer_node) = sequencer_node {
@@ -134,7 +160,6 @@ impl LogletState {
         Self {
             sequencer,
             local,
-            trim_point,
             known_global_tail,
         }
     }
@@ -148,12 +173,13 @@ impl LogletState {
         self.sequencer.set(sequencer).is_ok()
     }
 
-    /// Copies durable local progress, releasing the watch's read lock before returning.
+    /// Copies durable tail/seal and logical trim, releasing the watch lock before returning.
     pub fn local_progress(&self) -> LocalLogletProgress {
         *self.local.borrow()
     }
 
-    /// Merges progress after a successful storage commit.
+    /// Merges published progress. Tail/seal updates require a successful storage
+    /// commit; logical trim may be published before its deletion is persisted.
     pub fn notify_local_progress(&self, progress: LocalLogletProgress) -> bool {
         self.local.send_if_modified(|local| local.merge(progress))
     }
@@ -163,7 +189,8 @@ impl LogletState {
         self.local.same_channel(&other.local)
     }
 
-    /// Subscribes to durable progress, with the initial value marked as changed.
+    /// Subscribes to tail, seal, and logical trim changes, with the initial value
+    /// marked as changed.
     pub fn subscribe_local_progress(&self) -> watch::Receiver<LocalLogletProgress> {
         let mut rx = self.local.subscribe();
         rx.mark_changed();
@@ -184,19 +211,13 @@ impl LogletState {
         self.known_global_tail.notify(known_global_tail)
     }
 
-    pub fn trim_point(&self) -> LogletOffset {
-        *self.trim_point.borrow()
-    }
-
-    pub fn update_trim_point(&mut self, new_trim_point: LogletOffset) -> bool {
-        self.trim_point.send_if_modified(|t| {
-            if new_trim_point > *t {
-                *t = new_trim_point;
-                true
-            } else {
-                false
-            }
-        })
+    /// Publishes logical trim before deletion. This does not acknowledge persistence.
+    ///
+    /// # Panics
+    /// Panics if a known trim point is at or beyond the durable local tail.
+    pub fn update_trim_point(&self, new_trim_point: LogletOffset) -> bool {
+        self.local
+            .send_if_modified(|local| local.update_trim_point(new_trim_point))
     }
 }
 
@@ -313,17 +334,17 @@ mod tests {
 
     #[test]
     fn local_progress_notifications_and_identity() {
-        let initial = LocalLogletProgress::new(LogletOffset::OLDEST, false);
-        let state = LogletState::new(None, initial, LogletOffset::INVALID, LogletOffset::OLDEST);
+        let initial = LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID);
+        let state = LogletState::new(None, initial, LogletOffset::OLDEST);
         let cloned = state.clone();
         assert!(state.same_state(&cloned));
-        let independent =
-            LogletState::new(None, initial, LogletOffset::INVALID, LogletOffset::OLDEST);
+        let independent = LogletState::new(None, initial, LogletOffset::OLDEST);
         assert!(!state.same_state(&independent));
 
-        // Progress must be retained even without any subscribers.
+        // Both fields must merge, and be retained even without any subscribers.
         let mut committed = initial;
         committed.update_tail(LogletOffset::new(10));
+        committed.update_trim_point(LogletOffset::new(3));
         assert!(cloned.notify_local_progress(committed));
         let snapshot = state.local_progress();
         let mut rx = state.subscribe_local_progress();
@@ -334,26 +355,67 @@ mod tests {
         assert!(!state.notify_local_progress(initial));
         assert!(!rx.has_changed().unwrap());
 
-        // A seal-only update preserves the higher tail and notifies subscribers.
+        // Logical trim alone wakes the same watch without advancing the durable tail.
+        assert!(cloned.update_trim_point(LogletOffset::new(4)));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            *rx.borrow_and_update(),
+            LocalLogletProgress::new(LogletOffset::new(10), false, LogletOffset::new(4)),
+        );
+        assert!(!state.update_trim_point(LogletOffset::new(3)));
+        assert!(!state.update_trim_point(LogletOffset::new(4)));
+        assert!(!rx.has_changed().unwrap());
+
+        // A seal-only update preserves both tail and logical trim.
         let mut sealed = initial;
         sealed.seal();
         assert!(state.notify_local_progress(sealed));
-        let sealed = LocalLogletProgress::new(LogletOffset::new(10), true);
+        let sealed = LocalLogletProgress::new(LogletOffset::new(10), true, LogletOffset::new(4));
         assert!(rx.has_changed().unwrap());
         assert_eq!(*rx.borrow_and_update(), sealed);
         assert!(!state.notify_local_progress(committed));
         assert!(!rx.has_changed().unwrap());
 
-        // Repair can advance a sealed tail, but cannot reopen it.
+        // Repair can advance a sealed tail, but cannot reopen it or regress trim.
         committed.update_tail(LogletOffset::new(12));
         assert!(state.notify_local_progress(committed));
         assert!(rx.has_changed().unwrap());
         assert_eq!(
             *rx.borrow_and_update(),
-            LocalLogletProgress::new(LogletOffset::new(12), true),
+            LocalLogletProgress::new(LogletOffset::new(12), true, LogletOffset::new(4)),
+        );
+        // A newer trim can also merge with an older tail and seal observation.
+        assert!(state.notify_local_progress(LocalLogletProgress::new(
+            LogletOffset::new(10),
+            false,
+            LogletOffset::new(5),
+        )));
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(
+            *rx.borrow_and_update(),
+            LocalLogletProgress::new(LogletOffset::new(12), true, LogletOffset::new(5)),
         );
         assert_eq!(snapshot.tail_offset(), LogletOffset::new(10));
+        assert_eq!(snapshot.trim_point(), LogletOffset::new(3));
         assert!(!snapshot.is_sealed());
         assert_eq!(independent.local_progress(), initial);
+
+        // Invalid trim cannot be used to manufacture durable tail progress.
+        assert!(
+            std::panic::catch_unwind(|| LocalLogletProgress::new(
+                LogletOffset::OLDEST,
+                false,
+                LogletOffset::OLDEST,
+            ))
+            .is_err()
+        );
+        let mut unchanged = initial;
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                unchanged.update_trim_point(LogletOffset::OLDEST);
+            }))
+            .is_err()
+        );
+        assert_eq!(unchanged, initial);
     }
 }

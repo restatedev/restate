@@ -98,10 +98,8 @@ unsafe impl ColumnFamilies for LogStoreColumnFamilies {
 pub struct RocksDbLogStoreReadSnapshot {
     /// The stored records and metadata.
     inner: ReadSnapshot<LogStoreColumnFamilies>,
-    /// The read stops before this tail, and reports this seal flag.
+    /// The read stops before this tail and reports this seal flag and logical trim.
     local: LocalLogletProgress,
-    /// The read reports offsets up to here as trimmed. Kept below the tail.
-    trim_point: LogletOffset,
     /// Only reported in the response header; it may move ahead while the read runs.
     known_global_tail: LogletOffset,
 }
@@ -150,7 +148,7 @@ impl RocksDbLogStore {
         #[cfg(test)] before_snapshot: impl FnOnce(),
         #[cfg(test)] after_snapshot: impl FnOnce(),
     ) -> Result<RocksDbLogStoreReadSnapshot, OperationError> {
-        let local = loglet_state.local_progress();
+        let mut local = loglet_state.local_progress();
         #[cfg(test)]
         before_snapshot();
         let inner = self.storage_snapshot()?;
@@ -159,12 +157,13 @@ impl RocksDbLogStore {
         // Appends and a trim after step 1 can move the trim point to or past
         // our tail. The read stops before that tail, so its trim gap must too.
         let trim_point = loglet_state
+            .local_progress()
             .trim_point()
             .min(local.tail_offset().prev_unchecked());
+        local.update_trim_point(trim_point);
         Ok(RocksDbLogStoreReadSnapshot {
             inner,
             local,
-            trim_point,
             known_global_tail: loglet_state.known_global_tail(),
         })
     }
@@ -227,7 +226,7 @@ impl LogletWriter for RocksDbLogletWriter {
             } => writer_handle.enqueue_seal(task),
             LogletWriterState::Disabled => {
                 task.on_complete(
-                    &LocalLogletProgress::new(LogletOffset::INVALID, false),
+                    &LocalLogletProgress::new(LogletOffset::INVALID, false, LogletOffset::INVALID),
                     LogletOffset::INVALID,
                     Status::Disabled,
                 );
@@ -398,8 +397,7 @@ impl LogStore for RocksDbLogStore {
 
             Ok(LogletState::new(
                 sequencer,
-                LocalLogletProgress::new(local_tail, is_sealed),
-                trim_point,
+                LocalLogletProgress::new(local_tail, is_sealed, trim_point),
                 known_global_tail,
             ))
         })
@@ -450,7 +448,7 @@ impl LogStore for RocksDbLogStore {
             let loglet_id = msg.header.loglet_id;
             // Read only what the snapshot covers: after the trim point, before the tail.
             let local_tail = *snapshot.local.tail();
-            let trim_point = snapshot.trim_point;
+            let trim_point = snapshot.local.trim_point();
 
             let read_from = msg.from_offset.max(trim_point.next());
             let read_to = msg.to_offset.min(local_tail.offset().prev_unchecked());
@@ -553,7 +551,7 @@ impl LogStore for RocksDbLogStore {
             let loglet_id = msg.header.loglet_id;
             // Read only what the snapshot covers: after the trim point, before the tail.
             let local_tail = *snapshot.local.tail();
-            let trim_point = snapshot.trim_point;
+            let trim_point = snapshot.local.trim_point();
 
             // inclusive
             let read_from = msg.from_offset.max(trim_point.next());
@@ -733,8 +731,7 @@ mod tests {
         let committed_up_to = store_msg.last_offset().expect("non-empty store").next();
         let loglet_state = LogletState::new(
             Some(store_msg.sequencer),
-            LocalLogletProgress::new(LogletOffset::OLDEST, false),
-            LogletOffset::INVALID,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID),
             LogletOffset::OLDEST,
         );
         let mut writer = log_store.new_loglet_writer(store_msg.header.loglet_id, &loglet_state);
@@ -770,8 +767,7 @@ mod tests {
         let loglet_id = LogletId::new_unchecked(91);
         let loglet_state = LogletState::new(
             None,
-            LocalLogletProgress::new(LogletOffset::OLDEST, false),
-            LogletOffset::INVALID,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID),
             LogletOffset::OLDEST,
         );
         let mut writer = log_store.new_loglet_writer(loglet_id, &loglet_state);
@@ -830,8 +826,7 @@ mod tests {
         let loglet_id = LogletId::new_unchecked(93);
         let loglet_state = LogletState::new(
             None,
-            LocalLogletProgress::new(LogletOffset::OLDEST, false),
-            LogletOffset::INVALID,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID),
             LogletOffset::OLDEST,
         );
         let mut writer = log_store.new_loglet_writer(loglet_id, &loglet_state);
@@ -931,7 +926,10 @@ mod tests {
             state.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST)
         );
-        assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
 
         // store records
         let payloads = vec![Record::from("a sample record".to_owned())];
@@ -954,7 +952,10 @@ mod tests {
             state.local_progress().tail_offset(),
             eq(LogletOffset::new(2))
         );
-        assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
         assert!(state.sequencer().is_none());
 
         let store_msg_2 = Store {
@@ -971,7 +972,10 @@ mod tests {
             state.local_progress().tail_offset(),
             eq(LogletOffset::new(u32::MAX))
         );
-        assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
         assert_that!(
             state.sequencer(),
             some(eq(&GenerationalNodeId::new(5, 213)))
@@ -994,7 +998,10 @@ mod tests {
             state.local_progress().tail_offset(),
             eq(LogletOffset::new(u32::MAX))
         );
-        assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
         assert_that!(
             state.sequencer(),
             some(eq(&GenerationalNodeId::new(5, 213)))
@@ -1009,7 +1016,10 @@ mod tests {
             state.local_progress().tail_offset(),
             eq(LogletOffset::new(2))
         );
-        assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
         assert_that!(
             state.sequencer(),
             some(eq(&GenerationalNodeId::new(2, 212)))
@@ -1059,7 +1069,11 @@ mod tests {
                 let mut opts = WriteOptions::default();
                 opts.set_sync(true);
                 cfs.database().inner().write_batch(&batch, &opts).unwrap();
-                state.notify_local_progress(LocalLogletProgress::new(LogletOffset::new(4), false));
+                state.notify_local_progress(LocalLogletProgress::new(
+                    LogletOffset::new(4),
+                    false,
+                    LogletOffset::INVALID,
+                ));
                 state.notify_known_global_tail(LogletOffset::new(4));
             },
             || {},
@@ -1079,8 +1093,8 @@ mod tests {
             before_trim.clone(),
         );
 
-        let mut before_snapshot_state = state.clone();
-        let mut after_snapshot_state = state.clone();
+        let before_snapshot_state = state.clone();
+        let after_snapshot_state = state.clone();
         let logical_trim = log_store.capture_read_snapshot(
             &state,
             || {
@@ -1111,8 +1125,11 @@ mod tests {
                 let mut opts = WriteOptions::default();
                 opts.set_sync(true);
                 cfs.database().inner().write_batch(&batch, &opts).unwrap();
-                before_snapshot_state
-                    .notify_local_progress(LocalLogletProgress::new(LogletOffset::new(5), false));
+                before_snapshot_state.notify_local_progress(LocalLogletProgress::new(
+                    LogletOffset::new(5),
+                    false,
+                    LogletOffset::INVALID,
+                ));
                 before_snapshot_state.notify_known_global_tail(LogletOffset::new(5));
             },
             || {
@@ -1284,13 +1301,16 @@ mod tests {
         let sequencer_1 = GenerationalNodeId::new(5, 213);
         let sequencer_2 = GenerationalNodeId::new(2, 212);
 
-        let mut state = log_store.load_loglet_state(loglet_id_1).await?;
+        let state = log_store.load_loglet_state(loglet_id_1).await?;
         assert!(!state.local_progress().is_sealed());
         assert_that!(
             state.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST)
         );
-        assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
 
         // get digest for empty log.
         let msg = GetDigest {
@@ -1327,14 +1347,21 @@ mod tests {
         }
 
         // the store doesn't update local-state, so we update it manually here to 20
-        state.notify_local_progress(LocalLogletProgress::new(LogletOffset::new(20), false));
+        state.notify_local_progress(LocalLogletProgress::new(
+            LogletOffset::new(20),
+            false,
+            LogletOffset::INVALID,
+        ));
 
         assert!(!state.local_progress().is_sealed());
         assert_that!(
             state.local_progress().tail_offset(),
             eq(LogletOffset::new(20))
         );
-        assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
         // add records to the adjacent log just to validate we are not spilling over.
         let store_msg = Store {
             header: LogServerRequestHeader::new(loglet_id_2, LogletOffset::OLDEST),
@@ -1353,7 +1380,10 @@ mod tests {
             state2.local_progress().tail_offset(),
             eq(LogletOffset::new(2))
         );
-        assert_that!(state2.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            state2.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
 
         // Get the digest of loglet_1
         // Scenario 1. Reasonable request bounds

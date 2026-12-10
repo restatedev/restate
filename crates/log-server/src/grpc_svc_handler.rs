@@ -112,11 +112,11 @@ where
             .await
             .map_err(storage_error)?;
 
-        let header =
-            LogServerResponseHeader::new(*state.local_progress().tail(), state.known_global_tail());
+        let local = state.local_progress();
+        let header = LogServerResponseHeader::new(*local.tail(), state.known_global_tail());
         let info = LogletInfo {
             header,
-            trim_point: state.trim_point(),
+            trim_point: local.trim_point(),
         };
 
         let response = GetLogletInfoResponse {

@@ -125,7 +125,7 @@ fn append_loglet_worker_row(
     let local = loglet_state.local_progress();
     row.local_tail(*local.tail_offset());
     row.is_sealed(local.is_sealed());
-    row.trim_point(u32::from(loglet_state.trim_point()));
+    row.trim_point(u32::from(local.trim_point()));
     row.known_global_tail(u32::from(loglet_state.known_global_tail()));
 
     if let Some(seq) = loglet_state.sequencer()
