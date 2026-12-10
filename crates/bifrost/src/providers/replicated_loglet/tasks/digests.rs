@@ -174,12 +174,10 @@ impl Digests {
     ) -> Result<(), OperationError> {
         let metadata = Metadata::current();
         let offset = entry.sequence_number();
-        if offset < self.start_offset {
-            // Ignore this record. We have already moved past this offset.
-            return Ok(());
-        }
         // If we see a trim gap, we always assume that the trim-gap is up to a previously known
-        // global tail value so we fast forward until the end of the gap.
+        // global tail value so we fast forward until the end of the gap. This holds even if the
+        // gap starts before `start_offset`, which a digest may have moved past the read stream's
+        // position: the rest of the gap can still cover offsets under repair.
         if entry.is_trim_gap() {
             debug!(
                 loglet_id = %self.loglet_id,
@@ -189,6 +187,10 @@ impl Digests {
                 entry.trim_gap_to_sequence_number().unwrap(),
             );
             self.update_start_offset(entry.next_sequence_number());
+            return Ok(());
+        }
+        if offset < self.start_offset {
+            // Ignore this record. We have already moved past this offset.
             return Ok(());
         }
 

@@ -372,9 +372,12 @@ mod tests {
     use std::time::Duration;
 
     use restate_core::TestCoreEnvBuilder;
+    use restate_memory::MemoryLease;
     use restate_types::GenerationalNodeId;
     use restate_types::logs::{LogletId, TailState};
     use restate_types::replication::{NodeSet, ReplicationProperty};
+
+    use crate::LogEntry;
 
     use super::*;
 
@@ -434,6 +437,39 @@ mod tests {
             Ok((PlainNodeId::new(1), digest(LogletOffset::new(8))))
         });
         repair.replicate(&mut rx, &mut digests).await;
+        assert!(repair.digests.is_finished());
+    }
+
+    /// The read stream starts at 3, the start of the repair. A digest then moves the repair start
+    /// to 5 before the read stream delivers a trim gap `[3, 7]` and ends. The gap starts before
+    /// the repair start, but still covers the rest of the range under repair, `[5, 8)`.
+    #[restate_core::test(start_paused = true)]
+    async fn trim_gap_that_starts_before_the_repair_start() {
+        let env = TestCoreEnvBuilder::with_incoming_only_connector()
+            .add_mock_nodes_config()
+            .build()
+            .await;
+        let known_global_tail = TailOffsetWatch::new(TailState::Open(LogletOffset::new(3)));
+        let mut repair = repair_3_to_8(&env.networking, &known_global_tail);
+
+        let mut digests = JoinSet::new();
+        digests.spawn(async { Ok((PlainNodeId::new(1), digest(LogletOffset::new(5)))) });
+        let (tx, mut rx) = mpsc::channel(1);
+        let read_stream = async move {
+            // Deliver the gap only once the repair applied the digest, which moves both the
+            // known global tail and the repair start to 5.
+            known_global_tail
+                .wait_for_offset(LogletOffset::new(5))
+                .await
+                .unwrap();
+            let trim_gap = LogEntry::new_trim_gap(LogletOffset::new(3), LogletOffset::new(7));
+            tx.send(Ok((trim_gap, MemoryLease::unlinked())))
+                .await
+                .unwrap();
+        };
+        tokio::join!(repair.replicate(&mut rx, &mut digests), read_stream);
+
+        assert_eq!(LogletOffset::new(8), repair.digests.start_offset());
         assert!(repair.digests.is_finished());
     }
 }
