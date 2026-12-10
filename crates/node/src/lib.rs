@@ -45,7 +45,7 @@ use restate_partition_store::PartitionStoreManager;
 use restate_service_client::initialize_gcp_federation_config;
 use restate_tracing_instrumentation::prometheus_metrics::Prometheus;
 use restate_types::cluster_marker::{ClusterMarker, ClusterValidationError};
-use restate_types::config::Configuration;
+use restate_types::config::{Configuration, FabricTlsOptions, ServerTlsOptions};
 use restate_types::errors::IntoMaybeRetryable;
 use restate_types::health::NodeStatus;
 use restate_types::live::Live;
@@ -53,6 +53,7 @@ use restate_types::live::LiveLoadExt;
 use restate_types::logs::metadata::{Logs, LogsConfiguration, ProviderConfiguration, ProviderKind};
 use restate_types::logs::{self, RecordCache};
 use restate_types::metadata::{GlobalMetadata, Precondition};
+use restate_types::net::address::{AdvertisedAddress, ListenerPort};
 use restate_types::net::listener::AddressBook;
 use restate_types::nodes_config::{
     ClusterFeature, ClusterFingerprint, NodeConfig, NodesConfiguration, Role,
@@ -70,6 +71,39 @@ use crate::init::NodeInit;
 use crate::network_server::NetworkServer;
 use crate::query::{QueryEngineBuilder, QueryServices};
 use crate::roles::{AdminRole, IngressRole, WorkerRole};
+
+fn build_listener_tls<P: ListenerPort>(
+    section: &'static str,
+    listener: &'static str,
+    tls: &ServerTlsOptions,
+    shared: Option<&FabricTlsOptions>,
+    advertised: &AdvertisedAddress<P>,
+) -> Result<Option<restate_core::network::net_util::ListenerTls>, anyhow::Error> {
+    use restate_core::network::net_util::ListenerTls;
+    use restate_core::network::tls::{ServerTlsSpec, TlsServerConfig, spawn_server_reloader};
+
+    let Some(resolved) = tls.resolve(section, shared)? else {
+        return Ok(None);
+    };
+    resolved.validate_advertised_address(advertised)?;
+    let spec = ServerTlsSpec {
+        listener,
+        cert_file: resolved.cert_file,
+        key_file: resolved.key_file,
+        ca_files: resolved.ca_files,
+        require_client_auth: resolved.require_client_auth,
+        allowed_subject_names: resolved.allowed_subject_names,
+        refresh_interval: *resolved.refresh_interval,
+        alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    };
+    let server_config = TlsServerConfig::from_spec(&spec)?;
+    spawn_server_reloader(spec, &server_config)?;
+    Ok(Some(ListenerTls::new(
+        server_config,
+        resolved.mode,
+        listener,
+    )))
+}
 
 #[derive(Debug, thiserror::Error, CodedError)]
 pub enum Error {
@@ -255,6 +289,31 @@ impl Node {
             .map_err(BuildError::InvalidConfiguration)?;
         server_builder.set_tls(listener_tls);
 
+        let ingress_tls = if config.has_role(Role::HttpIngress) {
+            build_listener_tls(
+                "ingress.tls",
+                "ingress",
+                &config.ingress.tls,
+                config.common.raw_tls(),
+                &config.ingress.advertised_address(&address_book),
+            )
+            .map_err(BuildError::InvalidConfiguration)?
+        } else {
+            None
+        };
+        let admin_tls = if config.has_role(Role::Admin) {
+            build_listener_tls(
+                "admin.tls",
+                "admin",
+                &config.admin.tls,
+                config.common.raw_tls(),
+                &config.admin.advertised_address(&address_book),
+            )
+            .map_err(BuildError::InvalidConfiguration)?
+        } else {
+            None
+        };
+
         let (metadata_store_role, metadata_store_client) = if config.has_role(Role::MetadataServer)
         {
             restate_metadata_server::create_metadata_server_and_client(
@@ -409,6 +468,7 @@ impl Node {
                 metadata.updateable_schema(),
                 metadata.updateable_partition_table(),
                 PartitionRouting::new(replica_set_states.clone(), tc.clone()),
+                ingress_tls,
             ))
         } else {
             None
@@ -450,6 +510,7 @@ impl Node {
                     query_engine,
                     cluster_state_refresher,
                     local_rule_book_observer,
+                    admin_tls,
                 )
                 .await?,
             )

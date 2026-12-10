@@ -20,7 +20,7 @@ use crate::config::{DEFAULT_MESSAGE_SIZE_LIMIT, IngestionOptions, NetworkingOpti
 use crate::net::address::{AdvertisedAddress, BindAddress, HttpIngressPort};
 use crate::net::listener::AddressBook;
 
-use super::{CommonOptions, KafkaClusterOptions, ListenerOptions};
+use super::{CommonOptions, KafkaClusterOptions, ListenerOptions, ServerTlsOptions};
 
 /// # Ingestion API options
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +172,16 @@ pub struct IngressOptions {
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub detailed_request_metrics: bool,
 
+    /// # TLS configuration for the ingress listener
+    ///
+    /// Inherits `cert-file` and `key-file` from `[tls]` when unset. Client authentication and
+    /// its allow-list are never inherited.
+    ///
+    /// Since v1.9.0
+    #[serde(default, skip_serializing_if = "ServerTlsOptions::is_default")]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub tls: ServerTlsOptions,
+
     /// # Ingestion Options
     ///
     /// Settings for the ingestion client
@@ -272,6 +282,7 @@ impl Default for IngressOptions {
             advertised_ingress_endpoint: None,
             request_size_limit: None,
             detailed_request_metrics: false,
+            tls: ServerTlsOptions::default(),
             ingestion: IngestionOptions::default(),
             ingestion_api: IngestionApiOptions::default(),
         }
