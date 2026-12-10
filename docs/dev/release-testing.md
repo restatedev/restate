@@ -15,7 +15,7 @@ Use this checklist to prepare testing for a major/minor release. Tailor the task
 | [CI](../../.github/workflows/ci.yml) | Build, unit/integration tests, SDK integration tests, and E2E tests pass for the candidate. Review relevant non-blocking failures and exclusions too. |
 | [Jepsen](https://github.com/restatedev/jepsen/actions) | Consistency and fault-tolerance tests pass. Runs are scheduled nightly in that repository; use the [workflow inputs](https://github.com/restatedev/jepsen/blob/main/.github/workflows/jepsen.yml) to select the candidate for release testing. |
 | [E2E verification runner](https://github.com/restatedev/e2e-verification-runner/actions) | Correctness and upgrade/downgrade tests pass with the intended candidate, baseline versions, and configuration. |
-| [Long-lived load tests](https://github.com/restatedev/internal/blob/main/labs/lab-environment-long-lived-ec2/README.md) | Update the environment to the candidate, check for degradation over time, and compare performance and resource use with the previous release. |
+| Long-running load tests | The long-running environment runs on Restate Cloud's runtime-testing BYOC offering, in Restate's shared internal Cloud account; the umbrella issue has its account and environment ids. It follows `main` by default: pin it to the candidate, check for degradation over time, and compare performance and resource use with the previous release. |
 
 For compatibility tests, use the latest supported patch of the previous minor release and any additional versions needed to exercise compatibility boundaries. Check both `RESTATE_RELEASED_CONTAINER_IMAGE` in the [runner script](https://github.com/restatedev/e2e-verification-runner/blob/main/scripts/run-verification.sh) and overrides in the [workflow matrices](https://github.com/restatedev/e2e-verification-runner/tree/main/.github/workflows).
 
@@ -53,7 +53,11 @@ Use automated results where they cover the scenario; test the remaining gaps. Ex
 
 - In Restate Cloud, test the candidate with the UI, load, and introspection queries, and [restore a Cloud control plane snapshot](https://github.com/restatedev/restate-cloud/blob/main/scripts/restate-upgrade-test/README.md).
 - With the [Kubernetes operator](https://github.com/restatedev/restate-operator), check deployment, upgrade, scaling, and recovery.
-- Check existing probes, dashboards, and operational queries after upgrade.
+- Check probes, dashboards, alerts, operational queries, and Restate Cloud's tooling and automation against the candidate's breaking changes and changed defaults. Prepare the changes they need before the release.
+- Work out the configuration Restate Cloud runs the release with: changes per cluster profile, which experimental features to enable, and how existing environments move to it. Decide on features that prevent a rollback at the end of testing.
+- List the new features Restate Cloud should use once the release is rolled out, such as new operational commands, metrics and alerts. This is follow-up work for the Cloud team, not a test.
+
+The [Restate Cloud runbook for adopting a Restate release](https://github.com/restatedev/restate-cloud/blob/main/docs/runbooks/adopting-a-restate-release.md) describes these three tasks.
 
 ### Time-boxed Claude/Codex Exploration
 
@@ -62,7 +66,7 @@ Use automated results where they cover the scenario; test the remaining gaps. Ex
 
 ## Tracking the Release Tests
 
-1. Create an umbrella issue titled **Testing Restate X.Y** and link it to the release milestone.
+1. Create an umbrella issue titled **Testing Restate X.Y** in `restatedev/internal` and add it to the release project. Keep internal details out of the tasks in public repositories, and link the tasks in this repository to the release milestone.
 2. Use the suites and checklist above to create tasks, adding release-specific feature and automation tasks. Assign an owner to each; group related checks where useful.
 3. Report the scenario, environment/version, and outcome in a short comment. An automated run link is enough if it contains that information. Link bugs and include reproduction details for failures.
 4. Before release, check that applicable tests passed and release-blocking findings are resolved. Note any skipped checks or deferred automation in the issue.

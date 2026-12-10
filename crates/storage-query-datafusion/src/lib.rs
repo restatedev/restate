@@ -70,6 +70,7 @@ use datafusion::arrow::ipc::writer::DictionaryTracker;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
 use datafusion::physical_plan::PhysicalExpr;
 use prost::Message;
 
@@ -101,8 +102,11 @@ pub(crate) fn decode_schema(ipc_bytes: &[u8]) -> anyhow::Result<Schema> {
 }
 
 pub(crate) fn encode_expr(expr: &Arc<dyn PhysicalExpr>) -> Result<Vec<u8>, DataFusionError> {
+    // Dynamic filters serialize as their parts, whose columns refer to the join input rather
+    // than to the scan schema the receiver decodes against. Send their current value instead.
+    let expr = snapshot_physical_expr(Arc::clone(expr))?;
     let node = datafusion_proto::physical_plan::to_proto::serialize_physical_expr(
-        expr,
+        &expr,
         &datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec {},
     )?;
 

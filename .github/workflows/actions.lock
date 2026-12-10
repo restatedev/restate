@@ -11,10 +11,10 @@ workflows:
         - 'docker/setup-docker-action@v4.7.0'
         - 'dtolnay/rust-toolchain@master'
         - 'extractions/setup-just@v3.1.0'
+        - 'namespacelabs/nscloud-cache-action@v1.7.0'
         - 'restatedev/e2e@main'
         - 'taiki-e/install-action@v2.88.0'
         - 'warpbuilds/cache@v1.4.13'
-        - 'warpbuilds/rust-cache@v2.9.1'
     '.github/workflows/cla.yml':
         - 'actions/create-github-app-token@v3.3.0'
         - 'contributor-assistant/github-action@v2.6.1'
@@ -61,8 +61,8 @@ workflows:
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'
         - 'extractions/setup-just@v2.0.0'
+        - 'namespacelabs/nscloud-cache-action@v1.7.0'
         - 'taiki-e/install-action@v2.88.0'
-        - 'warpbuilds/rust-cache@v2.9.1'
     '.github/workflows/helm.yml':
         - 'actions/checkout@v4.4.0'
         - 'appany/helm-oci-chart-releaser@v0.4.2'
@@ -233,6 +233,11 @@ dependencies:
         commit: 'sha1-ed408507eac070d1f99cc633dbcf757c94c7933a'
         owner_id: 124156
         repo_id: 743626948
+    'namespacelabs/nscloud-cache-action@v1.7.0':
+        ref: 'v1.7.0'
+        commit: 'sha1-1124a6f3ce44e5cf84cc22111530961f4d2a15f9'
+        owner_id: 90391633
+        repo_id: 661707400
     'pullfrog/pullfrog@v0.1.110':
         ref: 'v0.1.110'
         commit: 'sha1-895164fc90f5c493e72693c919c6cf269af158eb'

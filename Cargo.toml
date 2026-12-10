@@ -31,7 +31,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.8.2-rc.1"
+version = "1.8.2-rc.2"
 authors = ["restate.dev"]
 edition = "2024"
 rust-version = "1.100.0"
@@ -313,6 +313,45 @@ path = "workspace-hack"
 # The fixes are based on rust-sasl v0.1.22.
 # Todo: Upstream changes and get rid of patch
 sasl2-sys = { git = "https://github.com/restatedev/rust-sasl", rev = "d3e87c54e87327ddbd226881d7546ab7696bf683" }
+
+# DataFusion is pinned to a branch-56 commit for apache/datafusion#28132. In 56.0.0, FilterExec
+# statistics deduplicate IN-list values in quadratic time, so V2 planning of a query with a
+# few thousand literals blocks a tokio worker for seconds and the node's peers mark it dead.
+#
+# Remove this patch once a 56.x release on crates.io includes the fix.
+datafusion = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-catalog = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-catalog-listing = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-common = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-common-runtime = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-datasource = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-datasource-arrow = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-datasource-csv = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-datasource-json = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-doc = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-execution = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-expr = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-expr-common = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-functions = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-functions-aggregate = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-functions-aggregate-common = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-functions-nested = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-functions-table = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-functions-window = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-functions-window-common = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-macros = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-optimizer = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-physical-expr = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-physical-expr-adapter = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-physical-expr-common = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-physical-optimizer = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-physical-plan = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-proto = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-proto-common = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-proto-models = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-pruning = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-session = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
+datafusion-sql = { git = "https://github.com/apache/datafusion", rev = "7fcfb8f22355995dfd5cf214e965e01f02a1d383" }
 
 [profile.release]
 opt-level = 3

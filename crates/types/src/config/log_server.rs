@@ -17,7 +17,10 @@ use tracing::warn;
 
 use restate_util_bytecount::NonZeroByteCount;
 
-use super::{BackgroundWorkBudget, CommonOptions, RocksDbCompaction, RocksDbOptions};
+use super::{
+    BackgroundWorkBudget, CommonOptions, RocksDbCompaction, RocksDbCompression,
+    RocksDbCompressionType, RocksDbOptions,
+};
 
 const MIN_ROCKSDB_MEMORY: NonZeroByteCount =
     NonZeroByteCount::new(NonZeroUsize::new(32 * 1024 * 1024).unwrap());
@@ -61,6 +64,40 @@ pub struct LogServerOptions {
 
     /// Disable fsync of WAL on every batch
     rocksdb_disable_wal_fsync: bool,
+
+    /// # WAL bytes per sync
+    ///
+    /// With `rocksdb-disable-wal-fsync`, appended records stay in the OS page cache until the
+    /// kernel writes them back (once they're older than `vm.dirty_expire_centisecs`, 30 s by
+    /// default on Linux) or a flush syncs the WAL. A crash of the process loses none of them, but a
+    /// crash or power loss of the machine loses what wasn't written back yet. A flush may also
+    /// first have to sync several memtables' worth of WAL.
+    ///
+    /// This option asks the OS to start writing the WAL to disk each time this many bytes have
+    /// been appended since the last request (RocksDB's `wal_bytes_per_sync`, issued as
+    /// `sync_file_range`). RocksDB leaves the most recent 1 MiB out of these requests, so the
+    /// window of records a machine crash can lose narrows to about this many bytes plus 1 MiB, and
+    /// the cost of writing the WAL is spread out over time instead of paid in bursts at flushes.
+    /// It doesn't make appends durable: it doesn't wait for the writes, flush the disk's write
+    /// cache or sync file metadata.
+    ///
+    /// The cost moves to the appends: the requests come from the thread that appends records, so
+    /// when the OS throttles writeback, appends wait instead of flushes. On a disk shared with
+    /// compactions, where reads make the OS throttle writes, appends can get slower; it fits best
+    /// when the WAL has a device of its own (`rocksdb-wal-dir`).
+    ///
+    /// 1 MiB is a reasonable value on SSDs, EBS-like network volumes and HDDs alike: smaller values
+    /// add requests without narrowing the window by much, and larger ones make each request hold
+    /// up appends for longer.
+    ///
+    /// Has little effect when `rocksdb-disable-wal-fsync` is `false`, since every batch is
+    /// already synced.
+    ///
+    /// [default] unset: WAL writeback is left to the OS.
+    ///
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rocksdb_wal_bytes_per_sync: Option<NonZeroByteCount>,
 
     /// The maximum number of subcompactions to run in parallel.
     ///
@@ -288,7 +325,18 @@ pub struct LogServerOptions {
 
 impl LogServerOptions {
     pub fn apply_common(&mut self, common: &CommonOptions) {
-        self.rocksdb.apply_common(&common.rocksdb);
+        // Lz4 on every level, Zstd included: records are trimmed minutes after they're written, so
+        // little stays in the bottommost level, and RocksDB never moves a file down into a level
+        // with another compression. With Zstd there, every file reaching it would be rewritten.
+        let lz4 = RocksDbCompressionType::Lz4;
+        self.rocksdb.apply_common_with_default_compression(
+            &common.rocksdb,
+            RocksDbCompression {
+                l0: lz4,
+                middle: lz4,
+                bottommost: lz4,
+            },
+        );
         if self.rocksdb_memory_budget.is_none() {
             self.rocksdb_memory_budget = Some(
                 NonZeroByteCount::try_from(
@@ -321,6 +369,10 @@ impl LogServerOptions {
 
     pub fn rocksdb_disable_wal_fsync(&self) -> bool {
         self.rocksdb_disable_wal_fsync
+    }
+
+    pub fn rocksdb_wal_bytes_per_sync(&self) -> Option<NonZeroByteCount> {
+        self.rocksdb_wal_bytes_per_sync
     }
 
     pub fn rocksdb_max_sub_compactions(&self) -> u32 {
@@ -476,6 +528,7 @@ impl Default for LogServerOptions {
             rocksdb_wal_dir: None,
             rocksdb_disable_wal: false,
             rocksdb_disable_wal_fsync: false,
+            rocksdb_wal_bytes_per_sync: None,
             rocksdb_disable_paranoid_checks: false,
             rocksdb_enable_blob_separation: false,
             rocksdb_blob_min_size: None,

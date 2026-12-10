@@ -32,7 +32,7 @@ use crate::commands::profile::sections::is_reserved;
 pub const CONFIG_FILENAME: &str = "config.toml";
 
 /// Where the current profile was saved before it moved to `[global] profile` of the config
-/// file. Still read when that key is absent, deleted on the next write.
+/// file. Still read when that key is absent; the next write moves its profile into the key.
 pub const LEGACY_PROFILE_FILENAME: &str = "environment";
 /// The key of the config file's `[global]` section naming the current profile.
 pub const PROFILE_KEY: &str = "profile";
@@ -394,8 +394,8 @@ impl CliEnv {
         .await
     }
 
-    /// The config file as a TOML document, empty when there is none yet.
-    pub fn load_config_document(&self) -> Result<DocumentMut> {
+    /// The config file as a TOML document, as it is on disk; empty when there is none yet.
+    pub fn read_config_document(&self) -> Result<DocumentMut> {
         let config_data = if self.config_file.is_file() {
             std::fs::read_to_string(self.config_file.as_path())
                 .with_context(|| format!("Failed to read {}", self.config_file.display()))?
@@ -405,6 +405,22 @@ impl CliEnv {
         config_data
             .parse::<DocumentMut>()
             .with_context(|| format!("Failed to parse {} as TOML", self.config_file.display()))
+    }
+
+    /// The config document to change and write back: [`Self::read_config_document`], with a
+    /// current profile still saved in the legacy `environment` file moved into
+    /// `[global] profile`, so that [`Self::write_config`], which deletes that file, keeps it.
+    pub fn load_config_document(&self) -> Result<DocumentMut> {
+        let mut doc = self.read_config_document()?;
+        let has_profile = doc
+            .get("global")
+            .and_then(|global| global.get(PROFILE_KEY))
+            .and_then(|profile| profile.as_str())
+            .is_some_and(|name| !name.trim().is_empty());
+        if !has_profile && let Some(name) = legacy_saved_profile(&self.legacy_profile_file)? {
+            set_saved_profile(&mut doc, Some(&name));
+        }
+        Ok(doc)
     }
 
     /// The profile saved as the current one (`restate profile use`), if any.
@@ -583,15 +599,18 @@ fn saved_profile(config_file: &Path, legacy_file: &Path) -> Result<Option<String
             return Ok(Some(saved.to_owned()));
         }
     }
-    if legacy_file.is_file() {
-        let saved = std::fs::read_to_string(legacy_file)
-            .with_context(|| format!("Failed to read {}", legacy_file.display()))?;
-        let saved = saved.trim();
-        if !saved.is_empty() {
-            return Ok(Some(saved.to_owned()));
-        }
+    legacy_saved_profile(legacy_file)
+}
+
+/// The profile saved in the legacy `environment` file, if any.
+fn legacy_saved_profile(legacy_file: &Path) -> Result<Option<String>> {
+    if !legacy_file.is_file() {
+        return Ok(None);
     }
-    Ok(None)
+    let saved = std::fs::read_to_string(legacy_file)
+        .with_context(|| format!("Failed to read {}", legacy_file.display()))?;
+    let saved = saved.trim();
+    Ok((!saved.is_empty()).then(|| saved.to_owned()))
 }
 
 #[cfg(not(windows))]
@@ -883,6 +902,39 @@ mod tests {
         let cli_env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
         assert_eq!(cli_env.profile, Profile::new("new-var"));
         assert_eq!(cli_env.profile_source.to_string(), "$RESTATE_PROFILE");
+    }
+
+    #[test]
+    fn writing_the_config_keeps_the_profile_of_the_legacy_file() {
+        let (home, os_env) = home_with(&format!("{STAGING}\n[other]\n[third]\n"));
+        let legacy_file = home.path().join(LEGACY_PROFILE_FILENAME);
+        std::fs::write(&legacy_file, "staging\n").unwrap();
+        let load = || CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
+
+        // Any write that leaves the current profile alone (`restate cloud login` keeping it,
+        // `restate profile add`, removing another profile) moves it into the config file.
+        let cli_env = load();
+        let mut doc = cli_env.load_config_document().unwrap();
+        doc.remove("other");
+        cli_env.write_config(&doc.to_string()).unwrap();
+        assert!(!legacy_file.exists());
+        let cli_env = load();
+        assert_eq!(cli_env.profile, Profile::new("staging"));
+        assert!(cli_env.warnings.is_empty());
+
+        // Removing the current profile still clears it.
+        std::fs::write(&legacy_file, "third\n").unwrap();
+        std::fs::write(
+            home.path().join(CONFIG_FILENAME),
+            format!("{STAGING}\n[third]\n"),
+        )
+        .unwrap();
+        let cli_env = load();
+        let mut doc = cli_env.load_config_document().unwrap();
+        doc.remove("third");
+        set_saved_profile(&mut doc, None);
+        cli_env.write_config(&doc.to_string()).unwrap();
+        assert_eq!(load().saved_profile().unwrap(), None);
     }
 
     #[tokio::test]

@@ -150,7 +150,9 @@ pub struct RocksDbOptions {
     /// the last one that holds data, holds most of a database's data. Lz4 uses little CPU; Zstd
     /// writes smaller files at a higher CPU cost.
     ///
-    /// Default: `"lz4,lz4,zstd"`
+    /// Default: `"lz4,lz4,zstd"`, and `"lz4"` for the log-server, whose records are trimmed soon
+    /// after they're written: with the same compression on every level, compaction moves its files
+    /// down without rewriting them. A value set in the common section applies to the log-server too.
     ///
     /// Takes effect on restart and applies to SST files written from then on: existing files keep
     /// their compression until compaction rewrites them.
@@ -186,6 +188,17 @@ pub enum RocksDbLogLevel {
 
 impl RocksDbOptions {
     pub fn apply_common(&mut self, common: &RocksDbOptions) {
+        self.apply_common_with_default_compression(common, RocksDbCompression::default());
+    }
+
+    /// [`Self::apply_common`] for a database whose compression defaults to `default_compression`
+    /// instead of [`RocksDbCompression::default`], unless the common section sets
+    /// `rocksdb-compression`.
+    pub fn apply_common_with_default_compression(
+        &mut self,
+        common: &RocksDbOptions,
+        default_compression: RocksDbCompression,
+    ) {
         if self.rocksdb_disable_direct_io_for_reads.is_none() {
             self.rocksdb_disable_direct_io_for_reads =
                 Some(common.rocksdb_disable_direct_io_for_reads());
@@ -235,9 +248,10 @@ impl RocksDbOptions {
         if self.rocksdb_disable_wal_compression.is_none() {
             self.rocksdb_disable_wal_compression = Some(common.rocksdb_disable_wal_compression());
         }
-        self.fold_deprecated_l0_l1_compression(common.rocksdb_compression());
+        let inherited = common.rocksdb_compression.unwrap_or(default_compression);
+        self.fold_deprecated_l0_l1_compression(inherited);
         if self.rocksdb_compression.is_none() {
-            self.rocksdb_compression = Some(common.rocksdb_compression());
+            self.rocksdb_compression = Some(inherited);
         }
     }
 
@@ -743,7 +757,8 @@ mod tests {
         );
     }
 
-    /// Each database section inherits `rocksdb-compression` unless it sets it, and the deprecated
+    /// Each database section inherits `rocksdb-compression` unless it sets it, the log-server
+    /// defaults to Lz4 on every level unless the common section sets it, and the deprecated
     /// `rocksdb-disable-l0-l1-compression = true` turns off L0 compression on top of that.
     #[test]
     fn sst_compression_inheritance_across_sections() -> anyhow::Result<()> {
@@ -762,7 +777,14 @@ mod tests {
         // config file, expected compression of worker.storage, log-server, metadata-server and
         // bifrost.local
         let cases = [
-            ("", [default; 4]),
+            ("", [default, lz4, default, default]),
+            // Set in the common section, the default applies to the log-server too.
+            ("rocksdb-compression = \"lz4,lz4,zstd\"", [default; 4]),
+            (
+                "[worker.storage]\nrocksdb-disable-l0-l1-compression = true\n\
+                 [log-server]\nrocksdb-disable-l0-l1-compression = true",
+                [default_without_l0, layout(Off, Lz4, Lz4), default, default],
+            ),
             (
                 "rocksdb-compression = [\"lz4\"]\n\
                  [worker.storage]\nrocksdb-compression = \"none, zstd, zstd\"",
