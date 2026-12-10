@@ -14,7 +14,7 @@ use tracing::{Instrument, debug, error, info, warn};
 
 use restate_core::network::{NetworkSender, Networking, Swimlane, TransportConnect};
 use restate_core::{Metadata, ShutdownError, TaskCenterFutureExt};
-use restate_types::logs::{KeyFilter, LogletOffset, RecordCache, SequenceNumber, TailOffsetWatch};
+use restate_types::logs::{KeyFilter, LogletOffset, RecordCache, TailOffsetWatch};
 use restate_types::net::log_server::{GetDigest, LogServerRequestHeader};
 use restate_types::replicated_loglet::{LogNodeSetExt, ReplicatedLogletParams};
 
@@ -112,7 +112,10 @@ impl<T: TransportConnect> RepairTail<T> {
 
     pub async fn run(mut self) -> RepairTailResult {
         let metadata = Metadata::current();
-        if self.digests.is_finished() {
+        // The last offset to repair. The target tail never moves, so this holds for the
+        // whole task.
+        let Some(last_offset) = self.digests.under_repair().last() else {
+            debug_assert!(self.digests.is_finished());
             debug!(
                 loglet_id = %self.my_params.loglet_id,
                 known_global_tail = %self.known_global_tail.latest_offset(),
@@ -120,7 +123,7 @@ impl<T: TransportConnect> RepairTail<T> {
                 "Repair task completed, no records required repairing"
             );
             return RepairTailResult::Completed;
-        }
+        };
         let start = Instant::now();
         info!(
             loglet_id = %self.my_params.loglet_id,
@@ -142,7 +145,7 @@ impl<T: TransportConnect> RepairTail<T> {
                     self.known_global_tail.latest_offset(),
                 ),
                 from_offset: self.digests.start_offset(),
-                to_offset: self.digests.target_tail().prev(),
+                to_offset: last_offset,
             };
             get_digest_requests
                 .build_task()
@@ -258,7 +261,7 @@ impl<T: TransportConnect> RepairTail<T> {
             self.networking.clone(),
             KeyFilter::Any,
             self.digests.start_offset(),
-            Some(self.digests.target_tail().prev()),
+            Some(last_offset),
             self.known_global_tail.clone(),
             self.record_cache.clone(),
             /* move-beyond-global-tail = */ true,
@@ -324,7 +327,7 @@ impl<T: TransportConnect> RepairTail<T> {
             "Failed to repair the tail. The under-replicated region is from {} to {} [inclusive]. \
              {} records have been repaired during the process",
             self.digests.start_offset(),
-            self.digests.target_tail().prev(),
+            last_offset,
             self.digests.num_fixups(),
         );
         RepairTailResult::ReplicationFailed
