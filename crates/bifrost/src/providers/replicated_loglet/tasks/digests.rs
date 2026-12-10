@@ -401,7 +401,7 @@ impl Digests {
     }
 
     fn truncate_range(&mut self) {
-        if self.start_offset >= self.target_tail {
+        if self.under_repair().is_empty() {
             self.offsets_under_repair.clear();
         } else {
             self.offsets_under_repair = self.offsets_under_repair.split_off(&self.start_offset);

@@ -254,7 +254,7 @@ impl<T: TransportConnect> RepairTail<T> {
         // Keep reading responses from digest requests since it can assist moving the start_offset
         // during repair. In this case, we'll fast-forward and ignore replication for the updated
         // range, this might lead to some over-replication and that's fine.
-        // For every record between start_offset->target_tail.prev() we need to replicate enough
+        // For every record from start_offset to last_offset we need to replicate enough
         // copies to satisfy the write-quorum.
         //
         // Replication goes in the direction of "start_offset" towards the tail, one record at a
