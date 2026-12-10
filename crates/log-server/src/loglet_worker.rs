@@ -712,8 +712,9 @@ impl<S: LogStore> LogletWorker<S> {
             return;
         }
 
-        // Clip the trim point so it doesn't exceed local_tail - 1.
-        let clipped_trim_point = msg.trim_point.min(local.tail_offset().prev());
+        // Clip below the local tail, allowing INVALID when the local log is empty.
+        // prev() saturates at OLDEST, which would make trim equal to the empty tail.
+        let clipped_trim_point = msg.trim_point.min(local.tail_offset().prev_unchecked());
         let mut task = TrimStorageTask::new(self.loglet_id, clipped_trim_point, reciprocal);
 
         // If the durable trim point already covers this request, respond immediately.
@@ -1547,6 +1548,22 @@ mod tests {
         assert_that!(trimmed.status, eq(Status::Ok));
         assert_that!(trimmed.local_tail, eq(LogletOffset::OLDEST));
         assert_that!(trimmed.sealed, eq(false));
+
+        // Trimming an empty local log must not move trim to OLDEST or make
+        // recovery advance the tail past an offset that was never stored.
+        let recovered = log_store.load_loglet_state(LOGLET).await?;
+        assert_that!(
+            (
+                loglet_state.trim_point(),
+                recovered.trim_point(),
+                recovered.local_progress().tail_offset(),
+            ),
+            eq((
+                LogletOffset::INVALID,
+                LogletOffset::INVALID,
+                LogletOffset::OLDEST,
+            ))
+        );
 
         // let's store some records at offsets (5, 6)
         let (msg, msg_reply) = ServiceMessage::fake_rpc(
