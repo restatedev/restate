@@ -9,12 +9,15 @@
 // by the Apache License, Version 2.0.
 
 use std::fmt::Debug;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use metrics::{counter, gauge};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
@@ -27,13 +30,18 @@ use rustls::{
     ClientConfig, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
     SupportedCipherSuite,
 };
+use sha2::{Digest, Sha256};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{info, warn};
 use wildmatch::WildMatchPattern;
 use x509_parser::prelude::*;
 
+use restate_clock::WallClock;
 use restate_types::config::FabricTlsOptions;
 
+use crate::metric_definitions::{
+    TLS_CERT_EXPIRY_SECONDS, TLS_CERT_LAST_RELOAD_SECONDS, TLS_CERT_RELOAD_ERRORS_TOTAL,
+};
 use crate::{ShutdownError, TaskCenter, TaskId, TaskKind, cancellation_watcher};
 
 /// Protocol versions offered by Restate's TLS crypto policy.
@@ -126,10 +134,19 @@ pub struct ClientIdentityFiles<'a> {
     pub key_file: &'a Path,
 }
 
+/// One generation of rustls configurations. Fabric listeners keep the server and
+/// client configurations in a single bundle behind one `ArcSwap`, so a reload
+/// installs both in one atomic store and they can never disagree about the
+/// loaded certificate generation.
+struct TlsBundle {
+    server: Option<Arc<ServerConfig>>,
+    client: Option<Arc<ClientConfig>>,
+}
+
 /// Holds hot-swappable TLS material for outbound fabric connections.
 #[derive(Clone)]
 pub struct TlsClientConfig {
-    client_config: Arc<ArcSwap<ClientConfig>>,
+    bundle: Arc<ArcSwap<TlsBundle>>,
 }
 
 impl TlsClientConfig {
@@ -140,9 +157,30 @@ impl TlsClientConfig {
         ca_files: &[impl AsRef<Path>],
         allowed_subject_names: &[S],
     ) -> anyhow::Result<Self> {
-        let client = build_client_config(identity, ca_files, allowed_subject_names)?;
+        let (identity, ca_files) = match identity {
+            Some(identity) => (
+                Some(RawIdentity::read_blocking(
+                    identity.cert_file,
+                    identity.key_file,
+                )?),
+                ca_files.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+            ),
+            None => (
+                None,
+                ca_files.iter().map(|p| p.as_ref()).collect::<Vec<_>>(),
+            ),
+        };
+        let materials = RawTlsMaterials::read_blocking(identity, &ca_files)?;
+        let allowed: Vec<String> = allowed_subject_names
+            .iter()
+            .map(|n| n.as_ref().to_owned())
+            .collect();
+        let client = build_client_config(&materials, &allowed, &[b"h2".to_vec()])?;
         Ok(Self {
-            client_config: Arc::new(ArcSwap::from_pointee(client)),
+            bundle: Arc::new(ArcSwap::from_pointee(TlsBundle {
+                server: None,
+                client: Some(Arc::new(client)),
+            })),
         })
     }
 
@@ -158,7 +196,11 @@ impl TlsClientConfig {
     }
 
     fn client_config(&self) -> Arc<ClientConfig> {
-        self.client_config.load_full()
+        self.bundle
+            .load()
+            .client
+            .clone()
+            .expect("client TLS configuration is present in the bundle")
     }
 
     /// Returns a connector using the latest client TLS configuration.
@@ -178,96 +220,320 @@ impl TlsClientConfig {
     }
 }
 
-/// Holds a hot-swappable TLS configuration for inbound fabric connections.
+/// Everything needed to load, serve and hot-reload the TLS materials of one
+/// listener (fabric today; ingress/admin in later chunks).
+#[derive(Clone)]
+pub struct ServerTlsSpec {
+    /// Name used as the `listener` metric label and in logs.
+    pub listener: &'static str,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub ca_files: Vec<PathBuf>,
+    pub require_client_auth: bool,
+    pub allowed_subject_names: Vec<String>,
+    pub refresh_interval: Duration,
+    pub alpn_protocols: Vec<Vec<u8>>,
+}
+
+impl ServerTlsSpec {
+    pub fn from_fabric_options(opts: &FabricTlsOptions) -> Self {
+        Self {
+            listener: "fabric",
+            cert_file: opts.cert_file.clone(),
+            key_file: opts.key_file.clone(),
+            ca_files: opts.ca_files.clone(),
+            require_client_auth: opts.require_client_auth,
+            allowed_subject_names: opts.allowed_subject_names.clone(),
+            refresh_interval: *opts.refresh_interval,
+            alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        }
+    }
+}
+
+/// Shared, reloader-owned state for one [`TlsServerConfig`].
+struct TlsConfigState {
+    not_after: AtomicI64,
+    /// Digest of the materials currently served. Comparing digests avoids
+    /// rebuilding configurations when the files have not changed.
+    digest: Mutex<[u8; 32]>,
+}
+
+/// Holds a hot-swappable TLS configuration for inbound connections.
 #[derive(Clone)]
 pub struct TlsServerConfig {
-    server_config: Arc<ArcSwap<ServerConfig>>,
+    bundle: Arc<ArcSwap<TlsBundle>>,
+    state: Arc<TlsConfigState>,
+    listener: &'static str,
 }
 
 impl TlsServerConfig {
     pub fn new(opts: &FabricTlsOptions) -> anyhow::Result<Self> {
-        let server = build_server_config(opts)?;
-        Ok(Self {
-            server_config: Arc::new(ArcSwap::from_pointee(server)),
-        })
+        Self::from_spec(&ServerTlsSpec::from_fabric_options(opts))
+    }
+
+    pub fn from_spec(spec: &ServerTlsSpec) -> anyhow::Result<Self> {
+        let materials = RawTlsMaterials::read_blocking_for(spec, false)?;
+        Self::from_materials(spec, materials, false).map(|(server, _)| server)
+    }
+
+    /// Loads the fabric server and client configurations from a single read of
+    /// the certificate files and returns handles sharing one bundle, so every
+    /// reload swaps both configurations in one atomic store.
+    pub fn new_fabric_pair(opts: &FabricTlsOptions) -> anyhow::Result<(Self, TlsClientConfig)> {
+        let spec = ServerTlsSpec::from_fabric_options(opts);
+        let materials = RawTlsMaterials::read_blocking_for(&spec, true)?;
+        let (server, client) = Self::from_materials(&spec, materials, true)?;
+        let client = client.expect("fabric bundles always carry a client configuration");
+        Ok((server, client))
+    }
+
+    fn from_materials(
+        spec: &ServerTlsSpec,
+        materials: RawTlsMaterials,
+        with_client: bool,
+    ) -> anyhow::Result<(Self, Option<TlsClientConfig>)> {
+        let bundle = build_bundle(&materials, spec, with_client)?;
+        let not_after = materials.leaf_not_after()?;
+        let digest = materials.digest();
+        let shared = Arc::new(ArcSwap::from_pointee(bundle));
+
+        let config = Self {
+            bundle: Arc::clone(&shared),
+            state: Arc::new(TlsConfigState {
+                not_after: AtomicI64::new(not_after),
+                digest: Mutex::new(digest),
+            }),
+            listener: spec.listener,
+        };
+        config.record_loaded(not_after);
+        let client = with_client.then(|| TlsClientConfig { bundle: shared });
+        Ok((config, client))
+    }
+
+    /// Unix timestamp (seconds) at which the served leaf certificate expires.
+    pub fn not_after(&self) -> i64 {
+        self.state.not_after.load(Ordering::Relaxed)
+    }
+
+    /// Digest of the currently served TLS materials.
+    fn current_digest(&self) -> [u8; 32] {
+        *self.state.digest.lock().expect("digest mutex poisoned")
     }
 
     pub fn server_config(&self) -> Arc<ServerConfig> {
-        self.server_config.load_full()
+        self.bundle
+            .load()
+            .server
+            .clone()
+            .expect("server TLS configuration is present in the bundle")
     }
 
     pub fn tls_acceptor(&self) -> TlsAcceptor {
         TlsAcceptor::from(self.server_config())
     }
+
+    fn record_loaded(&self, not_after: i64) {
+        gauge!(TLS_CERT_EXPIRY_SECONDS, "listener" => self.listener).set(not_after as f64);
+        gauge!(TLS_CERT_LAST_RELOAD_SECONDS, "listener" => self.listener)
+            .set(WallClock::now_us() as f64 / 1_000_000.0);
+        if not_after < now_unix_secs() {
+            warn!(
+                listener = self.listener,
+                not_after, "Serving an expired TLS certificate; renew the certificate files"
+            );
+        }
+    }
 }
 
-/// Spawns a background task that periodically reloads the client and server
-/// TLS configurations from disk. The task is managed by the `TaskCenter` and
-/// is cancelled on system shutdown.
-pub fn spawn_reloader(
-    opts: FabricTlsOptions,
-    server_config: &TlsServerConfig,
-    client_config: &TlsClientConfig,
-    interval: Duration,
-) -> Result<TaskId, ShutdownError> {
-    let server_config = Arc::clone(&server_config.server_config);
-    let client_config = Arc::clone(&client_config.client_config);
+fn now_unix_secs() -> i64 {
+    (WallClock::now_us() / 1_000_000) as i64
+}
 
-    TaskCenter::spawn(
-        TaskKind::Background,
-        "fabric-tls-cert-reloader",
-        async move {
-            let mut cancelled = std::pin::pin!(cancellation_watcher());
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await; // skip first immediate tick
-            loop {
-                tokio::select! {
-                    _ = &mut cancelled => return Ok(()),
-                    _ = ticker.tick() => {}
-                }
-                let new_server = match build_server_config(&opts) {
-                    Ok(new_server) => new_server,
-                    Err(e) => {
-                        warn!("Failed to reload fabric TLS server certificates: {e}");
-                        continue;
-                    }
-                };
-                let new_client = match build_client_config(
-                    Some(ClientIdentityFiles {
-                        cert_file: &opts.cert_file,
-                        key_file: &opts.key_file,
-                    }),
-                    &opts.ca_files,
-                    &opts.allowed_subject_names,
-                ) {
-                    Ok(new_client) => new_client,
-                    Err(e) => {
-                        warn!("Failed to reload fabric TLS client certificates: {e}");
-                        continue;
-                    }
-                };
+/// PEM contents read from disk in one snapshot. Dropped as soon as the rustls
+/// configurations are built; the private key is never retained in memory.
+struct RawIdentity {
+    cert_file: PathBuf,
+    key_file: PathBuf,
+    cert_bytes: Vec<u8>,
+    key_bytes: Vec<u8>,
+}
 
-                server_config.store(Arc::new(new_server));
-                client_config.store(Arc::new(new_client));
-                info!("Fabric TLS server and client certificates reloaded");
+impl RawIdentity {
+    fn read_blocking(cert_file: &Path, key_file: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            cert_file: cert_file.to_owned(),
+            key_file: key_file.to_owned(),
+            cert_bytes: read_file_blocking(cert_file)?,
+            key_bytes: read_file_blocking(key_file)?,
+        })
+    }
+
+    async fn read(cert_file: &Path, key_file: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            cert_file: cert_file.to_owned(),
+            key_file: key_file.to_owned(),
+            cert_bytes: read_file(cert_file).await?,
+            key_bytes: read_file(key_file).await?,
+        })
+    }
+}
+
+struct RawTlsMaterials {
+    identity: Option<RawIdentity>,
+    ca_files: Vec<PathBuf>,
+    ca_bytes: Vec<Vec<u8>>,
+}
+
+impl RawTlsMaterials {
+    fn read_blocking(identity: Option<RawIdentity>, ca_files: &[&Path]) -> anyhow::Result<Self> {
+        let mut ca = Vec::with_capacity(ca_files.len());
+        for path in ca_files {
+            ca.push((path.to_path_buf(), read_file_blocking(path)?));
+        }
+        Ok(Self::assemble(identity, ca))
+    }
+
+    /// Reads a listener's materials. CA files are only read when they are
+    /// actually used: a server that does not require client auth (and does not
+    /// need a fabric client configuration) must not be blocked by an unused CA
+    /// path at startup or during rotation.
+    fn read_blocking_for(spec: &ServerTlsSpec, with_client: bool) -> anyhow::Result<Self> {
+        let identity = Some(RawIdentity::read_blocking(&spec.cert_file, &spec.key_file)?);
+        let ca_files: Vec<&Path> = if include_cas(spec, with_client) {
+            spec.ca_files.iter().map(PathBuf::as_path).collect()
+        } else {
+            Vec::new()
+        };
+        Self::read_blocking(identity, &ca_files)
+    }
+
+    async fn read(spec: &ServerTlsSpec, with_client: bool) -> anyhow::Result<Self> {
+        let identity = Some(RawIdentity::read(&spec.cert_file, &spec.key_file).await?);
+        let ca_paths: &[PathBuf] = if include_cas(spec, with_client) {
+            &spec.ca_files
+        } else {
+            &[]
+        };
+        let mut ca = Vec::with_capacity(ca_paths.len());
+        for path in ca_paths {
+            ca.push((path.clone(), read_file(path).await?));
+        }
+        Ok(Self::assemble(identity, ca))
+    }
+
+    fn assemble(identity: Option<RawIdentity>, ca: Vec<(PathBuf, Vec<u8>)>) -> Self {
+        let (ca_files, ca_bytes) = ca.into_iter().unzip();
+        Self {
+            identity,
+            ca_files,
+            ca_bytes,
+        }
+    }
+
+    /// Length-framed SHA-256 over every material that influences the built
+    /// configurations, so concatenation ambiguity cannot mask a change.
+    fn digest(&self) -> [u8; 32] {
+        fn frame(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+
+        let mut hasher = Sha256::new();
+        match &self.identity {
+            Some(identity) => {
+                hasher.update([1u8]);
+                frame(&mut hasher, &identity.cert_bytes);
+                frame(&mut hasher, &identity.key_bytes);
             }
-        },
-    )
+            None => {
+                hasher.update([0u8]);
+            }
+        }
+        hasher.update((self.ca_bytes.len() as u64).to_le_bytes());
+        for bytes in &self.ca_bytes {
+            frame(&mut hasher, bytes);
+        }
+        hasher.finalize().into()
+    }
+
+    /// Expiry timestamp of the leaf certificate in the snapshot.
+    fn leaf_not_after(&self) -> anyhow::Result<i64> {
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("TLS materials have no certificate"))?;
+        let certs = parse_certs(&identity.cert_file, &identity.cert_bytes)?;
+        let leaf = certs
+            .first()
+            .expect("parse_certs rejects empty certificate files");
+        let (_, cert) = X509Certificate::from_der(leaf.as_ref()).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to parse the leaf certificate in '{}': {e}",
+                identity.cert_file.display()
+            )
+        })?;
+        Ok(cert.tbs_certificate.validity().not_after.timestamp())
+    }
 }
 
-fn build_server_config(opts: &FabricTlsOptions) -> anyhow::Result<ServerConfig> {
-    let certs = load_certs(&opts.cert_file)?;
-    let key = load_private_key(&opts.key_file)?;
+fn read_file_blocking(path: &Path) -> anyhow::Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| anyhow::anyhow!("Failed to read '{}': {e}", path.display()))
+}
+
+async fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
+    tokio::fs::read(path)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to read '{}': {e}", path.display()))
+}
+
+/// CA files are needed for mTLS verification and for fabric client
+/// configurations; a plain server-only listener ignores them.
+fn include_cas(spec: &ServerTlsSpec, with_client: bool) -> bool {
+    spec.require_client_auth || with_client
+}
+
+/// Builds one generation of configurations from a single materials snapshot.
+fn build_bundle(
+    materials: &RawTlsMaterials,
+    spec: &ServerTlsSpec,
+    with_client: bool,
+) -> anyhow::Result<TlsBundle> {
+    let server = Arc::new(build_server_config(materials, spec)?);
+    let client = if with_client {
+        Some(Arc::new(build_client_config(
+            materials,
+            &spec.allowed_subject_names,
+            &[b"h2".to_vec()],
+        )?))
+    } else {
+        None
+    };
+    Ok(TlsBundle {
+        server: Some(server),
+        client,
+    })
+}
+
+/// Builds the rustls server configuration for `spec` from one materials snapshot.
+fn build_server_config(
+    materials: &RawTlsMaterials,
+    spec: &ServerTlsSpec,
+) -> anyhow::Result<ServerConfig> {
+    let identity = materials
+        .identity
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("TLS materials have no certificate identity"))?;
+    let certs = parse_certs(&identity.cert_file, &identity.cert_bytes)?;
+    let key = parse_private_key(&identity.key_file, &identity.key_bytes)?;
 
     let provider = Arc::new(crypto_provider());
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(PROTOCOL_VERSIONS)?;
 
-    let builder = if opts.require_client_auth {
+    let builder = if spec.require_client_auth {
         let mut root_store = RootCertStore::empty();
-        for ca_path in &opts.ca_files {
-            for cert in load_certs(ca_path)? {
+        for (path, bytes) in materials.ca_files.iter().zip(&materials.ca_bytes) {
+            for cert in parse_certs(path, bytes)? {
                 root_store.add(cert)?;
             }
         }
@@ -277,14 +543,14 @@ fn build_server_config(opts: &FabricTlsOptions) -> anyhow::Result<ServerConfig> 
         // Any list containing "*" matches every subject, so the verifier would
         // be pure overhead. An empty list is rejected by validate() when client
         // auth is on; tolerated here for direct construction in tests.
-        let ca_only_trust = opts.allowed_subject_names.is_empty()
-            || opts.allowed_subject_names.iter().any(|s| s == "*");
+        let ca_only_trust = spec.allowed_subject_names.is_empty()
+            || spec.allowed_subject_names.iter().any(|s| s == "*");
         if ca_only_trust {
             builder.with_client_cert_verifier(webpki_verifier)
         } else {
             let san_verifier = SubjectNameVerifier {
                 inner: webpki_verifier,
-                allowed_patterns: opts.allowed_subject_names.clone(),
+                allowed_patterns: spec.allowed_subject_names.clone(),
             };
             builder.with_client_cert_verifier(Arc::new(san_verifier))
         }
@@ -292,9 +558,221 @@ fn build_server_config(opts: &FabricTlsOptions) -> anyhow::Result<ServerConfig> 
         builder.with_no_client_auth()
     };
 
-    let mut config = builder.with_single_cert(certs, key)?;
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut config = builder.with_single_cert(certs, key).map_err(|e| {
+        anyhow::anyhow!(
+            "TLS certificate '{}' and private key '{}' are not a valid pair: {e}",
+            identity.cert_file.display(),
+            identity.key_file.display()
+        )
+    })?;
+    config.alpn_protocols.clone_from(&spec.alpn_protocols);
     Ok(config)
+}
+
+/// Shared reload logic for server-only and fabric (server + client) listeners.
+/// The reloader itself keeps no key material; every tick re-reads the files.
+struct TlsReloader {
+    spec: ServerTlsSpec,
+    server: TlsServerConfig,
+    /// Whether the shared bundle also carries a client configuration (fabric).
+    with_client: bool,
+}
+
+impl TlsReloader {
+    /// Performs one reload attempt. Returns `true` if new configurations were
+    /// built and installed, `false` if the on-disk materials were unchanged.
+    /// Errors are recorded in the reload-error metric and keep serving the
+    /// current configuration.
+    async fn reload_once(&self) -> anyhow::Result<bool> {
+        let mut snapshot = match self.read().await {
+            Ok(snapshot) => snapshot,
+            Err(e) => return self.fail(e),
+        };
+        if snapshot.1 == self.current_digest() {
+            self.touch_last_reload();
+            return Ok(false);
+        }
+
+        // A `..data` swap replaces tls.crt, tls.key and the CA files with
+        // separate renames. If the certificate changed while we were reading,
+        // the snapshot may mix two generations, so take a fresh one before
+        // building anything from it.
+        if self.snapshot_is_torn(&snapshot.0).await {
+            snapshot = match self.read().await {
+                Ok(snapshot) => snapshot,
+                Err(e) => return self.fail(e),
+            };
+            if snapshot.1 == self.current_digest() {
+                self.touch_last_reload();
+                return Ok(false);
+            }
+        }
+        let (materials, digest) = snapshot;
+
+        match self.rebuild_and_store(&materials, digest) {
+            Ok(()) => Ok(true),
+            Err(first_error) => {
+                // Retry once if the snapshot was still torn: a read landing
+                // between the tls.crt and tls.key renames sees a mismatched
+                // pair, and re-reading heals that instead of waiting a full
+                // refresh interval.
+                let (materials, digest) = match self.read().await {
+                    Ok(snapshot) => snapshot,
+                    Err(e) => return self.fail(e),
+                };
+                if digest == self.current_digest() {
+                    self.touch_last_reload();
+                    return Ok(false);
+                }
+                match self.rebuild_and_store(&materials, digest) {
+                    Ok(()) => Ok(true),
+                    Err(retry) => {
+                        self.record_error();
+                        warn!(
+                            listener = self.spec.listener,
+                            "Failed to reload TLS certificates (retried once): {first_error}; retry: {retry}"
+                        );
+                        Err(retry)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn read(&self) -> anyhow::Result<(RawTlsMaterials, [u8; 32])> {
+        let materials = RawTlsMaterials::read(&self.spec, self.with_client).await?;
+        let digest = materials.digest();
+        Ok((materials, digest))
+    }
+
+    /// True when the certificate file no longer matches the snapshot, i.e. a
+    /// rotation happened while the snapshot was being read.
+    async fn snapshot_is_torn(&self, materials: &RawTlsMaterials) -> bool {
+        let Some(identity) = &materials.identity else {
+            return false;
+        };
+        match read_file(&self.spec.cert_file).await {
+            Ok(current) => current != identity.cert_bytes,
+            // Let the re-read below surface the actual error.
+            Err(_) => true,
+        }
+    }
+
+    fn current_digest(&self) -> [u8; 32] {
+        self.server.current_digest()
+    }
+
+    fn touch_last_reload(&self) {
+        gauge!(TLS_CERT_LAST_RELOAD_SECONDS, "listener" => self.spec.listener)
+            .set(WallClock::now_us() as f64 / 1_000_000.0);
+    }
+
+    fn record_error(&self) {
+        counter!(TLS_CERT_RELOAD_ERRORS_TOTAL, "listener" => self.spec.listener).increment(1);
+    }
+
+    fn fail<T>(&self, error: anyhow::Error) -> anyhow::Result<T> {
+        self.record_error();
+        warn!(
+            listener = self.spec.listener,
+            "Failed to reload TLS certificates, keeping the current configuration: {error}"
+        );
+        Err(error)
+    }
+
+    /// Builds server and (for fabric) client configurations from the SAME
+    /// materials snapshot, then installs them with a single atomic store.
+    /// Nothing is stored unless every configuration built successfully.
+    fn rebuild_and_store(
+        &self,
+        materials: &RawTlsMaterials,
+        digest: [u8; 32],
+    ) -> anyhow::Result<()> {
+        let bundle = build_bundle(materials, &self.spec, self.with_client)?;
+        let not_after = materials.leaf_not_after()?;
+
+        let previous_not_after = self.server.not_after();
+        self.server.bundle.store(Arc::new(bundle));
+        *self
+            .server
+            .state
+            .digest
+            .lock()
+            .expect("digest mutex poisoned") = digest;
+        self.server
+            .state
+            .not_after
+            .store(not_after, Ordering::Relaxed);
+
+        self.server.record_loaded(not_after);
+        info!(
+            listener = self.spec.listener,
+            previous_not_after, not_after, "Reloaded TLS certificate"
+        );
+        Ok(())
+    }
+}
+
+fn spawn_reload_task(
+    task_name: String,
+    reloader: TlsReloader,
+    interval: Duration,
+) -> Result<TaskId, ShutdownError> {
+    TaskCenter::spawn(TaskKind::Background, task_name, async move {
+        let mut cancelled = std::pin::pin!(cancellation_watcher());
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // skip first immediate tick
+        loop {
+            tokio::select! {
+                _ = &mut cancelled => return Ok(()),
+                _ = ticker.tick() => {}
+            }
+            // Errors are logged and counted inside `reload_once`. Racing it
+            // against shutdown means an in-flight read never delays exit.
+            tokio::select! {
+                _ = &mut cancelled => return Ok(()),
+                _ = reloader.reload_once() => {}
+            }
+        }
+    })
+}
+
+/// Spawns the certificate hot-reloader for a server-only listener.
+pub fn spawn_server_reloader(
+    spec: ServerTlsSpec,
+    server_config: &TlsServerConfig,
+) -> Result<TaskId, ShutdownError> {
+    let task_name = format!("{}-tls-cert-reloader", spec.listener);
+    let reloader = TlsReloader {
+        spec,
+        server: server_config.clone(),
+        with_client: false,
+    };
+    let interval = reloader.spec.refresh_interval;
+    spawn_reload_task(task_name, reloader, interval)
+}
+
+/// Spawns the certificate hot-reloader for fabric TLS. Server and client
+/// configurations share one bundle, so a reload installs both atomically.
+pub fn spawn_fabric_reloader(
+    opts: FabricTlsOptions,
+    server_config: &TlsServerConfig,
+    client_config: &TlsClientConfig,
+) -> Result<TaskId, ShutdownError> {
+    debug_assert!(
+        Arc::ptr_eq(&server_config.bundle, &client_config.bundle),
+        "fabric server and client configurations must share one bundle"
+    );
+    let spec = ServerTlsSpec::from_fabric_options(&opts);
+    let task_name = format!("{}-tls-cert-reloader", spec.listener);
+    let reloader = TlsReloader {
+        spec,
+        server: server_config.clone(),
+        with_client: true,
+    };
+    let interval = reloader.spec.refresh_interval;
+    spawn_reload_task(task_name, reloader, interval)
 }
 
 /// Returns true if the certificate's Subject Common Name (CN) or any Subject
@@ -501,15 +979,15 @@ impl ServerCertVerifier for SubjectNameServerVerifier {
     }
 }
 
-fn build_client_config<S: AsRef<str>>(
-    identity: Option<ClientIdentityFiles<'_>>,
-    ca_files: &[impl AsRef<Path>],
-    allowed_subject_names: &[S],
+fn build_client_config(
+    materials: &RawTlsMaterials,
+    allowed_subject_names: &[String],
+    alpn_protocols: &[Vec<u8>],
 ) -> anyhow::Result<ClientConfig> {
     let provider = Arc::new(crypto_provider());
     let mut root_store = RootCertStore::empty();
-    for ca_path in ca_files {
-        for cert in load_certs(ca_path.as_ref())? {
+    for (path, bytes) in materials.ca_files.iter().zip(&materials.ca_bytes) {
+        for cert in parse_certs(path, bytes)? {
             root_store.add(cert)?;
         }
     }
@@ -527,10 +1005,7 @@ fn build_client_config<S: AsRef<str>>(
     } else {
         Arc::new(SubjectNameServerVerifier {
             inner: webpki_verifier,
-            allowed_patterns: allowed_subject_names
-                .iter()
-                .map(|name| name.as_ref().to_owned())
-                .collect(),
+            allowed_patterns: allowed_subject_names.to_vec(),
         })
     };
 
@@ -539,31 +1014,27 @@ fn build_client_config<S: AsRef<str>>(
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
-    let mut config = match identity {
-        Some(ClientIdentityFiles {
-            cert_file,
-            key_file,
-        }) => {
-            let certs = load_certs(cert_file)?;
-            let key = load_private_key(key_file)?;
+    let mut config = match &materials.identity {
+        Some(identity) => {
+            let certs = parse_certs(&identity.cert_file, &identity.cert_bytes)?;
+            let key = parse_private_key(&identity.key_file, &identity.key_bytes)?;
             builder.with_client_auth_cert(certs, key).map_err(|e| {
                 anyhow::anyhow!(
                     "Client certificate '{}' and key '{}' are not a valid pair: {e}",
-                    cert_file.display(),
-                    key_file.display()
+                    identity.cert_file.display(),
+                    identity.key_file.display()
                 )
             })?
         }
         None => builder.with_no_client_auth(),
     };
-    config.alpn_protocols = vec![b"h2".to_vec()];
+    config.alpn_protocols = alpn_protocols.to_vec();
 
     Ok(config)
 }
 
-fn load_certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let certs: Vec<_> = CertificateDer::pem_file_iter(path)
-        .map_err(|e| anyhow::anyhow!("Failed to open cert file '{}': {e}", path.display()))?
+fn parse_certs(path: &Path, pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow::anyhow!("Failed to parse certs from '{}': {e}", path.display()))?;
     if certs.is_empty() {
@@ -572,9 +1043,19 @@ fn load_certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     Ok(certs)
 }
 
-fn load_private_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
-    PrivateKeyDer::from_pem_file(path)
+fn parse_private_key(path: &Path, pem: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
+    PrivateKeyDer::from_pem_slice(pem)
         .map_err(|e| anyhow::anyhow!("No private key found in '{}': {e}", path.display()))
+}
+
+#[cfg(test)]
+fn load_certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
+    parse_certs(path, &read_file_blocking(path)?)
+}
+
+#[cfg(test)]
+fn load_private_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
+    parse_private_key(path, &read_file_blocking(path)?)
 }
 
 #[cfg(test)]
@@ -621,7 +1102,7 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
         assert_eq!(certs.len(), 1);
 
         let err = load_certs(Path::new("/nonexistent/cert.pem")).unwrap_err();
-        assert!(err.to_string().contains("Failed to open"));
+        assert!(err.to_string().contains("Failed to read"));
 
         let empty_file = write_temp_file("");
         let err = load_certs(empty_file.path()).unwrap_err();
@@ -631,7 +1112,7 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
         load_private_key(key_file.path()).unwrap();
 
         let err = load_private_key(Path::new("/nonexistent/key.pem")).unwrap_err();
-        assert!(err.to_string().contains("No private key"));
+        assert!(err.to_string().contains("Failed to read"));
 
         let no_key_file = write_temp_file("not a pem file at all\n");
         let err = load_private_key(no_key_file.path()).unwrap_err();
@@ -1060,6 +1541,444 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
                 .negotiated_key_exchange_group()
                 .map(|group| group.name()),
             Some(NamedGroup::X25519)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // ServerTlsSpec / TlsServerConfig startup and hot-reload tests.
+    // ------------------------------------------------------------------
+
+    struct TestDir {
+        dir: std::path::PathBuf,
+        _tempdir: tempfile::TempDir,
+    }
+
+    impl TestDir {
+        fn new() -> Self {
+            let tempdir = restate_test_util::tempdir().expect("tempdir");
+            Self {
+                dir: tempdir.path().to_path_buf(),
+                _tempdir: tempdir,
+            }
+        }
+
+        fn write(&self, name: &str, contents: &str) -> PathBuf {
+            let path = self.dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path
+        }
+
+        fn spec(&self, cert: &Path, key: &Path, ca: &Path) -> ServerTlsSpec {
+            ServerTlsSpec {
+                listener: "test",
+                cert_file: cert.to_path_buf(),
+                key_file: key.to_path_buf(),
+                ca_files: vec![ca.to_path_buf()],
+                require_client_auth: false,
+                allowed_subject_names: vec![],
+                refresh_interval: Duration::from_secs(1),
+                alpn_protocols: vec![b"h2".to_vec()],
+            }
+        }
+    }
+
+    struct Pki {
+        ca: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+    }
+
+    impl Pki {
+        fn new() -> Self {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            let key = rcgen::KeyPair::generate().unwrap();
+            Self {
+                ca: rcgen::CertifiedIssuer::self_signed(params, key).unwrap(),
+            }
+        }
+
+        fn leaf(&self, _cn: &str) -> (String, String) {
+            let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &self.ca).unwrap();
+            (cert.pem(), key.serialize_pem())
+        }
+
+        fn ca_pem(&self) -> String {
+            self.ca.pem()
+        }
+
+        /// Leaf certificate whose validity window already ended.
+        fn expired_leaf(&self) -> (String, String) {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &self.ca).unwrap();
+            (cert.pem(), key.serialize_pem())
+        }
+    }
+
+    /// Digest of the materials currently served by `config`.
+    fn served_digest(config: &TlsServerConfig) -> [u8; 32] {
+        config.current_digest()
+    }
+
+    /// Catches: accepting missing/garbage/mismatched materials at startup
+    /// (startup must fail with the offending path), and rejecting expired
+    /// certificates at startup (must warn and serve them instead).
+    #[tokio::test]
+    async fn startup_validates_materials_and_tolerates_expired_cert() {
+        let pki = Pki::new();
+        let dir = TestDir::new();
+        let ca = dir.write("ca.pem", &pki.ca_pem());
+        let (cert_pem, key_pem) = pki.leaf("node");
+        let cert = dir.write("tls.crt", &cert_pem);
+        let key = dir.write("tls.key", &key_pem);
+
+        let spec = dir.spec(&cert, &key, &ca);
+        TlsServerConfig::from_spec(&spec).expect("valid materials must load");
+
+        // Server-only listeners without client auth never read the CA files, so
+        // a stale/unmounted CA path must not block startup or rotation.
+        let mut unused_ca = dir.spec(&cert, &key, &dir.dir.join("absent-ca.pem"));
+        assert!(!unused_ca.require_client_auth);
+        let unused_ca_server =
+            TlsServerConfig::from_spec(&unused_ca).expect("unused CA path must be ignored");
+        let mut reloader = TlsReloader {
+            spec: unused_ca.clone(),
+            server: unused_ca_server.clone(),
+            with_client: false,
+        };
+        assert!(!reloader.reload_once().await.unwrap());
+        // `require_client_auth` listeners still fail loudly on a missing CA.
+        unused_ca.require_client_auth = true;
+        reloader.spec = unused_ca;
+        assert!(reloader.reload_once().await.is_err());
+
+        let missing = dir.spec(&dir.dir.join("absent.crt"), &key, &ca);
+        let Err(missing) = TlsServerConfig::from_spec(&missing) else {
+            panic!("missing certificate file must fail startup");
+        };
+        assert!(
+            missing.to_string().contains("absent.crt"),
+            "error must name the path: {missing}"
+        );
+
+        let garbage_cert = dir.write("garbage.crt", "not a pem file\n");
+        let garbage = dir.spec(&garbage_cert, &key, &ca);
+        assert!(TlsServerConfig::from_spec(&garbage).is_err());
+
+        let other_key = dir.write("other.key", &Pki::new().leaf("other").1);
+        let mismatched = dir.spec(&cert, &other_key, &ca);
+        let Err(mismatched) = TlsServerConfig::from_spec(&mismatched) else {
+            panic!("mismatched certificate/key pair must fail startup");
+        };
+        assert!(
+            mismatched.to_string().contains("not a valid pair"),
+            "got: {mismatched}"
+        );
+
+        let (expired_pem, expired_key) = pki.expired_leaf();
+        let expired_cert = dir.write("expired.crt", &expired_pem);
+        let expired_key = dir.write("expired.key", &expired_key);
+        let expired = dir.spec(&expired_cert, &expired_key, &ca);
+        let config =
+            TlsServerConfig::from_spec(&expired).expect("expired certs must still be served");
+        assert!(config.not_after() < now_unix_secs());
+    }
+
+    /// Catches: rebuilding configurations on every tick (a rebuild churns the
+    /// rustls config and logs), and losing the currently served certificate when
+    /// the files on disk become corrupt. A corrupt write must never take the
+    /// listener down; the subsequent valid write must recover.
+    #[tokio::test]
+    async fn reloader_skips_unchanged_and_keeps_serving_through_corruption() {
+        let pki = Pki::new();
+        let dir = TestDir::new();
+        let ca = dir.write("ca.pem", &pki.ca_pem());
+        let (cert_pem, key_pem) = pki.leaf("first");
+        let cert = dir.write("tls.crt", &cert_pem);
+        let key = dir.write("tls.key", &key_pem);
+        let spec = dir.spec(&cert, &key, &ca);
+        let server = TlsServerConfig::from_spec(&spec).unwrap();
+        let reloader = TlsReloader {
+            spec,
+            server: server.clone(),
+            with_client: false,
+        };
+
+        let first_leaf = served_digest(&server);
+        let first_not_after = server.not_after();
+        for _ in 0..3 {
+            assert!(
+                !reloader.reload_once().await.unwrap(),
+                "unchanged files must not rebuild the configuration"
+            );
+        }
+        assert_eq!(served_digest(&server), first_leaf);
+
+        // Deleted key: reload fails, the old certificate keeps being served.
+        std::fs::remove_file(&key).unwrap();
+        assert!(reloader.reload_once().await.is_err());
+        assert_eq!(served_digest(&server), first_leaf);
+        assert_eq!(server.not_after(), first_not_after);
+
+        // Truncated PEM for the same certificate file is equally rejected.
+        std::fs::write(&key, &key_pem).unwrap();
+        std::fs::write(&cert, "-----BEGIN CERTIFICATE-----\ntruncated\n").unwrap();
+        assert!(reloader.reload_once().await.is_err());
+        assert_eq!(served_digest(&server), first_leaf);
+
+        // A valid new pair is picked up again.
+        let (new_pem, new_key) = pki.leaf("second");
+        std::fs::write(&cert, &new_pem).unwrap();
+        std::fs::write(&key, &new_key).unwrap();
+        assert!(reloader.reload_once().await.unwrap());
+        assert_ne!(served_digest(&server), first_leaf);
+    }
+
+    /// Connector that trusts the CA in `ca_pem`.
+    use tokio_util::either::Either;
+
+    use restate_types::config::TlsMode;
+
+    fn ca_connector(ca_pem: &str) -> TlsConnector {
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let config = ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(PROTOCOL_VERSIONS)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        TlsConnector::from(Arc::new(config))
+    }
+
+    /// Spawns a TLS-only echo server whose certificate comes from `tls`.
+    async fn spawn_echo_server(
+        tls: crate::network::net_util::ListenerTls,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let Ok(Some(Either::Left(mut stream))) =
+                        crate::network::net_util::negotiate_tcp_transport(
+                            stream,
+                            Some(&tls),
+                            std::future::pending(),
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4];
+                    while tokio::io::AsyncReadExt::read_exact(&mut stream, &mut buf)
+                        .await
+                        .is_ok()
+                    {
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &buf).await;
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn connect_tls(
+        addr: std::net::SocketAddr,
+        connector: &TlsConnector,
+    ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        connector
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .expect("TLS handshake must succeed")
+    }
+
+    fn peer_leaf(
+        stream: &tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    ) -> CertificateDer<'static> {
+        stream.get_ref().1.peer_certificates().unwrap()[0].clone()
+    }
+
+    async fn echo_roundtrip(
+        stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+        payload: &[u8; 4],
+    ) {
+        tokio::io::AsyncWriteExt::write_all(stream, payload)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(stream, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(&buf, payload, "echoed payload must match");
+    }
+
+    /// Catches: caching the `TlsAcceptor` (or the certificate) outside the
+    /// `ArcSwap`, which would keep serving the old leaf after a Kubernetes
+    /// `..data` symlink swap, and dropping already-established connections
+    /// during a reload.
+    #[tokio::test]
+    async fn reloader_follows_symlinked_data_directory_swap() {
+        let pki = Pki::new();
+        let dir = TestDir::new();
+        let ca_pem = pki.ca_pem();
+        let ca = dir.write("ca.pem", &ca_pem);
+
+        let generation = |name: &str| -> PathBuf {
+            let gen_dir = dir.dir.join(name);
+            std::fs::create_dir_all(&gen_dir).unwrap();
+            let (cert_pem, key_pem) = pki.leaf(name);
+            std::fs::write(gen_dir.join("tls.crt"), cert_pem).unwrap();
+            std::fs::write(gen_dir.join("tls.key"), key_pem).unwrap();
+            gen_dir
+        };
+        let gen1 = generation("v1");
+        let gen2 = generation("v2");
+
+        let link = dir.dir.join("..data");
+        std::os::unix::fs::symlink(&gen1, &link).unwrap();
+        let cert = dir.dir.join("..data/tls.crt");
+        let key = dir.dir.join("..data/tls.key");
+        let spec = dir.spec(&cert, &key, &ca);
+        let server = TlsServerConfig::from_spec(&spec).unwrap();
+        let listener_tls =
+            crate::network::net_util::ListenerTls::new(server.clone(), TlsMode::Require, "test");
+        let (addr, _server_task) = spawn_echo_server(listener_tls).await;
+        let connector = ca_connector(&ca_pem);
+
+        // Connection A is established before the rotation.
+        let mut conn_a = connect_tls(addr, &connector).await;
+        let leaf_a = peer_leaf(&conn_a);
+        echo_roundtrip(&mut conn_a, b"ping").await;
+
+        // Atomic symlink swap, as performed by the kubelet.
+        let tmp_link = dir.dir.join("..data_tmp");
+        std::os::unix::fs::symlink(&gen2, &tmp_link).unwrap();
+        std::fs::rename(&tmp_link, &link).unwrap();
+
+        let reloader = TlsReloader {
+            spec,
+            server: server.clone(),
+            with_client: false,
+        };
+        assert!(reloader.reload_once().await.unwrap());
+
+        // New connections are served the new leaf...
+        let mut conn_b = connect_tls(addr, &connector).await;
+        let leaf_b = peer_leaf(&conn_b);
+        assert_ne!(
+            leaf_a, leaf_b,
+            "new connections must be served the new certificate"
+        );
+        echo_roundtrip(&mut conn_b, b"pong").await;
+        // ...and the already-open connection keeps working uninterrupted.
+        echo_roundtrip(&mut conn_a, b"pong").await;
+    }
+
+    fn fabric_options(dir: &TestDir) -> FabricTlsOptions {
+        FabricTlsOptions {
+            mode: TlsMode::Require,
+            cert_file: dir.dir.join("tls.crt"),
+            key_file: dir.dir.join("tls.key"),
+            ca_files: vec![dir.dir.join("ca.pem")],
+            require_client_auth: true,
+            refresh_interval: restate_util_time::NonZeroFriendlyDuration::from_secs_unchecked(60),
+            allowed_subject_names: vec!["*".to_owned()],
+        }
+    }
+
+    async fn handshake_rejected(addr: std::net::SocketAddr, connector: &TlsConnector) -> bool {
+        let Ok(stream) = tokio::net::TcpStream::connect(addr).await else {
+            return true;
+        };
+        let Ok(mut stream) = connector
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+        else {
+            return true;
+        };
+        // TLS 1.3 finishes the client-visible handshake before the client
+        // certificate is verified, so the rejection surfaces on the first read.
+        let mut buf = [0u8; 1];
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            )
+            .await,
+            Ok(Err(_))
+        )
+    }
+
+    /// Catches: swapping the fabric server and client configurations from
+    /// different snapshots (a reload would leave a momentarily unusable pair),
+    /// and pairing the new server certificate with the old CA.
+    #[tokio::test]
+    async fn fabric_reloader_rotates_server_and_client_together() {
+        let old_ca = Pki::new();
+        let new_ca = Pki::new();
+        let dir = TestDir::new();
+        let ca = dir.write("ca.pem", &old_ca.ca_pem());
+        let (cert_pem, key_pem) = old_ca.leaf("node");
+        dir.write("tls.crt", &cert_pem);
+        dir.write("tls.key", &key_pem);
+
+        let opts = fabric_options(&dir);
+        let (server, client) = TlsServerConfig::new_fabric_pair(&opts).unwrap();
+        let listener_tls =
+            crate::network::net_util::ListenerTls::new(server.clone(), TlsMode::Require, "fabric");
+        let (addr, _server_task) = spawn_echo_server(listener_tls).await;
+
+        // The old pair is mutually consistent: mTLS works.
+        let mut conn = connect_tls(addr, &client.tls_connector()).await;
+        echo_roundtrip(&mut conn, b"old!").await;
+
+        // A client pinned to the old generation, for the post-rotation check.
+        let stale_dir = dir.dir.join("stale");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("ca.pem"), old_ca.ca_pem()).unwrap();
+        std::fs::write(stale_dir.join("tls.crt"), &cert_pem).unwrap();
+        std::fs::write(stale_dir.join("tls.key"), &key_pem).unwrap();
+        let stale = TlsClientConfig::new(
+            Some(ClientIdentityFiles {
+                cert_file: &stale_dir.join("tls.crt"),
+                key_file: &stale_dir.join("tls.key"),
+            }),
+            &[stale_dir.join("ca.pem")],
+            &["*"],
+        )
+        .unwrap();
+
+        // Rotate the CA and the leaf to a disjoint generation.
+        let (new_cert_pem, new_key_pem) = new_ca.leaf("node");
+        std::fs::write(&ca, new_ca.ca_pem()).unwrap();
+        std::fs::write(dir.dir.join("tls.crt"), new_cert_pem).unwrap();
+        std::fs::write(dir.dir.join("tls.key"), new_key_pem).unwrap();
+
+        let reloader = TlsReloader {
+            spec: ServerTlsSpec::from_fabric_options(&opts),
+            server: server.clone(),
+            with_client: true,
+        };
+        assert!(reloader.reload_once().await.unwrap());
+
+        // The same handles now speak the new generation end-to-end.
+        let mut conn = connect_tls(addr, &client.tls_connector()).await;
+        echo_roundtrip(&mut conn, b"new!").await;
+
+        // A client from the old generation is rejected.
+        assert!(
+            handshake_rejected(addr, &stale.tls_connector()).await,
+            "clients from the previous CA generation must be rejected"
         );
     }
 }
