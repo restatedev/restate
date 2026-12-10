@@ -30,7 +30,7 @@ use crate::{cli_env::CliEnv, console};
 pub struct View {}
 
 pub async fn run_view(State(env): State<CliEnv>, _opts: &View) -> Result<()> {
-    let mut doc = env.load_config_document()?;
+    let mut doc = env.read_config_document()?;
     redact(doc.as_table_mut());
 
     if CliContext::get().json_output() {
