@@ -13,7 +13,7 @@ Use this checklist to prepare testing for a major/minor release. Tailor the task
 | Suite | What to check |
 | --- | --- |
 | [CI](../../.github/workflows/ci.yml) | Build, unit/integration tests, SDK integration tests, and E2E tests pass for the candidate. Review relevant non-blocking failures and exclusions too. |
-| [Jepsen](https://github.com/restatedev/jepsen/actions) | Consistency and fault-tolerance tests pass. Runs are scheduled nightly in that repository; use the [workflow inputs](https://github.com/restatedev/jepsen/blob/main/.github/workflows/jepsen.yml) to select the candidate for release testing. |
+| [Jepsen](https://github.com/restatedev/jepsen/actions) | Consistency and fault-tolerance tests pass. Scheduled runs are paused; dispatch the [workflow](https://github.com/restatedev/jepsen/blob/main/.github/workflows/jepsen.yml) manually from `main`. It has no inputs and tests `ghcr.io/restatedev/restate:main`, so run it while `main` is close to the candidate and note the difference in the testing issue. |
 | [E2E verification runner](https://github.com/restatedev/e2e-verification-runner/actions) | Correctness and upgrade/downgrade tests pass with the intended candidate, baseline versions, and configuration. |
 | Long-running load tests | The long-running environment runs on Restate Cloud's runtime-testing BYOC offering, in Restate's shared internal Cloud account; the umbrella issue has its account and environment ids. It follows `main` by default: pin it to the candidate, check for degradation over time, and compare performance and resource use with the previous release. |
 
