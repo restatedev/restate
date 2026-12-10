@@ -21,7 +21,8 @@ use restate_core::{Metadata, ShutdownError, TaskCenter, TaskHandle, TaskKind, my
 use restate_memory::{MemoryLease, MemoryPool};
 use restate_types::config::{Configuration, ReplicatedLogletOptions};
 use restate_types::logs::{
-    KeyFilter, LogletOffset, MatchKeyQuery, RecordCache, SequenceNumber, TailOffsetWatch,
+    KeyFilter, LogletOffset, MatchKeyQuery, OffsetRange, RecordCache, SequenceNumber,
+    TailOffsetWatch,
 };
 use restate_types::net::log_server::{GetRecords, LogServerRequestHeader, MaybeRecord};
 use restate_types::replicated_loglet::{EffectiveNodeSet, LogNodeSetExt, ReplicatedLogletParams};
@@ -458,15 +459,21 @@ impl ReadStreamTask {
                                 todo!("We don't support reading from object-store yet")
                             }
                             MaybeRecord::FilteredGap(gap) => {
-                                // records didn't match the filter.
+                                // records didn't match the filter. There is a risk that this gap
+                                // goes beyond the global_tail, so we only ship the part below our
+                                // known tail, to avoid drifting outside the committed window.
+                                let below_tail =
+                                    OffsetRange::new(LogletOffset::OLDEST, self.last_known_tail);
+                                let Some(gap_to) =
+                                    OffsetRange::from_inclusive(self.read_pointer, gap.to)
+                                        .intersect(below_tail)
+                                        .last()
+                                else {
+                                    // read_pointer is below the known tail here, so only a
+                                    // malformed gap (ending before read_pointer) is empty.
+                                    continue;
+                                };
                                 let permit = permits.next().expect("must have at least one permit");
-                                // There is a risk that this gap goes beyond the global_tail, so we
-                                // clamp it to our known_tail to avoid drifting outside the
-                                // committed window.
-                                //
-                                // we clamp the end of the gap to the last safe offset we can
-                                // return before the tail.
-                                let gap_to = self.last_known_tail.min(gap.to.next()).prev();
 
                                 trace!(
                                     loglet_id = %self.my_params.loglet_id,
@@ -520,23 +527,26 @@ impl ReadStreamTask {
         }
     }
 
+    /// The last offset of the next batch: one offset per permit from `read_pointer`.
+    ///
+    /// Callers ensure `available_permits > 0` and `can_advance()`, so the batch is not empty.
     fn calculate_read_ahead_to_offset(&self, available_permits: usize) -> LogletOffset {
         // estimate to-offset. Only limit it if this is a finite stream. Otherwise, it's okay
         // to overshoot and populate the record cache with records if the log-server's local
         // tail is beyond the global tail.
-        let to_offset = LogletOffset::new(
-            self.read_pointer.saturating_add(
-                available_permits
-                    .try_into()
-                    .expect("max permits fit into u32"),
-            ),
-        )
-        .prev();
-
+        let permits: u32 = available_permits
+            .try_into()
+            .expect("max permits fit into u32");
+        let mut batch = OffsetRange::new(
+            self.read_pointer,
+            LogletOffset::new(self.read_pointer.saturating_add(permits)),
+        );
         if let Some(read_to) = self.read_to {
-            return to_offset.min(read_to);
+            batch = batch.intersect(OffsetRange::from_inclusive(LogletOffset::OLDEST, read_to));
         }
-        to_offset
+        batch
+            .last()
+            .expect("at least one permit, and read_pointer is not past read_to")
     }
 
     fn can_advance(&self) -> bool {

@@ -16,7 +16,7 @@ use tracing::{Instrument, Span, debug, instrument, trace, warn};
 use restate_core::network::{Networking, TransportConnect};
 use restate_core::{Metadata, TaskCenterFutureExt};
 use restate_types::PlainNodeId;
-use restate_types::logs::{LogletOffset, SequenceNumber, TailOffsetWatch};
+use restate_types::logs::{LogletOffset, OffsetRange, SequenceNumber, TailOffsetWatch};
 use restate_types::net::log_server::{LogServerRequestHeader, Status, Trim, Trimmed};
 use restate_types::replicated_loglet::{LogNodeSetExt, ReplicatedLogletParams};
 use restate_types::replication::{NodeSet, NodeSetChecker};
@@ -74,12 +74,17 @@ impl<'a> TrimTask<'a> {
             .nodeset
             .to_effective(&metadata.nodes_config_ref());
         // caller might have already done this, but it's here for resilience against user error.
-        let trim_point = trim_point.min(self.known_global_tail.latest_offset().prev_unchecked());
+        // Trim at most the last offset below the known global tail; INVALID if there is none.
+        let requested_trim_point = trim_point;
+        let trim_point =
+            OffsetRange::new(LogletOffset::OLDEST, self.known_global_tail.latest_offset())
+                .last()
+                .map_or(LogletOffset::INVALID, |last| trim_point.min(last));
         if trim_point == LogletOffset::INVALID {
             // nothing to trim, really.
             debug!(
                 loglet_id = %self.my_params.loglet_id,
-                requested_trim_point = %trim_point,
+                %requested_trim_point,
                 known_global_tail = %self.known_global_tail,
                 "Will not send trim messages to log-servers since the effective trim_point requested is 0"
             );

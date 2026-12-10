@@ -625,6 +625,23 @@ mod tests {
         .await
     }
 
+    /// The same, with every read served by log-servers instead of the record cache.
+    #[test(restate_core::test(start_paused = true))]
+    async fn single_node_gapless_loglet_smoke_test_uncached() -> Result<()> {
+        let record_cache = RecordCache::new(0);
+        let loglet_id = LogletId::new_unchecked(122);
+        let params = ReplicatedLogletParams {
+            loglet_id,
+            sequencer: GenerationalNodeId::new(1, 1),
+            replication: ReplicationProperty::new(NonZeroU8::new(1).unwrap()),
+            nodeset: NodeSet::from_single(PlainNodeId::new(1)),
+        };
+        run_in_test_env(Configuration::default(), params, record_cache, |env| {
+            crate::loglet::loglet_tests::gapless_loglet_smoke_test(env.loglet)
+        })
+        .await
+    }
+
     #[test(restate_core::test(start_paused = true))]
     async fn single_node_single_loglet_readstream() -> Result<()> {
         let loglet_id = LogletId::new_unchecked(122);

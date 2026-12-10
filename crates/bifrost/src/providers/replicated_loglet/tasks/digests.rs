@@ -16,7 +16,7 @@ use tracing::{debug, trace, warn};
 
 use restate_core::network::{NetworkSender, Networking, Swimlane, TransportConnect};
 use restate_core::{Metadata, ShutdownError, TaskCenterFutureExt, cancellation_watcher};
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailOffsetWatch};
+use restate_types::logs::{LogletId, LogletOffset, OffsetRange, SequenceNumber, TailOffsetWatch};
 use restate_types::net::log_server::{
     Digest, LogServerRequestHeader, RecordStatus, Status, Store, StoreFlags,
 };
@@ -57,14 +57,12 @@ impl Digests {
         start_offset: LogletOffset,
         target_tail: LogletOffset,
     ) -> Self {
-        let offsets = if start_offset >= target_tail {
-            // already finished
-            Default::default()
-        } else {
-            BTreeMap::from_iter(
-                (*start_offset..*target_tail).map(|o| (LogletOffset::new(o), Default::default())),
-            )
-        };
+        let under_repair = OffsetRange::new(start_offset, target_tail);
+        // Empty if already finished.
+        let offsets = BTreeMap::from_iter(
+            (*under_repair.start()..*under_repair.end())
+                .map(|o| (LogletOffset::new(o), Default::default())),
+        );
 
         let spread_selector = SpreadSelector::new(
             my_params.nodeset.clone(),
@@ -75,7 +73,7 @@ impl Digests {
 
         Digests {
             loglet_id: my_params.loglet_id,
-            start_offset,
+            start_offset: under_repair.start(),
             target_tail,
             known_nodes: Default::default(),
             offsets_under_repair: offsets,
@@ -94,6 +92,12 @@ impl Digests {
         self.target_tail
     }
 
+    /// The offsets still under repair: from `start_offset` up to, but not including,
+    /// `target_tail`.
+    pub fn under_repair(&self) -> OffsetRange<LogletOffset> {
+        OffsetRange::new(self.start_offset, self.target_tail)
+    }
+
     /// Number of records that have been replicated
     pub fn num_fixups(&self) -> usize {
         self.num_fixups
@@ -106,7 +110,7 @@ impl Digests {
 
     /// If true, no repairs are needed
     pub fn is_finished(&self) -> bool {
-        let res = self.start_offset >= self.target_tail;
+        let res = self.under_repair().is_empty();
         if res {
             debug_assert!(
                 self.offsets_under_repair.is_empty(),

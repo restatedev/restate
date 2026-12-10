@@ -70,6 +70,9 @@ pub async fn gapless_loglet_smoke_test(loglet: Arc<dyn Loglet>) -> googletest::R
     }
     // nothing to read from an empty loglet
     assert!(loglet.read_opt(Lsn::OLDEST).await?.is_none());
+    // trimming past the tail trims up to tail - 1: nothing, on an empty loglet
+    loglet.trim(Lsn::OLDEST).await?;
+    assert_eq!(None, loglet.get_trim_point().await?);
 
     let start: u64 = Lsn::OLDEST.into();
     let end: u64 = start + 3;
@@ -84,6 +87,16 @@ pub async fn gapless_loglet_smoke_test(loglet: Arc<dyn Loglet>) -> googletest::R
             assert!(!tail.is_sealed());
         }
     }
+
+    // a bounded read stops at its last record (2), even with record 3 after it
+    let bounded: Vec<Lsn> = loglet
+        .clone()
+        .create_read_stream_with_tail(KeyFilter::Any, Lsn::OLDEST, Some(Lsn::new(end - 1)))
+        .await?
+        .map(|entry| entry.map(|entry| entry.sequence_number()))
+        .collect::<std::result::Result<_, _>>()
+        .await?;
+    assert_eq!(bounded, vec![Lsn::new(1), Lsn::new(2)]);
 
     // read record 1 (reading from OLDEST)
     restate_test_util::assert!(let Some(record) = loglet.read_opt(Lsn::OLDEST).await?);
