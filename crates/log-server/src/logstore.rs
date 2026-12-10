@@ -125,7 +125,7 @@ pub trait LogStore: Clone + Send + 'static {
     fn state(&self) -> &LogStoreState;
 
     /// Creates a per-loglet writer handle. This registers the loglet's state
-    /// with the underlying writer task so it can advance the tail watch after
+    /// with the underlying writer task so it can publish local progress after
     /// durable commits. When the returned handle (and all its clones) are
     /// dropped, the loglet is automatically unregistered.
     fn new_loglet_writer(&self, loglet_id: LogletId, loglet_state: &LogletState) -> Self::Writer;
@@ -149,13 +149,13 @@ pub trait LogStore: Clone + Send + 'static {
 /// operations (store, seal, trim) and exposes the store-level state.
 ///
 /// All write methods are fire-and-forget: they enqueue the operation and
-/// return immediately. Callers wait for durability by watching the
-/// corresponding field on [`LogletState`] (local-tail watch for stores,
-/// seal flag for seals, trim-point watch for trims) or the store state.
+/// return immediately. Tasks complete after the write is durable. Local progress
+/// on [`LogletState`] also notifies tail/seal waiters; the store state notifies
+/// them when writes are disabled.
 pub trait LogletWriter: Send + 'static {
     /// Enqueues a store batch for writing. The writer derives the committed
-    /// offset from the store message and advances the registered loglet's tail
-    /// watch after the batch is durably committed.
+    /// offset from the store message and publishes the registered loglet's local
+    /// progress after the batch is durably committed.
     fn enqueue_store(
         &mut self,
         first_offset: LogletOffset,
@@ -164,12 +164,11 @@ pub trait LogletWriter: Send + 'static {
         task: StoreStorageTask,
     ) -> bool;
 
-    /// Enqueues a seal operation. After durable commit, the writer notifies the seal
-    /// through the registered TailOffsetWatch.
+    /// Enqueues a seal operation. After durable commit, the writer publishes the seal
+    /// through the registered loglet's local progress.
     fn enqueue_seal(&mut self, task: SealStorageTask) -> bool;
 
-    /// Enqueues a trim operation. After durable commit, the writer will advance
-    /// the trim-point in via the LogState's trim-point watch.
+    /// Enqueues a trim operation. The task completes after durable commit.
     fn enqueue_trim(&mut self, task: TrimStorageTask) -> bool;
 
     /// Best-effort store the known global tail in the log-store.

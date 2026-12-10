@@ -33,7 +33,7 @@ use super::record_format::DataRecordEncoder;
 use super::{DATA_CF, METADATA_CF};
 
 use crate::logstore::{LogStoreState, WriteDisableReason};
-use crate::metadata::LogletState;
+use crate::metadata::{LocalLogletProgress, LogletState};
 use crate::metric_definitions::LOG_SERVER_WRITE_BATCH_SIZE_BYTES;
 use crate::tasks::{
     SealStorageTask, StoreStorageTask, SyncGlobalTailStorageTask, TrimStorageTask, WriteStorageTask,
@@ -88,7 +88,8 @@ impl std::fmt::Debug for LogStoreWriteCommand {
                 loglet_id,
                 loglet_state,
             } => {
-                let tail = loglet_state.local_tail();
+                let local = loglet_state.local_progress();
+                let tail = local.tail();
                 write!(
                     f,
                     "Register(loglet={loglet_id}, local_tail={tail}, global_tail={})",
@@ -99,7 +100,8 @@ impl std::fmt::Debug for LogStoreWriteCommand {
                 loglet_id,
                 loglet_state,
             } => {
-                let tail = loglet_state.local_tail();
+                let local = loglet_state.local_progress();
+                let tail = local.tail();
                 write!(
                     f,
                     "Unregister(loglet={loglet_id}, local_tail={tail}, global_tail={})",
@@ -445,9 +447,7 @@ impl LogStoreWriter<'_> {
                 // a stale unregister from Worker A removing Worker B's fresh
                 // registration.
                 if let Some(existing) = self.state_map.get(&loglet_id)
-                    && existing
-                        .get_local_tail_watch()
-                        .same_watch(&loglet_state.get_local_tail_watch())
+                    && existing.same_state(&loglet_state)
                 {
                     if batch.loglets.contains_key(&loglet_id) {
                         // mark this loglet for unregistration at the end of the batch
@@ -495,9 +495,9 @@ impl LogStoreWriter<'_> {
                     }) => {
                         // Track the max committed offset per loglet in this batch.
                         // Multiple stores for the same loglet coalesce into a single
-                        // notify_offset_update with the highest offset. The tail watch
-                        // itself is monotonic (combine() ignores backward moves), so
-                        // we only need to track the batch-local max here.
+                        // local-progress notification with the highest offset. Progress
+                        // merges monotonically, so we only need to track the
+                        // batch-local max here.
                         loglet_batch.max_offset = loglet_batch.max_offset.max(Some(last_offset));
                         Self::process_store_message(
                             loglet_id,
@@ -658,20 +658,23 @@ impl LogStoreWriter<'_> {
                         continue;
                     };
 
-                    // Advance tail watches — one notification per loglet with the max offset.
+                    // Publish local progress before completing any requests.
                     if let Some(max_offset) = loglet_batch.max_offset {
-                        loglet_state
-                            .local_tail_watch()
-                            .notify(loglet_batch.notify_seal, max_offset.next());
+                        loglet_state.notify_local_progress(LocalLogletProgress::new(
+                            max_offset.next(),
+                            loglet_batch.notify_seal,
+                        ));
                     } else if loglet_batch.notify_seal {
-                        loglet_state.local_tail_watch().notify_seal();
+                        loglet_state.notify_local_progress(LocalLogletProgress::new(
+                            LogletOffset::INVALID,
+                            true,
+                        ));
                     }
 
-                    // the updated local tail
-                    let local_tail = loglet_state.local_tail();
+                    let local = loglet_state.local_progress();
                     // Notify tasks
                     for mut task in loglet_batch.tasks {
-                        task.on_complete(local_tail, loglet_state.known_global_tail(), Status::Ok);
+                        task.on_complete(&local, loglet_state.known_global_tail(), Status::Ok);
                     }
 
                     // perform unregistration if it was requested
@@ -708,8 +711,8 @@ pub struct RocksDbLogWriterHandle {
 }
 
 impl RocksDbLogWriterHandle {
-    /// Registers a loglet's state with the writer so it can advance the tail
-    /// watch after durable commits.
+    /// Registers a loglet's state with the writer so it can publish local progress
+    /// after durable commits.
     pub fn register_loglet(&self, loglet_id: LogletId, loglet_state: LogletState) -> bool {
         self.tx
             .send(LogStoreWriteCommand::Register {
@@ -719,7 +722,7 @@ impl RocksDbLogWriterHandle {
             .is_ok()
     }
 
-    /// Unregisters a loglet's state. Uses identity check (`same_watch()`) to
+    /// Unregisters a loglet's state. Uses identity check (`same_state()`) to
     /// prevent a stale unregister from removing a fresh registration.
     pub fn unregister_loglet(&self, loglet_id: LogletId, loglet_state: LogletState) -> bool {
         // Using the normal channel to ensure unregistration happens after processing all

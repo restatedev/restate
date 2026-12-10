@@ -107,7 +107,8 @@ where
             .await
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
-        let header = LogServerResponseHeader::new(state.local_tail(), state.known_global_tail());
+        let header =
+            LogServerResponseHeader::new(*state.local_progress().tail(), state.known_global_tail());
         let info = LogletInfo {
             header,
             trim_point: state.trim_point(),

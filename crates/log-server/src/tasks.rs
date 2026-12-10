@@ -18,14 +18,16 @@ pub use store::StoreStorageTask;
 pub use sync_global_tail::SyncGlobalTailStorageTask;
 pub use trim::TrimStorageTask;
 
-use restate_types::logs::{LogletId, LogletOffset, TailState};
+use restate_types::logs::{LogletId, LogletOffset};
 use restate_types::net::log_server::Status;
+
+use crate::metadata::LocalLogletProgress;
 
 pub trait OnComplete: Send {
     /// Called by the writer when the task is completed and can be disposed.
     fn on_complete(
         &mut self,
-        local_tail: TailState<LogletOffset>,
+        local: &LocalLogletProgress,
         global_tail: LogletOffset,
         status: Status,
     );

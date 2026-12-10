@@ -8,10 +8,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use restate_types::logs::{LogletId, LogletOffset, TailState};
+use restate_types::logs::{LogletId, LogletOffset};
 use restate_types::net::log_server::Status;
 
 use super::{OnComplete, WriteStorageTask};
+use crate::metadata::LocalLogletProgress;
 
 pub struct SyncGlobalTailStorageTask {
     loglet_id: LogletId,
@@ -34,7 +35,7 @@ impl SyncGlobalTailStorageTask {
 impl OnComplete for SyncGlobalTailStorageTask {
     fn on_complete(
         &mut self,
-        _local_tail: TailState<LogletOffset>,
+        _local: &LocalLogletProgress,
         _global_tail: LogletOffset,
         _status: Status,
     ) {

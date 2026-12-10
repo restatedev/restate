@@ -18,7 +18,7 @@ use restate_bifrost::loglet::OperationError;
 use restate_rocksdb::{IoMode, Priority, RocksDb};
 use restate_types::GenerationalNodeId;
 use restate_types::config::Configuration;
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailState};
+use restate_types::logs::{LogletId, LogletOffset, SequenceNumber};
 use restate_types::net::log_server::{
     Digest, DigestEntry, Gap, GetDigest, GetRecords, LogServerResponseHeader, MaybeRecord,
     Payloads, RecordStatus, Records, Status,
@@ -31,7 +31,7 @@ use super::writer::RocksDbLogWriterHandle;
 use super::{DATA_CF, METADATA_CF, RocksDbLogStoreError};
 
 use crate::logstore::{LogStore, LogStoreState, LogletWriter};
-use crate::metadata::{LogStoreMarker, LogletState};
+use crate::metadata::{LocalLogletProgress, LogStoreMarker, LogletState};
 use crate::rocksdb_logstore::keys::DataRecordKey;
 use crate::tasks::{
     OnComplete, SealStorageTask, StoreStorageTask, SyncGlobalTailStorageTask, TrimStorageTask,
@@ -121,7 +121,7 @@ impl LogletWriter for RocksDbLogletWriter {
             } => writer_handle.enqueue_seal(task),
             LogletWriterState::Disabled => {
                 task.on_complete(
-                    TailState::invalid(),
+                    &LocalLogletProgress::new(LogletOffset::INVALID, false),
                     LogletOffset::INVALID,
                     Status::Disabled,
                 );
@@ -302,8 +302,7 @@ impl LogStore for RocksDbLogStore {
 
             Ok(LogletState::new(
                 sequencer,
-                local_tail,
-                is_sealed,
+                LocalLogletProgress::new(local_tail, is_sealed),
                 trim_point,
                 known_global_tail,
             ))
@@ -349,7 +348,7 @@ impl LogStore for RocksDbLogStore {
             //
             // If we are reading beyond the tail, the first thing we do is to clip to the
             // local_tail.
-            let local_tail = loglet_state.local_tail();
+            let local_tail = *loglet_state.local_progress().tail();
             let trim_point = loglet_state.trim_point();
 
             let read_from = msg.from_offset.max(trim_point.next());
@@ -487,7 +486,7 @@ impl LogStore for RocksDbLogStore {
             let loglet_id = msg.header.loglet_id;
             // If we are reading beyond the tail, the first thing we do is to clip to the
             // local_tail.
-            let local_tail = loglet_state.local_tail();
+            let local_tail = *loglet_state.local_progress().tail();
             let trim_point = loglet_state.trim_point();
 
             // inclusive
@@ -640,7 +639,7 @@ mod tests {
 
     use super::RocksDbLogStore;
     use crate::logstore::{LogStore, LogletWriter};
-    use crate::metadata::{LogStoreMarker, LogletState};
+    use crate::metadata::{LocalLogletProgress, LogStoreMarker, LogletState};
     use crate::rocksdb_logstore::{RocksDbLogStoreBuilder, RocksDbLogWriterOwner, WriterExit};
     use crate::tasks::StoreStorageTask;
 
@@ -654,7 +653,7 @@ mod tests {
     /// Helper: enqueue a store and wait for it to be durably committed.
     ///
     /// Creates a temporary `LogletState` and writer handle, enqueues the
-    /// store, and waits for the tail watch to advance. The writer handle is
+    /// store, and waits for local progress to advance. The writer handle is
     /// dropped at the end, which auto-unregisters.
     async fn enqueue_store_and_wait(
         log_store: &RocksDbLogStore,
@@ -665,8 +664,7 @@ mod tests {
         let committed_up_to = store_msg.last_offset().expect("non-empty store").next();
         let loglet_state = LogletState::new(
             Some(store_msg.sequencer),
-            LogletOffset::OLDEST,
-            false,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false),
             LogletOffset::INVALID,
             LogletOffset::OLDEST,
         );
@@ -686,8 +684,8 @@ mod tests {
             "writer channel open"
         );
         loglet_state
-            .get_local_tail_watch()
-            .wait_for_offset(committed_up_to)
+            .subscribe_local_progress()
+            .wait_for(|local| local.tail_offset() >= committed_up_to)
             .await
             .map_err(|_| {
                 restate_bifrost::loglet::OperationError::Shutdown(restate_core::ShutdownError)
@@ -703,8 +701,7 @@ mod tests {
         let loglet_id = LogletId::new_unchecked(91);
         let loglet_state = LogletState::new(
             None,
-            LogletOffset::OLDEST,
-            false,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false),
             LogletOffset::INVALID,
             LogletOffset::OLDEST,
         );
@@ -726,12 +723,12 @@ mod tests {
                 .register_loglet(loglet_id, loglet_state.clone())
         );
         assert_that!(
-            loglet_state.local_tail().offset(),
+            loglet_state.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST.next())
         );
         let loaded = log_store.load_loglet_state(loglet_id).await?;
         assert_that!(
-            loaded.local_tail().offset(),
+            loaded.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST.next())
         );
         writer.close();
@@ -764,8 +761,7 @@ mod tests {
         let loglet_id = LogletId::new_unchecked(93);
         let loglet_state = LogletState::new(
             None,
-            LogletOffset::OLDEST,
-            false,
+            LocalLogletProgress::new(LogletOffset::OLDEST, false),
             LogletOffset::INVALID,
             LogletOffset::OLDEST,
         );
@@ -861,8 +857,11 @@ mod tests {
         let sequencer_2 = GenerationalNodeId::new(2, 212);
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::OLDEST));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::OLDEST)
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
 
         // store records
@@ -881,8 +880,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg_1.clone(), false).await?;
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(2)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(2))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert!(state.sequencer().is_none());
 
@@ -895,8 +897,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg_2, true).await?;
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(u32::MAX)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(u32::MAX))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert_that!(
             state.sequencer(),
@@ -915,8 +920,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg_3, true).await?;
 
         let state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(u32::MAX)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(u32::MAX))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert_that!(
             state.sequencer(),
@@ -927,8 +935,11 @@ mod tests {
         let state = log_store
             .load_loglet_state((*loglet_id_1 + 1).into())
             .await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(2)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(2))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         assert_that!(
             state.sequencer(),
@@ -947,8 +958,11 @@ mod tests {
         let sequencer_2 = GenerationalNodeId::new(2, 212);
 
         let mut state = log_store.load_loglet_state(loglet_id_1).await?;
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::OLDEST));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::OLDEST)
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
 
         // get digest for empty log.
@@ -985,12 +999,13 @@ mod tests {
         }
 
         // the store doesn't update local-state, so we update it manually here to 20
-        state
-            .get_local_tail_watch()
-            .notify_offset_update(LogletOffset::new(20));
+        state.notify_local_progress(LocalLogletProgress::new(LogletOffset::new(20), false));
 
-        assert!(!state.is_sealed());
-        assert_that!(state.local_tail().offset(), eq(LogletOffset::new(20)));
+        assert!(!state.local_progress().is_sealed());
+        assert_that!(
+            state.local_progress().tail_offset(),
+            eq(LogletOffset::new(20))
+        );
         assert_that!(state.trim_point(), eq(LogletOffset::INVALID));
         // add records to the adjacent log just to validate we are not spilling over.
         let store_msg = Store {
@@ -1005,8 +1020,11 @@ mod tests {
         enqueue_store_and_wait(&log_store, store_msg, true).await?;
         // the adjacent log is at 2
         let state2 = log_store.load_loglet_state(loglet_id_2).await?;
-        assert!(!state2.is_sealed());
-        assert_that!(state2.local_tail().offset(), eq(LogletOffset::new(2)));
+        assert!(!state2.local_progress().is_sealed());
+        assert_that!(
+            state2.local_progress().tail_offset(),
+            eq(LogletOffset::new(2))
+        );
         assert_that!(state2.trim_point(), eq(LogletOffset::INVALID));
 
         // Get the digest of loglet_1
