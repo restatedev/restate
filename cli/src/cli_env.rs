@@ -394,19 +394,24 @@ impl CliEnv {
         .await
     }
 
-    /// The config file as a TOML document, empty when there is none yet. A current profile
-    /// still saved in the legacy `environment` file is moved into `[global] profile`, so that
-    /// writing the document back with [`Self::write_config`], which deletes that file, keeps it.
-    pub fn load_config_document(&self) -> Result<DocumentMut> {
+    /// The config file as a TOML document, as it is on disk; empty when there is none yet.
+    pub fn read_config_document(&self) -> Result<DocumentMut> {
         let config_data = if self.config_file.is_file() {
             std::fs::read_to_string(self.config_file.as_path())
                 .with_context(|| format!("Failed to read {}", self.config_file.display()))?
         } else {
             String::new()
         };
-        let mut doc = config_data
+        config_data
             .parse::<DocumentMut>()
-            .with_context(|| format!("Failed to parse {} as TOML", self.config_file.display()))?;
+            .with_context(|| format!("Failed to parse {} as TOML", self.config_file.display()))
+    }
+
+    /// The config document to change and write back: [`Self::read_config_document`], with a
+    /// current profile still saved in the legacy `environment` file moved into
+    /// `[global] profile`, so that [`Self::write_config`], which deletes that file, keeps it.
+    pub fn load_config_document(&self) -> Result<DocumentMut> {
+        let mut doc = self.read_config_document()?;
         let has_profile = doc
             .get("global")
             .and_then(|global| global.get(PROFILE_KEY))
