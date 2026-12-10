@@ -47,19 +47,20 @@ use crate::Result;
 ///       [  1  2  3  4  5  6  7  ]
 ///       [  ----  A  B  C  ----- ]
 ///             ^           ^
-//     Trim Point           Tail
+///    Trim Point           Tail
 ///                      ^ Last Committed
 ///                   ^  -- Last released - can be delivered to readers
 /// ```
 ///
-///  An empty loglet. A log is empty when trim_point.next() == tail.prev()
+///  An empty loglet. The trim point is inclusive and the tail is exclusive, so a
+///  log is empty when `trim_point.next() == tail`.
 ///
 /// ```text
 ///       Semantics of offsets
 ///       [  1  2  3  4  5  6  7  ]
 ///       [  -------------------- ]
 ///                      ^  ^
-//              Trim Point  Tail
+///             Trim Point  Tail
 ///                      ^ Last Committed
 ///                      ^  -- Last released (optional and internal)
 ///
