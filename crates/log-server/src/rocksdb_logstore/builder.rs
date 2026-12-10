@@ -193,6 +193,9 @@ impl restate_rocksdb::configuration::DbConfigurator for RocksDbConfigurator {
         if !log_server_config.rocksdb_disable_wal() {
             // RocksDB does not support recycling wal log files if wal is disabled when writing
             db_options.set_recycle_log_file_num(log_server_config.num_write_buffers() as usize);
+            if let Some(wal_bytes_per_sync) = log_server_config.rocksdb_wal_bytes_per_sync() {
+                db_options.set_wal_bytes_per_sync(wal_bytes_per_sync.as_u64());
+            }
         }
 
         // log-server specific customizations
