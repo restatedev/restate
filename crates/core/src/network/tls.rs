@@ -17,11 +17,16 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{ClientConfig, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{
+    ClientConfig, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme,
+    SupportedCipherSuite,
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{info, warn};
 use wildmatch::WildMatchPattern;
@@ -30,6 +35,81 @@ use x509_parser::prelude::*;
 use restate_types::config::FabricTlsOptions;
 
 use crate::{ShutdownError, TaskCenter, TaskId, TaskKind, cancellation_watcher};
+
+/// Protocol versions offered by Restate's TLS crypto policy.
+pub const PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+/// Key exchange groups offered by Restate's TLS crypto policy, post-quantum first.
+const KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    kx_group::X25519MLKEM768,
+    kx_group::SECP256R1MLKEM768,
+    kx_group::MLKEM1024,
+    kx_group::X25519,
+    kx_group::SECP384R1,
+    kx_group::SECP256R1,
+];
+
+/// Forward-secret AEAD cipher suites offered by Restate's TLS crypto policy.
+const CIPHER_SUITES: &[SupportedCipherSuite] = &[
+    cipher_suite::TLS13_AES_256_GCM_SHA384,
+    cipher_suite::TLS13_AES_128_GCM_SHA256,
+    cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+];
+
+/// The authoritative TLS crypto policy for Restate: [`PROTOCOL_VERSIONS`] combined
+/// with the post-quantum first key exchange groups and forward-secret AEAD cipher
+/// suites below. All TLS configurations must be built from this provider.
+pub fn crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: KX_GROUPS.to_vec(),
+        cipher_suites: CIPHER_SUITES.to_vec(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
+}
+
+/// Installs [`crypto_provider()`] as the process-wide rustls default provider if no
+/// provider is installed yet, then verifies that the installed provider matches this
+/// module's policy. Calling it repeatedly is a no-op beyond that check.
+pub fn install_default_crypto_provider() {
+    if CryptoProvider::get_default().is_none() {
+        crypto_provider()
+            .install_default()
+            .expect("no other default crypto provider being installed");
+    }
+
+    let installed = CryptoProvider::get_default().expect("a default crypto provider is installed");
+    assert_eq!(
+        installed
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect::<Vec<_>>(),
+        KX_GROUPS
+            .iter()
+            .map(|group| group.name())
+            .collect::<Vec<_>>(),
+        "installed rustls crypto provider does not match Restate's TLS key exchange policy"
+    );
+    assert_eq!(
+        installed
+            .cipher_suites
+            .iter()
+            .map(|suite| suite.suite())
+            .collect::<Vec<_>>(),
+        CIPHER_SUITES
+            .iter()
+            .map(|suite| suite.suite())
+            .collect::<Vec<_>>(),
+        "installed rustls crypto provider does not match Restate's TLS cipher suite policy"
+    );
+}
 
 /// The process-wide fabric TLS client configuration, set once at node startup when
 /// `[tls]` is configured. Fabric TLS configuration is process-global
@@ -180,7 +260,9 @@ fn build_server_config(opts: &FabricTlsOptions) -> anyhow::Result<ServerConfig> 
     let certs = load_certs(&opts.cert_file)?;
     let key = load_private_key(&opts.key_file)?;
 
-    let builder = ServerConfig::builder();
+    let provider = Arc::new(crypto_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(PROTOCOL_VERSIONS)?;
 
     let builder = if opts.require_client_auth {
         let mut root_store = RootCertStore::empty();
@@ -189,7 +271,8 @@ fn build_server_config(opts: &FabricTlsOptions) -> anyhow::Result<ServerConfig> 
                 root_store.add(cert)?;
             }
         }
-        let webpki_verifier = WebPkiClientVerifier::builder(Arc::new(root_store)).build()?;
+        let webpki_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider).build()?;
 
         // Any list containing "*" matches every subject, so the verifier would
         // be pure overhead. An empty list is rejected by validate() when client
@@ -423,13 +506,16 @@ fn build_client_config<S: AsRef<str>>(
     ca_files: &[impl AsRef<Path>],
     allowed_subject_names: &[S],
 ) -> anyhow::Result<ClientConfig> {
+    let provider = Arc::new(crypto_provider());
     let mut root_store = RootCertStore::empty();
     for ca_path in ca_files {
         for cert in load_certs(ca_path.as_ref())? {
             root_store.add(cert)?;
         }
     }
-    let webpki_verifier = WebPkiServerVerifier::builder(Arc::new(root_store)).build()?;
+    let webpki_verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), Arc::clone(&provider))
+            .build()?;
 
     // Unlike the server side, the wildcard cannot short-circuit to the raw
     // webpki verifier here: webpki enforces hostname matching, which fails for
@@ -448,7 +534,8 @@ fn build_client_config<S: AsRef<str>>(
         })
     };
 
-    let builder = ClientConfig::builder()
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(PROTOCOL_VERSIONS)?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
@@ -495,6 +582,10 @@ mod tests {
     use std::io::Write;
 
     use tempfile::NamedTempFile;
+
+    use rustls::{
+        ClientConnection, ConnectionCommon, NamedGroup, ProtocolVersion, ServerConnection,
+    };
 
     use super::*;
 
@@ -549,9 +640,6 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
 
     #[test]
     fn client_and_server_tls_configs_reject_mismatched_identity() {
-        // Install crypto provider for rustls in test context
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -731,7 +819,7 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
     /// rejected when it does not — even though it chains to a trusted CA.
     #[test]
     fn server_verifier_enforces_subject_patterns_with_spiffe_certs() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_default_crypto_provider();
 
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -801,6 +889,177 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
             ca_only
                 .verify_server_cert(&self_signed, &[], &server_name, &[], now)
                 .is_err()
+        );
+    }
+
+    struct TestPki {
+        cert: CertificateDer<'static>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+        roots: Arc<RootCertStore>,
+    }
+
+    /// Self-signed certificate for `localhost` plus a root store trusting it.
+    fn test_pki() -> TestPki {
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        TestPki {
+            cert: cert.der().clone(),
+            key: rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
+            ),
+            roots: Arc::new(roots),
+        }
+    }
+
+    fn policy_server_config(pki: &TestPki) -> ServerConfig {
+        ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(PROTOCOL_VERSIONS)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![pki.cert.clone()], pki.key.clone_key())
+            .unwrap()
+    }
+
+    fn client_config_with(
+        provider: CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        roots: Arc<RootCertStore>,
+    ) -> ClientConfig {
+        ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
+    /// Moves all pending TLS records from `from` to `to`.
+    fn transfer(
+        from: &mut ConnectionCommon<impl rustls::SideData>,
+        to: &mut ConnectionCommon<impl rustls::SideData>,
+    ) -> anyhow::Result<bool> {
+        let mut buf = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut buf)?;
+        }
+        if buf.is_empty() {
+            return Ok(false);
+        }
+        let mut reader = buf.as_slice();
+        while !reader.is_empty() {
+            to.read_tls(&mut reader)?;
+        }
+        to.process_new_packets()?;
+        Ok(true)
+    }
+
+    /// Runs an in-memory handshake between a policy client and the given server.
+    fn policy_handshake(
+        client_config: ClientConfig,
+        server_config: ServerConfig,
+    ) -> (ClientConnection, ServerConnection) {
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let mut client = ClientConnection::new(Arc::new(client_config), server_name).unwrap();
+        let mut server = ServerConnection::new(Arc::new(server_config)).unwrap();
+
+        for _ in 0..16 {
+            let mut progressed = transfer(&mut client, &mut server).unwrap();
+            progressed |= transfer(&mut server, &mut client).unwrap();
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return (client, server);
+            }
+            assert!(progressed, "in-memory TLS handshake stalled");
+        }
+        panic!("in-memory TLS handshake did not complete");
+    }
+
+    fn x25519_only_provider() -> CryptoProvider {
+        CryptoProvider {
+            kx_groups: vec![kx_group::X25519],
+            ..crypto_provider()
+        }
+    }
+
+    /// The policy client and server agree on TLS 1.3 and the hybrid post-quantum
+    /// group that the policy offers first.
+    #[test]
+    fn policy_negotiates_post_quantum_group_first() {
+        let pki = test_pki();
+        let client_config =
+            client_config_with(crypto_provider(), PROTOCOL_VERSIONS, Arc::clone(&pki.roots));
+        let (client, server) = policy_handshake(client_config, policy_server_config(&pki));
+
+        assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(server.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    /// Classical peers remain interoperable with the policy server: an X25519-only
+    /// TLS 1.3 client and a TLS 1.2 client both connect.
+    #[test]
+    fn policy_server_accepts_classical_clients() {
+        let pki = test_pki();
+
+        let tls13_client = client_config_with(
+            x25519_only_provider(),
+            &[&rustls::version::TLS13],
+            Arc::clone(&pki.roots),
+        );
+        let (client, _server) = policy_handshake(tls13_client, policy_server_config(&pki));
+        assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519)
+        );
+
+        let tls12_client = client_config_with(
+            x25519_only_provider(),
+            &[&rustls::version::TLS12],
+            Arc::clone(&pki.roots),
+        );
+        let (client, _server) = policy_handshake(tls12_client, policy_server_config(&pki));
+        assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_2));
+    }
+
+    /// Mixed-policy interop: the pre-policy aws-lc-rs defaults still talk to a policy
+    /// server, and a policy client still talks to a classical-only server.
+    #[test]
+    fn mixed_policy_peers_interoperate() {
+        let pki = test_pki();
+
+        let default_client = client_config_with(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            PROTOCOL_VERSIONS,
+            Arc::clone(&pki.roots),
+        );
+        let (client, _server) = policy_handshake(default_client, policy_server_config(&pki));
+        assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+
+        let classical_server =
+            ServerConfig::builder_with_provider(Arc::new(x25519_only_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![pki.cert.clone()], pki.key.clone_key())
+                .unwrap();
+        let policy_client =
+            client_config_with(crypto_provider(), PROTOCOL_VERSIONS, Arc::clone(&pki.roots));
+        let (client, _server) = policy_handshake(policy_client, classical_server);
+        assert_eq!(
+            client
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            Some(NamedGroup::X25519)
         );
     }
 }

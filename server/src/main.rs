@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use clap::Parser;
 use codederror::CodedError;
-use rustls::crypto::aws_lc_rs;
 use tracing::error;
 use tracing::{info, trace, warn};
 
@@ -104,10 +103,8 @@ fn main() {
     // ring as well aws_lc_rs rustls features. Unfortunately, these features are not additive. See
     // https://github.com/rustls/rustls/issues/1877. We can remove this line of code once all our
     // dependencies activate only one of the features or once rustls allows both features to be
-    // activated.
-    aws_lc_rs::default_provider()
-        .install_default()
-        .expect("no other default crypto provider being installed");
+    // activated. Restate's post-quantum TLS policy is installed here, before any TLS config is built.
+    restate_core::network::tls::install_default_crypto_provider();
     let cli_args = RestateArguments::parse();
 
     // We capture the absolute path of the config file on startup before we change the current
@@ -185,6 +182,21 @@ fn main() {
             let tracing_guard =
                 init_tracing_and_logging(&Configuration::pinned().common)
                     .expect("failed to configure logging and tracing");
+
+            let tls_crypto_provider = restate_core::network::tls::crypto_provider();
+            info!(
+                kx_groups = ?tls_crypto_provider
+                    .kx_groups
+                    .iter()
+                    .map(|group| group.name())
+                    .collect::<Vec<_>>(),
+                cipher_suites = ?tls_crypto_provider
+                    .cipher_suites
+                    .iter()
+                    .map(|suite| suite.suite())
+                    .collect::<Vec<_>>(),
+                "TLS crypto policy: TLS 1.3 and TLS 1.2 with post-quantum first key exchange"
+            );
 
             let mut address_book = AddressBook::new(data_dir);
 

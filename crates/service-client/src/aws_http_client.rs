@@ -75,13 +75,13 @@ type BoxError = Box<dyn Error + Send + Sync + 'static>;
 /// Matches the SDK's rustls cipher suites and trust roots. This deliberately does
 /// not honor `SSLKEYLOGFILE`, because Lambda requests carry AWS credentials.
 static AWS_TLS_CONFIG: LazyLock<ClientConfig> = LazyLock::new(|| {
-    // The crypto provider is set explicitly because the ring and aws_lc_rs rustls
-    // features are both active, which disables auto-installation.
+    // Start from Restate's post-quantum TLS policy (so AWS endpoints inherit its kx
+    // groups) and then restrict the cipher suites to the SDK's list.
     ClientConfig::builder_with_provider(Arc::new(restrict_ciphers(
-        rustls::crypto::aws_lc_rs::default_provider(),
+        restate_core::network::tls::crypto_provider(),
     )))
-    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
-    .expect("default versions are supported")
+    .with_protocol_versions(restate_core::network::tls::PROTOCOL_VERSIONS)
+    .expect("policy protocol versions are supported")
     .with_native_roots()
     .expect("can load native certificates")
     .with_no_client_auth()
