@@ -899,12 +899,40 @@ impl TaskCenterInner {
         trace!("Runtime {} shutdown completed", name);
     }
 
+    async fn dump_tasks(self: &Arc<Self>, writer: impl std::io::Write) {
+        self.dump_tasks_of(writer, true).await
+    }
+
+    /// Logs the open server connections and in-flight requests, and the tasks of the default
+    /// runtime, while a shutdown takes longer than expected. Leaves out the managed runtimes
+    /// because dumping a current_thread runtime can abort the process (#5235).
+    async fn diagnose_slow_shutdown(self: &Arc<Self>, shutdown: impl Future<Output = ()>) {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let started = Instant::now();
+        let mut wait = Duration::from_secs(10);
+        while tokio::time::timeout(wait, &mut shutdown).await.is_err() {
+            warn!(
+                "Shutdown has been running for {:?}. {}",
+                started.elapsed(),
+                crate::network::server_diagnostics::report()
+            );
+            let mut dump = Vec::new();
+            self.dump_tasks_of(&mut dump, false).await;
+            warn!(
+                "Tasks of the default runtime after {:?} of shutdown:\n{}",
+                started.elapsed(),
+                String::from_utf8_lossy(&dump)
+            );
+            wait = Duration::from_secs(20);
+        }
+    }
+
     #[cfg(not(all(
         feature = "taskdump",
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
     )))]
-    async fn dump_tasks(self: &Arc<Self>, _: impl std::io::Write) {
+    async fn dump_tasks_of(self: &Arc<Self>, _: impl std::io::Write, _managed_runtimes: bool) {
         warn!(
             "Cannot dump tokio tasks; the taskdump feature was not enabled at compile time. \
             It is disabled by default because dumping re-polls in-flight futures which can abort \
@@ -920,7 +948,11 @@ impl TaskCenterInner {
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")
     ))]
-    async fn dump_tasks(self: &Arc<Self>, mut writer: impl std::io::Write) {
+    async fn dump_tasks_of(
+        self: &Arc<Self>,
+        mut writer: impl std::io::Write,
+        include_managed_runtimes: bool,
+    ) {
         let managed_tasks: HashMap<_, _> = self
             .managed_tasks
             .lock()
@@ -972,8 +1004,10 @@ impl TaskCenterInner {
         };
 
         dump("default", &self.default_runtime_handle).await;
-        for (name, handle) in managed_runtimes {
-            dump(&name, &handle).await;
+        if include_managed_runtimes {
+            for (name, handle) in managed_runtimes {
+                dump(&name, &handle).await;
+            }
         }
     }
 
@@ -1166,7 +1200,8 @@ impl TaskCenterInner {
             CURRENT_TASK_CENTER
                 .scope(Handle::new(self), async move {
                     let start = Instant::now();
-                    let shutdown = this.shutdown_node_inner(&reason, exit_code);
+                    let shutdown =
+                        this.diagnose_slow_shutdown(this.shutdown_node_inner(&reason, exit_code));
                     let shutdown_result = if let Some(grace_period) = grace_period {
                         tokio::time::timeout(grace_period, shutdown).await
                     } else {

@@ -25,6 +25,7 @@ mod network_sender;
 mod networking;
 pub mod protobuf;
 mod server_builder;
+pub mod server_diagnostics;
 pub mod tls;
 pub mod tonic_service_filter;
 mod tracking;

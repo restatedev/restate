@@ -1,0 +1,132 @@
+name: Debug raft metadata chaos test
+
+# Loops raft_metadata_cluster_chaos_test to catch a node whose shutdown hangs for the full
+# shutdown timeout (see restatedev/restate#6207). Each runner runs several loops at once, each in
+# its own cluster directory, until one fails or the time is up. The first failure stops all loops
+# of that runner; its test output and the nodes' logs are uploaded.
+on:
+  push:
+    branches:
+      - till/raft-chaos-shutdown-diagnostics
+
+concurrency:
+  group: debug-raft-chaos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loop:
+    name: Loop chaos test (${{ matrix.node-log }}, ${{ matrix.shard }})
+    # Same runner profile as ci.yml's build-and-test. Its cache volume forks main's last state;
+    # only main commits back, so these runs don't change it.
+    runs-on: namespace-profile-restate-ci
+    permissions:
+      contents: read
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+        node-log: [default, h2-debug]
+    env:
+      RUST_BACKTRACE: full
+      LOOPS: 6
+      LOOP_MINUTES: 60
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1.17.0
+        with:
+          rustflags: ""
+          cache: false
+
+      - name: Setup Rust Caching
+        uses: namespacelabs/nscloud-cache-action@v1.7.0
+        with:
+          cache: rust
+
+      - name: Prune Rust target
+        uses: $/.github/actions/prune-rust-target
+
+      - name: Install cargo-hakari
+        uses: taiki-e/install-action@v2.88.0
+        with:
+          tool: cargo-hakari
+
+      - name: Disable hakari
+        run: cargo hakari disable
+
+      - name: Install protoc
+        uses: $/.github/actions/install-protoc
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2.88.0
+        with:
+          tool: nextest@0.9.98
+
+      - name: Build
+        run: cargo nextest run -p restate-server --test raft_metadata_cluster --no-run
+
+      - name: Loop the chaos test
+        env:
+          LOCAL_CLUSTER_RUNNER_FORWARD_LOGS: "true"
+          LOCAL_CLUSTER_RUNNER_RETAIN_TEMPDIR: "true"
+          RAFT_CHAOS_DURATION_SECS: "10"
+          RAFT_CHAOS_NODE_LOG_FILTER: ${{ matrix.node-log == 'h2-debug' && 'warn,restate=info,restate_core::network=debug,h2=debug,hyper=debug' || 'warn,restate=info' }}
+          RUST_LOG: info,restate_metadata_providers=trace
+        run: |
+          set -uo pipefail
+          root="$RUNNER_TEMP/loops"
+          failures="$RUNNER_TEMP/failures"
+          mkdir -p "$root" "$failures"
+          deadline=$(( $(date +%s) + LOOP_MINUTES * 60 ))
+
+          run_loop() {
+            local n=$1 i=0
+            local dir="$root/$n"
+            mkdir -p "$dir"
+            while [ "$(date +%s)" -lt "$deadline" ] && [ ! -e "$root/stop" ]; do
+              i=$((i + 1))
+              rm -rf "$dir/lcr" && mkdir -p "$dir/lcr"
+              if ! LOCAL_CLUSTER_RUNNER_TEMPDIR="$dir/lcr" cargo nextest run \
+                  -p restate-server --test raft_metadata_cluster raft_metadata_cluster_chaos_test \
+                  > "$dir/iteration.log" 2>&1; then
+                echo "::error::loop $n failed in iteration $i"
+                mkdir -p "$failures/loop-$n-iteration-$i"
+                cp "$dir/iteration.log" "$failures/loop-$n-iteration-$i/test-output.log"
+                cp -r "$dir/lcr" "$failures/loop-$n-iteration-$i/lcr"
+                touch "$root/stop"
+                echo "$i" > "$dir/iterations"
+                return 1
+              fi
+            done
+            echo "$i" > "$dir/iterations"
+            echo "loop $n: $i iterations passed"
+          }
+
+          pids=()
+          for n in $(seq 1 "$LOOPS"); do
+            run_loop "$n" &
+            pids+=($!)
+          done
+          status=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || status=1
+          done
+
+          total=$(awk '{ sum += $1 } END { print sum }' "$root"/*/iterations)
+          echo "Ran $total iterations in $LOOPS loops"
+          for log in "$failures"/*/test-output.log; do
+            [ -e "$log" ] || continue
+            echo "::group::Failure summary: $log"
+            grep -E "panicked at|successful writes|restarting .* took|Chaos: |Diagnostics: |Shutdown has been running|Timeout waiting for graceful|taking longer to drain|Still draining|waiting for task" "$log" | head -200
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - uses: actions/upload-artifact@v4.6.2
+        if: always()
+        with:
+          name: chaos-failures-${{ matrix.node-log }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/failures
+          if-no-files-found: ignore

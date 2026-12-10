@@ -39,7 +39,7 @@ restate-workspace-hack = { workspace = true }
 restate-admin = { workspace = true, features = ["all-metadata-providers"] }
 restate-bifrost = { workspace = true }
 restate-clock = { workspace = true }
-restate-core = { workspace = true }
+restate-core = { workspace = true, features = ["taskdump"] }
 restate-errors = { workspace = true }
 restate-metadata-server = { workspace = true }
 restate-node = { workspace = true, features = ["all-metadata-providers"] }

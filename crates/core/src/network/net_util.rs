@@ -36,6 +36,7 @@ use restate_types::net::address::{ListenerPort, PeerNetAddress};
 use restate_types::net::connect_opts::{CommonClientConnectionOptions, Http2FlowControl};
 use restate_types::net::listener::Listeners;
 
+use crate::network::server_diagnostics;
 use crate::network::tls::{TlsClientConfig, TlsServerConfig};
 use crate::{ShutdownError, TaskCenter, TaskKind, cancellation_watcher};
 
@@ -374,7 +375,12 @@ where
                 break;
             }
             (stream, peer_addr) = listeners.accept() => {
-                let socket_span = error_span!("SocketHandler", ?peer_addr);
+                let connection_guard =
+                    server_diagnostics::ConnectionGuard::new(server_name, format!("{peer_addr:?}"));
+                let socket_span =
+                    error_span!("SocketHandler", ?peer_addr, conn_id = connection_guard.id());
+                let service = server_diagnostics::Tracked::new(service.clone(), connection_guard.id());
+                info!(conn_id = connection_guard.id(), ?peer_addr, "Accepted connection");
 
                 let config = configuration.live_load();
                 let network_options = &config.networking;
@@ -392,7 +398,6 @@ where
                 match stream {
                     Either::Left(tcp_stream) => {
                         let tls = tls.clone();
-                        let service = service.clone();
                         let graceful_shutdown = graceful_shutdown.watcher();
 
                         TaskCenter::spawn(TaskKind::SocketHandler, task_name.clone(), async move {
@@ -418,16 +423,22 @@ where
                                     .serve_connection(TokioIo::new(stream), service)
                                     .into_owned(),
                             );
-                            serve_connection(connection).await
+                            let result = serve_connection(connection).await;
+                            info!("Connection closed");
+                            drop(connection_guard);
+                            result
                         }.instrument(socket_span))?;
                     },
                     Either::Right(unix_stream) => {
                         let io = TokioIo::new(unix_stream);
                         let connection = graceful_shutdown.watch(builder
-                            .serve_connection(io, service.clone()).into_owned());
+                            .serve_connection(io, service).into_owned());
                         TaskCenter::spawn(TaskKind::SocketHandler, task_name.clone(), async move {
                             trace!("New uds connection accepted");
-                            serve_connection(connection).await
+                            let result = serve_connection(connection).await;
+                            info!("Connection closed");
+                            drop(connection_guard);
+                            result
                         }.instrument(socket_span))?;
                     }
                 }
@@ -435,14 +446,32 @@ where
         }
     }
 
-    debug!("Draining current connections");
-    tokio::select! {
-        () = graceful_shutdown.shutdown() => {
-            debug!("All connections completed gracefully");
-
-        },
-        () = tokio::time::sleep(Duration::from_secs(30)) => {
-            info!("Some connections are taking longer to drain, dropping them");
+    info!(
+        "Draining current connections\n{}",
+        server_diagnostics::report()
+    );
+    let mut drained = std::pin::pin!(graceful_shutdown.shutdown());
+    let mut deadline = std::pin::pin!(tokio::time::sleep(Duration::from_secs(30)));
+    let mut progress = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    loop {
+        tokio::select! {
+            () = &mut drained => {
+                info!("All connections completed gracefully");
+                break;
+            },
+            () = &mut deadline => {
+                info!(
+                    "Some connections are taking longer to drain, dropping them\n{}",
+                    server_diagnostics::report()
+                );
+                break;
+            }
+            _ = progress.tick() => {
+                info!("Still draining connections\n{}", server_diagnostics::report());
+            }
         }
     }
 

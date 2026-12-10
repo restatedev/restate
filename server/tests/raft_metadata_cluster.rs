@@ -34,9 +34,10 @@ use restate_types::{PlainNodeId, Versioned};
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 #[test_log::test(restate_core::test)]
 async fn raft_metadata_cluster_smoke_test() -> googletest::Result<()> {
@@ -154,7 +155,13 @@ async fn raft_metadata_cluster_smoke_test() -> googletest::Result<()> {
 #[test_log::test(restate_core::test)]
 async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
     let num_nodes = 3;
-    let chaos_duration = Duration::from_secs(20);
+    // Diagnostics: a debugging run can shorten the chaos and raise the nodes' log level.
+    let chaos_duration = Duration::from_secs(
+        std::env::var("RAFT_CHAOS_DURATION_SECS")
+            .ok()
+            .and_then(|secs| secs.parse().ok())
+            .unwrap_or(20),
+    );
     let expected_recovery_duration = Duration::from_secs(10);
     let mut base_config = Configuration::new_unix_sockets();
     base_config.metadata_server.set_raft_options(RaftOptions {
@@ -162,6 +169,9 @@ async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
         raft_heartbeat_tick: NonZeroUsize::new(2).expect("2 to be non zero"),
         ..RaftOptions::default()
     });
+    if let Ok(log_filter) = std::env::var("RAFT_CHAOS_NODE_LOG_FILTER") {
+        base_config.common.log_filter = log_filter;
+    }
 
     let nodes = NodeSpec::new_test_nodes(
         base_config,
@@ -204,44 +214,80 @@ async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
     let start_chaos = Instant::now();
 
     let (success_tx, success_rx) = watch::channel(0);
+    let restarts = Arc::new(Mutex::new(Restarts::default()));
 
-    let chaos_handle = TaskCenter::spawn_unmanaged(TaskKind::TestRunner, "chaos", async move {
-        async fn restart_node(
-            cluster: &mut StartedCluster,
-            mut success_rx: watch::Receiver<i32>,
-            expected_recovery_duration: Duration,
-        ) -> anyhow::Result<Infallible> {
-            loop {
-                let node = cluster
-                    .nodes
-                    .choose_mut(&mut rand::rng())
-                    .expect("at least one node being present");
+    let chaos_handle = TaskCenter::spawn_unmanaged(TaskKind::TestRunner, "chaos", {
+        let restarts = Arc::clone(&restarts);
+        async move {
+            async fn restart_node(
+                cluster: &mut StartedCluster,
+                mut success_rx: watch::Receiver<i32>,
+                expected_recovery_duration: Duration,
+                restarts: &Mutex<Restarts>,
+            ) -> anyhow::Result<Infallible> {
+                // Diagnostics: the CI failures all began with node-1, the leader, being terminated
+                // while the first write was in flight. Start like this every time.
+                let mut first = true;
+                loop {
+                    let (node, signal) = if std::mem::take(&mut first) {
+                        (&mut cluster.nodes[0], TerminationSignal::Sigterm)
+                    } else {
+                        (
+                            cluster
+                                .nodes
+                                .choose_mut(&mut rand::rng())
+                                .expect("at least one node being present"),
+                            TerminationSignal::random(),
+                        )
+                    };
+                    let name = node.node_name().to_owned();
+                    let started = Instant::now();
+                    restarts.lock().unwrap().in_progress = Some(name.clone());
+                    info!(node = %name, ?signal, "Chaos: restarting node");
 
-                node.restart(TerminationSignal::random()).await?;
-                success_rx.mark_unchanged();
-                cluster
-                    .wait_check_healthy(HealthCheck::MetadataServer, Duration::from_secs(10))
-                    .await?;
-                tokio::time::timeout(expected_recovery_duration, success_rx.changed())
-                    .await
-                    .map_err(|_| {
-                        anyhow!("Failed to accept new writes within the expected recovery duration")
-                    })??;
+                    node.restart(signal).await?;
+
+                    let took = started.elapsed();
+                    info!(node = %name, ?took, "Chaos: node restarted");
+                    {
+                        let mut restarts = restarts.lock().unwrap();
+                        restarts.in_progress = None;
+                        if restarts
+                            .slowest
+                            .as_ref()
+                            .is_none_or(|(_, slowest)| took > *slowest)
+                        {
+                            restarts.slowest = Some((name, took));
+                        }
+                    }
+                    success_rx.mark_unchanged();
+                    cluster
+                        .wait_check_healthy(HealthCheck::MetadataServer, Duration::from_secs(10))
+                        .await?;
+                    tokio::time::timeout(expected_recovery_duration, success_rx.changed())
+                        .await
+                        .map_err(|_| {
+                            anyhow!(
+                                "Failed to accept new writes within the expected recovery duration"
+                            )
+                        })??;
+                }
             }
-        }
 
-        if let Some(result) = cancellation_token()
-            .run_until_cancelled(restart_node(
-                &mut cluster,
-                success_rx,
-                expected_recovery_duration,
-            ))
-            .await
-        {
-            result?;
-        }
+            if let Some(result) = cancellation_token()
+                .run_until_cancelled(restart_node(
+                    &mut cluster,
+                    success_rx,
+                    expected_recovery_duration,
+                    &restarts,
+                ))
+                .await
+            {
+                result?;
+            }
 
-        Ok::<_, anyhow::Error>(cluster)
+            Ok::<_, anyhow::Error>(cluster)
+        }
     })?;
 
     let key = ByteString::from_static("my-key");
@@ -257,15 +303,17 @@ async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
     while start_chaos.elapsed() < chaos_duration {
         match test_state {
             State::Write => {
-                let result = client
-                    .put(
+                let result = log_if_slow(
+                    "put",
+                    client.put(
                         key.clone(),
                         &next_value,
                         current_version
                             .map(Precondition::MatchesVersion)
                             .unwrap_or(Precondition::DoesNotExist),
-                    )
-                    .await;
+                    ),
+                )
+                .await;
                 if result.is_err() {
                     failures += 1;
                     last_err = Some(result.err().unwrap());
@@ -281,7 +329,7 @@ async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
                 }
             }
             State::Reconcile => {
-                let result = client.get::<Value>(key.clone()).await;
+                let result = log_if_slow("get", client.get::<Value>(key.clone())).await;
 
                 if let Ok(value) = result {
                     // assert that read value is next_value or next_value - 1
@@ -313,8 +361,35 @@ async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
         }
     }
 
+    // Diagnostics: let a restart in flight finish before cancelling the chaos, so that a node
+    // which is slow to shut down logs its diagnostics before the cluster is torn down.
+    let waiting = Instant::now();
+    loop {
+        let in_progress = restarts.lock().unwrap().in_progress.clone();
+        let Some(node) = in_progress else {
+            break;
+        };
+        if waiting.elapsed() > Duration::from_secs(120) {
+            warn!(%node, "Diagnostics: gave up waiting for the restart to finish");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
     chaos_handle.cancel();
     let mut cluster = chaos_handle.await?.into_test_result()?;
+
+    let slowest = restarts.lock().unwrap().slowest.clone();
+    if let Some((node, took)) = slowest {
+        assert!(
+            took < Duration::from_secs(10),
+            "restarting {node} took {took:?}; successful writes: {successes} failed writes: {failures}, last error: {}",
+            last_err
+                .as_ref()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "none".to_owned())
+        );
+    }
 
     // make sure that we have written at least some values
     assert!(
@@ -338,6 +413,25 @@ async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
 enum State {
     Write,
     Reconcile,
+}
+
+/// Diagnostics: the node being restarted, and the slowest restart so far.
+#[derive(Default)]
+struct Restarts {
+    in_progress: Option<String>,
+    slowest: Option<(String, Duration)>,
+}
+
+/// Diagnostics: logs every 5 s while `request` is pending.
+async fn log_if_slow<F: std::future::Future>(what: &str, request: F) -> F::Output {
+    let started = Instant::now();
+    let mut request = std::pin::pin!(request);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), &mut request).await {
+            Ok(output) => return output,
+            Err(_) => warn!("Diagnostics: {what} pending for {:?}", started.elapsed()),
+        }
+    }
 }
 
 #[test_log::test(restate_core::test)]
