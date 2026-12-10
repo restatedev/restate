@@ -659,11 +659,13 @@ impl LogStoreWriter<'_> {
                         loglet_state.notify_local_progress(LocalLogletProgress::new(
                             max_offset.next(),
                             loglet_batch.notify_seal,
+                            LogletOffset::INVALID,
                         ));
                     } else if loglet_batch.notify_seal {
                         loglet_state.notify_local_progress(LocalLogletProgress::new(
                             LogletOffset::INVALID,
                             true,
+                            LogletOffset::INVALID,
                         ));
                     }
 

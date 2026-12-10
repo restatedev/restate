@@ -390,7 +390,7 @@ impl<S: LogStore> LogletWorker<S> {
                 let local = self.loglet_state.local_progress();
                 reciprocal.send(LogletInfo::new(
                     *local.tail(),
-                    self.loglet_state.trim_point(),
+                    local.trim_point(),
                     known_global_tail,
                 ));
                 trace!(%peer, %self.loglet_id, local_tail = ?local.tail(), %known_global_tail, "GetLogletInfo response");
@@ -717,17 +717,16 @@ impl<S: LogStore> LogletWorker<S> {
         let clipped_trim_point = msg.trim_point.min(local.tail_offset().prev_unchecked());
         let mut task = TrimStorageTask::new(self.loglet_id, clipped_trim_point, reciprocal);
 
-        // If the durable trim point already covers this request, respond immediately.
-        if self.loglet_state.trim_point() >= clipped_trim_point {
+        // Already covered by logical trim; overlapping trims may still be in flight.
+        if local.trim_point() >= clipped_trim_point {
             task.on_complete(&local, known_global_tail, Status::Ok);
             return;
         }
 
-        // Eagerly update the trim-point watch so readers see it immediately.
-        // The RPC response waits for durability via the flush token.
+        // Eagerly publish logical trim on the local-progress watch.
         self.loglet_state.update_trim_point(clipped_trim_point);
 
-        // Enqueue the trim. Wait for durability via flush token.
+        // The writer completes this request after the trim is durably committed.
         self.writer.enqueue_trim(task);
     }
 
@@ -1509,7 +1508,10 @@ mod tests {
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
         let worker = LogletWorker::start(LOGLET, log_store.clone(), loglet_state.clone())?;
 
-        assert_that!(loglet_state.trim_point(), eq(LogletOffset::INVALID));
+        assert_that!(
+            loglet_state.local_progress().trim_point(),
+            eq(LogletOffset::INVALID)
+        );
         assert_that!(
             loglet_state.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST)
@@ -1554,8 +1556,8 @@ mod tests {
         let recovered = log_store.load_loglet_state(LOGLET).await?;
         assert_that!(
             (
-                loglet_state.trim_point(),
-                recovered.trim_point(),
+                loglet_state.local_progress().trim_point(),
+                recovered.local_progress().trim_point(),
                 recovered.local_progress().tail_offset(),
             ),
             eq((
@@ -1695,7 +1697,10 @@ mod tests {
         // Make sure that we can load the local-tail correctly when loading the loglet_state
         let loglet_state_map = LogletStateMap::default();
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
-        assert_that!(loglet_state.trim_point(), eq(LogletOffset::new(6)));
+        assert_that!(
+            loglet_state.local_progress().trim_point(),
+            eq(LogletOffset::new(6))
+        );
         assert_that!(
             loglet_state.local_progress().tail_offset(),
             eq(LogletOffset::new(7))

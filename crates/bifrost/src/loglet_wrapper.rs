@@ -134,6 +134,8 @@ impl LogletWrapper {
         })
     }
 
+    /// Reads the record at `from`, or the next one before the current tail. Returns `None`
+    /// instead of waiting when there is nothing to read.
     #[allow(unused)]
     #[cfg(any(test, feature = "test-util"))]
     pub async fn read_opt(&self, from: Lsn) -> Result<Option<LogEntry<Lsn>>, OperationError> {
@@ -141,6 +143,11 @@ impl LogletWrapper {
             Some(tail) => tail,
             None => self.find_tail(FindTailOptions::default()).await?.offset(),
         };
+        // Checked before translating the tail to an inclusive offset: an empty loglet's tail
+        // is `base_lsn`, and the LSN before it has no offset in this loglet.
+        if from >= tail_lsn {
+            return Ok(None);
+        }
         let mut stream = self
             .clone()
             .create_read_stream_with_tail(KeyFilter::Any, from, Some(tail_lsn))
