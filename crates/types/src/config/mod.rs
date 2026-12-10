@@ -422,14 +422,16 @@ impl Configuration {
     }
 
     pub fn apply_cascading_values(mut self) -> Self {
-        self.common
-            .rocksdb
-            .fold_deprecated_l0_l1_compression(RocksDbCompression::default());
         self.worker.storage.apply_common(&self.common);
         self.bifrost.apply_common(&self.common);
         self.bifrost.set_derived_values(&self.networking);
         self.metadata_server.apply_common(&self.common);
         self.log_server.apply_common(&self.common);
+        // Only once the sections have inherited from it: each section applies the common
+        // section's deprecated `rocksdb-disable-l0-l1-compression` to its own default compression.
+        self.common
+            .rocksdb
+            .fold_deprecated_l0_l1_compression(RocksDbCompression::default());
 
         // Compute and apply role-aware background work budgets for all databases.
         let budgets = compute_background_work_budgets(
