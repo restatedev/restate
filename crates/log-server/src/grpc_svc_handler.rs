@@ -113,7 +113,11 @@ where
             .map_err(storage_error)?;
 
         let local = state.local_progress();
-        let header = LogServerResponseHeader::new(*local.tail(), state.known_global_tail());
+        let header = LogServerResponseHeader::new(
+            *local.tail(),
+            local.trim_point(),
+            state.known_global_tail(),
+        );
         let info = LogletInfo {
             header,
             trim_point: local.trim_point(),

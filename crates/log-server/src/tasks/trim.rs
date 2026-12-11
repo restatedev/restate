@@ -9,26 +9,20 @@
 // by the Apache License, Version 2.0.
 
 use restate_core::network::{Oneshot, Reciprocal};
-use restate_types::logs::{LogletId, LogletOffset, SequenceNumber, TailState};
+use restate_types::logs::{LogletOffset, SequenceNumber, TailState};
 use restate_types::net::log_server::{Status, Trimmed};
 
 use super::{OnComplete, WriteStorageTask};
 use crate::metadata::LocalLogletProgress;
 
 pub struct TrimStorageTask {
-    loglet_id: LogletId,
     trim_point: LogletOffset,
     reply_to: Option<Reciprocal<Oneshot<Trimmed>>>,
 }
 
 impl TrimStorageTask {
-    pub fn new(
-        loglet_id: LogletId,
-        trim_point: LogletOffset,
-        reply_to: Reciprocal<Oneshot<Trimmed>>,
-    ) -> Self {
+    pub fn new(trim_point: LogletOffset, reply_to: Reciprocal<Oneshot<Trimmed>>) -> Self {
         Self {
-            loglet_id,
             trim_point,
             reply_to: Some(reply_to),
         }
@@ -46,6 +40,7 @@ impl Drop for TrimStorageTask {
                 Trimmed::new(
                     TailState::new(false, LogletOffset::INVALID),
                     LogletOffset::INVALID,
+                    LogletOffset::INVALID,
                 )
                 .with_status(Status::Disabled),
             );
@@ -61,13 +56,11 @@ impl OnComplete for TrimStorageTask {
         status: Status,
     ) {
         if let Some(reply_to) = self.reply_to.take() {
-            reply_to.send(Trimmed::new(*local.tail(), global_tail).with_status(status));
+            reply_to.send(
+                Trimmed::new(*local.tail(), local.trim_point(), global_tail).with_status(status),
+            );
         }
     }
 }
 
-impl WriteStorageTask for TrimStorageTask {
-    fn loglet_id(&self) -> LogletId {
-        self.loglet_id
-    }
-}
+impl WriteStorageTask for TrimStorageTask {}

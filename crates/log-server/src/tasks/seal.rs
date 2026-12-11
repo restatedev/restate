@@ -20,6 +20,7 @@ use super::{OnComplete, WriteStorageTask};
 use crate::metadata::LocalLogletProgress;
 
 pub struct SealStorageTask {
+    /// Only for logs. The writer takes the loglet from the write's `LogletState`.
     loglet_id: LogletId,
     created_at: Instant,
     processing_started_at: Option<Instant>,
@@ -56,16 +57,14 @@ impl OnComplete for SealStorageTask {
 
                 );
             }
-            reply_to.send(Sealed::new(*local_tail, global_tail).with_status(status));
+            reply_to.send(
+                Sealed::new(*local_tail, local.trim_point(), global_tail).with_status(status),
+            );
         }
     }
 }
 
 impl WriteStorageTask for SealStorageTask {
-    fn loglet_id(&self) -> LogletId {
-        self.loglet_id
-    }
-
     fn on_start(&mut self) {
         self.processing_started_at = Some(Instant::now());
     }

@@ -23,6 +23,7 @@ use super::{OnComplete, WriteStorageTask};
 use crate::metadata::LocalLogletProgress;
 
 pub struct StoreStorageTask {
+    /// Only for logs. The writer takes the loglet from the write's `LogletState`.
     loglet_id: LogletId,
     created_at: Instant,
     sequencer: Option<GenerationalNodeId>,
@@ -67,6 +68,7 @@ impl Drop for StoreStorageTask {
                 Stored::new(
                     TailState::new(false, LogletOffset::INVALID),
                     LogletOffset::INVALID,
+                    LogletOffset::INVALID,
                 )
                 .with_status(Status::Disabled),
             );
@@ -93,16 +95,14 @@ impl OnComplete for StoreStorageTask {
                 Instant::now().duration_since(self.processing_started_at.unwrap_or_else(Instant::now)).friendly(),
 
             );
-            reply_to.send(Stored::new(*local_tail, global_tail).with_status(status));
+            reply_to.send(
+                Stored::new(*local_tail, local.trim_point(), global_tail).with_status(status),
+            );
         }
     }
 }
 
 impl WriteStorageTask for StoreStorageTask {
-    fn loglet_id(&self) -> LogletId {
-        self.loglet_id
-    }
-
     fn on_start(&mut self) {
         self.processing_started_at = Some(Instant::now());
     }

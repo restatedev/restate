@@ -16,7 +16,7 @@ use itertools::Itertools;
 use restate_cli_util::ui::watcher::Watch;
 
 use crate::cli_env::CliEnv;
-use crate::clients::datafusion_helpers::count_deployment_active_inv;
+use crate::clients::datafusion_helpers::count_active_inv_by_deployment;
 use crate::clients::{AdminClient, AdminClientInterface, Deployment};
 use crate::ui::deployments::{
     active_invocations_field, deployment_info_fields, render_deployment_url,
@@ -155,9 +155,16 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
     // sort other_endpoints by revision in descending order
     other_deployments.sort_by(|(_, _, rev1), (_, _, rev2)| rev2.cmp(rev1));
 
+    // One scan of the invocation status table for all deployments, rather than one each.
+    let ids: Vec<_> = other_deployments.iter().map(|(id, _, _)| *id).collect();
+    let active_inv_by_deployment = count_active_inv_by_deployment(&sql_client, &ids).await?;
+
     let mut rows = Vec::with_capacity(other_deployments.len());
     for (deployment_id, deployment_metadata, rev) in other_deployments {
-        let active_inv = count_deployment_active_inv(&sql_client, &deployment_id).await?;
+        let active_inv = active_inv_by_deployment
+            .get(&deployment_id)
+            .copied()
+            .unwrap_or_default();
 
         rows.push(vec![
             Field::new(deployment_id.to_string()),

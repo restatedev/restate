@@ -8,23 +8,19 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use restate_types::logs::{LogletId, LogletOffset};
+use restate_types::logs::LogletOffset;
 use restate_types::net::log_server::Status;
 
 use super::{OnComplete, WriteStorageTask};
 use crate::metadata::LocalLogletProgress;
 
 pub struct SyncGlobalTailStorageTask {
-    loglet_id: LogletId,
     global_tail: LogletOffset,
 }
 
 impl SyncGlobalTailStorageTask {
-    pub fn new(loglet_id: LogletId, global_tail: LogletOffset) -> Self {
-        Self {
-            loglet_id,
-            global_tail,
-        }
+    pub fn new(global_tail: LogletOffset) -> Self {
+        Self { global_tail }
     }
 
     pub fn global_tail(&self) -> LogletOffset {
@@ -42,8 +38,4 @@ impl OnComplete for SyncGlobalTailStorageTask {
     }
 }
 
-impl WriteStorageTask for SyncGlobalTailStorageTask {
-    fn loglet_id(&self) -> LogletId {
-        self.loglet_id
-    }
-}
+impl WriteStorageTask for SyncGlobalTailStorageTask {}

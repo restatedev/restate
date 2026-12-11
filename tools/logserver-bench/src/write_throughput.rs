@@ -97,7 +97,7 @@ pub async fn run<S: LogStore + Sync>(
     for i in 0..opts.num_loglets {
         let loglet_id = LogletId::new_unchecked((i + 1) as u64);
         let loglet_state = state_map.get_or_load(loglet_id, &log_store).await?;
-        let worker = LogletWorker::start(loglet_id, log_store.clone(), loglet_state)?;
+        let worker = LogletWorker::start(log_store.clone(), loglet_state)?;
         loglets.push(LogletContext {
             worker,
             loglet_id,

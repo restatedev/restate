@@ -134,8 +134,9 @@ impl RocksDbLogStore {
     /// 1. Tail first. The writer moves the tail only after a write is stored,
     ///    so the snapshot taken next holds every record below it.
     /// 2. Then the RocksDB snapshot.
-    /// 3. Trim point last. The loglet worker moves it before deleting records,
-    ///    so it covers every deletion the snapshot holds.
+    /// 3. Trim point last. Before deletion, the writer refreshes the trim
+    ///    published by the worker to cover any earlier appends that committed
+    ///    since trim admission. It covers every deletion below the captured tail.
     ///
     /// For example, with records 1..=3 stored, a trim to 2 runs between steps 1
     /// and 3. Whether or not records 1 and 2 are gone from the snapshot, step 3
@@ -167,32 +168,14 @@ impl RocksDbLogStore {
 
 /// Per-loglet write handle for the RocksDB log store.
 ///
-/// Created via [`RocksDbLogStore::new_loglet_writer`]. Automatically
-/// registers the loglet with the writer on creation and unregisters when dropped.
+/// Created via [`RocksDbLogStore::new_loglet_writer`]. Each write carries the
+/// loglet's state, so the shared writer needs no per-loglet registration.
 pub struct RocksDbLogletWriter {
     inner: LogletWriterState,
 }
 
-impl Drop for RocksDbLogletWriter {
-    fn drop(&mut self) {
-        match self.inner {
-            LogletWriterState::Active {
-                loglet_id,
-                ref loglet_state,
-                ref writer_handle,
-                ..
-            } => {
-                // Best-effort: the writer may already be gone during shutdown.
-                let _ = writer_handle.unregister_loglet(loglet_id, loglet_state.clone());
-            }
-            LogletWriterState::Disabled => {}
-        }
-    }
-}
-
 enum LogletWriterState {
     Active {
-        loglet_id: LogletId,
         loglet_state: LogletState,
         writer_handle: RocksDbLogWriterHandle,
     },
@@ -209,8 +192,15 @@ impl LogletWriter for RocksDbLogletWriter {
     ) -> bool {
         match self.inner {
             LogletWriterState::Active {
-                ref writer_handle, ..
-            } => writer_handle.enqueue_put_records(first_offset, last_offset, payloads, task),
+                ref loglet_state,
+                ref writer_handle,
+            } => writer_handle.enqueue_put_records(
+                loglet_state.clone(),
+                first_offset,
+                last_offset,
+                payloads,
+                task,
+            ),
             LogletWriterState::Disabled => false,
         }
     }
@@ -218,8 +208,9 @@ impl LogletWriter for RocksDbLogletWriter {
     fn enqueue_seal(&mut self, mut task: SealStorageTask) -> bool {
         match self.inner {
             LogletWriterState::Active {
-                ref writer_handle, ..
-            } => writer_handle.enqueue_seal(task),
+                ref loglet_state,
+                ref writer_handle,
+            } => writer_handle.enqueue_seal(loglet_state.clone(), task),
             LogletWriterState::Disabled => {
                 task.on_complete(
                     &LocalLogletProgress::new(LogletOffset::INVALID, false, LogletOffset::INVALID),
@@ -234,18 +225,20 @@ impl LogletWriter for RocksDbLogletWriter {
     fn enqueue_trim(&mut self, task: TrimStorageTask) -> bool {
         match self.inner {
             LogletWriterState::Active {
-                ref writer_handle, ..
-            } => writer_handle.enqueue_trim(task),
+                ref loglet_state,
+                ref writer_handle,
+            } => writer_handle.enqueue_trim(loglet_state.clone(), task),
             LogletWriterState::Disabled => false,
         }
     }
 
     fn set_known_global_tail(&mut self, task: SyncGlobalTailStorageTask) {
         if let LogletWriterState::Active {
-            ref writer_handle, ..
+            ref loglet_state,
+            ref writer_handle,
         } = self.inner
         {
-            writer_handle.enqueue_set_global_tail(task);
+            writer_handle.enqueue_set_global_tail(loglet_state.clone(), task);
         }
     }
 
@@ -391,35 +384,27 @@ impl LogStore for RocksDbLogStore {
             // point to adjust our known_global_tail
             let known_global_tail = known_global_tail.max(trim_point.next());
 
+            let mut local = LocalLogletProgress::new(local_tail, is_sealed, trim_point);
+            local.update_durable_trim_point(trim_point);
             Ok(LogletState::new(
+                loglet_id,
                 sequencer,
-                LocalLogletProgress::new(local_tail, is_sealed, trim_point),
+                local,
                 known_global_tail,
             ))
         })
     }
 
-    fn new_loglet_writer(
-        &self,
-        loglet_id: LogletId,
-        loglet_state: &LogletState,
-    ) -> RocksDbLogletWriter {
-        if self
-            .writer_handle
-            .register_loglet(loglet_id, loglet_state.clone())
-        {
-            RocksDbLogletWriter {
-                inner: LogletWriterState::Active {
-                    loglet_id,
-                    loglet_state: loglet_state.clone(),
-                    writer_handle: self.writer_handle.clone(),
-                },
-            }
+    fn new_loglet_writer(&self, loglet_state: &LogletState) -> RocksDbLogletWriter {
+        let inner = if self.writer_handle.is_closed() {
+            LogletWriterState::Disabled
         } else {
-            RocksDbLogletWriter {
-                inner: LogletWriterState::Disabled,
+            LogletWriterState::Active {
+                loglet_state: loglet_state.clone(),
+                writer_handle: self.writer_handle.clone(),
             }
-        }
+        };
+        RocksDbLogletWriter { inner }
     }
 
     fn read_snapshot(
@@ -529,7 +514,11 @@ impl LogStore for RocksDbLogStore {
             }
 
             Ok(Records {
-                header: LogServerResponseHeader::new(*local.tail(), snapshot.known_global_tail),
+                header: LogServerResponseHeader::new(
+                    *local.tail(),
+                    local.trim_point(),
+                    snapshot.known_global_tail,
+                ),
                 next_offset: read_pointer,
                 records,
             })
@@ -643,7 +632,11 @@ impl LogStore for RocksDbLogStore {
             }
 
             Ok(Digest {
-                header: LogServerResponseHeader::new(*local.tail(), snapshot.known_global_tail),
+                header: LogServerResponseHeader::new(
+                    *local.tail(),
+                    local.trim_point(),
+                    snapshot.known_global_tail,
+                ),
                 entries,
             })
         })
@@ -707,8 +700,7 @@ mod tests {
     /// Helper: enqueue a store and wait for it to be durably committed.
     ///
     /// Creates a temporary `LogletState` and writer handle, enqueues the
-    /// store, and waits for local progress to advance. The writer handle is
-    /// dropped at the end, which auto-unregisters.
+    /// store, and waits for local progress to advance.
     async fn enqueue_store_and_wait(
         log_store: &RocksDbLogStore,
         store_msg: Store,
@@ -717,11 +709,12 @@ mod tests {
         let loglet_id = store_msg.header.loglet_id;
         let committed_up_to = store_msg.last_offset().expect("non-empty store").next();
         let loglet_state = LogletState::new(
+            loglet_id,
             Some(store_msg.sequencer),
             LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID),
             LogletOffset::OLDEST,
         );
-        let mut writer = log_store.new_loglet_writer(store_msg.header.loglet_id, &loglet_state);
+        let mut writer = log_store.new_loglet_writer(&loglet_state);
         let (reciprocal, _rx) = restate_core::network::Reciprocal::mock();
         let mut task = StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal);
         if set_sequencer_in_metadata {
@@ -743,8 +736,6 @@ mod tests {
             .map_err(|_| {
                 restate_bifrost::loglet::OperationError::Shutdown(restate_core::ShutdownError)
             })?;
-        // Writer handle dropped here — auto-unregisters.
-        drop(writer);
         Ok(())
     }
 
@@ -753,11 +744,12 @@ mod tests {
         let (log_store, mut writer_owner) = setup().await?;
         let loglet_id = LogletId::new_unchecked(91);
         let loglet_state = LogletState::new(
+            loglet_id,
             None,
             LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID),
             LogletOffset::OLDEST,
         );
-        let mut writer = log_store.new_loglet_writer(loglet_id, &loglet_state);
+        let mut writer = log_store.new_loglet_writer(&loglet_state);
         let (reciprocal, _rx) = restate_core::network::Reciprocal::mock();
         let task = StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal);
         assert!(writer.enqueue_store(
@@ -769,11 +761,7 @@ mod tests {
 
         writer_owner.shutdown().await.expect("writer shutdown");
         assert!(!log_store.state().accepting_writes());
-        assert!(
-            !log_store
-                .writer_handle
-                .register_loglet(loglet_id, loglet_state.clone())
-        );
+        assert!(log_store.writer_handle.is_closed());
         assert_that!(
             loglet_state.local_progress().tail_offset(),
             eq(LogletOffset::OLDEST.next())
@@ -784,6 +772,39 @@ mod tests {
             eq(LogletOffset::OLDEST.next())
         );
         writer.close();
+        Ok(())
+    }
+
+    /// A restarted loglet worker can open its writer before the previous
+    /// worker's writer is dropped. Both share the loglet's cached state, and
+    /// dropping the older writer must not break writes through the newer one.
+    #[test(restate_core::test)]
+    async fn writes_complete_after_an_older_writer_for_the_loglet_drops() -> Result<()> {
+        let (log_store, mut writer_owner) = setup().await?;
+        let loglet_id = LogletId::new_unchecked(97);
+        let state_map = LogletStateMap::default();
+        let loglet_state = state_map.get_or_load(loglet_id, &log_store).await?;
+        let older = log_store.new_loglet_writer(&loglet_state);
+        let mut newer = log_store.new_loglet_writer(&loglet_state);
+        drop(older);
+
+        let (reciprocal, reply) = Reciprocal::mock();
+        assert!(newer.enqueue_store(
+            LogletOffset::OLDEST,
+            LogletOffset::OLDEST,
+            vec![Record::from("record 1".to_owned())].into(),
+            StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal),
+        ));
+        let stored = reply.recv().await;
+        assert_eq!(stored.status, Status::Ok);
+        assert_eq!(stored.local_tail, LogletOffset::new(2));
+        assert_eq!(
+            loglet_state.local_progress().tail_offset(),
+            LogletOffset::new(2)
+        );
+
+        drop(newer);
+        writer_owner.shutdown().await.expect("writer shutdown");
         Ok(())
     }
 
@@ -812,26 +833,33 @@ mod tests {
 
         let loglet_id = LogletId::new_unchecked(93);
         let loglet_state = LogletState::new(
+            loglet_id,
             None,
             LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID),
-            LogletOffset::OLDEST,
+            LogletOffset::new(10),
         );
-        let mut writer = log_store.new_loglet_writer(loglet_id, &loglet_state);
-        let (reciprocal, _rx) = restate_core::network::Reciprocal::mock();
-        let task = StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal);
-        assert!(writer.enqueue_store(
-            LogletOffset::OLDEST,
-            LogletOffset::OLDEST,
-            vec![Record::from("read-only".to_owned())].into(),
-            task,
-        ));
+        let mut writer = log_store.new_loglet_writer(&loglet_state);
+        let (reciprocal, rx) = restate_core::network::Reciprocal::mock();
+        let task = TrimStorageTask::new(LogletOffset::new(9), reciprocal);
+        assert!(writer.enqueue_trim(task));
+        assert_eq!(rx.recv().await.status, Status::Disabled);
 
         assert_eq!(
             writer_owner.wait_for_exit().await.expect("writer exited"),
             WriterExit::Failsafe
         );
         assert!(!log_store.state().accepting_writes());
-        log_store.load_loglet_state(loglet_id).await?;
+        // A failed trim must not manufacture durable tail or trim progress.
+        let recovered = log_store.load_loglet_state(loglet_id).await?;
+        assert_eq!(loglet_state.local_progress(), recovered.local_progress());
+        assert_eq!(
+            recovered.local_progress().tail_offset(),
+            LogletOffset::OLDEST
+        );
+        assert_eq!(
+            recovered.local_progress().durable_trim_point(),
+            LogletOffset::INVALID
+        );
         writer_owner
             .shutdown()
             .await
@@ -1065,7 +1093,7 @@ mod tests {
             },
             || {},
         )?;
-        let mut writer = log_store.new_loglet_writer(loglet_id, &state);
+        let mut writer = log_store.new_loglet_writer(&state);
         let before_trim = log_store.read_snapshot(&state)?;
         // A read holds its snapshot from the start, before it is first polled.
         // This one is never polled; dropping it at the end lets shutdown finish.
@@ -1129,12 +1157,10 @@ mod tests {
         // Trim and delete records 1..=4, before any read through the earlier
         // snapshots has started.
         let (reciprocal, reply) = Reciprocal::mock();
-        assert!(writer.enqueue_trim(TrimStorageTask::new(
-            loglet_id,
-            LogletOffset::new(4),
-            reciprocal,
-        )));
-        assert_eq!(reply.recv().await.status, Status::Ok);
+        assert!(writer.enqueue_trim(TrimStorageTask::new(LogletOffset::new(4), reciprocal)));
+        let reply = reply.recv().await;
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.trim_point, LogletOffset::new(4));
 
         let (reciprocal, reply) = Reciprocal::mock();
         assert!(writer.enqueue_store(
@@ -1143,12 +1169,27 @@ mod tests {
             vec![Record::from("record 5".to_owned())].into(),
             StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal),
         ));
-        assert_eq!(reply.recv().await.status, Status::Ok);
+        let reply = reply.recv().await;
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.trim_point, LogletOffset::new(4));
         let (reciprocal, reply) = Reciprocal::mock();
         assert!(writer.enqueue_seal(SealStorageTask::new(loglet_id, reciprocal)));
-        assert_eq!(reply.recv().await.status, Status::Ok);
+        let reply = reply.recv().await;
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.trim_point, LogletOffset::new(4));
         state.notify_known_global_tail(LogletOffset::new(6));
         let after_writes = log_store.read_snapshot(&state)?;
+
+        let info = grpc
+            .get_loglet_info(tonic::Request::new(GetLogletInfoRequest {
+                loglet_id: *loglet_id,
+            }))
+            .await?
+            .into_inner()
+            .info
+            .unwrap();
+        assert_eq!(info.trim_point, 4);
+        assert_eq!(info.header.unwrap().trim_point, 4);
 
         // As in node shutdown, stop the writer before shutting down the database.
         drop(writer);
@@ -1233,6 +1274,7 @@ mod tests {
                 for header in [&records.header, &digest.header] {
                     assert_eq!(header.status, Status::Ok);
                     assert_eq!(header.local_tail, LogletOffset::new(tail));
+                    assert_eq!(header.trim_point, LogletOffset::new(trim));
                     assert_eq!(header.known_global_tail, LogletOffset::new(global_tail));
                     assert_eq!(header.sealed, sealed);
                 }

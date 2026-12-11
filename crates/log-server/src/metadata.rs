@@ -8,6 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ahash::{HashMap, HashMapExt};
@@ -28,7 +29,11 @@ use crate::logstore::LogStore;
 /// A marker stored in log-server-level loglet storage
 pub type LogStoreMarker = StorageMarker<PlainNodeId>;
 
-/// Caches loglet state in memory
+/// Caches loglet state in memory.
+///
+/// Hands out one shared [`LogletState`] per loglet, so every worker, read and
+/// queued write of a loglet uses the same progress. Entries are never evicted;
+/// evicting one would be safe only once no clone of its state remains.
 #[derive(Default, Clone)]
 pub struct LogletStateMap {
     inner: Arc<AsyncMutex<HashMap<LogletId, LogletState>>>,
@@ -63,19 +68,21 @@ impl LogletStateMap {
     }
 }
 
-/// A loglet's durable tail and seal status, together with its logical trim point.
+/// A loglet's durable tail and seal status, with logical and durable trim points.
 ///
-/// Tail and trim only move forward, and sealing is irreversible. Trim is published
-/// before deletion is persisted; it must stay below the durable tail. An unknown
-/// (`INVALID`) tail can only carry an unknown trim point.
+/// Tail and trim only move forward, and sealing is irreversible. Logical trim
+/// may be published before deletion is persisted; durable trim advances only
+/// after persistence. Both stay below the durable tail. An unknown (`INVALID`)
+/// tail can only carry unknown trim points.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalLogletProgress {
     tail: TailState<LogletOffset>,
     trim_point: MonotonicOffset<LogletOffset>,
+    durable_trim_point: MonotonicOffset<LogletOffset>,
 }
 
 impl LocalLogletProgress {
-    /// Creates progress with an explicit logical trim point.
+    /// Creates progress with an explicit logical trim point and unknown durable trim.
     ///
     /// # Panics
     /// Panics if a known trim point is at or beyond the tail.
@@ -87,6 +94,7 @@ impl LocalLogletProgress {
         Self {
             tail: TailState::new(sealed, tail),
             trim_point: MonotonicOffset::new(trim_point),
+            durable_trim_point: MonotonicOffset::new(LogletOffset::INVALID),
         }
     }
 
@@ -105,6 +113,11 @@ impl LocalLogletProgress {
             "trim point must be below the local tail"
         );
         self.trim_point.combine(trim_point)
+    }
+
+    /// Publishes a persisted trim, also advancing logical trim if needed.
+    pub fn update_durable_trim_point(&mut self, trim_point: LogletOffset) -> bool {
+        self.update_trim_point(trim_point) | self.durable_trim_point.combine(trim_point)
     }
 
     /// Returns whether this changed an open tail to sealed.
@@ -128,6 +141,12 @@ impl LocalLogletProgress {
         self.trim_point.offset()
     }
 
+    /// Inclusive trim point whose deletion is persisted, or `INVALID` if
+    /// unknown. Only this point, not the logical trim, can acknowledge a trim.
+    pub const fn durable_trim_point(&self) -> LogletOffset {
+        self.durable_trim_point.offset()
+    }
+
     /// The offsets a read can return: after the trim point and before the tail.
     pub fn readable(&self) -> OffsetRange<LogletOffset> {
         OffsetRange::new(self.trim_point().next(), self.tail_offset())
@@ -144,86 +163,121 @@ impl LocalLogletProgress {
 
 impl Merge for LocalLogletProgress {
     fn merge(&mut self, other: Self) -> bool {
-        // Both fields must merge even when the tail or seal changes.
-        self.tail.merge(other.tail) | self.trim_point.merge(other.trim_point)
+        // Every field must merge even when the tail or seal changes.
+        self.tail.merge(other.tail)
+            | self.trim_point.merge(other.trim_point)
+            | self.durable_trim_point.merge(other.durable_trim_point)
     }
 }
 
 /// Metadata stored for every loglet-id known to this node.
-/// Cheap to clone. Clones share the state.
+///
+/// Clones share the state through one allocation, so a clone costs a single
+/// reference-count increment. The log-store writer relies on this: every
+/// write carries its loglet's state, and the writer publishes progress to it.
 #[derive(Clone)]
 pub struct LogletState {
+    inner: Arc<LogletStateInner>,
+}
+
+struct LogletStateInner {
+    loglet_id: LogletId,
     /// The sequence remains unknown until the first incoming operation that
     /// informs us what the sequencer is.
-    sequencer: Arc<OnceLock<GenerationalNodeId>>,
+    sequencer: OnceLock<GenerationalNodeId>,
     local: watch::Sender<LocalLogletProgress>,
     known_global_tail: GlobalTailTracker,
+    /// TODO(v1.10): remove. Whether the writer has trimmed the loglet since
+    /// the node started. See [`LogletState::first_trim_since_start`].
+    trimmed_since_start: AtomicBool,
 }
 
 impl LogletState {
     pub fn new(
+        loglet_id: LogletId,
         sequencer_node: Option<GenerationalNodeId>,
         local: LocalLogletProgress,
         known_global_tail: LogletOffset,
     ) -> Self {
         let local = watch::Sender::new(local);
-        let sequencer = Arc::new(OnceLock::new());
+        let sequencer = OnceLock::new();
         let known_global_tail = GlobalTailTracker::new(known_global_tail);
         if let Some(sequencer_node) = sequencer_node {
             let _ = sequencer.set(sequencer_node);
         }
         Self {
-            sequencer,
-            local,
-            known_global_tail,
+            inner: Arc::new(LogletStateInner {
+                loglet_id,
+                sequencer,
+                local,
+                known_global_tail,
+                trimmed_since_start: AtomicBool::new(false),
+            }),
         }
     }
 
+    /// The loglet this state belongs to. The writer keys the loglet's writes by it.
+    pub fn loglet_id(&self) -> LogletId {
+        self.inner.loglet_id
+    }
+
+    /// TODO(v1.10): remove. True for the loglet's first trim since the node
+    /// started, false afterwards. Older versions could leave records behind a
+    /// trim, so the writer deletes the whole trimmed prefix on this trim.
+    ///
+    /// Each loglet has one state per process (see [`LogletStateMap`]), so this
+    /// holds once per loglet until the node restarts. Only the writer calls it.
+    pub(crate) fn first_trim_since_start(&self) -> bool {
+        !self.inner.trimmed_since_start.swap(true, Ordering::Relaxed)
+    }
+
     pub fn sequencer(&self) -> Option<&GenerationalNodeId> {
-        self.sequencer.get()
+        self.inner.sequencer.get()
     }
 
     /// Returns true if successful
     pub fn set_sequencer(&mut self, sequencer: GenerationalNodeId) -> bool {
-        self.sequencer.set(sequencer).is_ok()
+        self.inner.sequencer.set(sequencer).is_ok()
     }
 
-    /// Copies durable tail/seal and logical trim, releasing the watch lock before returning.
+    /// Copies local progress, releasing the watch lock before returning.
     pub fn local_progress(&self) -> LocalLogletProgress {
-        *self.local.borrow()
+        *self.inner.local.borrow()
     }
 
-    /// Merges published progress. Tail/seal updates require a successful storage
-    /// commit; logical trim may be published before its deletion is persisted.
+    /// Merges published progress. Tail/seal and durable trim updates require a
+    /// successful storage commit; logical trim may be published before deletion.
     pub fn notify_local_progress(&self, progress: LocalLogletProgress) -> bool {
-        self.local.send_if_modified(|local| local.merge(progress))
+        self.inner
+            .local
+            .send_if_modified(|local| local.merge(progress))
     }
 
-    /// Whether both handles share the same local-progress channel.
+    /// Whether both handles are clones of the same state.
     pub(crate) fn same_state(&self, other: &Self) -> bool {
-        self.local.same_channel(&other.local)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    /// Subscribes to tail, seal, and logical trim changes, with the initial value
-    /// marked as changed.
+    /// Subscribes to tail, seal, and both trim points, with the initial value marked
+    /// as changed.
     pub fn subscribe_local_progress(&self) -> watch::Receiver<LocalLogletProgress> {
-        let mut rx = self.local.subscribe();
+        let mut rx = self.inner.local.subscribe();
         rx.mark_changed();
         rx
     }
 
     pub fn subscribe_global_tail(&self) -> watch::Receiver<LogletOffset> {
-        let mut rx = self.known_global_tail.subscribe();
+        let mut rx = self.inner.known_global_tail.subscribe();
         rx.mark_changed();
         rx
     }
 
     pub fn known_global_tail(&self) -> LogletOffset {
-        self.known_global_tail.get()
+        self.inner.known_global_tail.get()
     }
 
     pub fn notify_known_global_tail(&self, known_global_tail: LogletOffset) {
-        self.known_global_tail.notify(known_global_tail)
+        self.inner.known_global_tail.notify(known_global_tail)
     }
 
     /// Publishes logical trim before deletion. This does not acknowledge persistence.
@@ -231,7 +285,8 @@ impl LogletState {
     /// # Panics
     /// Panics if a known trim point is at or beyond the durable local tail.
     pub fn update_trim_point(&self, new_trim_point: LogletOffset) -> bool {
-        self.local
+        self.inner
+            .local
             .send_if_modified(|local| local.update_trim_point(new_trim_point))
     }
 }
@@ -350,10 +405,20 @@ mod tests {
     #[test]
     fn local_progress_notifications_and_identity() {
         let initial = LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID);
-        let state = LogletState::new(None, initial, LogletOffset::OLDEST);
+        let state = LogletState::new(
+            LogletId::new_unchecked(1),
+            None,
+            initial,
+            LogletOffset::OLDEST,
+        );
         let cloned = state.clone();
         assert!(state.same_state(&cloned));
-        let independent = LogletState::new(None, initial, LogletOffset::OLDEST);
+        let independent = LogletState::new(
+            LogletId::new_unchecked(1),
+            None,
+            initial,
+            LogletOffset::OLDEST,
+        );
         assert!(!state.same_state(&independent));
 
         // Both fields must merge, and be retained even without any subscribers.
@@ -428,6 +493,18 @@ mod tests {
         assert_eq!(snapshot.trim_point(), LogletOffset::new(3));
         assert!(!snapshot.is_sealed());
         assert_eq!(independent.local_progress(), initial);
+
+        // A completed older trim advances durable coverage without losing newer
+        // logical coverage. Repeated completion does not wake the watch.
+        committed.update_durable_trim_point(LogletOffset::new(3));
+        assert!(state.notify_local_progress(committed));
+        assert!(rx.has_changed().unwrap());
+        let durable = *rx.borrow_and_update();
+        assert_eq!(durable.durable_trim_point(), LogletOffset::new(3));
+        assert_eq!(durable.trim_point(), LogletOffset::new(5));
+        assert!(durable.is_sealed());
+        assert!(!state.notify_local_progress(committed));
+        assert!(!rx.has_changed().unwrap());
 
         // Invalid trim cannot be used to manufacture durable tail progress.
         assert!(

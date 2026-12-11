@@ -255,7 +255,7 @@ impl LogServerRequestHeader {
 #[derive(Debug, Clone, IntoProst, FromProst, bilrost::Message, NetSerde)]
 #[prost(target = "crate::protobuf::log_server_common::ResponseHeader")]
 pub struct LogServerResponseHeader {
-    /// The position after the last locally committed record on this node
+    /// Exclusive durable local tail, including progress covered by persisted trim.
     #[bilrost(1)]
     pub local_tail: LogletOffset,
     /// The node's view of the last global tail of the loglet. If unknown, it
@@ -267,15 +267,25 @@ pub struct LogServerResponseHeader {
     pub sealed: bool,
     #[bilrost(4)]
     pub status: Status,
+    /// Inclusive local logical trim point. `INVALID` means no trim is known,
+    /// including responses from older servers. This does not imply persistence.
+    /// A known trim point is below `local_tail`.
+    #[bilrost(5)]
+    pub trim_point: LogletOffset,
 }
 
 impl LogServerResponseHeader {
-    pub fn new(local_tail_state: TailState<LogletOffset>, known_global_tail: LogletOffset) -> Self {
+    pub fn new(
+        local_tail_state: TailState<LogletOffset>,
+        trim_point: LogletOffset,
+        known_global_tail: LogletOffset,
+    ) -> Self {
         Self {
             local_tail: local_tail_state.offset(),
             known_global_tail,
             sealed: local_tail_state.is_sealed(),
             status: Status::Ok,
+            trim_point,
         }
     }
 
@@ -285,6 +295,7 @@ impl LogServerResponseHeader {
             known_global_tail: LogletOffset::INVALID,
             sealed: false,
             status: Status::Disabled,
+            trim_point: LogletOffset::INVALID,
         }
     }
 }
@@ -449,9 +460,13 @@ impl Stored {
         }
     }
 
-    pub fn new(tail_state: TailState<LogletOffset>, known_global_tail: LogletOffset) -> Self {
+    pub fn new(
+        tail_state: TailState<LogletOffset>,
+        trim_point: LogletOffset,
+        known_global_tail: LogletOffset,
+    ) -> Self {
         Self {
-            header: LogServerResponseHeader::new(tail_state, known_global_tail),
+            header: LogServerResponseHeader::new(tail_state, trim_point, known_global_tail),
         }
     }
 
@@ -507,9 +522,13 @@ impl Sealed {
         }
     }
 
-    pub fn new(tail_state: TailState<LogletOffset>, known_global_tail: LogletOffset) -> Self {
+    pub fn new(
+        tail_state: TailState<LogletOffset>,
+        trim_point: LogletOffset,
+        known_global_tail: LogletOffset,
+    ) -> Self {
         Self {
-            header: LogServerResponseHeader::new(tail_state, known_global_tail),
+            header: LogServerResponseHeader::new(tail_state, trim_point, known_global_tail),
         }
     }
 
@@ -564,7 +583,7 @@ impl LogletInfo {
         known_global_tail: LogletOffset,
     ) -> Self {
         Self {
-            header: LogServerResponseHeader::new(tail_state, known_global_tail),
+            header: LogServerResponseHeader::new(tail_state, trim_point, known_global_tail),
             trim_point,
         }
     }
@@ -682,11 +701,12 @@ impl Records {
 
     pub fn new(
         tail_state: TailState<LogletOffset>,
+        trim_point: LogletOffset,
         known_global_tail: LogletOffset,
         next_offset: LogletOffset,
     ) -> Self {
         Self {
-            header: LogServerResponseHeader::new(tail_state, known_global_tail),
+            header: LogServerResponseHeader::new(tail_state, trim_point, known_global_tail),
             records: Vec::default(),
             next_offset,
         }
@@ -734,9 +754,13 @@ impl Trimmed {
         }
     }
 
-    pub fn new(tail_state: TailState<LogletOffset>, known_global_tail: LogletOffset) -> Self {
+    pub fn new(
+        tail_state: TailState<LogletOffset>,
+        trim_point: LogletOffset,
+        known_global_tail: LogletOffset,
+    ) -> Self {
         Self {
-            header: LogServerResponseHeader::new(tail_state, known_global_tail),
+            header: LogServerResponseHeader::new(tail_state, trim_point, known_global_tail),
         }
     }
 
@@ -805,9 +829,13 @@ impl TailUpdated {
         }
     }
 
-    pub fn new(tail_state: TailState<LogletOffset>, known_global_tail: LogletOffset) -> Self {
+    pub fn new(
+        tail_state: TailState<LogletOffset>,
+        trim_point: LogletOffset,
+        known_global_tail: LogletOffset,
+    ) -> Self {
         Self {
-            header: LogServerResponseHeader::new(tail_state, known_global_tail),
+            header: LogServerResponseHeader::new(tail_state, trim_point, known_global_tail),
         }
     }
 
@@ -916,11 +944,12 @@ impl Digest {
 
     pub fn new(
         tail_state: TailState<LogletOffset>,
+        trim_point: LogletOffset,
         known_global_tail: LogletOffset,
         entries: Vec<DigestEntry>,
     ) -> Self {
         Self {
-            header: LogServerResponseHeader::new(tail_state, known_global_tail),
+            header: LogServerResponseHeader::new(tail_state, trim_point, known_global_tail),
             entries,
         }
     }
@@ -941,6 +970,8 @@ mod test {
     use restate_clock::time::NanosSinceEpoch;
     use restate_encoding::ArcedSlice;
 
+    use super::{LogServerResponseHeader, Status};
+    use crate::logs::{LogletOffset, SequenceNumber, TailState};
     use crate::{
         logs::{Keys, Record},
         storage::PolyBytes,
@@ -954,6 +985,52 @@ mod test {
 
     #[derive(bilrost::Message)]
     struct TestPayloads(#[bilrost(encoding(ArcedSlice<packed>))] Arc<[TestRecord]>);
+
+    #[test]
+    fn response_header_trim_is_wire_compatible() {
+        // The header before trim was added. Older peers must ignore the new tag,
+        // and their responses must decode as unknown trim.
+        #[derive(Debug, PartialEq, bilrost::Message)]
+        struct LegacyHeader {
+            #[bilrost(1)]
+            local_tail: LogletOffset,
+            #[bilrost(2)]
+            known_global_tail: LogletOffset,
+            #[bilrost(3)]
+            sealed: bool,
+            #[bilrost(4)]
+            status: Status,
+        }
+
+        let legacy = LegacyHeader {
+            local_tail: LogletOffset::new(10),
+            known_global_tail: LogletOffset::new(12),
+            sealed: true,
+            status: Status::Ok,
+        };
+        let decoded = LogServerResponseHeader::decode(legacy.encode_to_bytes()).unwrap();
+        assert_eq!(decoded.trim_point, LogletOffset::INVALID);
+        let header = LogServerResponseHeader::new(
+            TailState::Sealed(legacy.local_tail),
+            LogletOffset::new(5),
+            legacy.known_global_tail,
+        );
+        assert_eq!(
+            LegacyHeader::decode(header.encode_to_bytes()).unwrap(),
+            legacy
+        );
+        let decoded = LogServerResponseHeader::decode(header.encode_to_bytes()).unwrap();
+        assert_eq!(decoded.trim_point, LogletOffset::new(5));
+        let proto: crate::protobuf::log_server_common::ResponseHeader = header.into();
+        let decoded = LogServerResponseHeader::from(proto);
+        assert_eq!(decoded.trim_point, LogletOffset::new(5));
+        let decoded =
+            LogServerResponseHeader::from(crate::protobuf::log_server_common::ResponseHeader {
+                status: crate::protobuf::log_server_common::Status::Ok as i32,
+                ..Default::default()
+            });
+        assert_eq!(decoded.trim_point, LogletOffset::INVALID);
+    }
 
     #[test]
     fn payloads_is_wire_compatible_with_encoded_record() {

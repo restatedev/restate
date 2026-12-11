@@ -18,7 +18,7 @@ pub use store::StoreStorageTask;
 pub use sync_global_tail::SyncGlobalTailStorageTask;
 pub use trim::TrimStorageTask;
 
-use restate_types::logs::{LogletId, LogletOffset};
+use restate_types::logs::LogletOffset;
 use restate_types::net::log_server::Status;
 
 use crate::metadata::LocalLogletProgress;
@@ -35,7 +35,6 @@ pub trait OnComplete: Send {
 
 /// Storage tasks should only run their notification logic on (drop)
 pub trait WriteStorageTask: OnComplete {
-    fn loglet_id(&self) -> LogletId;
     /// Called by the writer when it starts processing the task.
     fn on_start(&mut self) {}
 }
