@@ -28,7 +28,11 @@ use crate::logstore::LogStore;
 /// A marker stored in log-server-level loglet storage
 pub type LogStoreMarker = StorageMarker<PlainNodeId>;
 
-/// Caches loglet state in memory
+/// Caches loglet state in memory.
+///
+/// Hands out one shared [`LogletState`] per loglet, so every worker, read and
+/// queued write of a loglet uses the same progress. Entries are never evicted;
+/// evicting one would be safe only once no clone of its state remains.
 #[derive(Default, Clone)]
 pub struct LogletStateMap {
     inner: Arc<AsyncMutex<HashMap<LogletId, LogletState>>>,
@@ -150,80 +154,99 @@ impl Merge for LocalLogletProgress {
 }
 
 /// Metadata stored for every loglet-id known to this node.
-/// Cheap to clone. Clones share the state.
+///
+/// Clones share the state through one allocation, so a clone costs a single
+/// reference-count increment. The log-store writer relies on this: every
+/// write carries its loglet's state, and the writer publishes progress to it.
 #[derive(Clone)]
 pub struct LogletState {
+    inner: Arc<LogletStateInner>,
+}
+
+struct LogletStateInner {
+    loglet_id: LogletId,
     /// The sequence remains unknown until the first incoming operation that
     /// informs us what the sequencer is.
-    sequencer: Arc<OnceLock<GenerationalNodeId>>,
+    sequencer: OnceLock<GenerationalNodeId>,
     local: watch::Sender<LocalLogletProgress>,
     known_global_tail: GlobalTailTracker,
 }
 
 impl LogletState {
     pub fn new(
+        loglet_id: LogletId,
         sequencer_node: Option<GenerationalNodeId>,
         local: LocalLogletProgress,
         known_global_tail: LogletOffset,
     ) -> Self {
         let local = watch::Sender::new(local);
-        let sequencer = Arc::new(OnceLock::new());
+        let sequencer = OnceLock::new();
         let known_global_tail = GlobalTailTracker::new(known_global_tail);
         if let Some(sequencer_node) = sequencer_node {
             let _ = sequencer.set(sequencer_node);
         }
         Self {
-            sequencer,
-            local,
-            known_global_tail,
+            inner: Arc::new(LogletStateInner {
+                loglet_id,
+                sequencer,
+                local,
+                known_global_tail,
+            }),
         }
     }
 
+    /// The loglet this state belongs to. The writer keys the loglet's writes by it.
+    pub fn loglet_id(&self) -> LogletId {
+        self.inner.loglet_id
+    }
+
     pub fn sequencer(&self) -> Option<&GenerationalNodeId> {
-        self.sequencer.get()
+        self.inner.sequencer.get()
     }
 
     /// Returns true if successful
     pub fn set_sequencer(&mut self, sequencer: GenerationalNodeId) -> bool {
-        self.sequencer.set(sequencer).is_ok()
+        self.inner.sequencer.set(sequencer).is_ok()
     }
 
     /// Copies durable tail/seal and logical trim, releasing the watch lock before returning.
     pub fn local_progress(&self) -> LocalLogletProgress {
-        *self.local.borrow()
+        *self.inner.local.borrow()
     }
 
     /// Merges published progress. Tail/seal updates require a successful storage
     /// commit; logical trim may be published before its deletion is persisted.
     pub fn notify_local_progress(&self, progress: LocalLogletProgress) -> bool {
-        self.local.send_if_modified(|local| local.merge(progress))
+        self.inner
+            .local
+            .send_if_modified(|local| local.merge(progress))
     }
 
-    /// Whether both handles share the same local-progress channel.
+    /// Whether both handles are clones of the same state.
     pub(crate) fn same_state(&self, other: &Self) -> bool {
-        self.local.same_channel(&other.local)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Subscribes to tail, seal, and logical trim changes, with the initial value
     /// marked as changed.
     pub fn subscribe_local_progress(&self) -> watch::Receiver<LocalLogletProgress> {
-        let mut rx = self.local.subscribe();
+        let mut rx = self.inner.local.subscribe();
         rx.mark_changed();
         rx
     }
 
     pub fn subscribe_global_tail(&self) -> watch::Receiver<LogletOffset> {
-        let mut rx = self.known_global_tail.subscribe();
+        let mut rx = self.inner.known_global_tail.subscribe();
         rx.mark_changed();
         rx
     }
 
     pub fn known_global_tail(&self) -> LogletOffset {
-        self.known_global_tail.get()
+        self.inner.known_global_tail.get()
     }
 
     pub fn notify_known_global_tail(&self, known_global_tail: LogletOffset) {
-        self.known_global_tail.notify(known_global_tail)
+        self.inner.known_global_tail.notify(known_global_tail)
     }
 
     /// Publishes logical trim before deletion. This does not acknowledge persistence.
@@ -231,7 +254,8 @@ impl LogletState {
     /// # Panics
     /// Panics if a known trim point is at or beyond the durable local tail.
     pub fn update_trim_point(&self, new_trim_point: LogletOffset) -> bool {
-        self.local
+        self.inner
+            .local
             .send_if_modified(|local| local.update_trim_point(new_trim_point))
     }
 }
@@ -350,10 +374,20 @@ mod tests {
     #[test]
     fn local_progress_notifications_and_identity() {
         let initial = LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID);
-        let state = LogletState::new(None, initial, LogletOffset::OLDEST);
+        let state = LogletState::new(
+            LogletId::new_unchecked(1),
+            None,
+            initial,
+            LogletOffset::OLDEST,
+        );
         let cloned = state.clone();
         assert!(state.same_state(&cloned));
-        let independent = LogletState::new(None, initial, LogletOffset::OLDEST);
+        let independent = LogletState::new(
+            LogletId::new_unchecked(1),
+            None,
+            initial,
+            LogletOffset::OLDEST,
+        );
         assert!(!state.same_state(&independent));
 
         // Both fields must merge, and be retained even without any subscribers.

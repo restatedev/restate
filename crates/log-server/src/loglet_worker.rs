@@ -97,12 +97,12 @@ pub struct LogletWorker<S: LogStore> {
 
 impl<S: LogStore> LogletWorker<S> {
     pub fn start(
-        loglet_id: LogletId,
         log_store: S,
         loglet_state: LogletState,
     ) -> Result<LogletWorkerHandle, ShutdownError> {
         counter!(LOG_SERVER_LOGLET_STARTED).increment(1);
-        let writer = log_store.new_loglet_writer(loglet_id, &loglet_state);
+        let loglet_id = loglet_state.loglet_id();
+        let writer = log_store.new_loglet_writer(&loglet_state);
         let known_sequencer = loglet_state.sequencer().copied();
         let staging_local_tail = loglet_state.local_progress().tail_offset();
         let global_tail = loglet_state.known_global_tail();
@@ -557,7 +557,7 @@ impl<S: LogStore> LogletWorker<S> {
             task.set_sequencer(body.sequencer);
         }
 
-        // Send store to log-store. The writer advances the registered loglet's
+        // Send store to log-store. The writer advances the loglet's
         // local progress after durable commit.
         if self
             .writer
@@ -707,14 +707,14 @@ impl<S: LogStore> LogletWorker<S> {
 
         // cannot trim beyond the global known tail (if known) or the local_tail whichever is higher.
         if new_trim_point < LogletOffset::OLDEST || new_trim_point >= high_watermark {
-            let mut task = TrimStorageTask::new(self.loglet_id, new_trim_point, reciprocal);
+            let mut task = TrimStorageTask::new(new_trim_point, reciprocal);
             task.on_complete(&local, known_global_tail, Status::Malformed);
             return;
         }
 
         // Clip below the local tail; INVALID if nothing is below it.
         let clipped_trim_point = local.cap_trim_point(msg.trim_point);
-        let mut task = TrimStorageTask::new(self.loglet_id, clipped_trim_point, reciprocal);
+        let mut task = TrimStorageTask::new(clipped_trim_point, reciprocal);
 
         // Already covered by logical trim; overlapping trims may still be in flight.
         if local.trim_point() >= clipped_trim_point {
@@ -762,10 +762,7 @@ impl<S: LogStore> LogletWorker<S> {
         }
         if self.global_tail > self.last_periodically_synced_global_tail {
             self.writer
-                .set_known_global_tail(SyncGlobalTailStorageTask::new(
-                    self.loglet_id,
-                    self.global_tail,
-                ));
+                .set_known_global_tail(SyncGlobalTailStorageTask::new(self.global_tail));
             self.last_periodically_synced_global_tail = self.global_tail;
         }
     }
@@ -993,7 +990,7 @@ mod tests {
         let loglet_state_map = LogletStateMap::default();
 
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
-        let worker = LogletWorker::start(LOGLET, log_store, loglet_state)?;
+        let worker = LogletWorker::start(log_store, loglet_state)?;
 
         let payloads: Arc<[Record]> = vec![
             Record::from("a sample record"),
@@ -1053,7 +1050,7 @@ mod tests {
         let loglet_state_map = LogletStateMap::default();
 
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
-        let worker = LogletWorker::start(LOGLET, log_store, loglet_state)?;
+        let worker = LogletWorker::start(log_store, loglet_state)?;
 
         let payloads: Arc<[Record]> = vec![
             Record::from("a sample record"),
@@ -1172,7 +1169,7 @@ mod tests {
         let loglet_state_map = LogletStateMap::default();
 
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
-        let worker = LogletWorker::start(LOGLET, log_store, loglet_state)?;
+        let worker = LogletWorker::start(log_store, loglet_state)?;
 
         let payloads: Arc<[Record]> = vec![
             Record::from("a sample record"),
@@ -1310,7 +1307,7 @@ mod tests {
         let loglet_state_map = LogletStateMap::default();
 
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
-        let worker = LogletWorker::start(LOGLET, log_store, loglet_state)?;
+        let worker = LogletWorker::start(log_store, loglet_state)?;
 
         // Populate the log-store with some records (..,2,..,5,..,10, 11)
         // Note: dots mean we don't have records at those globally committed offsets.
@@ -1505,7 +1502,7 @@ mod tests {
         let loglet_state_map = LogletStateMap::default();
 
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
-        let worker = LogletWorker::start(LOGLET, log_store.clone(), loglet_state.clone())?;
+        let worker = LogletWorker::start(log_store.clone(), loglet_state.clone())?;
 
         assert_that!(
             loglet_state.local_progress().trim_point(),
