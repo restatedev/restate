@@ -21,7 +21,7 @@ use restate_types::identifiers::{DeploymentId, ServiceRevision};
 use restate_types::schema::service::ServiceMetadata;
 
 use crate::cli_env::CliEnv;
-use crate::clients::datafusion_helpers::count_deployment_active_inv;
+use crate::clients::datafusion_helpers::count_active_inv_by_deployment;
 use crate::clients::{AdminClientInterface, Deployment};
 use crate::ui::datetime::DateTimeExt;
 use crate::ui::deployments::{
@@ -74,12 +74,21 @@ async fn list(env: &CliEnv, list_opts: &List) -> Result<()> {
         latest_services.insert(service.name.clone(), service);
     }
 
+    let deployments: Vec<_> = deployments
+        .into_iter()
+        .map(Deployment::from_deployment_response)
+        .collect();
+    // One scan of the invocation status table for all deployments, rather than one each.
+    let active_inv = if list_opts.extra {
+        let ids: Vec<_> = deployments.iter().map(|(id, _, _)| *id).collect();
+        count_active_inv_by_deployment(&sql_client, &ids).await?
+    } else {
+        HashMap::new()
+    };
+
     let mut enriched_deployments: Vec<EnrichedDeployment> = Vec::with_capacity(deployments.len());
 
-    for deployment in deployments {
-        let (deployment_id, deployment, services) =
-            Deployment::from_deployment_response(deployment);
-
+    for (deployment_id, deployment, services) in deployments {
         let mut enriched_deployment = EnrichedDeployment {
             deployment_id,
             deployment,
@@ -89,7 +98,7 @@ async fn list(env: &CliEnv, list_opts: &List) -> Result<()> {
         };
         // calculate status and counters.
         if list_opts.extra {
-            let active_inv = count_deployment_active_inv(&sql_client, &deployment_id).await?;
+            let active_inv = active_inv.get(&deployment_id).copied().unwrap_or_default();
 
             enriched_deployment.active_invocations = Some(active_inv);
 

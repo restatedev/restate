@@ -77,19 +77,6 @@ pub async fn find_active_invocations_simple(
     Ok(invocations)
 }
 
-pub async fn count_deployment_active_inv(
-    client: &DataFusionHttpClient,
-    deployment_id: &DeploymentId,
-) -> Result<i64> {
-    Ok(client
-        .run_count_agg_query(format!(
-            "SELECT COUNT(1) AS inv_count
-            FROM sys_invocation_status
-            WHERE pinned_deployment_id = '{deployment_id}' AND status != 'completed'"
-        ))
-        .await?)
-}
-
 /// Active invocations pinned to each of `deployment_ids`, in one query. Deployments with
 /// none are absent.
 pub async fn count_active_inv_by_deployment(
