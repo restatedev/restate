@@ -136,6 +136,7 @@ async fn complete_already_completed_invocation() {
             pinned_deployment: None,
             random_seed: None,
             creation_seq: None,
+            deployment_affinity: None,
         }),
     )
     .unwrap();

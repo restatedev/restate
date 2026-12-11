@@ -31,6 +31,7 @@ use restate_memory::ByteCount;
 use restate_util_string::ReString;
 
 use crate::Scope;
+use crate::deployment::DeploymentAffinity;
 use crate::errors::InvocationError;
 use crate::identifiers::{
     DeploymentId, EntryIndex, IdempotencyId, InvocationId, PartitionKey,
@@ -483,6 +484,10 @@ pub struct InvocationRequestHeader {
     /// If `completion_retention_duration < journal_retention_duration`, then completion retention is used as journal retention.
     #[serde(default, skip_serializing_if = "Duration::is_zero")]
     journal_retention_duration: Duration,
+
+    /// Deployment to run this invocation on, until it gets pinned to a deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_affinity: Option<DeploymentAffinity>,
 }
 
 impl InvocationRequestHeader {
@@ -497,6 +502,7 @@ impl InvocationRequestHeader {
             limit_key: LimitKey::None,
             completion_retention_duration: Duration::ZERO,
             journal_retention_duration: Duration::ZERO,
+            deployment_affinity: None,
         }
     }
 
@@ -594,6 +600,9 @@ pub struct ServiceInvocation {
     #[serde(default, skip_serializing_if = "LimitKey::is_none")]
     pub limit_key: LimitKey<ReString>,
 
+    /// Deployment to run this invocation on, until it gets pinned to a deployment.
+    pub deployment_affinity: Option<DeploymentAffinity>,
+
     // Where to send the response, if any
     pub response_sink: Option<ServiceInvocationResponseSink>,
     /// Where to send the submit notification, if any.
@@ -633,6 +642,7 @@ impl ServiceInvocation {
             ),
             idempotency_key: request.header.idempotency_key,
             limit_key: request.header.limit_key,
+            deployment_affinity: request.header.deployment_affinity,
             response_sink: None,
             submit_notification_sink: None,
             restate_version: RestateVersion::current(),
@@ -657,6 +667,7 @@ impl ServiceInvocation {
             journal_retention_duration: Duration::ZERO,
             idempotency_key: None,
             limit_key: LimitKey::None,
+            deployment_affinity: None,
             submit_notification_sink: None,
             restate_version: RestateVersion::current(),
         }
@@ -1626,6 +1637,8 @@ mod serde_hacks {
         pub idempotency_key: Option<ByteString>,
         #[serde(default, skip_serializing_if = "LimitKey::is_none")]
         pub limit_key: LimitKey<ReString>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub deployment_affinity: Option<DeploymentAffinity>,
         pub response_sink: Option<ServiceInvocationResponseSink>,
         pub submit_notification_sink: Option<SubmitNotificationSink>,
 
@@ -1661,6 +1674,7 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_affinity,
                 response_sink,
                 submit_notification_sink,
                 restate_version,
@@ -1678,6 +1692,7 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_affinity,
                 response_sink: response_sink.map(Into::into),
                 submit_notification_sink: submit_notification_sink.map(Into::into),
                 source: match source {
@@ -1709,6 +1724,7 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_affinity,
                 response_sink,
                 submit_notification_sink,
                 restate_version,
@@ -1731,6 +1747,7 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_affinity,
                 response_sink: response_sink.map(Into::into),
                 submit_notification_sink: submit_notification_sink.map(Into::into),
                 restate_version,
@@ -1960,6 +1977,7 @@ mod mocks {
                 journal_retention_duration: Duration::ZERO,
                 idempotency_key: None,
                 limit_key: LimitKey::None,
+                deployment_affinity: None,
                 submit_notification_sink: None,
                 restate_version: RestateVersion::current(),
             }
@@ -1987,6 +2005,7 @@ mod mocks {
                 limit_key: LimitKey::None,
                 completion_retention_duration: Default::default(),
                 journal_retention_duration: Default::default(),
+                deployment_affinity: None,
             }
         }
     }

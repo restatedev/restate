@@ -3,7 +3,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "title": "Endpoint",
-  "description": "Restate endpoint manifest v6",
+  "description": "Restate endpoint manifest v7",
   "properties": {
     "protocolMode": {
       "title": "ProtocolMode",
@@ -189,6 +189,15 @@
                   "type": "boolean",
                   "description": "If false, the runtime never preempts invocations of this handler, i.e. it doesn't eagerly suspend them while they are waiting on an await point to free up concurrency capacity for other invocations. Invocations still suspend when the inactivity timeout fires. If unset, the service-level setting applies. Available since discovery protocol V6."
                 },
+                "deploymentAffinity":  {
+                  "title": "DeploymentAffinity",
+                  "enum": [
+                    "NONE",
+                    "PREFERRED",
+                    "REQUIRED"
+                  ],
+                  "description": "Deployment affinity of the invocations this handler calls or sends to. NONE: they run on the latest deployment of their service. PREFERRED: they run on the caller's deployment if it serves their handler, otherwise on the latest deployment. REQUIRED: they run only on the caller's deployment, and fail if it doesn't serve their handler. It applies only to direct children: to extend it further, the children must set it too. The handler setting overrides the service one. Available since discovery protocol V7."
+                },
                 "retryPolicyInitialInterval":  {
                   "type": "integer",
                   "minimum": 0,
@@ -266,6 +275,15 @@
           "preemptable":  {
             "type": "boolean",
             "description": "If false, the runtime never preempts invocations of this service, i.e. it doesn't eagerly suspend them while they are waiting on an await point to free up concurrency capacity for other invocations. Invocations still suspend when the inactivity timeout fires. Defaults to true. Available since discovery protocol V6."
+          },
+          "deploymentAffinity":  {
+            "title": "DeploymentAffinity",
+            "enum": [
+              "NONE",
+              "PREFERRED",
+              "REQUIRED"
+            ],
+            "description": "Deployment affinity of the invocations this service calls or sends to. NONE: they run on the latest deployment of their service. PREFERRED: they run on the caller's deployment if it serves their handler, otherwise on the latest deployment. REQUIRED: they run only on the caller's deployment, and fail if it doesn't serve their handler. It applies only to direct children: to extend it further, the children must set it too. The handler setting overrides the service one. Available since discovery protocol V7."
           },
           "retryPolicyInitialInterval":  {
             "type": "integer",

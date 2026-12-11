@@ -40,6 +40,7 @@ use restate_service_protocol_v4::message_codec::{
 use restate_service_protocol_v4::proto_lite;
 use restate_tracing_instrumentation::ServiceSpan;
 use restate_types::Scope;
+use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::errors::{GenericError, InvocationError};
 use restate_types::identifiers::{EntryIndex, InvocationId};
 use restate_types::invocation::{
@@ -1250,6 +1251,7 @@ where
                             idempotency_key: cmd.idempotency_key.map(|s| s.into()),
                             scope: cmd.scope,
                             limit_key: cmd.limit_key,
+                            deployment_affinity_policy: self.invocation_task.deployment_affinity,
                             span_relation: SpanRelation::Linked(
                                 attempt_span.span_context().clone().into()
                             )
@@ -1270,6 +1272,7 @@ where
                             span_context: request.span_context,
                             completion_retention_duration: request.completion_retention_duration,
                             journal_retention_duration: request.journal_retention_duration,
+                            deployment_affinity_policy: request.deployment_affinity_policy,
                         })),
                     ),
                     attempt_span,
@@ -1299,6 +1302,7 @@ where
                             idempotency_key: cmd.idempotency_key.map(|s| s.into()),
                             scope: cmd.scope,
                             limit_key: cmd.limit_key,
+                            deployment_affinity_policy: self.invocation_task.deployment_affinity,
                             span_relation: SpanRelation::Parent(
                                 attempt_span.span_context().clone().into()
                             )
@@ -1319,6 +1323,7 @@ where
                             span_context: request.span_context,
                             completion_retention_duration: request.completion_retention_duration,
                             journal_retention_duration: request.journal_retention_duration,
+                            deployment_affinity_policy: request.deployment_affinity_policy,
                         })),
                     ),
                     attempt_span,
@@ -1699,6 +1704,7 @@ pub struct InvokeRequest {
     idempotency_key: Option<ByteString>,
     scope: Option<String>,
     limit_key: Option<String>,
+    deployment_affinity_policy: Option<DeploymentAffinityPolicy>,
     span_relation: SpanRelation,
     parameter: Bytes,
 }
@@ -1796,6 +1802,7 @@ fn resolve_call_request(
         completion_retention_duration: invocation_retention.completion_retention,
         journal_retention_duration: invocation_retention.journal_retention,
         limit_key,
+        deployment_affinity_policy: request.deployment_affinity_policy,
     })
 }
 
@@ -2038,6 +2045,7 @@ mod tests {
                 JournalMetadata::new(
                     1,
                     ServiceInvocationSpanContext::empty(),
+                    None,
                     None,
                     MillisSinceEpoch::UNIX_EPOCH,
                     0,

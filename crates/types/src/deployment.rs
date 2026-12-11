@@ -159,6 +159,25 @@ impl PinnedDeployment {
     }
 }
 
+/// How strictly a child invocation sticks to the deployment of its caller.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, bilrost::Enumeration,
+)]
+#[cfg_attr(feature = "utoipa-schema", derive(utoipa::ToSchema))]
+pub enum DeploymentAffinityPolicy {
+    /// Run on the caller's deployment if it can, otherwise on the latest deployment.
+    Preferred = 1,
+    /// Run only on the caller's deployment. If it can't, the invocation fails.
+    Required = 2,
+}
+
+/// Deployment an invocation should run on, if it isn't pinned to a deployment yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeploymentAffinity {
+    pub deployment_id: DeploymentId,
+    pub policy: DeploymentAffinityPolicy,
+}
+
 #[cfg(any(test, feature = "test-util"))]
 mod mocks {
     use super::*;

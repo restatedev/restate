@@ -96,7 +96,7 @@ pub mod v1 {
         use bytestring::ByteString;
 
         use restate_types::blob::BlobId;
-        use restate_types::deployment::PinnedDeployment;
+        use restate_types::deployment::{DeploymentAffinityPolicy, PinnedDeployment};
         use restate_types::errors::InvocationError;
         use restate_types::identifiers::{
             PartitionProcessorRpcRequestId, WithInvocationId, WithPartitionKey,
@@ -131,18 +131,19 @@ pub mod v1 {
         };
         use super::service_invocation_response_sink::{Ingress, PartitionProcessor, ResponseSink};
         use super::{
-            BackgroundCallResolutionResult, DedupSequenceNumber, Duration, EnrichedEntryHeader,
-            Entry, EntryLite, EntryResult, EpochSequenceNumber, FailureMetadata, Header,
-            IdempotencyId, InboxEntry, InvocationId, InvocationResolutionResult,
-            InvocationStatusV2, InvocationTarget, InvocationV2Lite, JournalCompletionTarget,
-            JournalEntry, JournalEntryIndex, JournalMeta, KvPair, OutboxMessage,
-            PartitionDurability, Promise, RelatedBlob, ResponseResult, RestateVersion,
-            SequenceNumber, ServiceId, ServiceInvocation, ServiceInvocationResponseSink, Source,
-            SpanContext, SpanRelation, StateMutation, SubmitNotificationSink, Timer,
-            VirtualObjectStatus, enriched_entry_header, entry, entry_result, inbox_entry,
-            invocation_resolution_result, invocation_status_v2, invocation_target, journal_entry,
-            outbox_message, promise, response_result, source, span_relation,
-            submit_notification_sink, timer, virtual_object_status,
+            BackgroundCallResolutionResult, DedupSequenceNumber, DeploymentAffinity, Duration,
+            EnrichedEntryHeader, Entry, EntryLite, EntryResult, EpochSequenceNumber,
+            FailureMetadata, Header, IdempotencyId, InboxEntry, InvocationId,
+            InvocationResolutionResult, InvocationStatusV2, InvocationTarget, InvocationV2Lite,
+            JournalCompletionTarget, JournalEntry, JournalEntryIndex, JournalMeta, KvPair,
+            OutboxMessage, PartitionDurability, Promise, RelatedBlob, ResponseResult,
+            RestateVersion, SequenceNumber, ServiceId, ServiceInvocation,
+            ServiceInvocationResponseSink, Source, SpanContext, SpanRelation, StateMutation,
+            SubmitNotificationSink, Timer, VirtualObjectStatus, deployment_affinity,
+            enriched_entry_header, entry, entry_result, inbox_entry, invocation_resolution_result,
+            invocation_status_v2, invocation_target, journal_entry, outbox_message, promise,
+            response_result, source, span_relation, submit_notification_sink, timer,
+            virtual_object_status,
         };
         use crate::invocation_status_table::{
             self, PreFlightInvocationArgument, PreFlightInvocationInput,
@@ -438,6 +439,7 @@ pub mod v1 {
                     service_protocol_version,
                     random_seed,
                     creation_seq,
+                    deployment_affinity,
                     waiting_for_completions,
                     waiting_for_signal_indexes,
                     waiting_for_signal_names,
@@ -450,6 +452,9 @@ pub mod v1 {
                 let invocation_target = expect_or_fail!(invocation_target)?.try_into()?;
                 let vqueue_id = vqueue_id.map(|buf| VQueueId::from_raw_bytes(&mut buf.as_ref()));
                 let creation_seq = creation_seq.map(Seq::new);
+                let deployment_affinity = deployment_affinity
+                    .as_ref()
+                    .and_then(deployment_affinity_from_pb);
 
                 let limit_key = LimitKey::from_str(&limit_key).expect("valid limit key format");
                 let created_using_restate_version =
@@ -525,6 +530,7 @@ pub mod v1 {
                                         idempotency_key: idempotency_key.map(ByteString::from),
                                         random_seed,
                                         creation_seq,
+                                        deployment_affinity,
                                     },
                             },
                         ))
@@ -576,6 +582,7 @@ pub mod v1 {
                                         idempotency_key: idempotency_key.map(ByteString::from),
                                         random_seed,
                                         creation_seq,
+                                        deployment_affinity,
                                     },
                             },
                         ))
@@ -610,6 +617,7 @@ pub mod v1 {
                                 hotfix_apply_cancellation_after_deployment_is_pinned,
                                 random_seed,
                                 creation_seq,
+                                deployment_affinity,
                             },
                         ))
                     }
@@ -655,6 +663,7 @@ pub mod v1 {
                                         hotfix_apply_cancellation_after_deployment_is_pinned,
                                         random_seed,
                                         creation_seq,
+                                        deployment_affinity,
                                     },
                                 awaiting_on: awaiting_on.try_into()?,
                             },
@@ -690,6 +699,7 @@ pub mod v1 {
                                 hotfix_apply_cancellation_after_deployment_is_pinned,
                                 random_seed,
                                 creation_seq,
+                                deployment_affinity,
                             },
                         ))
                     }
@@ -724,6 +734,7 @@ pub mod v1 {
                                 )?,
                                 random_seed,
                                 creation_seq,
+                                deployment_affinity,
                             },
                         ))
                     }
@@ -754,6 +765,7 @@ pub mod v1 {
                                     idempotency_key,
                                     random_seed,
                                     creation_seq,
+                                    deployment_affinity,
                                     input:
                                         PreFlightInvocationArgument::Input(PreFlightInvocationInput {
                                             argument,
@@ -808,6 +820,7 @@ pub mod v1 {
                         output: None,
                         random_seed,
                         creation_seq: creation_seq.map(Seq::as_u64),
+                        deployment_affinity: deployment_affinity.map(Into::into),
                     },
                     crate::invocation_status_table::InvocationStatus::Scheduled(
                         crate::invocation_status_table::ScheduledInvocation {
@@ -833,6 +846,7 @@ pub mod v1 {
                                         ),
                                     random_seed,
                                     creation_seq,
+                                    deployment_affinity,
                                 },
                         },
                     ) => {
@@ -894,6 +908,7 @@ pub mod v1 {
                             output: None,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
+                            deployment_affinity: deployment_affinity.map(Into::into),
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Inboxed(
@@ -913,6 +928,7 @@ pub mod v1 {
                                     idempotency_key,
                                     random_seed,
                                     creation_seq,
+                                    deployment_affinity,
                                     input:
                                         PreFlightInvocationArgument::Input(PreFlightInvocationInput {
                                             argument,
@@ -968,6 +984,7 @@ pub mod v1 {
                         output: None,
                         random_seed,
                         creation_seq: creation_seq.map(Seq::as_u64),
+                        deployment_affinity: deployment_affinity.map(Into::into),
                     },
                     crate::invocation_status_table::InvocationStatus::Inboxed(
                         crate::invocation_status_table::InboxedInvocation {
@@ -993,6 +1010,7 @@ pub mod v1 {
                                         ),
                                     random_seed,
                                     creation_seq,
+                                    deployment_affinity,
                                 },
                             inbox_sequence_number,
                         },
@@ -1054,6 +1072,7 @@ pub mod v1 {
                             output: None,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
+                            deployment_affinity: deployment_affinity.map(Into::into),
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Invoked(
@@ -1074,6 +1093,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq,
+                            deployment_affinity,
                         },
                     ) => {
                         let (deployment_id, service_protocol_version) = match pinned_deployment {
@@ -1134,6 +1154,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
+                            deployment_affinity: deployment_affinity.map(Into::into),
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Suspended {
@@ -1155,6 +1176,7 @@ pub mod v1 {
                                 hotfix_apply_cancellation_after_deployment_is_pinned,
                                 random_seed,
                                 creation_seq,
+                                deployment_affinity,
                             },
                         awaiting_on,
                     } => {
@@ -1237,6 +1259,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
+                            deployment_affinity: deployment_affinity.map(Into::into),
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Paused(
@@ -1257,6 +1280,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq,
+                            deployment_affinity,
                         },
                     ) => {
                         let (deployment_id, service_protocol_version) = match pinned_deployment {
@@ -1317,6 +1341,7 @@ pub mod v1 {
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
+                            deployment_affinity: deployment_affinity.map(Into::into),
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Completed(
@@ -1336,6 +1361,7 @@ pub mod v1 {
                             pinned_deployment,
                             random_seed,
                             creation_seq,
+                            deployment_affinity,
                         },
                     ) => {
                         let (deployment_id, service_protocol_version) = match pinned_deployment {
@@ -1393,6 +1419,7 @@ pub mod v1 {
                             output: Some(response_result.into_output()),
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
+                            deployment_affinity: deployment_affinity.map(Into::into),
                         }
                     }
                     crate::invocation_status_table::InvocationStatus::Free => {
@@ -1487,6 +1514,44 @@ pub mod v1 {
                 )))
             } else {
                 Ok(None)
+            }
+        }
+
+        // Deployment affinity is best effort: a value this version can't read means no affinity.
+        pub(super) fn deployment_affinity_from_pb(
+            value: &DeploymentAffinity,
+        ) -> Option<restate_types::deployment::DeploymentAffinity> {
+            Some(restate_types::deployment::DeploymentAffinity {
+                deployment_id: value.deployment_id.parse().ok()?,
+                policy: deployment_affinity_policy_from_pb(value.policy())?,
+            })
+        }
+
+        fn deployment_affinity_policy_from_pb(
+            value: deployment_affinity::Policy,
+        ) -> Option<DeploymentAffinityPolicy> {
+            match value {
+                deployment_affinity::Policy::Unknown => None,
+                deployment_affinity::Policy::Preferred => Some(DeploymentAffinityPolicy::Preferred),
+                deployment_affinity::Policy::Required => Some(DeploymentAffinityPolicy::Required),
+            }
+        }
+
+        impl From<DeploymentAffinityPolicy> for deployment_affinity::Policy {
+            fn from(value: DeploymentAffinityPolicy) -> Self {
+                match value {
+                    DeploymentAffinityPolicy::Preferred => deployment_affinity::Policy::Preferred,
+                    DeploymentAffinityPolicy::Required => deployment_affinity::Policy::Required,
+                }
+            }
+        }
+
+        impl From<restate_types::deployment::DeploymentAffinity> for DeploymentAffinity {
+            fn from(value: restate_types::deployment::DeploymentAffinity) -> Self {
+                DeploymentAffinity {
+                    deployment_id: value.deployment_id.to_string(),
+                    policy: deployment_affinity::Policy::from(value.policy).into(),
+                }
             }
         }
 
@@ -1722,6 +1787,7 @@ pub mod v1 {
                     submit_notification_sink,
                     restate_version,
                     limit_key,
+                    deployment_affinity,
                 } = value;
 
                 let invocation_id = restate_types::identifiers::InvocationId::try_from(
@@ -1787,6 +1853,9 @@ pub mod v1 {
                     journal_retention_duration,
                     idempotency_key,
                     limit_key,
+                    deployment_affinity: deployment_affinity
+                        .as_ref()
+                        .and_then(deployment_affinity_from_pb),
                     submit_notification_sink,
                     restate_version: restate_version_from_pb(restate_version),
                 })
@@ -1818,6 +1887,7 @@ pub mod v1 {
                     submit_notification_sink: value.submit_notification_sink.map(Into::into),
                     restate_version: value.restate_version.into_string(),
                     limit_key,
+                    deployment_affinity: value.deployment_affinity.map(Into::into),
                 }
             }
         }
@@ -1852,6 +1922,7 @@ pub mod v1 {
                     submit_notification_sink: value.submit_notification_sink.map(Into::into),
                     restate_version: value.restate_version.clone().into_string(),
                     limit_key: value.limit_key.to_string(),
+                    deployment_affinity: value.deployment_affinity.map(Into::into),
                 }
             }
         }
@@ -2996,6 +3067,10 @@ pub mod v1 {
                     invocation_target,
                     completion_retention_duration,
                     journal_retention_duration,
+                    deployment_affinity_policy: value
+                        .deployment_affinity_policy
+                        .and_then(|policy| deployment_affinity::Policy::try_from(policy).ok())
+                        .and_then(deployment_affinity_policy_from_pb),
                 })
             }
         }
@@ -3012,6 +3087,9 @@ pub mod v1 {
                     journal_retention_duration: Some(Duration::from(
                         value.journal_retention_duration,
                     )),
+                    deployment_affinity_policy: value
+                        .deployment_affinity_policy
+                        .map(|policy| deployment_affinity::Policy::from(policy).into()),
                 }
             }
         }
@@ -4408,7 +4486,7 @@ pub mod v1 {
         use crate::protobuf_types::v1::response_result;
         use crate::protobuf_types::v1::{
             InvocationTarget, Source, SpanContextLite,
-            pb_conversion::{expect_or_fail, try_bytes_into_trace_id},
+            pb_conversion::{deployment_affinity_from_pb, expect_or_fail, try_bytes_into_trace_id},
             source,
         };
 
@@ -4733,6 +4811,15 @@ pub mod v1 {
                         .map(Some),
                     None => Ok(None),
                 }
+            }
+
+            pub fn deployment_affinity(
+                &self,
+            ) -> Option<restate_types::deployment::DeploymentAffinity> {
+                self.inner
+                    .deployment_affinity
+                    .as_ref()
+                    .and_then(deployment_affinity_from_pb)
             }
 
             pub fn response_result(
@@ -5191,6 +5278,7 @@ pub mod v1 {
                 span_context: ServiceInvocationSpanContext::empty(),
                 completion_retention_duration: Duration::ZERO,
                 journal_retention_duration: Duration::ZERO,
+                deployment_affinity_policy: None,
             };
             let mut stored = entry::CallOrSendCommandMetadata::from(call.clone());
             assert!(stored.span_context.is_some());

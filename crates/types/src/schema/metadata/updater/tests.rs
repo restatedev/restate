@@ -54,6 +54,7 @@ fn greeter_service_greet_handler() -> endpoint_manifest::Handler {
         eager_state_keys_whitelist: vec![],
         ingress_private: None,
         preemptable: None,
+        deployment_affinity: None,
         retry_policy_on_max_attempts: None,
     }
 }
@@ -79,6 +80,7 @@ fn greeter_workflow_greet_handler() -> endpoint_manifest::Handler {
         eager_state_keys_whitelist: vec![],
         ingress_private: None,
         preemptable: None,
+        deployment_affinity: None,
         retry_policy_on_max_attempts: None,
     }
 }
@@ -89,6 +91,7 @@ fn greeter_service() -> endpoint_manifest::Service {
         documentation: None,
         ingress_private: None,
         preemptable: None,
+        deployment_affinity: None,
         ty: endpoint_manifest::ServiceType::Service,
         name: GREETER_SERVICE_NAME.parse().unwrap(),
         retry_policy_exponentiation_factor: None,
@@ -112,6 +115,7 @@ fn greeter_virtual_object() -> endpoint_manifest::Service {
         documentation: None,
         ingress_private: None,
         preemptable: None,
+        deployment_affinity: None,
         ty: endpoint_manifest::ServiceType::VirtualObject,
         name: GREETER_SERVICE_NAME.parse().unwrap(),
         retry_policy_exponentiation_factor: None,
@@ -138,6 +142,7 @@ fn greeter_virtual_object() -> endpoint_manifest::Service {
             eager_state_keys_whitelist: vec![],
             ingress_private: None,
             preemptable: None,
+            deployment_affinity: None,
             retry_policy_on_max_attempts: None,
         }],
         idempotency_retention: None,
@@ -156,6 +161,7 @@ fn greeter_workflow() -> endpoint_manifest::Service {
         documentation: None,
         ingress_private: None,
         preemptable: None,
+        deployment_affinity: None,
         ty: endpoint_manifest::ServiceType::Workflow,
         name: GREETER_SERVICE_NAME.parse().unwrap(),
         retry_policy_exponentiation_factor: None,
@@ -179,6 +185,7 @@ fn another_greeter_service() -> endpoint_manifest::Service {
         documentation: None,
         ingress_private: None,
         preemptable: None,
+        deployment_affinity: None,
         ty: endpoint_manifest::ServiceType::Service,
         name: ANOTHER_GREETER_SERVICE_NAME.parse().unwrap(),
         retry_policy_exponentiation_factor: None,
@@ -205,6 +212,7 @@ fn another_greeter_service() -> endpoint_manifest::Service {
             eager_state_keys_whitelist: vec![],
             ingress_private: None,
             preemptable: None,
+            deployment_affinity: None,
             retry_policy_on_max_attempts: None,
         }],
         idempotency_retention: None,
@@ -1082,6 +1090,7 @@ fn update_latest_deployment_add_handler() {
             eager_state_keys_whitelist: vec![],
             ingress_private: None,
             preemptable: None,
+            deployment_affinity: None,
             retry_policy_on_max_attempts: None,
         });
 
@@ -1158,6 +1167,7 @@ fn update_draining_deployment_add_handler() {
             eager_state_keys_whitelist: vec![],
             ingress_private: None,
             preemptable: None,
+            deployment_affinity: None,
             retry_policy_on_max_attempts: None,
         });
 
@@ -2269,6 +2279,7 @@ mod endpoint_manifest_options_propagation {
                 inactivity_timeout: Some(Duration::from_secs(60)),
                 state_preload_policy: StatePreloadPolicy::All,
                 preemptable: true,
+                deployment_affinity: None,
             })
         )
     }
@@ -2295,6 +2306,7 @@ mod endpoint_manifest_options_propagation {
                 inactivity_timeout: Some(Duration::from_secs(30)),
                 state_preload_policy: StatePreloadPolicy::All,
                 preemptable: true,
+                deployment_affinity: None,
             })
         )
     }
@@ -2345,6 +2357,39 @@ mod endpoint_manifest_options_propagation {
             .unwrap();
         assert_that!(another.preemptable, eq(true));
         assert_that!(another.handlers["another_greeter"].preemptable, eq(true));
+    }
+
+    #[test]
+    fn deployment_affinity_handler_inherits_service() {
+        let options = init_discover_and_resolve_timeouts(
+            endpoint_manifest::Service {
+                deployment_affinity: Some(endpoint_manifest::DeploymentAffinity::Required),
+                ..greeter_service()
+            },
+            GREETER_SERVICE_NAME,
+            GREET_HANDLER_NAME,
+        );
+        assert_that!(
+            options.deployment_affinity,
+            some(eq(DeploymentAffinityPolicy::Required))
+        );
+    }
+
+    #[test]
+    fn deployment_affinity_handler_none_overrides_service() {
+        let options = init_discover_and_resolve_timeouts(
+            endpoint_manifest::Service {
+                deployment_affinity: Some(endpoint_manifest::DeploymentAffinity::Required),
+                handlers: vec![endpoint_manifest::Handler {
+                    deployment_affinity: Some(endpoint_manifest::DeploymentAffinity::None),
+                    ..greeter_service_greet_handler()
+                }],
+                ..greeter_service()
+            },
+            GREETER_SERVICE_NAME,
+            GREET_HANDLER_NAME,
+        );
+        assert_that!(options.deployment_affinity, none());
     }
 
     #[test]

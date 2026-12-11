@@ -43,6 +43,11 @@ pub(crate) enum InvokerError {
     )]
     #[code(restate_errors::RT0011)]
     UnknownDeployment(DeploymentId),
+    #[error(
+        "the caller of this invocation requires it to run on deployment {0}, but that deployment was not found in the registry, doesn't serve this handler, or doesn't support a compatible service protocol version"
+    )]
+    #[code(restate_errors::RT0011)]
+    DeploymentAffinityUnavailable(DeploymentId),
 
     #[error("unexpected http status code: {0}")]
     #[code(restate_errors::RT0012)]
@@ -304,7 +309,8 @@ impl InvokerError {
                 RequestedErrorBehavior::retry(*retry_after)
             }
             InvokerError::MaxFutureDepthReached { .. } => RequestedErrorBehavior::Pause,
-            InvokerError::DeploymentDeprecated { .. } => RequestedErrorBehavior::Fail,
+            InvokerError::DeploymentDeprecated { .. }
+            | InvokerError::DeploymentAffinityUnavailable(_) => RequestedErrorBehavior::Fail,
             _ => RequestedErrorBehavior::Retry,
         }
     }
@@ -647,6 +653,8 @@ fn specialized_restate_error_code_for_invocation_error(
 mod tests {
     use std::num::NonZeroUsize;
 
+    use googletest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -667,5 +675,14 @@ mod tests {
         assert!(!memory(OutOfMemoryKind::UpperBoundExceeded).is_transient());
         assert!(memory(OutOfMemoryKind::PoolExhausted).is_transient());
         assert!(InvokerError::ContentTooLarge.is_transient());
+    }
+
+    #[test]
+    fn deployment_affinity_unavailable_fails_invocation() {
+        assert_that!(
+            InvokerError::DeploymentAffinityUnavailable(DeploymentId::new())
+                .requested_error_behavior(),
+            eq(RequestedErrorBehavior::Fail)
+        );
     }
 }

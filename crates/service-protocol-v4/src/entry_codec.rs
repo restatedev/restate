@@ -127,6 +127,7 @@ impl Encoder for ServiceProtocolV4Codec {
                         completion_retention_duration,
                         journal_retention_duration,
                         limit_key,
+                        deployment_affinity_policy,
                     },
                 invocation_id_completion_id,
                 result_completion_id,
@@ -162,6 +163,7 @@ impl Encoder for ServiceProtocolV4Codec {
                     span_context,
                     completion_retention_duration,
                     journal_retention_duration,
+                    deployment_affinity_policy,
                 },
             )))
             .into(),
@@ -178,6 +180,7 @@ impl Encoder for ServiceProtocolV4Codec {
                         completion_retention_duration,
                         journal_retention_duration,
                         limit_key,
+                        deployment_affinity_policy,
                     },
                 invoke_time,
                 invocation_id_completion_id,
@@ -213,6 +216,7 @@ impl Encoder for ServiceProtocolV4Codec {
                     span_context,
                     completion_retention_duration,
                     journal_retention_duration,
+                    deployment_affinity_policy,
                 },
             )))
             .into(),
@@ -752,6 +756,7 @@ impl ServiceProtocolV4Codec {
                         idempotency_key: idempotency_key.map(|s| s.into()),
                         completion_retention_duration: metadata.completion_retention_duration,
                         journal_retention_duration: metadata.journal_retention_duration,
+                        deployment_affinity_policy: metadata.deployment_affinity_policy,
                         limit_key: if let Some(limit_key) = limit_key {
                             limit_key.parse().map_err(GenericError::from)?
                         } else {
@@ -790,6 +795,7 @@ impl ServiceProtocolV4Codec {
                         idempotency_key: idempotency_key.map(|s| s.into()),
                         completion_retention_duration: metadata.completion_retention_duration,
                         journal_retention_duration: metadata.journal_retention_duration,
+                        deployment_affinity_policy: metadata.deployment_affinity_policy,
                         limit_key: if let Some(limit_key) = limit_key {
                             limit_key.parse().map_err(GenericError::from)?
                         } else {
