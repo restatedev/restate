@@ -293,6 +293,13 @@ message InvocationStatusV2 {
   // Sequence number of the record that created this invocation. Combined with
   // the invocation id, it forms the canonical id of this invocation.
   optional uint64 creation_seq = 36;
+  // Deployment tag that routes this invocation, and the calls and sends it
+  // makes. Since v1.8.2
+  optional string deployment_tag = 37;
+  // Whether the deployment tag falls back to the routes without a tag where it
+  // doesn't route the invocation's service. Unset where the source of the
+  // invocation tells. Since v1.8.2
+  optional bool deployment_tag_fallback = 38;
 }
 
 
@@ -357,6 +364,8 @@ message InvocationStatusV2Lazy {
   // Binary-encoded vqueue id. Empty if this invocation was not migrated to vqueues.
   optional bytes vqueue_id = 34;
   optional uint64 creation_seq = 36;
+  // optional bytes deployment_tag = 37; (decoded on demand)
+  // optional bool deployment_tag_fallback = 38; (not read)
 }
 
 message VirtualObjectStatus {
@@ -448,6 +457,13 @@ message ServiceInvocation {
   // "level1" or "level1/level2" which requires parsing on read. Check whether a dedicated
   // Protobuf message would be faster to serialize/deserialize.
   string limit_key = 15;
+  // Deployment tag that routes the invocation, and the calls and sends it
+  // makes. Since v1.8.2
+  optional string deployment_tag = 16;
+  // Whether the deployment tag falls back to the routes without a tag where it
+  // doesn't route the invocation's service. Unset where the source of the
+  // invocation tells. Since v1.8.2
+  optional bool deployment_tag_fallback = 17;
 }
 
 message StateMutation {

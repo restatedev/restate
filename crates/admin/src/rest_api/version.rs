@@ -24,7 +24,7 @@ use crate::state::AdminServiceState;
 
 /// Min/max supported admin api versions by the server
 pub const MIN_ADMIN_API_VERSION: AdminApiVersion = AdminApiVersion::V2;
-pub const MAX_ADMIN_API_VERSION: AdminApiVersion = AdminApiVersion::V5;
+pub const MAX_ADMIN_API_VERSION: AdminApiVersion = AdminApiVersion::V6;
 
 /// Get version information
 ///

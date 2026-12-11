@@ -33,7 +33,7 @@ use crate::tables::partition_state::{PartitionStateReports, PartitionStateTable}
 use crate::tables::promise::SysPromiseTable;
 use crate::tables::rules::schema::SysRulesTable;
 use crate::tables::scheduler_status::schema::SysSchedulerTable;
-use crate::tables::service::schema::SysServiceTable;
+use crate::tables::service::schema::{SysServiceDeploymentTable, SysServiceTable};
 use crate::tables::state::StateTable;
 use crate::tables::stats::deployment_stats::schema::{
     DeploymentStatsSource, SysDeploymentStatsTable,
@@ -78,6 +78,9 @@ pub fn register_metadata_scanners(
 ) {
     sources.register_node_scanner::<SysServiceTable>(Arc::new(
         SysServiceTable::create_local_scanner(schemas.clone()),
+    ));
+    sources.register_node_scanner::<SysServiceDeploymentTable>(Arc::new(
+        SysServiceDeploymentTable::create_local_scanner(schemas.clone()),
     ));
     sources.register_node_scanner::<SysDeploymentTable>(Arc::new(
         SysDeploymentTable::create_local_scanner(schemas),

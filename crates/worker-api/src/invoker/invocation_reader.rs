@@ -22,9 +22,11 @@ use restate_types::identifiers::{EntryIndex, InvocationId, ServiceId};
 use restate_types::invocation::ServiceInvocationSpanContext;
 use restate_types::journal::CompletionResult;
 use restate_types::journal::raw::PlainRawEntry;
+use restate_types::schema::deployment::TagFallback;
 use restate_types::schema::invocation_target::StatePreloadPolicy;
 use restate_types::storage::StoredRawEntry;
 use restate_types::time::MillisSinceEpoch;
+use restate_util_string::ReString;
 
 /// Which journal storage table an invocation's entries are stored in.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -48,6 +50,10 @@ pub struct JournalMetadata {
     pub last_modification_date: MillisSinceEpoch,
     pub random_seed: u64,
     pub journal_kind: JournalKind,
+    /// Deployment tag that routes the invocation, and the calls and sends it makes.
+    pub deployment_tag: Option<ReString>,
+    /// What the deployment tag resolves when it doesn't route the invocation's service.
+    pub tag_fallback: TagFallback,
 }
 
 impl JournalMetadata {
@@ -66,7 +72,19 @@ impl JournalMetadata {
             last_modification_date,
             random_seed,
             journal_kind,
+            deployment_tag: None,
+            tag_fallback: TagFallback::None,
         }
+    }
+
+    pub fn with_deployment_tag(
+        mut self,
+        deployment_tag: Option<ReString>,
+        tag_fallback: TagFallback,
+    ) -> Self {
+        self.deployment_tag = deployment_tag;
+        self.tag_fallback = tag_fallback;
+        self
     }
 }
 

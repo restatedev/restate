@@ -25,6 +25,7 @@ use restate_types::invocation::{
     ServiceInvocationResponseSink, ServiceInvocationSpanContext, Source,
 };
 use restate_types::journal_v2::UnresolvedFuture;
+use restate_types::schema::deployment::TagFallback;
 use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{Seq, VQueueId};
@@ -547,6 +548,14 @@ pub struct PreFlightInvocationMetadata {
     pub timestamps: StatusTimestamps,
     pub vqueue_id: Option<VQueueId>,
     pub limit_key: LimitKey<ReString>,
+    /// Deployment tag that routes the invocation, and the calls and sends it makes.
+    ///
+    /// Since v1.8.2
+    pub deployment_tag: Option<ReString>,
+    /// What the deployment tag resolves where it doesn't route the invocation's service.
+    ///
+    /// Since v1.8.2
+    pub tag_fallback: TagFallback,
 
     // --- From ServiceInvocation
     pub invocation_target: InvocationTarget,
@@ -618,6 +627,8 @@ impl PreFlightInvocationMetadata {
         Self {
             vqueue_id,
             limit_key: service_invocation.limit_key,
+            deployment_tag: service_invocation.deployment_tag,
+            tag_fallback: service_invocation.tag_fallback,
             response_sinks: service_invocation.response_sink.into_iter().collect(),
             timestamps: StatusTimestamps::init(created_at),
             invocation_target: service_invocation.invocation_target,
@@ -684,6 +695,14 @@ pub struct InFlightInvocationMetadata {
     pub invocation_target: InvocationTarget,
     pub vqueue_id: Option<VQueueId>,
     pub limit_key: LimitKey<ReString>,
+    /// Deployment tag that routes the invocation, and the calls and sends it makes.
+    ///
+    /// Since v1.8.2
+    pub deployment_tag: Option<ReString>,
+    /// What the deployment tag resolves where it doesn't route the invocation's service.
+    ///
+    /// Since v1.8.2
+    pub tag_fallback: TagFallback,
     /// Restate version the invocation was created with.
     ///
     /// This is agreed among replicas, but be aware **it might come from the future**.
@@ -747,6 +766,8 @@ impl InFlightInvocationMetadata {
                     invocation_target: pre_flight_invocation_metadata.invocation_target,
                     vqueue_id: pre_flight_invocation_metadata.vqueue_id,
                     limit_key: pre_flight_invocation_metadata.limit_key,
+                    deployment_tag: pre_flight_invocation_metadata.deployment_tag,
+                    tag_fallback: pre_flight_invocation_metadata.tag_fallback,
                     created_using_restate_version: pre_flight_invocation_metadata
                         .created_using_restate_version,
                     journal_metadata: JournalMetadata::initialize(span_context),
@@ -774,6 +795,8 @@ impl InFlightInvocationMetadata {
                     invocation_target: pre_flight_invocation_metadata.invocation_target,
                     vqueue_id: pre_flight_invocation_metadata.vqueue_id,
                     limit_key: pre_flight_invocation_metadata.limit_key,
+                    deployment_tag: pre_flight_invocation_metadata.deployment_tag,
+                    tag_fallback: pre_flight_invocation_metadata.tag_fallback,
                     created_using_restate_version: pre_flight_invocation_metadata
                         .created_using_restate_version,
                     journal_metadata,
@@ -937,6 +960,15 @@ pub struct CompletedInvocation {
     pub vqueue_id: Option<VQueueId>,
     pub invocation_target: InvocationTarget,
     pub limit_key: LimitKey<ReString>,
+    /// Deployment tag that routed the invocation. Restarting it as new keeps it.
+    ///
+    /// Since v1.8.2
+    pub deployment_tag: Option<ReString>,
+    /// What the deployment tag resolved where it didn't route the invocation's service.
+    /// Restarting it as new keeps it.
+    ///
+    /// Since v1.8.2
+    pub tag_fallback: TagFallback,
     /// Restate version the invocation was created with.
     ///
     /// This is agreed among replicas, but be aware **it might come from the future**.
@@ -1012,6 +1044,8 @@ impl CompletedInvocation {
             invocation_target: metadata.invocation_target,
             vqueue_id: metadata.vqueue_id,
             limit_key: metadata.limit_key,
+            deployment_tag: metadata.deployment_tag,
+            tag_fallback: metadata.tag_fallback,
             created_using_restate_version: metadata.created_using_restate_version,
             source: metadata.source,
             execution_time: metadata.execution_time,
@@ -1041,6 +1075,8 @@ impl CompletedInvocation {
             invocation_target: in_flight_invocation_metadata.invocation_target,
             vqueue_id: in_flight_invocation_metadata.vqueue_id,
             limit_key: in_flight_invocation_metadata.limit_key,
+            deployment_tag: in_flight_invocation_metadata.deployment_tag,
+            tag_fallback: in_flight_invocation_metadata.tag_fallback,
             created_using_restate_version: in_flight_invocation_metadata
                 .created_using_restate_version,
             source: in_flight_invocation_metadata.source,
@@ -1156,6 +1192,8 @@ mod test_util {
                 ),
                 vqueue_id: Some(VQueueId::custom(partition_key, "MyKey")),
                 limit_key: LimitKey::None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::None,
                 created_using_restate_version: RestateVersion::current(),
                 response_sinks: BTreeSet::new(),
                 timestamps: StatusTimestamps::mock(),
@@ -1184,6 +1222,8 @@ mod test_util {
                 ),
                 vqueue_id: None,
                 limit_key: LimitKey::None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::None,
                 created_using_restate_version: RestateVersion::current(),
                 response_sinks: BTreeSet::new(),
                 timestamps: StatusTimestamps::mock(),
@@ -1214,6 +1254,8 @@ mod test_util {
                 ),
                 vqueue_id: Some(VQueueId::custom(partition_key, "MyKey")),
                 limit_key: LimitKey::None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::None,
                 created_using_restate_version: RestateVersion::current(),
                 journal_metadata: JournalMetadata::initialize(ServiceInvocationSpanContext::empty()),
                 pinned_deployment: None,
@@ -1239,6 +1281,8 @@ mod test_util {
                 ),
                 vqueue_id: None,
                 limit_key: LimitKey::None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::None,
                 created_using_restate_version: RestateVersion::current(),
                 journal_metadata: JournalMetadata::initialize(ServiceInvocationSpanContext::empty()),
                 pinned_deployment: None,
@@ -1272,6 +1316,8 @@ mod test_util {
                 ),
                 vqueue_id: Some(VQueueId::custom(partition_key, "MyKey")),
                 limit_key: LimitKey::None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::None,
                 created_using_restate_version: RestateVersion::current(),
                 source: Source::Ingress(PartitionProcessorRpcRequestId::default()),
                 execution_time: None,
@@ -1301,6 +1347,8 @@ mod test_util {
                 ),
                 vqueue_id: None,
                 limit_key: LimitKey::None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::None,
                 created_using_restate_version: RestateVersion::current(),
                 source: Source::Ingress(PartitionProcessorRpcRequestId::default()),
                 execution_time: None,

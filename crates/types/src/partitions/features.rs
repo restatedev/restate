@@ -111,6 +111,12 @@ pub enum PartitionFeatureChange {
     ///
     /// *Since v1.8.2*
     RetireJournalV1 = 11,
+    /// Record the deployment tag of new invocations, which routes them, and the calls, sends and
+    /// delayed sends they make, to the deployments of that tag. Proposed by the leader when
+    /// `experimental-enable-deployment-tags` is set.
+    ///
+    /// *Since v1.8.2*
+    EnableDeploymentTags = 12,
 }
 
 /// The partition features this server requires. Each one retires logic this server no longer
@@ -147,6 +153,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => &RESTATE_VERSION_1_8_2,
             Self::EnableInvocationStatusOutputBlob => &RESTATE_VERSION_1_8_2,
             Self::RetireJournalV1 => &RESTATE_VERSION_1_8_2,
+            Self::EnableDeploymentTags => &RESTATE_VERSION_1_8_2,
         }
     }
 
@@ -168,7 +175,8 @@ impl PartitionFeatureChange {
             | Self::EnableInconsistentStateMutationCleanup
             | Self::EnablePreflightSignalRecording
             | Self::EnableInvocationStatusOutputBlob
-            | Self::RetireJournalV1 => false,
+            | Self::RetireJournalV1
+            | Self::EnableDeploymentTags => false,
         }
     }
 
@@ -192,6 +200,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => "vq_lifecycle_refined",
             Self::EnableInvocationStatusOutputBlob => "invocation_status_output_blob",
             Self::RetireJournalV1 => "journal_v1_retired",
+            Self::EnableDeploymentTags => "deployment_tags",
         }
     }
 
@@ -235,6 +244,7 @@ impl PartitionFeatureChange {
                 !std::mem::replace(&mut features.invocation_status_output_blob, true)
             }
             Self::RetireJournalV1 => !std::mem::replace(&mut features.journal_v1_retired, true),
+            Self::EnableDeploymentTags => !std::mem::replace(&mut features.deployment_tags, true),
         }
     }
 }
@@ -331,6 +341,12 @@ pub struct PersistedFeatures {
     /// *Since v1.8.2*
     #[bilrost(tag(11))]
     pub journal_v1_retired: bool,
+    /// New invocations record their deployment tag
+    /// ([`PartitionFeatureChange::EnableDeploymentTags`]).
+    ///
+    /// *Since v1.8.2*
+    #[bilrost(tag(12))]
+    pub deployment_tags: bool,
 }
 
 impl PersistedFeatures {
@@ -357,6 +373,7 @@ impl PersistedFeatures {
                 self.invocation_status_output_blob
             }
             PartitionFeatureChange::RetireJournalV1 => self.journal_v1_retired,
+            PartitionFeatureChange::EnableDeploymentTags => self.deployment_tags,
         }
     }
 

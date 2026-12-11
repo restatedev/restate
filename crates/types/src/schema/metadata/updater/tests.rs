@@ -234,6 +234,7 @@ fn add_deployment_request(services: Vec<endpoint_manifest::Service>) -> AddDeplo
         },
         allow_breaking_changes: AllowBreakingChanges::No,
         overwrite: Overwrite::No,
+        tag: None,
     }
 }
 
@@ -569,6 +570,7 @@ fn force_deploy_private_service() -> Result<(), SchemaError> {
     updater = SchemaUpdater::new(schemas);
     updater.modify_service(
         GREETER_SERVICE_NAME,
+        None,
         ModifyServiceRequest {
             public: Some(false),
             ..ModifyServiceRequest::default()
@@ -825,7 +827,7 @@ fn register_two_deployments_then_remove_first() {
     let schemas = SchemaUpdater::update(schemas, |updater| {
         assert!(
             updater
-                .remove_deployments([deployment_id_1])
+                .remove_deployments([deployment_id_1], RemoveDeployments::Any)
                 .not_found
                 .is_empty()
         );
@@ -872,7 +874,7 @@ fn register_two_deployments_then_remove_second() {
     let schemas = SchemaUpdater::update(schemas, |updater| {
         assert!(
             updater
-                .remove_deployments([deployment_id_2])
+                .remove_deployments([deployment_id_2], RemoveDeployments::Any)
                 .not_found
                 .is_empty()
         );
@@ -1023,7 +1025,7 @@ fn update_deployment_same_uri() {
     let schemas = SchemaUpdater::update(schemas, |updater| {
         assert!(
             updater
-                .remove_deployments([deployment_id_1])
+                .remove_deployments([deployment_id_1], RemoveDeployments::Any)
                 .not_found
                 .is_empty()
         );
@@ -1376,6 +1378,7 @@ fn update_deployment_with_private_service() -> Result<(), SchemaError> {
     updater = SchemaUpdater::new(schemas);
     updater.modify_service(
         GREETER_SERVICE_NAME,
+        None,
         ModifyServiceRequest {
             public: Some(false),
             ..ModifyServiceRequest::default()
@@ -1773,6 +1776,7 @@ mod endpoint_manifest_options_propagation {
         let schema = SchemaUpdater::update(schema, |updater| {
             updater.modify_service(
                 GREETER_SERVICE_NAME,
+                None,
                 ModifyServiceRequest {
                     journal_retention: Some(Duration::from_secs(120)),
                     ..ModifyServiceRequest::default()
@@ -2390,6 +2394,7 @@ mod endpoint_manifest_options_propagation {
                     },
                     allow_breaking_changes: AllowBreakingChanges::No,
                     overwrite: Overwrite::No,
+                    tag: None,
                 })
             })
             .unwrap();
@@ -2454,6 +2459,7 @@ mod modify_service {
         schema = SchemaUpdater::update(schema, |updater| {
             updater.modify_service(
                 GREETER_SERVICE_NAME,
+                None,
                 ModifyServiceRequest {
                     workflow_completion_retention: Some(new_retention),
                     ..ModifyServiceRequest::default()
@@ -2518,6 +2524,7 @@ mod modify_service {
         schema = SchemaUpdater::update(schema, |updater| {
             updater.modify_service(
                 GREETER_SERVICE_NAME,
+                None,
                 ModifyServiceRequest {
                     public: Some(new_public),
                     idempotency_retention: Some(new_idempotency_retention),
@@ -2610,6 +2617,7 @@ mod modify_service {
         schema = SchemaUpdater::update(schema, |updater| {
             updater.modify_service(
                 GREETER_SERVICE_NAME,
+                None,
                 ModifyServiceRequest {
                     public: Some(new_public),
                     idempotency_retention: Some(new_idempotency_retention),
@@ -3635,5 +3643,616 @@ fn uncompressed_size_is_tracked_on_decode_and_cleared_on_update() {
         .unwrap();
         assert!(updated.version() > version);
         assert_eq!(updated.uncompressed_size(), None);
+    }
+}
+
+mod deployment_tags {
+    use super::*;
+
+    use bytes::BytesMut;
+    use test_log::test;
+
+    use restate_platform::storage::StorageCodecKind;
+    use restate_test_util::{assert, assert_eq};
+
+    use crate::schema::SchemaUnindexedLite;
+    use crate::schema::deployment::{DeploymentRouting, TagFallback};
+    use crate::storage::StorageCodec;
+
+    const RC: &str = "rc";
+
+    fn register(
+        schema: Schema,
+        port: u16,
+        tag: Option<&str>,
+        services: Vec<endpoint_manifest::Service>,
+    ) -> Result<(DeploymentId, Schema), SchemaError> {
+        SchemaUpdater::update_and_return(schema, |updater| {
+            updater
+                .add_deployment(AddDeploymentRequest {
+                    deployment_address: DeploymentAddress::mock_uri(&format!(
+                        "http://localhost:{port}"
+                    )),
+                    allow_breaking_changes: AllowBreakingChanges::Yes,
+                    tag: tag.map(str::to_owned),
+                    ..add_deployment_request(services)
+                })
+                .map(|(_, deployment_id)| deployment_id)
+        })
+    }
+
+    fn update(
+        schema: Schema,
+        update: impl FnOnce(&mut SchemaUpdater) -> Result<(), SchemaError>,
+    ) -> Schema {
+        SchemaUpdater::update(schema, update).unwrap()
+    }
+
+    /// Like [`update`], happening at `now`.
+    fn update_at(
+        schema: Schema,
+        now: u64,
+        update: impl FnOnce(&mut SchemaUpdater) -> Result<(), SchemaError>,
+    ) -> Schema {
+        let mut updater = SchemaUpdater {
+            now: MillisSinceEpoch::new(now),
+            ..SchemaUpdater::new(schema)
+        };
+        update(&mut updater).unwrap();
+        updater.into_inner()
+    }
+
+    /// Like [`register`] with the greeter service, happening at `now`.
+    fn register_at(
+        schema: Schema,
+        now: u64,
+        port: u16,
+        tag: Option<&str>,
+    ) -> (DeploymentId, Schema) {
+        let mut deployment_id = None;
+        let schema = update_at(schema, now, |updater| {
+            deployment_id = Some(
+                updater
+                    .add_deployment(AddDeploymentRequest {
+                        deployment_address: DeploymentAddress::mock_uri(&format!(
+                            "http://localhost:{port}"
+                        )),
+                        tag: tag.map(str::to_owned),
+                        ..add_deployment_request(vec![greeter_service()])
+                    })?
+                    .1,
+            );
+            Ok(())
+        });
+        (deployment_id.unwrap(), schema)
+    }
+
+    fn remove(
+        schema: Schema,
+        deployment_ids: Vec<DeploymentId>,
+        which: RemoveDeployments<'_>,
+    ) -> (DeleteDeploymentsResult, Schema) {
+        SchemaUpdater::update_and_return(schema, |updater| {
+            Ok::<_, Infallible>(updater.remove_deployments(deployment_ids, which))
+        })
+        .unwrap()
+    }
+
+    fn routed_to(
+        schema: &Schema,
+        service_name: &str,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<DeploymentId> {
+        schema
+            .resolve_latest_deployment_for_service_with_tag(service_name, tag, fallback)
+            .map(|deployment| deployment.id)
+    }
+
+    #[test]
+    fn tags_route_new_invocations_apart_from_untagged_ones() {
+        let (dp_1, schema) =
+            register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        assert!(schema.routes.is_none());
+
+        // Tagging doesn't change where the invocations without a tag go.
+        let (dp_rc, schema) = register(
+            schema,
+            9081,
+            Some(RC),
+            vec![greeter_service(), another_greeter_service()],
+        )
+        .unwrap();
+        let untagged = |schema: &Schema, service_name| {
+            routed_to(schema, service_name, None, TagFallback::None)
+        };
+        assert_eq!(untagged(&schema, GREETER_SERVICE_NAME), Some(dp_1));
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some(RC), TagFallback::None),
+            Some(dp_rc)
+        );
+        assert_eq!(
+            schema
+                .resolve_latest_service_with_tag(GREETER_SERVICE_NAME, Some(RC))
+                .unwrap()
+                .revision,
+            2
+        );
+        // A service that only a tag routes to is invisible without the tag, but its type is known.
+        assert_eq!(untagged(&schema, ANOTHER_GREETER_SERVICE_NAME), None);
+        assert!(
+            schema
+                .resolve_latest_invocation_target(ANOTHER_GREETER_SERVICE_NAME, "another_greeter")
+                .is_none()
+        );
+        assert_eq!(
+            schema.resolve_any_service_type(ANOTHER_GREETER_SERVICE_NAME),
+            Some(ServiceType::Service)
+        );
+        // An unknown tag routes nowhere, unless it falls back to the routes without a tag.
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some("v2"), TagFallback::None),
+            None
+        );
+        assert_eq!(
+            routed_to(
+                &schema,
+                GREETER_SERVICE_NAME,
+                Some("v2"),
+                TagFallback::DefaultIfMissing
+            ),
+            Some(dp_1)
+        );
+
+        // Revisions stay unique across routes.
+        let (dp_2, schema) = register(schema, 9082, None, vec![greeter_service()]).unwrap();
+        schema.assert_service_revision(GREETER_SERVICE_NAME, 3);
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some(RC), TagFallback::None),
+            Some(dp_rc)
+        );
+
+        // Promoting keeps the tag, and the replaced deployment is superseded, not drained.
+        let schema = update_at(schema, 500, |updater| updater.promote_deployment(dp_rc));
+        assert_eq!(untagged(&schema, GREETER_SERVICE_NAME), Some(dp_rc));
+        assert_eq!(untagged(&schema, ANOTHER_GREETER_SERVICE_NAME), Some(dp_rc));
+        assert_eq!(
+            schema.get_deployment_routing(&dp_rc),
+            DeploymentRouting {
+                default: true,
+                tags: vec![RC.to_owned()],
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            schema.get_deployment_routing(&dp_2),
+            DeploymentRouting {
+                superseded_at: Some(MillisSinceEpoch::new(500)),
+                ..Default::default()
+            }
+        );
+
+        // Draining stops every route to the deployment, until it is routed to again.
+        let drained_at = MillisSinceEpoch::new(1_000);
+        let schema = update_at(schema, 1_000, |updater| updater.drain_deployment(dp_rc));
+        assert_eq!(untagged(&schema, GREETER_SERVICE_NAME), None);
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some(RC), TagFallback::None),
+            None
+        );
+        assert_eq!(
+            schema.get_deployment_routing(&dp_rc),
+            DeploymentRouting {
+                drained_at: Some(drained_at),
+                ..Default::default()
+            }
+        );
+        let version = schema.version();
+        let schema = update(schema, |updater| updater.drain_deployment(dp_rc));
+        assert_eq!(schema.version(), version);
+        let schema = update(schema, |updater| updater.tag_deployment(dp_rc, RC));
+        assert_eq!(schema.get_deployment_routing(&dp_rc).drained_at, None);
+
+        // Untagging the last route to a deployment drains it.
+        let schema = update_at(schema, 1_000, |updater| updater.untag_deployment(dp_rc, RC));
+        assert_eq!(
+            schema.get_deployment_routing(&dp_rc).drained_at,
+            Some(drained_at)
+        );
+        assert!(schema.routes.as_ref().unwrap().tagged.is_empty());
+    }
+
+    #[test]
+    fn registering_a_deployment_again_with_a_tag_tags_it() {
+        let (dp_1, schema) =
+            register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        let (dp_2, schema) = register(schema, 9081, None, vec![greeter_service()]).unwrap();
+
+        // Without a tag, registering the older deployment again changes nothing.
+        let (same, schema) = register(schema, 9080, None, vec![greeter_service()]).unwrap();
+        assert_eq!(same, dp_1);
+        assert!(schema.routes.is_none());
+
+        let mut updater = SchemaUpdater::new(schema);
+        let request = AddDeploymentRequest {
+            deployment_address: DeploymentAddress::mock_uri("http://localhost:9080"),
+            tag: Some(RC.to_owned()),
+            ..add_deployment_request(vec![greeter_service()])
+        };
+        assert_eq!(
+            updater.add_deployment(request.clone()).unwrap(),
+            (AddDeploymentResult::Tagged, dp_1)
+        );
+        assert_eq!(
+            updater.add_deployment(request).unwrap(),
+            (AddDeploymentResult::Unchanged, dp_1)
+        );
+        let schema = updater.into_inner();
+        schema.assert_service_deployment(GREETER_SERVICE_NAME, dp_2);
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some(RC), TagFallback::None),
+            Some(dp_1)
+        );
+    }
+
+    #[test]
+    fn service_type_must_agree_across_routes() {
+        let (_, schema) = register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+
+        // Not even a breaking change lets a tag change the type of a service, which clients tell
+        // apart from a breaking change by its code ...
+        let error = register(
+            schema.clone(),
+            9081,
+            Some(RC),
+            vec![greeter_virtual_object()],
+        )
+        .unwrap_err();
+        assert_eq!(
+            codederror::CodedError::code(&error).map(codederror::Code::code),
+            Some(restate_errors::META0018.code())
+        );
+        assert!(let SchemaError::Service(ServiceError::DifferentTypeAcrossTags(..)) = error);
+
+        // ... nor change it for the invocations without a tag, while a tag routes to the old one,
+        // also by overwriting.
+        let (dp_rc, schema) = register(schema, 9081, Some(RC), vec![greeter_service()]).unwrap();
+        let error =
+            register(schema.clone(), 9082, None, vec![greeter_virtual_object()]).unwrap_err();
+        assert!(let SchemaError::Service(ServiceError::DifferentTypeAcrossTags(_, conflicting)) = error);
+        assert_eq!(conflicting, dp_rc);
+        let error = SchemaUpdater::new(schema.clone())
+            .update_deployment(UpdateDeploymentRequest {
+                overwrite: Overwrite::Yes,
+                ..update_deployment_request(dp_rc, vec![greeter_virtual_object()])
+            })
+            .unwrap_err();
+        assert!(let SchemaError::Service(ServiceError::DifferentTypeAcrossTags(..)) = error);
+
+        // Once the tag doesn't route to the old type anymore, it can change.
+        let schema = update(schema, |updater| updater.untag_deployment(dp_rc, RC));
+        let (_, schema) = register(schema, 9082, None, vec![greeter_virtual_object()]).unwrap();
+        assert_eq!(
+            schema.assert_service(GREETER_SERVICE_NAME).ty,
+            ServiceType::VirtualObject
+        );
+    }
+
+    #[test]
+    fn removal_respects_routes_and_never_falls_back_to_drained_or_tagged_deployments() {
+        let (dp_1, schema) =
+            register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        let (dp_drained, schema) = register(schema, 9081, None, vec![greeter_service()]).unwrap();
+        let (dp_rc, schema) = register(schema, 9082, Some(RC), vec![greeter_service()]).unwrap();
+        let (dp_2, schema) = register(schema, 9083, None, vec![greeter_service()]).unwrap();
+        let schema = update(schema, |updater| updater.drain_deployment(dp_drained));
+
+        let (result, schema) = remove(schema, vec![dp_rc, dp_2], RemoveDeployments::Untagged);
+        assert_eq!(
+            result,
+            DeleteDeploymentsResult {
+                deleted: vec![dp_2],
+                active: vec![dp_rc],
+                ..Default::default()
+            }
+        );
+        // The latest revision of the remaining ones is drained or tagged.
+        schema.assert_service_deployment(GREETER_SERVICE_NAME, dp_1);
+
+        // A safe removal removes a deployment only if no route led to it since it was checked.
+        let checked: HashMap<_, _> = [dp_1, dp_drained]
+            .into_iter()
+            .map(|id| (id, schema.get_deployment_routing(&id).unrouted_since()))
+            .collect();
+        let rerouted = update_at(schema.clone(), 2_000, |updater| {
+            updater.promote_deployment(dp_drained)?;
+            updater.drain_deployment(dp_drained)
+        });
+        let (result, _) = remove(
+            rerouted,
+            vec![dp_drained],
+            RemoveDeployments::Inactive(&checked),
+        );
+        assert_eq!(result.rerouted, vec![dp_drained]);
+
+        let (result, schema) = remove(
+            schema,
+            vec![dp_1, dp_drained],
+            RemoveDeployments::Inactive(&checked),
+        );
+        assert_eq!(
+            result,
+            DeleteDeploymentsResult {
+                deleted: vec![dp_drained],
+                active: vec![dp_1],
+                ..Default::default()
+            }
+        );
+        assert!(schema.routes.as_ref().unwrap().drained.is_empty());
+
+        let (_, schema) = remove(schema, vec![dp_1], RemoveDeployments::Any);
+        assert!(
+            schema
+                .resolve_latest_service(GREETER_SERVICE_NAME)
+                .is_none()
+        );
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some(RC), TagFallback::None),
+            Some(dp_rc)
+        );
+    }
+
+    /// A deployment that other deployments replace on its last route is superseded since then.
+    /// The routes without a tag fall back to it once the deployment they lead to is removed, if
+    /// they ever led to it: never if it was drained, or if only tags ever routed to it.
+    #[test]
+    fn superseded_deployments_fall_back_only_if_routed_to_without_a_tag() {
+        let routing =
+            |schema: &Schema, deployment_id| schema.get_deployment_routing(&deployment_id);
+        let superseded_at = |at| DeploymentRouting {
+            superseded_at: Some(MillisSinceEpoch::new(at)),
+            ..Default::default()
+        };
+        let (dp_1, schema) = register_at(Schema::default(), 100, 9080, None);
+        let (dp_rc_1, schema) = register_at(schema, 200, 9081, Some(RC));
+        // A newer release candidate supersedes the previous one on the tag, and a newer
+        // deployment the first one without a tag.
+        let (dp_rc_2, schema) = register_at(schema, 300, 9082, Some(RC));
+        let (dp_2, schema) = register_at(schema, 400, 9083, None);
+        assert_eq!(routing(&schema, dp_rc_1), superseded_at(300));
+        assert_eq!(routing(&schema, dp_1), superseded_at(400));
+
+        // Removing the deployment without a tag falls back to the one it superseded, not to the
+        // newer release candidate that only its tag routed to.
+        let (_, schema) = remove(schema, vec![dp_2], RemoveDeployments::Any);
+        schema.assert_service_deployment(GREETER_SERVICE_NAME, dp_1);
+        assert_eq!(
+            routing(&schema, dp_1),
+            DeploymentRouting {
+                default: true,
+                ..Default::default()
+            }
+        );
+
+        // Draining a superseded deployment keeps when it stopped being routed to, and it never
+        // comes back.
+        let (dp_3, schema) = register_at(schema, 500, 9084, None);
+        let schema = update_at(schema, 600, |updater| updater.drain_deployment(dp_1));
+        assert_eq!(
+            routing(&schema, dp_1),
+            DeploymentRouting {
+                drained_at: Some(MillisSinceEpoch::new(500)),
+                ..Default::default()
+            }
+        );
+        let (_, schema) = remove(schema, vec![dp_3], RemoveDeployments::Any);
+        assert!(
+            schema
+                .resolve_latest_service(GREETER_SERVICE_NAME)
+                .is_none()
+        );
+
+        // A release candidate that was promoted once is a fallback, even after the tag moved on.
+        let schema = update(schema, |updater| updater.promote_deployment(dp_rc_2));
+        let (dp_4, schema) = register_at(schema, 700, 9085, None);
+        let (dp_rc_3, schema) = register_at(schema, 800, 9086, Some(RC));
+        assert_eq!(routing(&schema, dp_rc_2), superseded_at(800));
+        let (_, schema) = remove(schema, vec![dp_4], RemoveDeployments::Any);
+        schema.assert_service_deployment(GREETER_SERVICE_NAME, dp_rc_2);
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some(RC), TagFallback::None),
+            Some(dp_rc_3)
+        );
+        assert_eq!(routing(&schema, dp_rc_1), superseded_at(300));
+    }
+
+    /// The routes without a tag never fall back to a revision whose type differs from the one
+    /// that the tags route the service to.
+    #[test]
+    fn fallback_keeps_the_service_type_of_the_tags() {
+        let (_, schema) = register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        let (dp_object, schema) =
+            register(schema, 9081, None, vec![greeter_virtual_object()]).unwrap();
+        let (dp_rc, schema) =
+            register(schema, 9082, Some(RC), vec![greeter_virtual_object()]).unwrap();
+
+        let (_, schema) = remove(schema, vec![dp_object], RemoveDeployments::Any);
+        assert!(
+            schema
+                .resolve_latest_service(GREETER_SERVICE_NAME)
+                .is_none()
+        );
+        assert_eq!(
+            routed_to(&schema, GREETER_SERVICE_NAME, Some(RC), TagFallback::None),
+            Some(dp_rc)
+        );
+        assert_eq!(
+            schema.resolve_any_service_type(GREETER_SERVICE_NAME),
+            Some(ServiceType::VirtualObject)
+        );
+    }
+
+    /// Registering a deployment again with force routes the services it starts serving on every
+    /// route that leads to it, like updating it does.
+    #[test]
+    fn overwriting_a_deployment_routes_its_new_services_on_all_its_routes() {
+        let (dp_1, schema) =
+            register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        let schema = update(schema, |updater| updater.tag_deployment(dp_1, RC));
+
+        let ((result, deployment_id), schema) =
+            SchemaUpdater::update_and_return(schema, |updater| {
+                updater.add_deployment(AddDeploymentRequest {
+                    deployment_address: DeploymentAddress::mock_uri("http://localhost:9080"),
+                    overwrite: Overwrite::Yes,
+                    ..add_deployment_request(vec![greeter_service(), another_greeter_service()])
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            (result, deployment_id),
+            (AddDeploymentResult::Overwritten, dp_1)
+        );
+        for tag in [None, Some(RC)] {
+            assert_eq!(
+                routed_to(
+                    &schema,
+                    ANOTHER_GREETER_SERVICE_NAME,
+                    tag,
+                    TagFallback::None
+                ),
+                Some(dp_1)
+            );
+        }
+    }
+
+    /// The output of an invocation is served whichever revision of its service it ran on: one
+    /// that only a tag routes to, also for a handler that only that revision has, or a drained
+    /// one.
+    #[test]
+    fn any_invocation_target_finds_tagged_and_drained_revisions() {
+        let mut greeter_rc = greeter_service();
+        greeter_rc.handlers.push(endpoint_manifest::Handler {
+            name: "farewell".parse().unwrap(),
+            ..greeter_service_greet_handler()
+        });
+        let (_, schema) = register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        let (dp_rc, schema) = register(
+            schema,
+            9081,
+            Some(RC),
+            vec![greeter_rc, another_greeter_service()],
+        )
+        .unwrap();
+        // Whether the latest invocation target, and any one, resolves.
+        let resolves = |schema: &Schema, service_name, handler_name| {
+            (
+                schema
+                    .resolve_latest_invocation_target(service_name, handler_name)
+                    .is_some(),
+                schema
+                    .resolve_any_invocation_target(service_name, handler_name)
+                    .is_some(),
+            )
+        };
+
+        assert_eq!(
+            resolves(&schema, GREETER_SERVICE_NAME, GREET_HANDLER_NAME),
+            (true, true)
+        );
+        assert_eq!(
+            resolves(&schema, GREETER_SERVICE_NAME, "farewell"),
+            (false, true)
+        );
+        assert_eq!(
+            resolves(&schema, ANOTHER_GREETER_SERVICE_NAME, "another_greeter"),
+            (false, true)
+        );
+        let schema = update(schema, |updater| updater.drain_deployment(dp_rc));
+        assert_eq!(
+            resolves(&schema, ANOTHER_GREETER_SERVICE_NAME, "another_greeter"),
+            (false, true)
+        );
+        assert_eq!(
+            resolves(&schema, GREETER_SERVICE_NAME, "unknown"),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn modify_service_changes_the_revision_of_its_route() {
+        let (_, schema) = register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        let (_, schema) = register(schema, 9081, Some(RC), vec![greeter_service()]).unwrap();
+
+        let schema = update(schema, |updater| {
+            updater.modify_service(
+                GREETER_SERVICE_NAME,
+                Some(RC),
+                ModifyServiceRequest {
+                    public: Some(false),
+                    ..Default::default()
+                },
+            )
+        });
+        assert!(
+            !schema
+                .resolve_latest_service_with_tag(GREETER_SERVICE_NAME, Some(RC))
+                .unwrap()
+                .public
+        );
+        assert!(schema.assert_service(GREETER_SERVICE_NAME).public);
+    }
+
+    #[test]
+    fn routes_survive_storage_round_trips() {
+        let (_, schema) = register(Schema::default(), 9080, None, vec![greeter_service()]).unwrap();
+        let (dp_rc, schema) = register(
+            schema,
+            9081,
+            Some(RC),
+            vec![greeter_service(), another_greeter_service()],
+        )
+        .unwrap();
+        let (dp_drained, schema) = register(schema, 9082, None, vec![greeter_service()]).unwrap();
+        let mut schema = update(schema, |updater| updater.drain_deployment(dp_drained));
+        let routes = schema.routes.clone().unwrap();
+        assert!(!routes.tagged.is_empty() && !routes.drained.is_empty());
+        // The first deployment was superseded, and only a tag routes to the second one.
+        assert!(!routes.superseded.is_empty() && routes.tag_only.contains(&dp_rc));
+
+        for codec in [
+            StorageCodecKind::FlexbuffersSerde,
+            StorageCodecKind::ZstdBilrostDefault,
+        ] {
+            schema.set_bilrost_encoded(codec == StorageCodecKind::ZstdBilrostDefault);
+
+            let mut buf = BytesMut::new();
+            StorageCodec::encode(&schema, &mut buf).unwrap();
+            let decoded = StorageCodec::decode::<Schema, _>(&mut buf.clone()).unwrap();
+            let lite = StorageCodec::decode::<SchemaUnindexedLite, _>(&mut buf).unwrap();
+
+            let mut buf = BytesMut::new();
+            StorageCodec::encode(&lite, &mut buf).unwrap();
+            let from_lite = StorageCodec::decode::<Schema, _>(&mut buf).unwrap();
+
+            for schema in [decoded, Schema::from(lite), from_lite] {
+                assert_eq!(schema.routes.as_ref(), Some(&routes));
+                assert_eq!(
+                    routed_to(
+                        &schema,
+                        ANOTHER_GREETER_SERVICE_NAME,
+                        Some(RC),
+                        TagFallback::None
+                    ),
+                    Some(dp_rc)
+                );
+                assert!(
+                    schema
+                        .get_deployment_routing(&dp_drained)
+                        .drained_at
+                        .is_some()
+                );
+            }
+        }
     }
 }

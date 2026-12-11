@@ -110,6 +110,7 @@ use restate_types::journal_v2::{
 };
 use restate_types::logs::Lsn;
 use restate_types::message::MessageIndex;
+use restate_types::schema::deployment::TagFallback;
 use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::state_mut::StateMutationVersion;
 use restate_types::state_mut::{ExternalStateMutation, StateMutationInput};
@@ -849,6 +850,12 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             "limit_key set without scope — this should have been rejected at the ingress"
         );
 
+        // Replicas that don't know deployment tags ignore them: drop the tag until every replica
+        // records it from the same log position on.
+        if !self.processor.fsm().features().is_deployment_tags_enabled() {
+            service_invocation.deployment_tag = None;
+        }
+
         let random_seed = self
             .processor
             .fsm()
@@ -1542,6 +1549,8 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 key: *key,
                 invocation_target,
                 idempotency_key: invocation_metadata.idempotency_key.map(ReString::new),
+                deployment_tag: invocation_metadata.deployment_tag,
+                tag_fallback: invocation_metadata.tag_fallback,
             });
         }
 
@@ -3220,6 +3229,11 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             let vq_handle = vqueue.handle();
 
             if self.is_leader() {
+                let (deployment_tag, tag_fallback) = status
+                    .get_invocation_metadata()
+                    .map_or((None, TagFallback::None), |metadata| {
+                        (metadata.deployment_tag.clone(), metadata.tag_fallback)
+                    });
                 self.action_collector.push(Action::VQInvoke {
                     vq_handle,
                     key: *entry_key,
@@ -3227,6 +3241,8 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     // todo(tillrohrmann) avoid the transformation from ByteString to ReString by
                     //  storing the idempotency key as ReString in the first place
                     idempotency_key: status.idempotency_key().map(ReString::new),
+                    deployment_tag,
+                    tag_fallback,
                 });
             }
             return Ok(());
@@ -3742,6 +3758,8 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                         journal_retention_duration: Default::default(),
                         idempotency_key: request.idempotency_key,
                         limit_key: Default::default(),
+                        deployment_tag: invocation_metadata.deployment_tag.clone(),
+                        tag_fallback: TagFallback::DefaultIfMissing,
                         submit_notification_sink: None,
                         restate_version: RestateVersion::current(),
                     };
@@ -3791,6 +3809,8 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     journal_retention_duration: Default::default(),
                     idempotency_key: request.idempotency_key,
                     limit_key: Default::default(),
+                    deployment_tag: invocation_metadata.deployment_tag.clone(),
+                    tag_fallback: TagFallback::DefaultIfMissing,
                     submit_notification_sink: None,
                     restate_version: RestateVersion::current(),
                 };

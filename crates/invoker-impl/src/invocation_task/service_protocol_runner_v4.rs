@@ -56,7 +56,7 @@ use restate_types::journal_v2::{
     RunResult, SleepCommand, UnresolvedFuture,
 };
 use restate_types::limit_key::LimitKey;
-use restate_types::schema::deployment::{Deployment, DeploymentType, ProtocolType};
+use restate_types::schema::deployment::{Deployment, DeploymentType, ProtocolType, TagFallback};
 use restate_types::schema::invocation_target::{
     DeploymentStatus, InvocationTargetResolver, StatePreloadPolicy,
 };
@@ -1241,6 +1241,7 @@ where
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
+                        self.invocation_task.deployment_tag.as_deref(),
                         InvokeRequest {
                             service_name: cmd.service_name.into(),
                             handler_name: cmd.handler_name.into(),
@@ -1290,6 +1291,7 @@ where
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
+                        self.invocation_task.deployment_tag.as_deref(),
                         InvokeRequest {
                             service_name: cmd.service_name.into(),
                             handler_name: cmd.handler_name.into(),
@@ -1703,12 +1705,20 @@ pub struct InvokeRequest {
     parameter: Bytes,
 }
 
+/// Resolves a call or send of an invocation with the deployment tag `deployment_tag`: where the
+/// tag routes the callee, or else where the invocations without a tag go.
 fn resolve_call_request(
     invocation_target_resolver: &impl InvocationTargetResolver,
+    deployment_tag: Option<&str>,
     request: InvokeRequest,
 ) -> Result<CallRequest, CommandPreconditionError> {
     let meta = invocation_target_resolver
-        .resolve_latest_invocation_target(&request.service_name, &request.handler_name)
+        .resolve_latest_invocation_target_with_tag(
+            &request.service_name,
+            &request.handler_name,
+            deployment_tag,
+            TagFallback::DefaultIfMissing,
+        )
         .ok_or_else(|| {
             CommandPreconditionError::ServiceHandlerNotFound(
                 request.service_name.to_string(),

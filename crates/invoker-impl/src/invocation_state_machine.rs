@@ -19,7 +19,7 @@ use restate_types::Scope;
 use restate_types::identifiers::EntryIndex;
 use restate_types::invocation::FencingToken;
 use restate_types::retries;
-use restate_types::schema::invocation_target::OnMaxAttempts;
+use restate_types::schema::invocation_target::{OnMaxAttempts, RetryPolicyRevision};
 use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::vqueues::VQueueId;
 use restate_worker_api::resources::ReservedResources;
@@ -339,7 +339,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         }
 
         let (mut retry_iter, on_max_attempts) = target_resolver.resolve_invocation_retry_policy(
-            Some(&selected_deployment_id),
+            RetryPolicyRevision::Pinned(&selected_deployment_id),
             self.invocation_target.service_name(),
             self.invocation_target.handler_name(),
         );

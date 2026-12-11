@@ -108,11 +108,12 @@ pub mod v1 {
             CombinatorType, EntryMetadata, NotificationId, SignalId, UnresolvedFuture,
         };
         use restate_types::logs::Lsn;
+        use restate_types::schema::deployment::TagFallback;
         use restate_types::service_protocol::ServiceProtocolVersion;
         use restate_types::time::MillisSinceEpoch;
         use restate_types::vqueues::{Seq, VQueueId};
         use restate_types::{GenerationalNodeId, LimitKey, Scope, journal_v2};
-        use restate_util_string::RestateString;
+        use restate_util_string::{ReString, RestateString};
 
         use crate::journal_table_v2::{RawEntryMetadata, StoredContent};
 
@@ -414,6 +415,8 @@ pub mod v1 {
                     status,
                     vqueue_id,
                     limit_key,
+                    deployment_tag,
+                    deployment_tag_fallback,
                     invocation_target,
                     source,
                     span_context,
@@ -452,6 +455,7 @@ pub mod v1 {
                 let creation_seq = creation_seq.map(Seq::new);
 
                 let limit_key = LimitKey::from_str(&limit_key).expect("valid limit key format");
+                let deployment_tag = deployment_tag.map(ReString::from);
                 let created_using_restate_version =
                     restate_version_from_pb(created_using_restate_version);
                 let timestamps = crate::invocation_status_table::StatusTimestamps::new(
@@ -463,6 +467,7 @@ pub mod v1 {
                     completed_transition_time.map(MillisSinceEpoch::new),
                 );
                 let source = expect_or_fail!(source)?.try_into()?;
+                let tag_fallback = TagFallback::from_stored(deployment_tag_fallback, &source);
                 let response_sinks = response_sinks
                     .into_iter()
                     .map(|s| {
@@ -508,6 +513,8 @@ pub mod v1 {
                                     crate::invocation_status_table::PreFlightInvocationMetadata {
                                         vqueue_id,
                                         limit_key,
+                                        deployment_tag,
+                                        tag_fallback,
                                         response_sinks,
                                         timestamps,
                                         invocation_target,
@@ -559,6 +566,8 @@ pub mod v1 {
                                     crate::invocation_status_table::PreFlightInvocationMetadata {
                                         vqueue_id,
                                         limit_key,
+                                        deployment_tag,
+                                        tag_fallback,
                                         response_sinks,
                                         timestamps,
                                         invocation_target,
@@ -585,6 +594,8 @@ pub mod v1 {
                             crate::invocation_status_table::InFlightInvocationMetadata {
                                 vqueue_id,
                                 limit_key,
+                                deployment_tag,
+                                tag_fallback,
                                 response_sinks,
                                 timestamps,
                                 invocation_target,
@@ -628,6 +639,8 @@ pub mod v1 {
                                     crate::invocation_status_table::InFlightInvocationMetadata {
                                         vqueue_id,
                                         limit_key,
+                                        deployment_tag,
+                                        tag_fallback,
                                         response_sinks,
                                         timestamps,
                                         invocation_target,
@@ -665,6 +678,8 @@ pub mod v1 {
                             crate::invocation_status_table::InFlightInvocationMetadata {
                                 vqueue_id,
                                 limit_key,
+                                deployment_tag,
+                                tag_fallback,
                                 response_sinks,
                                 timestamps,
                                 invocation_target,
@@ -700,6 +715,8 @@ pub mod v1 {
                             crate::invocation_status_table::CompletedInvocation {
                                 vqueue_id,
                                 limit_key,
+                                deployment_tag,
+                                tag_fallback,
                                 timestamps,
                                 invocation_target,
                                 created_using_restate_version,
@@ -744,6 +761,8 @@ pub mod v1 {
                                     response_sinks,
                                     vqueue_id,
                                     limit_key,
+                                    deployment_tag,
+                                    tag_fallback,
                                     timestamps,
                                     invocation_target,
                                     created_using_restate_version,
@@ -766,6 +785,8 @@ pub mod v1 {
                         status: invocation_status_v2::Status::Scheduled.into(),
                         vqueue_id: vqueue_id.map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                         limit_key: limit_key.to_string(),
+                        deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                        deployment_tag_fallback: tag_fallback.to_stored(&source),
                         invocation_target: Some(invocation_target.into()),
                         source: Some(source.into()),
                         span_context: Some(span_context.into()),
@@ -815,6 +836,8 @@ pub mod v1 {
                                 crate::invocation_status_table::PreFlightInvocationMetadata {
                                     vqueue_id,
                                     limit_key,
+                                    deployment_tag,
+                                    tag_fallback,
                                     response_sinks,
                                     timestamps,
                                     invocation_target,
@@ -849,6 +872,8 @@ pub mod v1 {
                             vqueue_id: vqueue_id
                                 .map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                             limit_key: limit_key.to_string(),
+                            deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                            deployment_tag_fallback: tag_fallback.to_stored(&source),
                             invocation_target: Some(invocation_target.into()),
                             source: Some(source.into()),
                             span_context: Some(journal_metadata.span_context.into()),
@@ -902,6 +927,8 @@ pub mod v1 {
                                 crate::invocation_status_table::PreFlightInvocationMetadata {
                                     vqueue_id,
                                     limit_key,
+                                    deployment_tag,
+                                    tag_fallback,
                                     response_sinks,
                                     timestamps,
                                     invocation_target,
@@ -926,6 +953,8 @@ pub mod v1 {
                         status: invocation_status_v2::Status::Inboxed.into(),
                         vqueue_id: vqueue_id.map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                         limit_key: limit_key.to_string(),
+                        deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                        deployment_tag_fallback: tag_fallback.to_stored(&source),
                         invocation_target: Some(invocation_target.into()),
                         source: Some(source.into()),
                         span_context: Some(span_context.into()),
@@ -975,6 +1004,8 @@ pub mod v1 {
                                 crate::invocation_status_table::PreFlightInvocationMetadata {
                                     vqueue_id,
                                     limit_key,
+                                    deployment_tag,
+                                    tag_fallback,
                                     response_sinks,
                                     timestamps,
                                     invocation_target,
@@ -1009,6 +1040,8 @@ pub mod v1 {
                             vqueue_id: vqueue_id
                                 .map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                             limit_key: limit_key.to_string(),
+                            deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                            deployment_tag_fallback: tag_fallback.to_stored(&source),
                             invocation_target: Some(invocation_target.into()),
                             source: Some(source.into()),
                             span_context: Some(journal_metadata.span_context.into()),
@@ -1060,6 +1093,8 @@ pub mod v1 {
                         crate::invocation_status_table::InFlightInvocationMetadata {
                             vqueue_id,
                             limit_key,
+                            deployment_tag,
+                            tag_fallback,
                             invocation_target,
                             created_using_restate_version,
                             journal_metadata,
@@ -1089,6 +1124,8 @@ pub mod v1 {
                             vqueue_id: vqueue_id
                                 .map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                             limit_key: limit_key.to_string(),
+                            deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                            deployment_tag_fallback: tag_fallback.to_stored(&source),
                             invocation_target: Some(invocation_target.into()),
                             source: Some(source.into()),
                             span_context: Some(journal_metadata.span_context.into()),
@@ -1141,6 +1178,8 @@ pub mod v1 {
                             crate::invocation_status_table::InFlightInvocationMetadata {
                                 vqueue_id,
                                 limit_key,
+                                deployment_tag,
+                                tag_fallback,
                                 invocation_target,
                                 created_using_restate_version,
                                 journal_metadata,
@@ -1192,6 +1231,8 @@ pub mod v1 {
                             vqueue_id: vqueue_id
                                 .map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                             limit_key: limit_key.to_string(),
+                            deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                            deployment_tag_fallback: tag_fallback.to_stored(&source),
                             invocation_target: Some(invocation_target.into()),
                             source: Some(source.into()),
                             span_context: Some(journal_metadata.span_context.into()),
@@ -1243,6 +1284,8 @@ pub mod v1 {
                         crate::invocation_status_table::InFlightInvocationMetadata {
                             vqueue_id,
                             limit_key,
+                            deployment_tag,
+                            tag_fallback,
                             invocation_target,
                             created_using_restate_version,
                             journal_metadata,
@@ -1272,6 +1315,8 @@ pub mod v1 {
                             vqueue_id: vqueue_id
                                 .map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                             limit_key: limit_key.to_string(),
+                            deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                            deployment_tag_fallback: tag_fallback.to_stored(&source),
                             invocation_target: Some(invocation_target.into()),
                             source: Some(source.into()),
                             span_context: Some(journal_metadata.span_context.into()),
@@ -1323,6 +1368,8 @@ pub mod v1 {
                         crate::invocation_status_table::CompletedInvocation {
                             vqueue_id,
                             limit_key,
+                            deployment_tag,
+                            tag_fallback,
                             invocation_target,
                             created_using_restate_version,
                             source,
@@ -1351,6 +1398,8 @@ pub mod v1 {
                             vqueue_id: vqueue_id
                                 .map(|qid| Bytes::copy_from_slice(qid.as_raw_bytes())),
                             limit_key: limit_key.to_string(),
+                            deployment_tag: deployment_tag.map(|tag| tag.to_string()),
+                            deployment_tag_fallback: tag_fallback.to_stored(&source),
                             invocation_target: Some(invocation_target.into()),
                             source: Some(source.into()),
                             span_context: Some(journal_metadata.span_context.into()),
@@ -1722,6 +1771,8 @@ pub mod v1 {
                     submit_notification_sink,
                     restate_version,
                     limit_key,
+                    deployment_tag,
+                    deployment_tag_fallback,
                 } = value;
 
                 let invocation_id = restate_types::identifiers::InvocationId::try_from(
@@ -1775,6 +1826,7 @@ pub mod v1 {
                 let limit_key = limit_key.parse().map_err(ConversionError::invalid_data)?;
 
                 Ok(restate_types::invocation::ServiceInvocation {
+                    tag_fallback: TagFallback::from_stored(deployment_tag_fallback, &source),
                     invocation_id,
                     invocation_target,
                     argument,
@@ -1787,6 +1839,7 @@ pub mod v1 {
                     journal_retention_duration,
                     idempotency_key,
                     limit_key,
+                    deployment_tag: deployment_tag.map(ReString::from),
                     submit_notification_sink,
                     restate_version: restate_version_from_pb(restate_version),
                 })
@@ -1800,6 +1853,7 @@ pub mod v1 {
                 let invocation_target = InvocationTarget::from(value.invocation_target);
                 let span_context = SpanContext::from(value.span_context);
                 let response_sink = ServiceInvocationResponseSink::from(value.response_sink);
+                let deployment_tag_fallback = value.tag_fallback.to_stored(&value.source);
                 let source = Source::from(value.source);
                 let headers = value.headers.into_iter().map(Into::into).collect();
 
@@ -1818,6 +1872,8 @@ pub mod v1 {
                     submit_notification_sink: value.submit_notification_sink.map(Into::into),
                     restate_version: value.restate_version.into_string(),
                     limit_key,
+                    deployment_tag: value.deployment_tag.map(|tag| tag.to_string()),
+                    deployment_tag_fallback,
                 }
             }
         }
@@ -1852,6 +1908,8 @@ pub mod v1 {
                     submit_notification_sink: value.submit_notification_sink.map(Into::into),
                     restate_version: value.restate_version.clone().into_string(),
                     limit_key: value.limit_key.to_string(),
+                    deployment_tag: value.deployment_tag.as_ref().map(|tag| tag.to_string()),
+                    deployment_tag_fallback: value.tag_fallback.to_stored(&value.source),
                 }
             }
         }
@@ -4455,6 +4513,8 @@ pub mod v1 {
             pub vqueue_id: Option<&'a [u8]>,
             // 35
             pub limit_key: &'a [u8],
+            // 37
+            pub deployment_tag: Option<&'a [u8]>,
             // 39
             pub output_blob_lazy: Option<&'a [u8]>,
         }
@@ -4573,6 +4633,15 @@ pub mod v1 {
                             error.push(STRUCT_NAME, "limit_key");
                             error
                         })
+                    }
+                    37u32 => {
+                        let value = &mut self.deployment_tag;
+                        merge_bytes_zerocopy(wire_type, value.get_or_insert_default(), buf).map_err(
+                            |mut error| {
+                                error.push(STRUCT_NAME, "deployment_tag");
+                                error
+                            },
+                        )
                     }
                     39u32 => {
                         let value = &mut self.output_blob_lazy;
@@ -4718,6 +4787,13 @@ pub mod v1 {
                     .map(str::from_utf8)
                     .transpose()
                     .map_err(|_| ConversionError::invalid_data_static("idempotency_key"))
+            }
+
+            pub fn deployment_tag(&self) -> std::result::Result<Option<&str>, ConversionError> {
+                self.deployment_tag
+                    .map(str::from_utf8)
+                    .transpose()
+                    .map_err(|_| ConversionError::invalid_data_static("deployment_tag"))
             }
 
             pub fn deployment_id(
@@ -5261,6 +5337,113 @@ pub mod v1 {
                 TraceId::INVALID
             );
             assert_eq!(read_trace_id(None), TraceId::INVALID);
+        }
+    }
+
+    #[cfg(test)]
+    mod deployment_tag_tests {
+        use prost::Message;
+        use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId};
+        use restate_types::invocation::{InvocationTarget, Source};
+        use restate_types::journal_v2::{NotificationId, UnresolvedFuture};
+        use restate_types::schema::deployment::TagFallback;
+        use restate_types::time::MillisSinceEpoch;
+        use restate_util_string::ReString;
+
+        use crate::invocation_status_table::{
+            CompletedInvocation, InFlightInvocationMetadata, InboxedInvocation, InvocationStatus,
+            PreFlightInvocationMetadata, ScheduledInvocation,
+        };
+
+        use super::lazy::InvocationStatusV2Lazy;
+        use super::{InvocationStatusV2, ServiceInvocation};
+
+        /// Every stored status keeps the deployment tag, which the lazy reader behind the query
+        /// tables reads too, and its fallback, also where the source of the invocation implies
+        /// another one, and so do the stored service invocations.
+        #[test]
+        fn deployment_tag_round_trips() {
+            let tag = Some(ReString::from_static("rc"));
+            let now = MillisSinceEpoch::now();
+            let pre_flight = PreFlightInvocationMetadata {
+                deployment_tag: tag.clone(),
+                tag_fallback: TagFallback::DefaultIfMissing,
+                ..PreFlightInvocationMetadata::mock()
+            };
+            let in_flight = InFlightInvocationMetadata {
+                deployment_tag: tag.clone(),
+                tag_fallback: TagFallback::DefaultIfMissing,
+                ..InFlightInvocationMetadata::mock()
+            };
+            for status in [
+                InvocationStatus::Scheduled(
+                    ScheduledInvocation::from_pre_flight_invocation_metadata(
+                        pre_flight.clone(),
+                        now,
+                    ),
+                ),
+                InvocationStatus::Inboxed(InboxedInvocation::from_pre_flight_invocation_metadata(
+                    pre_flight, 1, now,
+                )),
+                InvocationStatus::Invoked(in_flight.clone()),
+                InvocationStatus::Suspended {
+                    metadata: in_flight.clone(),
+                    awaiting_on: UnresolvedFuture::Single(NotificationId::for_completion(1)),
+                },
+                InvocationStatus::Paused(in_flight),
+                InvocationStatus::Completed(CompletedInvocation {
+                    deployment_tag: tag.clone(),
+                    tag_fallback: TagFallback::DefaultIfMissing,
+                    ..CompletedInvocation::mock_neo()
+                }),
+            ] {
+                let encoded = InvocationStatusV2::from(status.clone()).encode_to_vec();
+                let decoded =
+                    InvocationStatus::try_from(InvocationStatusV2::decode(&encoded[..]).unwrap())
+                        .unwrap();
+                let (deployment_tag, tag_fallback) = match &decoded {
+                    InvocationStatus::Scheduled(ScheduledInvocation { metadata })
+                    | InvocationStatus::Inboxed(InboxedInvocation { metadata, .. }) => {
+                        (&metadata.deployment_tag, metadata.tag_fallback)
+                    }
+                    InvocationStatus::Invoked(metadata)
+                    | InvocationStatus::Suspended { metadata, .. }
+                    | InvocationStatus::Paused(metadata) => {
+                        (&metadata.deployment_tag, metadata.tag_fallback)
+                    }
+                    InvocationStatus::Completed(completed) => {
+                        (&completed.deployment_tag, completed.tag_fallback)
+                    }
+                    InvocationStatus::Free => unreachable!(),
+                };
+                assert_eq!(deployment_tag, &tag, "{status:?}");
+                assert_eq!(tag_fallback, TagFallback::DefaultIfMissing, "{status:?}");
+                let mut lazy = InvocationStatusV2Lazy::default();
+                lazy.merge(&encoded).unwrap();
+                assert_eq!(lazy.deployment_tag().unwrap(), Some("rc"), "{status:?}");
+            }
+
+            let invocation_target = InvocationTarget::service("Greeter", "greet");
+            let mut invocation = restate_types::invocation::ServiceInvocation::initialize(
+                InvocationId::generate(&invocation_target, None),
+                invocation_target,
+                Source::Ingress(PartitionProcessorRpcRequestId::default()),
+            );
+            let stored = ServiceInvocation::from(&invocation);
+            assert_eq!(
+                (stored.deployment_tag, stored.deployment_tag_fallback),
+                (None, None)
+            );
+            invocation.deployment_tag = tag;
+            invocation.tag_fallback = TagFallback::DefaultIfMissing;
+            let stored = ServiceInvocation::decode(
+                &ServiceInvocation::from(&invocation).encode_to_vec()[..],
+            )
+            .unwrap();
+            assert_eq!(
+                restate_types::invocation::ServiceInvocation::try_from(stored).unwrap(),
+                invocation
+            );
         }
     }
 }

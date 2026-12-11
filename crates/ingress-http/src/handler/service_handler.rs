@@ -24,6 +24,7 @@ use ulid::Ulid;
 
 use restate_tracing_instrumentation::semconv::attribute::{RPC_METHOD, RPC_SERVICE};
 use restate_types::Scope;
+use restate_types::config::Configuration;
 use restate_types::errors::GenericError;
 use restate_types::identifiers::{InvocationId, WithInvocationId};
 use restate_types::invocation::{
@@ -32,6 +33,7 @@ use restate_types::invocation::{
 };
 use restate_types::limit_key::LimitKey;
 use restate_types::nodes_config::ClusterFeature;
+use restate_types::schema::deployment::{TagFallback, validate_deployment_tag};
 use restate_types::schema::invocation_target::{
     DeploymentStatus, InvocationTargetMetadata, InvocationTargetResolver,
 };
@@ -52,6 +54,7 @@ use crate::metric_definitions::{
 
 pub(crate) const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 const LIMIT_KEY_HEADER: HeaderName = HeaderName::from_static("x-restate-limit-key");
+const DEPLOYMENT_TAG_HEADER: HeaderName = HeaderName::from_static("x-restate-deployment-tag");
 const LIMIT_KEY_QUERY_PARAM: &str = "limit-key";
 const DELAY_QUERY_PARAM: &str = "delay";
 const X_RESTATE_INGRESS_PATH: ByteString = ByteString::from_static("x-restate-ingress-path");
@@ -155,13 +158,19 @@ where
             target,
             invoke_ty,
             scope,
+            deployment_tag,
         } = service_request;
 
+        // A tag routes the invocation strictly: it never falls back to the routes without a tag.
         let invocation_target_meta = if let Some(invocation_target) = self
             .schemas
             .pinned()
-            .resolve_latest_invocation_target(service_name.as_str(), &handler_name)
-        {
+            .resolve_latest_invocation_target_with_tag(
+                service_name.as_str(),
+                &handler_name,
+                deployment_tag.as_deref(),
+                TagFallback::None,
+            ) {
             if !invocation_target.public {
                 return Err(HandlerError::PrivateService);
             }
@@ -302,6 +311,7 @@ where
                 invocation_request_header.idempotency_key = Some(key);
             }
             invocation_request_header.limit_key = limit_key;
+            invocation_request_header.deployment_tag = deployment_tag;
             invocation_request_header.headers = headers;
 
             match invoke_ty {
@@ -431,6 +441,32 @@ fn parse_delay(query: Option<&str>) -> Result<Option<Duration>, HandlerError> {
     }
 
     Ok(None)
+}
+
+/// Parses the deployment tag of a call or send. An empty header means no tag.
+pub(super) fn parse_deployment_tag(headers: &HeaderMap) -> Result<Option<ReString>, HandlerError> {
+    let Some(value) = headers.get(DEPLOYMENT_TAG_HEADER) else {
+        return Ok(None);
+    };
+    let tag = value
+        .to_str()
+        .map_err(|e| HandlerError::BadHeader(DEPLOYMENT_TAG_HEADER, e))?
+        .trim();
+    if tag.is_empty() {
+        return Ok(None);
+    }
+    if !Configuration::pinned()
+        .common
+        .experimental
+        .is_deployment_tags_enabled()
+    {
+        return Err(HandlerError::InvalidDeploymentTag(
+            "deployment tags are disabled, enable them with experimental-enable-deployment-tags"
+                .to_owned(),
+        ));
+    }
+    validate_deployment_tag(tag).map_err(|e| HandlerError::InvalidDeploymentTag(e.to_string()))?;
+    Ok(Some(ReString::from(tag)))
 }
 
 fn parse_idempotency(headers: &HeaderMap) -> Result<Option<ByteString>, HandlerError> {

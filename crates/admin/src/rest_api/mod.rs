@@ -68,7 +68,8 @@ pub use version::{MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
         error::meta_api_error::MethodNotAllowed,
         error::meta_api_error::Conflict,
         error::meta_api_error::UnprocessableEntity,
-        error::meta_api_error::InternalServerError))
+        error::meta_api_error::InternalServerError,
+        error::meta_api_error::ServiceUnavailable))
 )]
 struct AdminApiDoc;
 
@@ -94,6 +95,10 @@ where
             .routes(routes!(deployments::delete_deployment))
             .routes(routes!(deployments::bulk_delete_deployments))
             .routes(routes!(deployments::update_deployment))
+            .routes(routes!(deployments::tag_deployment))
+            .routes(routes!(deployments::untag_deployment))
+            .routes(routes!(deployments::promote_deployment))
+            .routes(routes!(deployments::drain_deployment))
             // Service endpoints
             .routes(routes!(services::list_services))
             .routes(routes!(services::get_service))

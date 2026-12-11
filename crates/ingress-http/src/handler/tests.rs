@@ -35,6 +35,7 @@ use crate::handler::error::X_RESTATE_ERROR_SOURCE;
 use crate::handler::responses::X_RESTATE_ID;
 use restate_core::TestCoreEnv;
 use restate_test_util::{assert, assert_eq};
+use restate_types::config::{Configuration, set_current_config};
 use restate_types::errors::InvocationError;
 use restate_types::identifiers::{IdempotencyId, InvocationId, ServiceId, WithInvocationId};
 use restate_types::invocation::client::{
@@ -1662,4 +1663,29 @@ async fn scoped_virtual_object_allowed() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[test]
+fn deployment_tag_header() {
+    let tagged = |value: &'static str| {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-restate-deployment-tag", HeaderValue::from_static(value));
+        headers
+    };
+
+    // Without the option, only a missing or blank tag is accepted.
+    assert!(let Ok(None) = parse_deployment_tag(&http::HeaderMap::new()));
+    assert!(let Ok(None) = parse_deployment_tag(&tagged(" ")));
+    assert!(let Err(super::HandlerError::InvalidDeploymentTag(_)) = parse_deployment_tag(&tagged("canary")));
+
+    let mut config = Configuration::default();
+    config.common.experimental.set_deployment_tags(true);
+    set_current_config(config);
+    assert_eq!(
+        parse_deployment_tag(&tagged(" canary "))
+            .unwrap()
+            .as_deref(),
+        Some("canary")
+    );
+    assert!(let Err(super::HandlerError::InvalidDeploymentTag(_)) = parse_deployment_tag(&tagged("canary/v2")));
 }

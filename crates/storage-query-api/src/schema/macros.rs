@@ -1168,6 +1168,9 @@ macro_rules! define_schema {
                                 $crate::schema::__private::datafusion::arrow::array::ArrayBuilder::finish(builder)
                             })
                         },)+
+                        // A nullable column this version doesn't know, e.g. one that a newer
+                        // coordinator projects during a rolling upgrade, is unknown: NULL.
+                        _ if field.is_nullable() => Ok($crate::schema::__private::datafusion::arrow::array::new_null_array(field.data_type(), self.num_rows)),
                         name => Err($crate::schema::__private::datafusion::common::DataFusionError::Internal(format!("unknown projected column {name}"))),
                     }
                 }).collect::<$crate::schema::__private::datafusion::common::Result<Vec<_>>>()?;

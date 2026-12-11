@@ -20,6 +20,7 @@ use restate_types::LimitKey;
 use restate_types::identifiers::{EntryIndex, InvocationId, ServiceId};
 use restate_types::invocation::{FencingToken, InvocationTarget, ServiceInvocationSpanContext};
 use restate_types::journal_v2::CommandIndex;
+use restate_types::schema::deployment::TagFallback;
 use restate_types::schema::invocation_target::StatePreloadPolicy;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::VQueueId;
@@ -120,6 +121,8 @@ impl InvokerHandle for MockInvokerHandle {
         _invocation_target: InvocationTarget,
         _limit_key: LimitKey<ReString>,
         _idempotency_key: Option<ReString>,
+        _deployment_tag: Option<ReString>,
+        _tag_fallback: TagFallback,
     ) -> Result<(), NotRunningError> {
         Ok(())
     }

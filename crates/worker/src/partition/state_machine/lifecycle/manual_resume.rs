@@ -77,9 +77,13 @@ pub(crate) fn resolve_pinned_deployment<R: DeploymentResolver>(
         None => Err(ResumeInvocationResponse::CannotChangeDeploymentId),
         Some(pinned_deployment) => {
             let resolved = match update_deployment_id {
-                PatchDeploymentId::PinToLatest => schema.resolve_latest_deployment_for_service(
-                    metadata.invocation_target.service_name(),
-                ),
+                // The latest deployment that a new invocation like this one is routed to.
+                PatchDeploymentId::PinToLatest => schema
+                    .resolve_latest_deployment_for_service_with_tag(
+                        metadata.invocation_target.service_name(),
+                        metadata.deployment_tag.as_deref(),
+                        metadata.tag_fallback,
+                    ),
                 PatchDeploymentId::PinTo { id } => schema.get_deployment(id),
                 PatchDeploymentId::KeepPinned => unreachable!("handled above"),
             };
@@ -356,6 +360,45 @@ mod tests {
                 Some(&schemas),
             ),
             Ok(Some(dep_id))
+        );
+    }
+
+    /// PinToLatest picks the deployment that a new invocation like this one is routed to: the
+    /// tag of an invocation from the ingress routes it strictly, while a call, or an invocation
+    /// restarted as new from one, falls back to the routes without a tag.
+    #[test]
+    fn resolve_latest_follows_the_deployment_tag() {
+        use restate_types::schema::deployment::TagFallback;
+        use restate_util_string::ReString;
+
+        let invocation_target = InvocationTarget::mock_service();
+        let dep = Deployment::mock();
+        let mut schemas = MockDeploymentMetadataRegistry::default();
+        schemas.mock_deployment(dep.clone());
+        schemas.mock_latest_service(invocation_target.service_name(), dep.id);
+        let tagged = |tag_fallback| InFlightInvocationMetadata {
+            deployment_tag: Some(ReString::from_static("rc")),
+            tag_fallback,
+            ..mock_metadata(Some(ServiceProtocolVersion::V5), invocation_target.clone())
+        };
+
+        assert_eq!(
+            resolve_pinned_deployment(
+                Some(&PatchDeploymentId::PinToLatest),
+                None,
+                &tagged(TagFallback::None),
+                Some(&schemas),
+            ),
+            Err(ResumeInvocationResponse::DeploymentNotFound)
+        );
+        assert_eq!(
+            resolve_pinned_deployment(
+                Some(&PatchDeploymentId::PinToLatest),
+                None,
+                &tagged(TagFallback::DefaultIfMissing),
+                Some(&schemas),
+            ),
+            Ok(Some(dep.id))
         );
     }
 

@@ -15,6 +15,7 @@ use restate_types::LimitKey;
 use restate_types::identifiers::{EntryIndex, InvocationId};
 use restate_types::invocation::{FencingToken, InvocationTarget};
 use restate_types::journal_v2::{CommandIndex, NotificationId};
+use restate_types::schema::deployment::TagFallback;
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::VQueueId;
 use restate_util_string::ReString;
@@ -33,6 +34,9 @@ pub(crate) struct VQueueInvokeCommand {
     pub(super) invocation_target: InvocationTarget,
     pub(super) limit_key: LimitKey<ReString>,
     pub(super) idempotency_key: Option<ReString>,
+    /// Chooses the retry policy until the invocation is pinned to a deployment.
+    pub(super) deployment_tag: Option<ReString>,
+    pub(super) tag_fallback: TagFallback,
 }
 
 #[derive(Debug)]
@@ -82,6 +86,8 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
         invocation_target: InvocationTarget,
         limit_key: LimitKey<ReString>,
         idempotency_key: Option<ReString>,
+        deployment_tag: Option<ReString>,
+        tag_fallback: TagFallback,
     ) -> Result<(), NotRunningError> {
         self.input
             .send(InputCommand::VQInvoke(Box::new(VQueueInvokeCommand {
@@ -92,6 +98,8 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
                 invocation_target,
                 limit_key,
                 idempotency_key,
+                deployment_tag,
+                tag_fallback,
             })))
             .map_err(|_| NotRunningError)
     }

@@ -15,7 +15,7 @@ pub mod updater;
 
 pub use lite::SchemaUnindexedLite;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -42,11 +42,13 @@ use crate::metadata::GlobalMetadata;
 use crate::net::address::{AdvertisedAddress, HttpIngressPort};
 use crate::net::metadata::{MetadataContainer, MetadataKind};
 use crate::retries::{RetryIter, RetryPolicy};
-use crate::schema::deployment::{DeploymentResolver, DeploymentType, ProtocolType};
+use crate::schema::deployment::{
+    DeploymentResolver, DeploymentRouting, DeploymentType, ProtocolType, TagFallback,
+};
 use crate::schema::info::SchemaInfo;
 use crate::schema::invocation_target::{
     DeploymentStatus, InputRules, InvocationAttemptOptions, InvocationTargetMetadata,
-    InvocationTargetResolver, OnMaxAttempts, OutputRules, StatePreloadPolicy,
+    InvocationTargetResolver, OnMaxAttempts, OutputRules, RetryPolicyRevision, StatePreloadPolicy,
 };
 use crate::schema::kafka::{
     DUPLICATED_KAFKA_CLUSTER_INFO_MESSAGE, KafkaCluster, KafkaClusterResolver,
@@ -93,6 +95,118 @@ pub struct SchemaUnindexed {
     // and the conditional codec selection. Schema encoding can then always select Bilrost.
     #[bilrost(tag(5))]
     bilrost_encoded: bool,
+
+    /// Where new invocations are routed. `None` until a deployment is first tagged, promoted or
+    /// drained: until then, new invocations of each service go to the deployment with its latest
+    /// revision, as before v1.8.2.
+    ///
+    /// Since v1.8.2
+    #[bilrost(tag(6))]
+    routes: Option<DeploymentRoutes>,
+}
+
+/// Where new invocations of each service are routed, without a deployment tag and with each tag.
+///
+/// Since v1.8.2
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, bilrost::Message)]
+struct DeploymentRoutes {
+    /// For each service, the deployment that new invocations without a tag go to.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[bilrost(tag(1))]
+    default: HashMap<String, DeploymentId>,
+    /// For each tag, the deployment that new invocations of each service with that tag go to.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[bilrost(tag(2))]
+    tagged: HashMap<String, HashMap<String, DeploymentId>>,
+    /// The deployments drained since a route last led to them, with when they were drained.
+    // flexbuffers only supports string-keyed maps, so this is stored as a vector of kv pairs.
+    #[serde_as(as = "serde_with::Seq<(_, _)>")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[bilrost(tag(3))]
+    drained: HashMap<DeploymentId, MillisSinceEpoch>,
+    /// The deployments that other deployments replaced on all the routes that led to them, since
+    /// a route last led to them, with when.
+    #[serde_as(as = "serde_with::Seq<(_, _)>")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[bilrost(tag(4))]
+    superseded: HashMap<DeploymentId, MillisSinceEpoch>,
+    /// The deployments that only tags have routed new invocations to: the ones registered with a
+    /// tag, until they are promoted.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    #[bilrost(tag(5))]
+    tag_only: HashSet<DeploymentId>,
+}
+
+impl DeploymentRoutes {
+    /// The routes that send each service to the deployment with its latest revision, as the
+    /// schema does without routes.
+    fn from_latest_revisions(latest: &HashMap<String, ActiveServiceRevision>) -> Self {
+        Self {
+            default: latest
+                .iter()
+                .map(|(service, revision)| (service.clone(), revision.deployment_id))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn is_tagged(&self, deployment_id: DeploymentId) -> bool {
+        self.tagged
+            .values()
+            .any(|services| services.values().any(|id| *id == deployment_id))
+    }
+
+    /// Whether any route leads to the deployment.
+    fn is_routed(&self, deployment_id: DeploymentId) -> bool {
+        self.default.values().any(|id| *id == deployment_id) || self.is_tagged(deployment_id)
+    }
+
+    /// Whether the routes without a tag may fall back to the deployment when the one they lead to
+    /// is removed. Never to one that was drained, that a tag routes to, or that only tags have
+    /// routed to.
+    fn is_default_fallback(&self, deployment_id: DeploymentId) -> bool {
+        !self.drained.contains_key(&deployment_id)
+            && !self.tag_only.contains(&deployment_id)
+            && !self.is_tagged(deployment_id)
+    }
+
+    /// Records that the `displaced` deployments that no route leads to anymore were superseded
+    /// at `now`.
+    fn record_superseded(
+        &mut self,
+        displaced: impl IntoIterator<Item = DeploymentId>,
+        now: MillisSinceEpoch,
+    ) {
+        for deployment_id in displaced {
+            if !self.is_routed(deployment_id) {
+                self.superseded.entry(deployment_id).or_insert(now);
+            }
+        }
+    }
+
+    /// Routes the services that a deployment starts serving like its other services: on every
+    /// route that leads to it.
+    fn route_added_services(
+        &mut self,
+        deployment_id: DeploymentId,
+        added_services: &[String],
+        now: MillisSinceEpoch,
+    ) {
+        let mut displaced = Vec::new();
+        for services in std::iter::once(&mut self.default).chain(self.tagged.values_mut()) {
+            if services.values().any(|id| *id == deployment_id) {
+                for service_name in added_services {
+                    displaced.extend(
+                        services
+                            .insert(service_name.clone(), deployment_id)
+                            .filter(|previous| *previous != deployment_id),
+                    );
+                }
+            }
+        }
+        self.record_superseded(displaced, now);
+    }
 }
 
 /// Serializable data structure representing the schema registry
@@ -106,8 +220,12 @@ pub struct SchemaUnindexed {
 pub struct Schema {
     #[deref]
     unindexed: SchemaUnindexed,
-    /// Derived from `unindexed.deployments`, never persisted.
+    /// The revisions that new invocations without a deployment tag are routed to. Derived from
+    /// `unindexed.deployments` and `unindexed.routes`, never persisted.
     active_service_revisions: HashMap<String, ActiveServiceRevision>,
+    /// For each deployment tag, the revisions that new invocations with that tag are routed to.
+    /// Derived from `unindexed.deployments` and `unindexed.routes`, never persisted.
+    tagged_service_revisions: HashMap<String, HashMap<String, ActiveServiceRevision>>,
     /// Uncompressed size in bytes of the encoded value this schema was decoded from, never
     /// persisted. Cleared whenever the schema is modified in memory.
     ///
@@ -129,6 +247,7 @@ impl Default for SchemaUnindexed {
             // TODO(v1.9): Change this to `true` to make Bilrost the default for new schemas. Do not
             // remove the field until v1.10; v1.9 still needs it to coordinate with v1.8 nodes.
             bilrost_encoded: false,
+            routes: None,
         }
     }
 }
@@ -150,10 +269,11 @@ impl SchemaUnindexed {
 
 impl From<SchemaUnindexed> for Schema {
     fn from(unindexed: SchemaUnindexed) -> Self {
+        let (active_service_revisions, tagged_service_revisions) =
+            ActiveServiceRevision::create_indexes(&unindexed);
         Self {
-            active_service_revisions: ActiveServiceRevision::create_index(
-                unindexed.deployments.values(),
-            ),
+            active_service_revisions,
+            tagged_service_revisions,
             unindexed,
             uncompressed_size: None,
         }
@@ -197,6 +317,123 @@ impl Schema {
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_bilrost_encoded(&mut self, enabled: bool) {
         self.unindexed.bilrost_encoded = enabled;
+    }
+
+    /// The revision of the service that a new invocation with the deployment tag `tag` is routed
+    /// to. Without a tag, only the revision that the invocations without a tag go to: never a
+    /// tagged one.
+    fn active_service_revision(
+        &self,
+        service_name: &str,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<&ActiveServiceRevision> {
+        let Some(tag) = tag else {
+            return self.active_service_revisions.get(service_name);
+        };
+        self.tagged_service_revisions
+            .get(tag)
+            .and_then(|services| services.get(service_name))
+            .or_else(|| match fallback {
+                TagFallback::None => None,
+                TagFallback::DefaultIfMissing => self.active_service_revisions.get(service_name),
+            })
+    }
+
+    /// The metadata of the handler `handler_name` of the service revision on the deployment
+    /// `deployment_id`, as an invocation target.
+    fn invocation_target_metadata(
+        &self,
+        deployment_id: &DeploymentId,
+        service_revision: &ServiceRevision,
+        handler_name: &str,
+    ) -> Option<InvocationTargetMetadata> {
+        let handler = service_revision.handlers.get(handler_name)?;
+
+        let configuration = Configuration::pinned();
+
+        let completion_retention =
+            if handler.target_ty == InvocationTargetType::Workflow(WorkflowHandlerType::Workflow) {
+                configuration
+                    .clamp_workflow_completion_retention(
+                        handler
+                            .workflow_completion_retention
+                            .or(service_revision.workflow_completion_retention)
+                            .or_else(|| {
+                                configuration
+                                    .invocation
+                                    .default_workflow_completion_retention
+                                    .to_non_zero_std()
+                            }),
+                    )
+                    .0
+                    .unwrap_or(Duration::ZERO)
+            } else {
+                configuration
+                    .clamp_idempotency_retention(
+                        handler
+                            .idempotency_retention
+                            .or(service_revision.idempotency_retention)
+                            .or_else(|| {
+                                configuration
+                                    .invocation
+                                    .default_idempotency_retention
+                                    .to_non_zero_std()
+                            }),
+                    )
+                    .0
+                    .unwrap_or(Duration::ZERO)
+            };
+        let journal_retention = configuration
+            .clamp_journal_retention(
+                handler
+                    .journal_retention
+                    .or(service_revision.journal_retention)
+                    .or_else(|| {
+                        configuration
+                            .invocation
+                            .default_journal_retention
+                            .to_non_zero_std()
+                    }),
+            )
+            .0
+            .unwrap_or(Duration::ZERO);
+
+        let deployment_status = self
+            .deployments
+            .get(deployment_id)
+            .map(|dp| {
+                if ServiceProtocolVersion::is_acceptable_for_new_invocations(
+                    *dp.supported_protocol_versions.start(),
+                    *dp.supported_protocol_versions.end(),
+                ) {
+                    DeploymentStatus::Enabled
+                } else {
+                    DeploymentStatus::Deprecated(dp.id)
+                }
+            })
+            // It should never happen that the deployment doesn't exist,
+            // this is an invalid schema registry otherwise.
+            // But let's not panic yet, this will fail later on.
+            .unwrap_or_default();
+
+        Some(InvocationTargetMetadata {
+            public: handler.public.unwrap_or(service_revision.public),
+            completion_retention,
+            journal_retention,
+            target_ty: handler.target_ty,
+            input_rules: Arc::clone(&handler.input_rules),
+            output_rules: Arc::clone(&handler.output_rules),
+            deployment_status,
+        })
+    }
+
+    fn service_metadata(&self, revision: &ActiveServiceRevision) -> service::ServiceMetadata {
+        let protocol_type = self
+            .deployments
+            .get(&revision.deployment_id)
+            .and_then(|dp| dp.ty.as_ref().map(|ty| ty.protocol_type()));
+        revision.as_service_metadata(protocol_type)
     }
 }
 
@@ -335,6 +572,57 @@ impl ActiveServiceRevision {
             .to_service_metadata(self.deployment_id, served_using_protocol_type)
     }
 
+    /// The revisions that new invocations are routed to: without a deployment tag, and for each
+    /// tag.
+    #[allow(clippy::type_complexity)]
+    fn create_indexes(
+        unindexed: &SchemaUnindexed,
+    ) -> (
+        HashMap<String, Self>,
+        HashMap<String, HashMap<String, Self>>,
+    ) {
+        let Some(routes) = &unindexed.routes else {
+            return (
+                Self::create_index(unindexed.deployments.values()),
+                HashMap::new(),
+            );
+        };
+
+        let resolve = |services: &HashMap<String, DeploymentId>| -> HashMap<String, Self> {
+            services
+                .iter()
+                .filter_map(|(service_name, deployment_id)| {
+                    // Routes to a missing deployment or service are ignored defensively: the
+                    // updater never leaves one behind.
+                    let service_revision = unindexed
+                        .deployments
+                        .get(deployment_id)?
+                        .services
+                        .get(service_name)?;
+                    Some((
+                        service_name.clone(),
+                        Self {
+                            deployment_id: *deployment_id,
+                            service_revision: Arc::clone(service_revision),
+                        },
+                    ))
+                })
+                .collect()
+        };
+
+        (
+            resolve(&routes.default),
+            routes
+                .tagged
+                .iter()
+                .map(|(tag, services)| (tag.clone(), resolve(services)))
+                .filter(|(_, services)| !services.is_empty())
+                .collect(),
+        )
+    }
+
+    /// The latest revision of each service, the one that new invocations are routed to while the
+    /// schema has no routes.
     fn create_index<'a>(
         deployments: impl IntoIterator<Item = &'a Deployment>,
     ) -> HashMap<String, Self> {
@@ -964,6 +1252,17 @@ impl Handler {
     }
 }
 
+/// The latest revision of a service among `revisions` that has the handler.
+fn latest_with_handler<'a>(
+    revisions: impl IntoIterator<Item = (DeploymentId, &'a ServiceRevision)>,
+    handler_name: &str,
+) -> Option<(DeploymentId, &'a ServiceRevision)> {
+    revisions
+        .into_iter()
+        .filter(|(_, revision)| revision.handlers.contains_key(handler_name))
+        .max_by_key(|(deployment_id, revision)| (revision.revision, *deployment_id))
+}
+
 // --- Interface implementations
 
 impl DeploymentResolver for Schema {
@@ -971,11 +1270,42 @@ impl DeploymentResolver for Schema {
         &self,
         service_name: impl AsRef<str>,
     ) -> Option<deployment::Deployment> {
-        let service_name = service_name.as_ref();
-        let active_service_revision = self.active_service_revisions.get(service_name)?;
+        self.resolve_latest_deployment_for_service_with_tag(service_name, None, TagFallback::None)
+    }
+
+    fn resolve_latest_deployment_for_service_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<deployment::Deployment> {
+        let active_service_revision =
+            self.active_service_revision(service_name.as_ref(), tag, fallback)?;
         self.deployments
             .get(&active_service_revision.deployment_id)
             .map(|dp| dp.to_deployment())
+    }
+
+    fn get_deployment_routing(&self, deployment_id: &DeploymentId) -> DeploymentRouting {
+        let routes_to = |services: &HashMap<String, ActiveServiceRevision>| {
+            services
+                .values()
+                .any(|revision| revision.deployment_id == *deployment_id)
+        };
+        let mut tags: Vec<_> = self
+            .tagged_service_revisions
+            .iter()
+            .filter(|(_, services)| routes_to(services))
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        tags.sort_unstable();
+        let routes = self.routes.as_ref();
+        DeploymentRouting {
+            default: routes_to(&self.active_service_revisions),
+            tags,
+            drained_at: routes.and_then(|routes| routes.drained.get(deployment_id).copied()),
+            superseded_at: routes.and_then(|routes| routes.superseded.get(deployment_id).copied()),
+        }
     }
 
     fn find_deployment(
@@ -1057,91 +1387,58 @@ impl InvocationTargetResolver for Schema {
         service_name: impl AsRef<str>,
         handler_name: impl AsRef<str>,
     ) -> Option<InvocationTargetMetadata> {
-        let configuration = Configuration::pinned();
+        self.resolve_latest_invocation_target_with_tag(
+            service_name,
+            handler_name,
+            None,
+            TagFallback::None,
+        )
+    }
 
-        let service_name = service_name.as_ref();
-        let handler_name = handler_name.as_ref();
-
+    fn resolve_latest_invocation_target_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<InvocationTargetMetadata> {
         let ActiveServiceRevision {
             service_revision,
             deployment_id,
-        } = self.active_service_revisions.get(service_name)?;
-        let handler = service_revision.handlers.get(handler_name)?;
+        } = self.active_service_revision(service_name.as_ref(), tag, fallback)?;
+        self.invocation_target_metadata(deployment_id, service_revision, handler_name.as_ref())
+    }
 
-        let completion_retention =
-            if handler.target_ty == InvocationTargetType::Workflow(WorkflowHandlerType::Workflow) {
-                configuration
-                    .clamp_workflow_completion_retention(
-                        handler
-                            .workflow_completion_retention
-                            .or(service_revision.workflow_completion_retention)
-                            .or_else(|| {
-                                configuration
-                                    .invocation
-                                    .default_workflow_completion_retention
-                                    .to_non_zero_std()
-                            }),
-                    )
-                    .0
-                    .unwrap_or(Duration::ZERO)
-            } else {
-                configuration
-                    .clamp_idempotency_retention(
-                        handler
-                            .idempotency_retention
-                            .or(service_revision.idempotency_retention)
-                            .or_else(|| {
-                                configuration
-                                    .invocation
-                                    .default_idempotency_retention
-                                    .to_non_zero_std()
-                            }),
-                    )
-                    .0
-                    .unwrap_or(Duration::ZERO)
-            };
-        let journal_retention = configuration
-            .clamp_journal_retention(
-                handler
-                    .journal_retention
-                    .or(service_revision.journal_retention)
-                    .or_else(|| {
-                        configuration
-                            .invocation
-                            .default_journal_retention
-                            .to_non_zero_std()
-                    }),
+    fn resolve_any_invocation_target(
+        &self,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<InvocationTargetMetadata> {
+        let (service_name, handler_name) = (service_name.as_ref(), handler_name.as_ref());
+        let (deployment_id, service_revision) = latest_with_handler(
+            self.active_service_revisions
+                .get(service_name)
+                .map(|active| (active.deployment_id, &*active.service_revision)),
+            handler_name,
+        )
+        .or_else(|| {
+            latest_with_handler(
+                self.tagged_service_revisions
+                    .values()
+                    .filter_map(|services| services.get(service_name))
+                    .map(|active| (active.deployment_id, &*active.service_revision)),
+                handler_name,
             )
-            .0
-            .unwrap_or(Duration::ZERO);
-
-        let deployment_status = self
-            .deployments
-            .get(deployment_id)
-            .map(|dp| {
-                if ServiceProtocolVersion::is_acceptable_for_new_invocations(
-                    *dp.supported_protocol_versions.start(),
-                    *dp.supported_protocol_versions.end(),
-                ) {
-                    DeploymentStatus::Enabled
-                } else {
-                    DeploymentStatus::Deprecated(dp.id)
-                }
-            })
-            // It should never happen that the deployment doesn't exist,
-            // this is an invalid schema registry otherwise.
-            // But let's not panic yet, this will fail later on.
-            .unwrap_or_default();
-
-        Some(InvocationTargetMetadata {
-            public: handler.public.unwrap_or(service_revision.public),
-            completion_retention,
-            journal_retention,
-            target_ty: handler.target_ty,
-            input_rules: Arc::clone(&handler.input_rules),
-            output_rules: Arc::clone(&handler.output_rules),
-            deployment_status,
         })
+        .or_else(|| {
+            latest_with_handler(
+                self.deployments.values().filter_map(|deployment| {
+                    Some((deployment.id, &**deployment.services.get(service_name)?))
+                }),
+                handler_name,
+            )
+        })?;
+        self.invocation_target_metadata(&deployment_id, service_revision, handler_name)
     }
 
     fn resolve_invocation_attempt_options(
@@ -1193,28 +1490,51 @@ impl InvocationTargetResolver for Schema {
     }
 
     fn resolve_latest_service_type(&self, service_name: impl AsRef<str>) -> Option<ServiceType> {
+        self.resolve_service_type_with_tag(service_name, None, TagFallback::None)
+    }
+
+    fn resolve_service_type_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<ServiceType> {
+        self.active_service_revision(service_name.as_ref(), tag, fallback)
+            .map(|revision| revision.service_revision.ty)
+    }
+
+    fn resolve_any_service_type(&self, service_name: impl AsRef<str>) -> Option<ServiceType> {
+        let service_name = service_name.as_ref();
         self.active_service_revisions
-            .get(service_name.as_ref())
+            .get(service_name)
+            .or_else(|| {
+                self.tagged_service_revisions
+                    .values()
+                    .find_map(|services| services.get(service_name))
+            })
             .map(|revision| revision.service_revision.ty)
     }
 
     fn resolve_invocation_retry_policy(
         &self,
-        deployment_id: Option<&DeploymentId>,
+        revision: RetryPolicyRevision<'_>,
         service_name: impl AsRef<str>,
         handler_name: impl AsRef<str>,
     ) -> (RetryIter<'static>, OnMaxAttempts) {
         let configuration = Configuration::pinned();
         let mut retry_policy = configuration.resolve_default_retry_policy();
 
-        let Some(service_revision) = (if let Some(deployment_id) = deployment_id {
-            self.deployments
+        let Some(service_revision) = (match revision {
+            RetryPolicyRevision::Pinned(deployment_id) => self
+                .deployments
                 .get(deployment_id)
-                .and_then(|dp| dp.services.get(service_name.as_ref()))
-        } else {
-            self.active_service_revisions
-                .get(service_name.as_ref())
-                .map(|a| &a.service_revision)
+                .and_then(|dp| dp.services.get(service_name.as_ref())),
+            RetryPolicyRevision::Routed {
+                deployment_tag,
+                fallback,
+            } => self
+                .active_service_revision(service_name.as_ref(), deployment_tag, fallback)
+                .map(|active| &active.service_revision),
         }) else {
             return (
                 retry_policy.as_retry_policy().into_iter(),
@@ -1247,16 +1567,16 @@ impl ServiceMetadataResolver for Schema {
         &self,
         service_name: impl AsRef<str>,
     ) -> Option<service::ServiceMetadata> {
-        self.active_service_revisions
-            .get(service_name.as_ref())
-            .map(|revision| {
-                let protocol_type = self
-                    .deployments
-                    .get(&revision.deployment_id)
-                    .and_then(|dp| dp.ty.as_ref().map(|ty| ty.protocol_type()));
+        self.resolve_latest_service_with_tag(service_name, None)
+    }
 
-                revision.as_service_metadata(protocol_type)
-            })
+    fn resolve_latest_service_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+    ) -> Option<service::ServiceMetadata> {
+        self.active_service_revision(service_name.as_ref(), tag, TagFallback::None)
+            .map(|revision| self.service_metadata(revision))
     }
 
     fn resolve_latest_service_openapi(
@@ -1264,23 +1584,40 @@ impl ServiceMetadataResolver for Schema {
         service_name: impl AsRef<str>,
         ingress_address: AdvertisedAddress<HttpIngressPort>,
     ) -> Option<Value> {
-        self.active_service_revisions
-            .get(service_name.as_ref())
+        self.resolve_latest_service_openapi_with_tag(service_name, None, ingress_address)
+    }
+
+    fn resolve_latest_service_openapi_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        ingress_address: AdvertisedAddress<HttpIngressPort>,
+    ) -> Option<Value> {
+        self.active_service_revision(service_name.as_ref(), tag, TagFallback::None)
             .map(|revision| revision.service_revision.as_openapi_spec(ingress_address))
     }
 
     fn list_services(&self) -> Vec<service::ServiceMetadata> {
         self.active_service_revisions
             .values()
-            .map(|revision| {
-                let protocol_type = self
-                    .deployments
-                    .get(&revision.deployment_id)
-                    .and_then(|dp| dp.ty.as_ref().map(|ty| ty.protocol_type()));
-
-                revision.as_service_metadata(protocol_type)
-            })
+            .map(|revision| self.service_metadata(revision))
             .collect()
+    }
+
+    fn list_service_routes(&self) -> Vec<(Option<String>, service::ServiceMetadata)> {
+        let untagged = self
+            .active_service_revisions
+            .values()
+            .map(|revision| (None, self.service_metadata(revision)));
+        let tagged = self
+            .tagged_service_revisions
+            .iter()
+            .flat_map(|(tag, services)| {
+                services
+                    .values()
+                    .map(|revision| (Some(tag.clone()), self.service_metadata(revision)))
+            });
+        untagged.chain(tagged).collect()
     }
 
     fn list_service_names(&self) -> Vec<String> {

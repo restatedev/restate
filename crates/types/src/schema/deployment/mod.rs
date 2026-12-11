@@ -24,6 +24,7 @@ use crate::deployment::{
     DeploymentAddress, Headers, HttpDeploymentAddress, LambdaDeploymentAddress,
 };
 use crate::identifiers::{DeploymentId, LambdaARN, ServiceRevision};
+use crate::invocation::Source;
 use crate::schema::info::SchemaInfo;
 use crate::schema::service::ServiceMetadata;
 use crate::time::MillisSinceEpoch;
@@ -245,11 +246,150 @@ impl DeploymentType {
     }
 }
 
+/// The maximum length of a deployment tag.
+///
+/// Since v1.8.2
+pub const MAX_DEPLOYMENT_TAG_LEN: usize = 63;
+
+/// Why a string is not a valid deployment tag.
+///
+/// Since v1.8.2
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidDeploymentTag {
+    #[error("the deployment tag is empty")]
+    Empty,
+    #[error("the deployment tag is longer than {MAX_DEPLOYMENT_TAG_LEN} characters")]
+    TooLong,
+    #[error(
+        "the deployment tag contains '{0}', only ASCII letters, digits, '.', '_' and '-' are allowed"
+    )]
+    InvalidCharacter(char),
+}
+
+/// Checks that `tag` is a valid deployment tag: 1 to [`MAX_DEPLOYMENT_TAG_LEN`] ASCII letters,
+/// digits, `.`, `_` or `-`.
+///
+/// Since v1.8.2
+pub fn validate_deployment_tag(tag: &str) -> Result<(), InvalidDeploymentTag> {
+    if tag.is_empty() {
+        return Err(InvalidDeploymentTag::Empty);
+    }
+    if let Some(c) = tag
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(InvalidDeploymentTag::InvalidCharacter(c));
+    }
+    // Only ASCII is left, so the length in bytes is the number of characters.
+    if tag.len() > MAX_DEPLOYMENT_TAG_LEN {
+        return Err(InvalidDeploymentTag::TooLong);
+    }
+    Ok(())
+}
+
+/// What a tagged lookup resolves when the requested tag doesn't route the service anywhere.
+///
+/// Since v1.8.2
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagFallback {
+    /// Resolves nothing.
+    None,
+    /// Resolves what a lookup without a tag resolves.
+    DefaultIfMissing,
+}
+
+impl TagFallback {
+    /// The fallback of an invocation started by `source`. The calls and sends of an invocation
+    /// follow its tag where the tag routes their service, and the routes without a tag elsewhere.
+    /// An invocation that the ingress, the ingestion API or a subscription started only ever runs
+    /// where its tag routes it. An invocation restarted as new keeps the fallback of the one it
+    /// restarts instead, which the invocation stores.
+    pub fn of_source(source: &Source) -> Self {
+        match source {
+            Source::Service(..) => Self::DefaultIfMissing,
+            Source::Ingress(_)
+            | Source::Subscription(_)
+            | Source::RestartAsNew(_)
+            | Source::Ingestion
+            | Source::Internal => Self::None,
+        }
+    }
+
+    /// How an invocation started by `source` stores its fallback: `None` if it is the one of the
+    /// source, otherwise whether it falls back.
+    pub fn to_stored(self, source: &Source) -> Option<bool> {
+        (self != Self::of_source(source)).then_some(self == Self::DefaultIfMissing)
+    }
+
+    /// The fallback of an invocation started by `source`, that stored it as
+    /// [`Self::to_stored`] tells.
+    pub fn from_stored(stored: Option<bool>, source: &Source) -> Self {
+        match stored {
+            Some(true) => Self::DefaultIfMissing,
+            Some(false) => Self::None,
+            None => Self::of_source(source),
+        }
+    }
+}
+
+/// How new invocations are routed to a deployment.
+///
+/// Since v1.8.2
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeploymentRouting {
+    /// Whether new invocations without a tag of at least one of the deployment's services are
+    /// routed to it.
+    pub default: bool,
+    /// The tags that route new invocations of at least one of the deployment's services to it,
+    /// sorted.
+    pub tags: Vec<String>,
+    /// When the deployment was drained, if no route has led to it since.
+    pub drained_at: Option<MillisSinceEpoch>,
+    /// When other deployments replaced the deployment on all the routes that led to it, if no
+    /// route has led to it since.
+    pub superseded_at: Option<MillisSinceEpoch>,
+}
+
+impl DeploymentRouting {
+    /// Whether new invocations are routed to the deployment, with or without a tag.
+    pub fn is_active(&self) -> bool {
+        self.default || !self.tags.is_empty()
+    }
+
+    /// Since when no route has led new invocations to the deployment, if the schema recorded it:
+    /// since it was drained, or since other deployments replaced it on all its routes.
+    pub fn unrouted_since(&self) -> Option<MillisSinceEpoch> {
+        self.drained_at.or(self.superseded_at)
+    }
+}
+
 pub trait DeploymentResolver {
     fn resolve_latest_deployment_for_service(
         &self,
         service_name: impl AsRef<str>,
     ) -> Option<Deployment>;
+
+    /// Like [`Self::resolve_latest_deployment_for_service`], for a new invocation with the
+    /// deployment tag `tag`. Without a tag, this is the deployment the invocations without a tag
+    /// are routed to.
+    fn resolve_latest_deployment_for_service_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<Deployment> {
+        match (tag, fallback) {
+            (None, _) | (Some(_), TagFallback::DefaultIfMissing) => {
+                self.resolve_latest_deployment_for_service(service_name)
+            }
+            (Some(_), TagFallback::None) => None,
+        }
+    }
+
+    /// How new invocations are routed to the deployment.
+    fn get_deployment_routing(&self, _deployment_id: &DeploymentId) -> DeploymentRouting {
+        DeploymentRouting::default()
+    }
 
     fn find_deployment(
         &self,
@@ -273,6 +413,19 @@ impl<T: DeploymentResolver> DeploymentResolver for &T {
         service_name: impl AsRef<str>,
     ) -> Option<Deployment> {
         (**self).resolve_latest_deployment_for_service(service_name)
+    }
+
+    fn resolve_latest_deployment_for_service_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<Deployment> {
+        (**self).resolve_latest_deployment_for_service_with_tag(service_name, tag, fallback)
+    }
+
+    fn get_deployment_routing(&self, deployment_id: &DeploymentId) -> DeploymentRouting {
+        (**self).get_deployment_routing(deployment_id)
     }
 
     fn find_deployment(
@@ -305,6 +458,19 @@ impl<T: DeploymentResolver> DeploymentResolver for Arc<T> {
         service_name: impl AsRef<str>,
     ) -> Option<Deployment> {
         (**self).resolve_latest_deployment_for_service(service_name)
+    }
+
+    fn resolve_latest_deployment_for_service_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<Deployment> {
+        (**self).resolve_latest_deployment_for_service_with_tag(service_name, tag, fallback)
+    }
+
+    fn get_deployment_routing(&self, deployment_id: &DeploymentId) -> DeploymentRouting {
+        (**self).get_deployment_routing(deployment_id)
     }
 
     fn find_deployment(

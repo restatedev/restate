@@ -95,6 +95,7 @@ pub async fn register_deployment_lambda() {
         allow_breaking: AllowBreakingChanges::No,
         overwrite: Overwrite::No,
         apply_mode: ApplyMode::Apply,
+        tag: None,
     };
 
     // Let's register first time.
@@ -137,6 +138,7 @@ pub async fn register_deployment_lambda() {
         allow_breaking: AllowBreakingChanges::No,
         overwrite: Overwrite::No,
         apply_mode: ApplyMode::Apply,
+        tag: None,
     };
     let (add_deployment_result, deployment_2, _) = schema_registry
         .register_deployment(register_deployment_request_2.clone())
@@ -166,6 +168,103 @@ pub async fn register_deployment_lambda() {
     schema_metadata
         .get()
         .assert_service_revision(GREETER_SERVICE_NAME, 3);
+}
+
+#[test(tokio::test)]
+pub async fn deployment_tags_and_safe_deletion() {
+    let schema_metadata = mock_arc_schema();
+    let schema_registry = SchemaRegistry::new(
+        schema_metadata.clone(),
+        DiscoveryResponse::mock(vec![greeter_service()]),
+        (),
+    );
+    let register = |tag: Option<&str>| RegisterDeploymentRequest {
+        deployment_address: DeploymentAddress::mock_uri("http://localhost:9080"),
+        additional_headers: Default::default(),
+        metadata: Default::default(),
+        use_http_11: false,
+        allow_breaking: AllowBreakingChanges::No,
+        overwrite: Overwrite::No,
+        apply_mode: ApplyMode::Apply,
+        tag: tag.map(str::to_owned),
+    };
+
+    let (result, deployment, _) = schema_registry
+        .register_deployment(register(None))
+        .await
+        .unwrap();
+    assert_eq!(result, AddDeploymentResult::Created);
+
+    // Registering the deployment again with a tag tags it, without discovering it again.
+    let (result, same, _) = schema_registry
+        .register_deployment(register(Some("rc")))
+        .await
+        .unwrap();
+    assert_eq!(
+        (result, same.id),
+        (AddDeploymentResult::Tagged, deployment.id)
+    );
+    let version = schema_metadata.get().version();
+    let (result, _, _) = schema_registry
+        .register_deployment(register(Some("rc")))
+        .await
+        .unwrap();
+    assert_eq!(result, AddDeploymentResult::Unchanged);
+    assert_eq!(schema_metadata.get().version(), version);
+
+    // An active deployment isn't removed safely, not even once the tag is gone ...
+    schema_registry
+        .untag_deployment(deployment.id, "rc".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(
+        schema_registry.get_deployment_routing(deployment.id),
+        DeploymentRouting {
+            default: true,
+            ..Default::default()
+        }
+    );
+    let checked = |schema_registry: &SchemaRegistry<_, _, _>| {
+        HashMap::from([(
+            deployment.id,
+            schema_registry
+                .get_deployment_routing(deployment.id)
+                .unrouted_since(),
+        )])
+    };
+    let err = schema_registry
+        .delete_deployment(
+            deployment.id,
+            RemoveDeployments::Inactive(&checked(&schema_registry)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::CONFLICT);
+
+    // ... but once drained.
+    schema_registry
+        .drain_deployment(deployment.id)
+        .await
+        .unwrap();
+    assert!(
+        schema_registry
+            .get_deployment_routing(deployment.id)
+            .drained_at
+            .is_some()
+    );
+    schema_registry
+        .delete_deployment(
+            deployment.id,
+            RemoveDeployments::Inactive(&checked(&schema_registry)),
+        )
+        .await
+        .unwrap();
+
+    let err = schema_registry
+        .tag_deployment(deployment.id, "rc".to_owned())
+        .await
+        .unwrap_err();
+    assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
 }
 
 #[test(tokio::test)]
@@ -200,6 +299,7 @@ pub async fn delete_deployments() {
                 allow_breaking: AllowBreakingChanges::No,
                 overwrite: Overwrite::No,
                 apply_mode: ApplyMode::Apply,
+                tag: None,
             })
             .await
             .unwrap();
@@ -212,18 +312,21 @@ pub async fn delete_deployments() {
 
     // No ids, or only unknown ids: nothing is written.
     assert_eq!(
-        schema_registry.delete_deployments(vec![]).await.unwrap(),
+        schema_registry
+            .delete_deployments(vec![], RemoveDeployments::Any)
+            .await
+            .unwrap(),
         DeleteDeploymentsResult::default()
     );
     let unknown = DeploymentId::new();
     assert_eq!(
         schema_registry
-            .delete_deployments(vec![unknown, unknown])
+            .delete_deployments(vec![unknown, unknown], RemoveDeployments::Any)
             .await
             .unwrap(),
         DeleteDeploymentsResult {
-            deleted: vec![],
             not_found: vec![unknown],
+            ..Default::default()
         }
     );
     assert_eq!(schema_metadata.get().version(), version);
@@ -231,12 +334,16 @@ pub async fn delete_deployments() {
     // The existing deployments are deleted in one schema update, and duplicates are ignored.
     assert_eq!(
         schema_registry
-            .delete_deployments(vec![deployment_1, unknown, deployment_2, deployment_1])
+            .delete_deployments(
+                vec![deployment_1, unknown, deployment_2, deployment_1],
+                RemoveDeployments::Any
+            )
             .await
             .unwrap(),
         DeleteDeploymentsResult {
             deleted: vec![deployment_1, deployment_2],
             not_found: vec![unknown],
+            ..Default::default()
         }
     );
     let schema = schema_metadata.get();
@@ -247,12 +354,12 @@ pub async fn delete_deployments() {
 
     // Deleting a single unknown deployment fails.
     let err = schema_registry
-        .delete_deployment(deployment_1)
+        .delete_deployment(deployment_1, RemoveDeployments::Any)
         .await
         .unwrap_err();
     assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
     schema_registry
-        .delete_deployment(deployment_3)
+        .delete_deployment(deployment_3, RemoveDeployments::Any)
         .await
         .unwrap();
     assert!(
@@ -434,6 +541,7 @@ pub async fn register_http_with_gcp_auth_persists_audience_verbatim() {
             allow_breaking: AllowBreakingChanges::No,
             overwrite: Overwrite::No,
             apply_mode: ApplyMode::Apply,
+            tag: None,
         })
         .await
         .unwrap();

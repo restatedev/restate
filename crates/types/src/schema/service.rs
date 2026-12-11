@@ -35,13 +35,50 @@ use crate::schema::invocation_target::{
 pub trait ServiceMetadataResolver {
     fn resolve_latest_service(&self, service_name: impl AsRef<str>) -> Option<ServiceMetadata>;
 
+    /// Like [`Self::resolve_latest_service`], for the revision that the deployment tag `tag`
+    /// routes new invocations to. Without a tag, this is the revision that new invocations
+    /// without a tag are routed to.
+    fn resolve_latest_service_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+    ) -> Option<ServiceMetadata> {
+        match tag {
+            None => self.resolve_latest_service(service_name),
+            Some(_) => None,
+        }
+    }
+
     fn resolve_latest_service_openapi(
         &self,
         service_name: impl AsRef<str>,
         ingress_address: AdvertisedAddress<HttpIngressPort>,
     ) -> Option<serde_json::Value>;
 
+    /// Like [`Self::resolve_latest_service_openapi`], for the revision that the deployment tag
+    /// `tag` routes new invocations to.
+    fn resolve_latest_service_openapi_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        ingress_address: AdvertisedAddress<HttpIngressPort>,
+    ) -> Option<serde_json::Value> {
+        match tag {
+            None => self.resolve_latest_service_openapi(service_name, ingress_address),
+            Some(_) => None,
+        }
+    }
+
     fn list_services(&self) -> Vec<ServiceMetadata>;
+
+    /// The service revisions that new invocations are routed to, each with the deployment tag
+    /// that routes to it, or `None` for the invocations without a tag.
+    fn list_service_routes(&self) -> Vec<(Option<String>, ServiceMetadata)> {
+        self.list_services()
+            .into_iter()
+            .map(|service| (None, service))
+            .collect()
+    }
 
     fn list_service_names(&self) -> Vec<String>;
 }

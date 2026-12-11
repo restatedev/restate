@@ -20,7 +20,7 @@ use tokio::sync::mpsc::Sender;
 
 use restate_types::identifiers::ServiceRevision;
 use restate_types::live::Live;
-use restate_types::schema::deployment::{Deployment, DeploymentResolver};
+use restate_types::schema::deployment::{Deployment, DeploymentResolver, DeploymentRouting};
 
 use super::schema::{SysDeploymentBuilder, SysDeploymentTable};
 use crate::deployment::row::append_deployment_row;
@@ -61,7 +61,15 @@ impl<DMR: DeploymentResolver + Sync + Send + 'static> Scan for DeploymentMetadat
         let mut stream_builder = RecordBatchReceiverStream::builder(projection, 16);
         let tx = stream_builder.tx();
 
-        let rows = self.0.pinned().get_deployments();
+        let resolver = self.0.pinned();
+        let rows = resolver
+            .get_deployments()
+            .into_iter()
+            .map(|(deployment, services)| {
+                let routing = resolver.get_deployment_routing(&deployment.id);
+                (deployment, services, routing)
+            })
+            .collect();
         stream_builder.spawn(async move {
             for_each_state(schema, tx, rows, batch_size).await;
             Ok(())
@@ -70,16 +78,22 @@ impl<DMR: DeploymentResolver + Sync + Send + 'static> Scan for DeploymentMetadat
     }
 }
 
+type DeploymentRow = (
+    Deployment,
+    Vec<(String, ServiceRevision)>,
+    DeploymentRouting,
+);
+
 async fn for_each_state(
     schema: SchemaRef,
     tx: Sender<datafusion::common::Result<RecordBatch>>,
-    rows: Vec<(Deployment, Vec<(String, ServiceRevision)>)>,
+    rows: Vec<DeploymentRow>,
     batch_size: usize,
 ) {
     let mut builder = SysDeploymentBuilder::new(schema.clone());
-    for (deployment, services) in rows {
+    for (deployment, services, routing) in rows {
         let service_names = services.iter().map(|(name, _)| name.as_str());
-        append_deployment_row(&mut builder, deployment, service_names);
+        append_deployment_row(&mut builder, deployment, service_names, routing);
         if builder.num_rows() >= batch_size {
             let batch = builder.finish_and_new();
             if tx.send(batch).await.is_err() {

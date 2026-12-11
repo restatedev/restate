@@ -12,6 +12,7 @@ mod describe;
 mod list;
 mod register;
 mod remove;
+mod routes;
 
 use cling::prelude::*;
 
@@ -27,4 +28,8 @@ pub enum Deployments {
     Register(register::Register),
     Describe(describe::Describe),
     Remove(remove::Remove),
+    Tag(routes::Tag),
+    Untag(routes::Untag),
+    Promote(routes::Promote),
+    Drain(routes::Drain),
 }

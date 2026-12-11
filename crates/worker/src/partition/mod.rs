@@ -702,6 +702,8 @@ where
                     if let Some(leader_context) = self.leadership_state.leader_context_mut() {
                         leader_context.maybe_report_hot_keys();
                     }
+                    let config = self.node_ctx.config.live_load();
+                    self.leadership_state.maybe_enable_deployment_tags(&self.ctx, config)?;
                 }
                 // Awaiting the first record is the only stream `.await` and is cancellation-safe:
                 // if this branch is dropped before a record is ready, nothing has been consumed.

@@ -39,6 +39,7 @@ use crate::identifiers::{
 use crate::invocation::client::PatchDeploymentId;
 use crate::journal_v2::{CompletionId, GetInvocationOutputResult, OutputResult, Signal};
 use crate::limit_key::LimitKey;
+use crate::schema::deployment::TagFallback;
 use crate::time::MillisSinceEpoch;
 use crate::{GenerationalNodeId, LockName, RestateVersion, ServiceName};
 
@@ -473,6 +474,12 @@ pub struct InvocationRequestHeader {
     #[serde(default, skip_serializing_if = "LimitKey::is_none")]
     pub limit_key: LimitKey<ReString>,
 
+    /// Deployment tag that routes the invocation, and the calls and sends it makes, to the
+    /// deployments of the tag.
+    /// Since v1.8.2
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_tag: Option<ReString>,
+
     /// Retention duration of the completed status.
     /// If zero, the completed status is not retained.
     #[serde(default)]
@@ -495,6 +502,7 @@ impl InvocationRequestHeader {
             idempotency_key: None,
             execution_time: None,
             limit_key: LimitKey::None,
+            deployment_tag: None,
             completion_retention_duration: Duration::ZERO,
             journal_retention_duration: Duration::ZERO,
         }
@@ -594,6 +602,14 @@ pub struct ServiceInvocation {
     #[serde(default, skip_serializing_if = "LimitKey::is_none")]
     pub limit_key: LimitKey<ReString>,
 
+    /// Deployment tag that routes the invocation, and the calls and sends it makes, to the
+    /// deployments of the tag.
+    /// Since v1.8.2
+    pub deployment_tag: Option<ReString>,
+    /// What the deployment tag resolves where it doesn't route the invocation's service.
+    /// Since v1.8.2
+    pub tag_fallback: TagFallback,
+
     // Where to send the response, if any
     pub response_sink: Option<ServiceInvocationResponseSink>,
     /// Where to send the submit notification, if any.
@@ -619,6 +635,7 @@ pub enum SubmitNotificationSink {
 impl ServiceInvocation {
     pub fn from_request(request: InvocationRequest, source: Source) -> Self {
         Self {
+            tag_fallback: TagFallback::of_source(&source),
             invocation_id: request.header.id,
             invocation_target: request.header.target,
             argument: request.body,
@@ -633,6 +650,7 @@ impl ServiceInvocation {
             ),
             idempotency_key: request.header.idempotency_key,
             limit_key: request.header.limit_key,
+            deployment_tag: request.header.deployment_tag,
             response_sink: None,
             submit_notification_sink: None,
             restate_version: RestateVersion::current(),
@@ -645,6 +663,7 @@ impl ServiceInvocation {
         source: Source,
     ) -> Self {
         Self {
+            tag_fallback: TagFallback::of_source(&source),
             invocation_id,
             invocation_target,
             argument: Default::default(),
@@ -657,6 +676,7 @@ impl ServiceInvocation {
             journal_retention_duration: Duration::ZERO,
             idempotency_key: None,
             limit_key: LimitKey::None,
+            deployment_tag: None,
             submit_notification_sink: None,
             restate_version: RestateVersion::current(),
         }
@@ -1626,6 +1646,11 @@ mod serde_hacks {
         pub idempotency_key: Option<ByteString>,
         #[serde(default, skip_serializing_if = "LimitKey::is_none")]
         pub limit_key: LimitKey<ReString>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub deployment_tag: Option<ReString>,
+        /// See [`TagFallback::to_stored`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tag_fallback: Option<bool>,
         pub response_sink: Option<ServiceInvocationResponseSink>,
         pub submit_notification_sink: Option<SubmitNotificationSink>,
 
@@ -1661,12 +1686,24 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_tag,
+                tag_fallback,
                 response_sink,
                 submit_notification_sink,
                 restate_version,
                 source_ingress_rpc_id,
             }: ServiceInvocation,
         ) -> Self {
+            let source = match source {
+                Source::Ingress => {
+                    super::Source::Ingress(source_ingress_rpc_id.unwrap_or_default())
+                }
+                Source::Subscription(sid) => super::Source::Subscription(sid),
+                Source::Service(id, target) => super::Source::Service(id, target),
+                Source::RestartAsNew(id) => super::Source::RestartAsNew(id),
+                Source::Ingestion => super::Source::Ingestion,
+                Source::Internal => super::Source::Internal,
+            };
             Self {
                 invocation_id,
                 invocation_target,
@@ -1678,18 +1715,11 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_tag,
+                tag_fallback: TagFallback::from_stored(tag_fallback, &source),
                 response_sink: response_sink.map(Into::into),
                 submit_notification_sink: submit_notification_sink.map(Into::into),
-                source: match source {
-                    Source::Ingress => {
-                        super::Source::Ingress(source_ingress_rpc_id.unwrap_or_default())
-                    }
-                    Source::Subscription(sid) => super::Source::Subscription(sid),
-                    Source::Service(id, target) => super::Source::Service(id, target),
-                    Source::RestartAsNew(id) => super::Source::RestartAsNew(id),
-                    Source::Ingestion => super::Source::Ingestion,
-                    Source::Internal => super::Source::Internal,
-                },
+                source,
                 restate_version,
             }
         }
@@ -1709,6 +1739,8 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_tag,
+                tag_fallback,
                 response_sink,
                 submit_notification_sink,
                 restate_version,
@@ -1719,6 +1751,7 @@ mod serde_hacks {
             } else {
                 None
             };
+            let tag_fallback = tag_fallback.to_stored(&source);
 
             Self {
                 invocation_id,
@@ -1731,6 +1764,8 @@ mod serde_hacks {
                 journal_retention_duration,
                 idempotency_key,
                 limit_key,
+                deployment_tag,
+                tag_fallback,
                 response_sink: response_sink.map(Into::into),
                 submit_notification_sink: submit_notification_sink.map(Into::into),
                 restate_version,
@@ -1960,6 +1995,8 @@ mod mocks {
                 journal_retention_duration: Duration::ZERO,
                 idempotency_key: None,
                 limit_key: LimitKey::None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::DefaultIfMissing,
                 submit_notification_sink: None,
                 restate_version: RestateVersion::current(),
             }
@@ -1985,6 +2022,7 @@ mod mocks {
                 idempotency_key: None,
                 execution_time: None,
                 limit_key: LimitKey::None,
+                deployment_tag: None,
                 completion_retention_duration: Default::default(),
                 journal_retention_duration: Default::default(),
             }
@@ -2003,6 +2041,33 @@ mod tests {
         fn unknown_version_is_valid_semver() {
             semver::Version::parse(RestateVersion::unknown().as_str()).unwrap();
         }
+    }
+
+    /// An invocation restarted as new keeps the tag fallback of the one it restarts, which its
+    /// source doesn't tell. A call or send without the stored fallback falls back, as its source
+    /// tells.
+    #[test]
+    fn tag_fallback_survives_serde() {
+        let restarted = ServiceInvocation {
+            deployment_tag: Some(ReString::from_static("rc")),
+            tag_fallback: TagFallback::DefaultIfMissing,
+            ..ServiceInvocation::initialize(
+                InvocationId::mock_random(),
+                InvocationTarget::mock_service(),
+                Source::RestartAsNew(InvocationId::mock_random()),
+            )
+        };
+        let round_trip = |invocation: &ServiceInvocation| {
+            flexbuffers::from_slice::<ServiceInvocation>(&flexbuffers::to_vec(invocation).unwrap())
+                .unwrap()
+        };
+        assert_eq!(round_trip(&restarted), restarted);
+
+        let mut stored = serde_hacks::ServiceInvocation::from(ServiceInvocation::mock());
+        assert_eq!(stored.tag_fallback, None);
+        stored.deployment_tag = Some(ReString::from_static("rc"));
+        let decoded = ServiceInvocation::from(stored);
+        assert_eq!(decoded.tag_fallback, TagFallback::DefaultIfMissing);
     }
 
     mod invocation_response {

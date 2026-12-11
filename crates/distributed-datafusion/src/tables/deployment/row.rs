@@ -9,7 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use restate_types::identifiers::ServiceRevision;
-use restate_types::schema::deployment::{Deployment, DeploymentType};
+use restate_types::schema::deployment::{Deployment, DeploymentRouting, DeploymentType};
 use restate_util_string::ReString;
 
 use super::schema::SysDeploymentBuilder;
@@ -19,6 +19,7 @@ pub(crate) fn append_deployment_row(
     builder: &mut SysDeploymentBuilder,
     deployment: Deployment,
     services: Vec<(String, ServiceRevision)>,
+    routing: DeploymentRouting,
 ) {
     let mut row = builder.row();
     row.fmt_id(deployment.id);
@@ -43,4 +44,14 @@ pub(crate) fn append_deployment_row(
                 .collect(),
         );
     }
+    if row.is_tags_defined() {
+        row.tags(
+            routing
+                .tags
+                .into_iter()
+                .map(|tag| Some(ReString::from(tag)))
+                .collect(),
+        );
+    }
+    row.draining(routing.drained_at.is_some());
 }

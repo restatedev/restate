@@ -21,6 +21,7 @@ use restate_types::invocation::client::{
 };
 use restate_types::journal_v2::{CommandIndex, NotificationId};
 use restate_types::message::MessageIndex;
+use restate_types::schema::deployment::TagFallback;
 use restate_util_string::ReString;
 use restate_vqueues::{VQueueEvent, VQueueHandle};
 use restate_wal_protocol::timer::TimerKeyValue;
@@ -50,6 +51,9 @@ pub enum Action {
         key: EntryKey,
         invocation_target: InvocationTarget,
         idempotency_key: Option<ReString>,
+        /// Choose the retry policy until the invocation is pinned to a deployment.
+        deployment_tag: Option<ReString>,
+        tag_fallback: TagFallback,
     },
     NewOutboxMessage {
         seq_number: MessageIndex,

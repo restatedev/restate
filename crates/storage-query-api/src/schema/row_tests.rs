@@ -370,6 +370,30 @@ fn all_table_representations_preserve_values_metadata_and_batch_reuse() {
     }
 }
 
+/// A newer coordinator may project a column this version doesn't know: a nullable one reads as
+/// NULL, so that adding one doesn't break rolling upgrades.
+#[test]
+fn unknown_projected_columns_read_as_null_when_nullable() {
+    let projection = |nullable| {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new("added_later", DataType::Utf8, nullable),
+        ]))
+    };
+
+    let mut builder = ArrowRowsBatchBuilder::new(projection(true));
+    for row in &rows() {
+        builder.append(row);
+    }
+    let batch = builder.finish().unwrap();
+    assert_eq!(batch.num_rows(), 3);
+    assert_eq!(batch.column(1).null_count(), 3);
+
+    let mut builder = ArrowRowsBatchBuilder::new(projection(false));
+    builder.append(&rows()[0]);
+    assert!(builder.finish().is_err());
+}
+
 #[test]
 fn metadata_strings_build_both_engine_widths_without_losing_nulls_or_reuse() {
     use crate::tables::stats::scope_stats::ScopeStatsBatchBuilder;

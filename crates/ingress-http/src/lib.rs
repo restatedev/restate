@@ -128,7 +128,7 @@ mod mocks {
     use restate_types::schema::invocation_target::test_util::MockInvocationTargetResolver;
     use restate_types::schema::invocation_target::{
         DEFAULT_IDEMPOTENCY_RETENTION, InvocationAttemptOptions, InvocationTargetMetadata,
-        InvocationTargetResolver, OnMaxAttempts,
+        InvocationTargetResolver, OnMaxAttempts, RetryPolicyRevision,
     };
     use restate_types::schema::service::test_util::MockServiceMetadataResolver;
     use restate_types::schema::service::{
@@ -281,12 +281,12 @@ mod mocks {
 
         fn resolve_invocation_retry_policy(
             &self,
-            deployment_id: Option<&DeploymentId>,
+            revision: RetryPolicyRevision<'_>,
             service_name: impl AsRef<str>,
             handler_name: impl AsRef<str>,
         ) -> (RetryIter<'static>, OnMaxAttempts) {
             self.1
-                .resolve_invocation_retry_policy(deployment_id, service_name, handler_name)
+                .resolve_invocation_retry_policy(revision, service_name, handler_name)
         }
     }
 

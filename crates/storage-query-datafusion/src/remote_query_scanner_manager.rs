@@ -16,19 +16,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, bail};
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{RecordBatch, RecordBatchOptions, new_null_array};
+use datafusion::arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion::common::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::metrics::Time;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::StreamExt;
 use parking_lot::Mutex;
 
 use restate_core::Metadata;
 use restate_core::partitions::PartitionRouting;
 use restate_storage_query_api::QueryEngineTable;
-use restate_types::NodeId;
 use restate_types::identifiers::PartitionId;
 use restate_types::net::remote_query_scanner::{RemoteQueryScannerOpen, ScannerId};
 use restate_types::sharding::KeyRange;
+use restate_types::{NodeId, RESTATE_VERSION_1_8_2, SemanticRestateVersion};
 use restate_util_string::ReString;
 
 use crate::remote_query_scanner_client::{
@@ -300,19 +303,170 @@ impl<T: QueryEngineTable> ScanPartition for RemotePartitionsScanner<T> {
             }
             PartitionLocation::Remote { node_id } => {
                 let scanner_id = self.manager.allocate_scanner_id();
-                Ok(remote_scan_as_datafusion_stream(
-                    self.manager.remote_scanner.clone(),
-                    node_id,
-                    scanner_id,
-                    partition_id,
-                    range,
-                    T::identity(),
+                let version = self
+                    .manager
+                    .metadata
+                    .nodes_config_ref()
+                    .find_node_by_id(node_id)
+                    .ok()
+                    .and_then(|node| node.binary_version.as_ref())
+                    .and_then(|binary| SemanticRestateVersion::try_from(binary).ok());
+                let Some(known) = known_projection(&T::identity(), &projection, version.as_ref())
+                else {
+                    return Ok(remote_scan_as_datafusion_stream(
+                        self.manager.remote_scanner.clone(),
+                        node_id,
+                        scanner_id,
+                        partition_id,
+                        range,
+                        T::identity(),
+                        projection,
+                        predicate.map(ScanPredicate::into_initial),
+                        batch_size,
+                        limit,
+                    ));
+                };
+                // The predicate refers to the columns of the whole projection. It is only a hint
+                // (inexact pushdown), so the filters above the scan apply it anyway, but the
+                // limit only holds for the rows that pass it.
+                let limit = limit.filter(|_| predicate.is_none());
+                Ok(with_null_columns(
+                    remote_scan_as_datafusion_stream(
+                        self.manager.remote_scanner.clone(),
+                        node_id,
+                        scanner_id,
+                        partition_id,
+                        range,
+                        T::identity(),
+                        known,
+                        None,
+                        batch_size,
+                        limit,
+                    ),
                     projection,
-                    predicate.map(ScanPredicate::into_initial),
-                    batch_size,
-                    limit,
                 ))
             }
         }
+    }
+}
+
+/// The columns of `table` in `projection` that a node that last started with `version` knows,
+/// or `None` if it knows all of them. The nullable columns that later releases added to a
+/// partition table are unknown to older nodes, which fail the scans that read them. A node
+/// without a known version counts as older.
+fn known_projection(
+    table: &str,
+    projection: &SchemaRef,
+    version: Option<&SemanticRestateVersion>,
+) -> Option<SchemaRef> {
+    let older_than = |release: &SemanticRestateVersion| {
+        version.is_none_or(|version| !version.release_is_equal_or_newer_than(release))
+    };
+    let unknown: &[&str] = match table {
+        // Nodes before v1.8.2 never record a deployment tag, so it reads as NULL on them.
+        "sys_invocation_status" if older_than(&RESTATE_VERSION_1_8_2) => &["deployment_tag"],
+        _ => &[],
+    };
+    projection
+        .fields()
+        .iter()
+        .any(|field| unknown.contains(&field.name().as_str()))
+        .then(|| {
+            Arc::new(Schema::new(
+                projection
+                    .fields()
+                    .iter()
+                    .filter(|field| !unknown.contains(&field.name().as_str()))
+                    .cloned()
+                    .collect::<Fields>(),
+            ))
+        })
+}
+
+/// Reads the columns of `schema` that the batches of `stream` lack as NULL.
+fn with_null_columns(
+    stream: SendableRecordBatchStream,
+    schema: SchemaRef,
+) -> SendableRecordBatchStream {
+    let padded = Arc::clone(&schema);
+    Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream.map(move |batch| {
+            let batch = batch?;
+            let columns = padded
+                .fields()
+                .iter()
+                .map(|field| match batch.column_by_name(field.name()) {
+                    Some(column) => Arc::clone(column),
+                    None => new_null_array(field.data_type(), batch.num_rows()),
+                })
+                .collect();
+            Ok(RecordBatch::try_new_with_options(
+                Arc::clone(&padded),
+                columns,
+                &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+            )?)
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Array, AsArray, LargeStringArray, UInt64Array};
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use futures::TryStreamExt;
+
+    use super::*;
+
+    /// A node before v1.8.2 doesn't know `deployment_tag`: its scans leave it out, and it reads
+    /// as NULL where it was projected, while the other columns keep their position.
+    #[tokio::test]
+    async fn older_nodes_read_newer_columns_as_null() {
+        let projection = Arc::new(Schema::new(vec![
+            Field::new("partition_key", DataType::UInt64, true),
+            Field::new("deployment_tag", DataType::LargeUtf8, true),
+            Field::new("id", DataType::LargeUtf8, true),
+        ]));
+        let v1_8_1 = SemanticRestateVersion::new(1, 8, 1);
+        let current = SemanticRestateVersion::current();
+        let table = "sys_invocation_status";
+        assert!(known_projection(table, &projection, Some(current)).is_none());
+        assert!(known_projection("sys_invocation_state", &projection, Some(&v1_8_1)).is_none());
+        let known = known_projection(table, &projection, Some(&v1_8_1)).unwrap();
+        assert_eq!(
+            known_projection(table, &projection, None).as_deref(),
+            Some(known.as_ref())
+        );
+        assert_eq!(
+            known
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>(),
+            vec!["partition_key", "id"]
+        );
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&known),
+            vec![
+                Arc::new(UInt64Array::from(vec![1, 2])),
+                Arc::new(LargeStringArray::from(vec!["inv_1", "inv_2"])),
+            ],
+        )
+        .unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            known,
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let batches: Vec<RecordBatch> = with_null_columns(stream, Arc::clone(&projection))
+            .try_collect()
+            .await
+            .unwrap();
+        let [batch] = &batches[..] else {
+            panic!("expected one batch, got {batches:?}")
+        };
+        assert_eq!(batch.schema(), projection);
+        assert_eq!(batch.column(1).null_count(), 2);
+        assert_eq!(batch.column(2).as_string::<i64>().value(1), "inv_2");
     }
 }

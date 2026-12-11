@@ -318,6 +318,8 @@ where
             source: Source::RestartAsNew(invocation_id),
             vqueue_id: qid,
             limit_key: completed_invocation.limit_key,
+            deployment_tag: completed_invocation.deployment_tag,
+            tag_fallback: completed_invocation.tag_fallback,
             completion_retention_duration: completed_invocation.completion_retention_duration,
             journal_retention_duration: completed_invocation.journal_retention_duration,
             random_seed,
@@ -357,6 +359,7 @@ mod tests {
     };
 
     use crate::partition::invoker_storage_reader::InvokerStorageReader;
+    use crate::partition::state_machine::lifecycle::manual_resume::resolve_pinned_deployment;
     use crate::partition::state_machine::tests::{TestEnv, fixtures, matchers};
     use googletest::prelude::*;
     use restate_storage_api::blob_table::RawParts;
@@ -368,6 +371,7 @@ mod tests {
         BaseEntryId, DeploymentId, InvocationId, InvocationUuid, PartitionProcessorRpcRequestId,
         WithPartitionKey,
     };
+    use restate_types::invocation::client::PatchDeploymentId;
     use restate_types::invocation::client::RestartAsNewInvocationResponse;
     use restate_types::invocation::{
         IngressInvocationResponseSink, InvocationTarget, InvocationTermination,
@@ -378,9 +382,11 @@ mod tests {
         SignalId, SignalResult, SleepCommand,
     };
     use restate_types::partitions::{PartitionFeatureChange, PersistedFeatures};
+    use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
+    use restate_types::schema::deployment::{Deployment, TagFallback};
     use restate_types::service_protocol::ServiceProtocolVersion;
     use restate_types::time::MillisSinceEpoch;
-    use restate_util_string::ToReString;
+    use restate_util_string::{ReString, ToReString};
     use restate_wal_protocol::timer::TimerKeyValue;
     use restate_wal_protocol::v2::{Command, commands};
     use std::time::Duration;
@@ -538,6 +544,8 @@ mod tests {
     #[restate_core::test]
     async fn restart_copy_input_only() {
         let mut test_env = TestEnv::create().await;
+        test_env.enable_feature(PartitionFeatureChange::EnableDeploymentTags);
+        let deployment_tag = Some(ReString::from_static("rc"));
 
         // Start and complete an invocation with only the input entry
         let invocation_target = InvocationTarget::mock_virtual_object();
@@ -549,6 +557,7 @@ mod tests {
                     invocation_target: invocation_target.clone(),
                     completion_retention_duration: Duration::from_secs(120),
                     journal_retention_duration: Duration::from_secs(120),
+                    deployment_tag: deployment_tag.clone(),
                     ..ServiceInvocation::mock()
                 }),
                 fixtures::pinned_deployment(original_invocation_id, ServiceProtocolVersion::V6),
@@ -621,6 +630,25 @@ mod tests {
         assert_eq!(
             new_status.get_journal_metadata().unwrap().span_context,
             span_context
+        );
+        // The new invocation keeps the deployment tag of the original one, a call. Like it, it
+        // falls back to the routes without a tag where the tag doesn't route its service, also
+        // when resumed on the latest deployment.
+        let metadata = new_status.get_invocation_metadata().unwrap();
+        assert_eq!(metadata.deployment_tag, deployment_tag);
+        assert_eq!(metadata.tag_fallback, TagFallback::DefaultIfMissing);
+        let untagged = Deployment::mock();
+        let mut schemas = MockDeploymentMetadataRegistry::default();
+        schemas.mock_deployment(untagged.clone());
+        schemas.mock_latest_service(invocation_target.service_name(), untagged.id);
+        assert_eq!(
+            resolve_pinned_deployment(
+                Some(&PatchDeploymentId::PinToLatest),
+                None,
+                metadata,
+                Some(&schemas),
+            ),
+            Ok(Some(untagged.id))
         );
 
         test_env.shutdown().await;

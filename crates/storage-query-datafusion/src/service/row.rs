@@ -8,10 +8,18 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use super::schema::SysServiceBuilder;
-
 use restate_types::invocation::ServiceType;
 use restate_types::schema::service::ServiceMetadata;
+
+use super::schema::{SysServiceBuilder, SysServiceDeploymentBuilder};
+
+fn service_type_name(ty: ServiceType) -> &'static str {
+    match ty {
+        ServiceType::Service => "service",
+        ServiceType::VirtualObject => "virtual_object",
+        ServiceType::Workflow => "workflow",
+    }
+}
 
 #[inline]
 pub(crate) fn append_service_row(
@@ -23,9 +31,22 @@ pub(crate) fn append_service_row(
     row.revision(service_metadata.revision as u64);
     row.public(service_metadata.public);
     row.fmt_deployment_id(service_metadata.deployment_id);
-    row.ty(match service_metadata.ty {
-        ServiceType::Service => "service",
-        ServiceType::VirtualObject => "virtual_object",
-        ServiceType::Workflow => "workflow",
-    })
+    row.ty(service_type_name(service_metadata.ty))
+}
+
+#[inline]
+pub(crate) fn append_service_deployment_row(
+    builder: &mut SysServiceDeploymentBuilder,
+    tag: Option<String>,
+    service_metadata: ServiceMetadata,
+) {
+    let mut row = builder.row();
+    row.name(service_metadata.name);
+    if let Some(tag) = tag {
+        row.tag(tag);
+    }
+    row.revision(service_metadata.revision as u64);
+    row.public(service_metadata.public);
+    row.fmt_deployment_id(service_metadata.deployment_id);
+    row.ty(service_type_name(service_metadata.ty))
 }

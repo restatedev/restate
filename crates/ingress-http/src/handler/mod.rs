@@ -127,7 +127,7 @@ where
     }
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
-        let res = self.parse_path(req.uri());
+        let res = self.parse_path(req.uri(), req.headers());
 
         let mut this = self.clone();
         async move {

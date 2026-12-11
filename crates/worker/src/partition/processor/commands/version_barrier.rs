@@ -266,6 +266,8 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                         );
                     }
                     PartitionFeatureChange::EnableInvocationStatusOutputBlob => {}
+                    // Only affects invocations created after this point.
+                    PartitionFeatureChange::EnableDeploymentTags => {}
                 }
             }
         }

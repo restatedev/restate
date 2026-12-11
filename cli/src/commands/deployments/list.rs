@@ -16,6 +16,7 @@ use cling::prelude::*;
 use serde::Serialize;
 
 use restate_admin_rest_model::deployments::ServiceNameRevPair;
+use restate_admin_rest_model::version::AdminApiVersion;
 use restate_cli_util::ui::watcher::Watch;
 use restate_types::identifiers::{DeploymentId, ServiceRevision};
 use restate_types::schema::service::ServiceMetadata;
@@ -76,7 +77,10 @@ async fn list(env: &CliEnv, list_opts: &List) -> Result<()> {
 
     let mut enriched_deployments: Vec<EnrichedDeployment> = Vec::with_capacity(deployments.len());
 
+    // Servers before Admin API v6 don't tell the deployment tags.
+    let tells_tags = client.admin_api_version >= AdminApiVersion::V6;
     for deployment in deployments {
+        let tags = tells_tags.then(|| deployment.tags().to_vec());
         let (deployment_id, deployment, services) =
             Deployment::from_deployment_response(deployment);
 
@@ -84,6 +88,7 @@ async fn list(env: &CliEnv, list_opts: &List) -> Result<()> {
             deployment_id,
             deployment,
             services,
+            tags,
             active_invocations: None,
             status: None,
         };
@@ -96,6 +101,7 @@ async fn list(env: &CliEnv, list_opts: &List) -> Result<()> {
             enriched_deployment.status = calculate_deployment_status(
                 &deployment_id,
                 &enriched_deployment.services,
+                enriched_deployment.tags.as_deref(),
                 active_inv,
                 &latest_services,
             )
@@ -143,6 +149,8 @@ struct EnrichedDeployment {
     deployment_id: DeploymentId,
     deployment: Deployment,
     services: Vec<ServiceNameRevPair>,
+    /// `None` for servers that don't tell them.
+    tags: Option<Vec<String>>,
     status: Option<DeploymentStatus>,
     active_invocations: Option<i64>,
 }
@@ -153,6 +161,9 @@ struct DeploymentListItem {
     endpoint: String,
     /// e.g. `HTTP/2.0` or `AWS Lambda`.
     transport: String,
+    /// The deployment tags that route new invocations to the deployment.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<DeploymentStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +198,7 @@ impl DeploymentListItem {
             deployment_id: d.deployment_id,
             endpoint: render_deployment_url(&d.deployment),
             transport: render_transport_protocol(&d.deployment),
+            tags: d.tags.unwrap_or_default(),
             status: d.status,
             active_invocations: d.active_invocations,
             created_at: d.deployment.created_at().iso(),
@@ -228,6 +240,9 @@ impl ListItem for DeploymentListItem {
                 .collect::<Vec<_>>();
             lines.push(format!("services {}", services.join(", ")));
         }
+        if !self.tags.is_empty() {
+            lines.push(format!("tags {}", self.tags.join(", ")));
+        }
         if let (Some(status), Some(invocations)) = (self.status, self.active_invocations) {
             lines.push(format!(
                 "status {status:?} · {invocations} active invocations"
@@ -247,6 +262,7 @@ mod tests {
             deployment_id: DeploymentId::new(),
             endpoint: "http://localhost:9080/".to_owned(),
             transport: "HTTP/2.0".to_owned(),
+            tags: Vec::new(),
             status: None,
             active_invocations: None,
             created_at: String::new(),

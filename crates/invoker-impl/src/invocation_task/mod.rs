@@ -316,6 +316,9 @@ pub(super) struct InvocationTask<DMR> {
     invocation_target: InvocationTarget,
     limit_key: LimitKey<ReString>,
     idempotency_key: Option<ReString>,
+    /// Deployment tag of the invocation, read with its journal metadata. Its calls and sends
+    /// follow it.
+    deployment_tag: Option<ReString>,
     inactivity_timeout: Duration,
     abort_timeout: Duration,
     /// Whether the invoked handler allows eager suspension, resolved per attempt.
@@ -437,6 +440,7 @@ where
             action_token_bucket,
             limit_key,
             idempotency_key,
+            deployment_tag: None,
             max_awaited_future_depth,
             allow_protocol_v8,
         }
@@ -564,11 +568,13 @@ where
                 )
             } else {
                 // We can choose the freshest deployment for the latest revision
-                // of the registered service.
+                // of the registered service, on the route of the invocation's tag.
                 let deployment = shortcircuit!(
                     schemas
-                        .resolve_latest_deployment_for_service(
-                            self.invocation_target.service_name()
+                        .resolve_latest_deployment_for_service_with_tag(
+                            self.invocation_target.service_name(),
+                            journal_metadata.deployment_tag.as_deref(),
+                            journal_metadata.tag_fallback,
                         )
                         .ok_or(InvokerError::NoDeploymentForService)
                 );
@@ -626,6 +632,9 @@ where
         // The eager state size limit (a memory safety cap) always applies and comes solely from
         // the server config; the per-handler/service config only carries the eager/lazy *policy*.
         let state_preload_policy = invocation_attempt_options.state_preload_policy;
+
+        self.deployment_tag
+            .clone_from(&journal_metadata.deployment_tag);
 
         self.send_invoker_tx(InvocationTaskOutputInner::PinnedDeployment(
             PinnedDeployment::new(deployment.id, chosen_service_protocol_version),

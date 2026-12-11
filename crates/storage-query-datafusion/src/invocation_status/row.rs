@@ -99,6 +99,12 @@ pub(crate) fn append_invocation_status_row<'a>(
         row.fmt_limit_key(limit_key);
     }
 
+    if row.is_deployment_tag_defined()
+        && let Some(tag) = invocation_status.deployment_tag()?
+    {
+        row.deployment_tag(tag)
+    }
+
     if row.is_idempotency_key_defined()
         && let Some(key) = invocation_status.idempotency_key()?
     {

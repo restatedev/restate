@@ -36,5 +36,13 @@ define_table!(
     max_service_protocol_version: DataType::UInt32,
 
     /// List of service names registered by this deployment.
-    services: LargeUtf8List
+    services: LargeUtf8List,
+
+    /// The deployment tags that route new invocations of at least one of the deployment's
+    /// services to it. Since v1.8.2.
+    tags: LargeUtf8List,
+
+    /// Whether the deployment was drained: no route leads new invocations to it anymore,
+    /// while its invocations in flight keep running on it. Since v1.8.2.
+    draining: DataType::Boolean
 ));

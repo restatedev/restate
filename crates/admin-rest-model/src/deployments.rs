@@ -209,6 +209,16 @@ pub enum RegisterDeploymentRequest {
         /// `Authorization` placed in `additional_headers` passes through to the workload unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth: Option<HttpAuth>,
+
+        /// # Tag
+        ///
+        /// Deployment tag. If set, the requests to the ingress with the header
+        /// `x-restate-deployment-tag: <tag>` start their invocations on this deployment, and the
+        /// requests without the header keep going where they went. Registering an existing
+        /// deployment again with a tag binds the tag to it. Requires the server option
+        /// `experimental-enable-deployment-tags`. Since v1.8.2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
     },
     /// Register Lambda deployment request
     #[cfg_attr(feature = "schema", schema(title = "RegisterLambdaDeploymentRequest"))]
@@ -261,7 +271,25 @@ pub enum RegisterDeploymentRequest {
         /// `force` and `breaking` will be respected.
         #[serde(default = "restate_serde_util::default::bool::<false>")]
         dry_run: bool,
+
+        /// # Tag
+        ///
+        /// Deployment tag. If set, the requests to the ingress with the header
+        /// `x-restate-deployment-tag: <tag>` start their invocations on this deployment, and the
+        /// requests without the header keep going where they went. Registering an existing
+        /// deployment again with a tag binds the tag to it. Requires the server option
+        /// `experimental-enable-deployment-tags`. Since v1.8.2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
     },
+}
+
+impl RegisterDeploymentRequest {
+    pub fn tag(&self) -> Option<&str> {
+        match self {
+            Self::Http { tag, .. } | Self::Lambda { tag, .. } => tag.as_deref(),
+        }
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
@@ -330,7 +358,9 @@ pub struct BulkDeleteDeploymentsRequest {
     /// # Force
     ///
     /// If true, the deployments will be forcefully deleted. This might break in-flight
-    /// invocations, use with caution. Currently, only forced deletions are supported.
+    /// invocations, use with caution. Otherwise, only the deployments that no route leads new
+    /// invocations to, and that have no invocations in flight, are deleted. Deleting without
+    /// force requires Admin API v6.
     #[serde(default)]
     pub force: bool,
 }
@@ -343,6 +373,12 @@ pub struct BulkDeleteDeploymentsRequest {
 pub enum DeploymentDeletionFailureReason {
     /// The deployment doesn't exist.
     NotFound,
+    /// New invocations are still routed to the deployment, with or without a deployment tag.
+    /// Since v1.8.2.
+    Active,
+    /// The deployment still has invocations in flight, or was drained too recently to tell.
+    /// Since v1.8.2.
+    Draining,
     /// A reason added after this version, only produced when deserializing. Servers never send it,
     /// so it is left out of the OpenAPI document.
     #[serde(other, skip_serializing)]
@@ -487,6 +523,19 @@ pub struct HttpDeploymentResponse {
     /// Per-deployment authentication, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<HttpAuth>,
+    /// # Tags
+    ///
+    /// The deployment tags that route new invocations of at least one of the deployment's
+    /// services to it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+
+    /// # Draining
+    ///
+    /// If `true`, the deployment was drained: no route leads new invocations to it anymore,
+    /// while its invocations in flight keep running on it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 /// Deployment response for Lambda deployments
@@ -563,6 +612,19 @@ pub struct LambdaDeploymentResponse {
     /// List of configuration/deprecation information related to this deployment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub info: Vec<SchemaInfo>,
+    /// # Tags
+    ///
+    /// The deployment tags that route new invocations of at least one of the deployment's
+    /// services to it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+
+    /// # Draining
+    ///
+    /// If `true`, the deployment was drained: no route leads new invocations to it anymore,
+    /// while its invocations in flight keep running on it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 /// Registered deployment. The `type` field tells HTTP and Lambda deployments apart.
@@ -589,6 +651,22 @@ impl DeploymentResponse {
         match self {
             Self::Http(http) => http.id,
             Self::Lambda(lambda) => lambda.id,
+        }
+    }
+
+    /// The deployment tags that route new invocations to the deployment.
+    pub fn tags(&self) -> &[String] {
+        match self {
+            Self::Http(http) => &http.tags,
+            Self::Lambda(lambda) => &lambda.tags,
+        }
+    }
+
+    /// Whether the deployment was drained.
+    pub fn draining(&self) -> bool {
+        match self {
+            Self::Http(http) => http.draining,
+            Self::Lambda(lambda) => lambda.draining,
         }
     }
 }
@@ -675,6 +753,19 @@ pub struct HttpDetailedDeploymentResponse {
     /// Per-deployment authentication, if configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<HttpAuth>,
+    /// # Tags
+    ///
+    /// The deployment tags that route new invocations of at least one of the deployment's
+    /// services to it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+
+    /// # Draining
+    ///
+    /// If `true`, the deployment was drained: no route leads new invocations to it anymore,
+    /// while its invocations in flight keep running on it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 /// Detailed deployment response for Lambda deployments
@@ -751,6 +842,19 @@ pub struct LambdaDetailedDeploymentResponse {
     /// List of configuration/deprecation information related to this deployment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub info: Vec<SchemaInfo>,
+    /// # Tags
+    ///
+    /// The deployment tags that route new invocations of at least one of the deployment's
+    /// services to it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+
+    /// # Draining
+    ///
+    /// If `true`, the deployment was drained: no route leads new invocations to it anymore,
+    /// while its invocations in flight keep running on it. Since v1.8.2.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
 }
 
 /// Detailed information about a registered deployment, including the metadata of its services.
@@ -778,6 +882,22 @@ impl DetailedDeploymentResponse {
         match self {
             Self::Http(http) => http.id,
             Self::Lambda(lambda) => lambda.id,
+        }
+    }
+
+    /// The deployment tags that route new invocations to the deployment.
+    pub fn tags(&self) -> &[String] {
+        match self {
+            Self::Http(http) => &http.tags,
+            Self::Lambda(lambda) => &lambda.tags,
+        }
+    }
+
+    /// Whether the deployment was drained.
+    pub fn draining(&self) -> bool {
+        match self {
+            Self::Http(http) => http.draining,
+            Self::Lambda(lambda) => lambda.draining,
         }
     }
 }
@@ -885,6 +1005,8 @@ mod tests {
             services: vec![],
             info: vec![],
             auth: None,
+            tags: vec![],
+            draining: false,
         }
     }
 
@@ -905,6 +1027,8 @@ mod tests {
             sdk_version: None,
             services: vec![],
             info: vec![],
+            tags: vec![],
+            draining: false,
         }
     }
 
@@ -1035,6 +1159,8 @@ mod tests {
 
         let parse = |value| serde_json::from_value::<DeploymentDeletionFailureReason>(value);
         assert_eq!(parse(serde_json::json!("not_found")).unwrap(), NotFound);
+        assert_eq!(parse(serde_json::json!("active")).unwrap(), Active);
+        assert_eq!(parse(serde_json::json!("draining")).unwrap(), Draining);
         assert_eq!(
             parse(serde_json::json!("some_future_reason")).unwrap(),
             Unknown

@@ -33,7 +33,7 @@ use crate::promise::schema::SysPromiseTable;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::rules::schema::SysRulesTable;
 use crate::scheduler_status::schema::SysSchedulerTable;
-use crate::service::schema::SysServiceTable;
+use crate::service::schema::{SysServiceDeploymentTable, SysServiceTable};
 use crate::state::schema::StateTable;
 use crate::stats::{
     StatTable, SysDeploymentStatsTable, SysScopeStatsTable, SysServiceStatsTable,
@@ -57,6 +57,7 @@ pub(super) const SYS_INVOCATION_VIEW: &str = "CREATE VIEW restate.public.sys_inv
             ss.target_service_ty,
             ss.scope,
             ss.limit_key,
+            ss.deployment_tag,
             ss.idempotency_key,
             ss.invoked_by,
             ss.invoked_by_service_name,
@@ -120,8 +121,8 @@ pub(super) const SYS_INVOCATION_VIEW: &str = "CREATE VIEW restate.public.sys_inv
 ///
 /// Live tables are always registered. Their backend determines whether live rows are available;
 /// offline backends return empty live data for restored partitions, and a partition without a
-/// leader contributes no live rows. Without [`MetadataTables`],
-/// `sys_service`, `sys_deployment`, and `sys_rules` are absent from the catalog.
+/// leader contributes no live rows. Without [`MetadataTables`], `sys_service`,
+/// `sys_service_deployment`, `sys_deployment`, and `sys_rules` are absent from the catalog.
 pub struct UserTables<P, M = ()> {
     partition_selector: P,
     remote_scanner_manager: RemoteScannerManager,
@@ -182,6 +183,11 @@ where
             "public",
             "sys_service",
             SysServiceTable::create_provider(self.schemas.clone()),
+        )?;
+        inventory.add::<SysServiceDeploymentTable>(
+            "public",
+            "sys_service_deployment",
+            SysServiceDeploymentTable::create_provider(self.schemas.clone()),
         )?;
         inventory.add::<SysRulesTable>(
             "public",

@@ -37,6 +37,12 @@ define_schema! {
             max_service_protocol_version: u32 => DataType::UInt32,
             /// List of service names registered by this deployment.
             services: Vec<Option<ReString>> => LargeUtf8List,
+            /// The deployment tags that route new invocations of at least one of the deployment's
+            /// services to it. Since v1.8.2.
+            tags: Vec<Option<ReString>> => LargeUtf8List,
+            /// Whether the deployment was drained: no route leads new invocations to it anymore,
+            /// while its invocations in flight keep running on it. Since v1.8.2.
+            draining: bool => DataType::Boolean,
         }
     }
 }

@@ -70,6 +70,28 @@ pub trait AdminClientInterface {
         body: RegisterDeploymentRequest,
     ) -> impl Future<Output = reqwest::Result<Envelope<RegisterDeploymentResponse>>> + Send + 'static;
 
+    fn tag_deployment(
+        &self,
+        id: &str,
+        tag: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static;
+
+    fn untag_deployment(
+        &self,
+        id: &str,
+        tag: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static;
+
+    fn promote_deployment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static;
+
+    fn drain_deployment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static;
+
     fn cancel_invocation(
         &self,
         id: &str,
@@ -274,6 +296,44 @@ impl AdminClientInterface for AdminClient {
             body,
             self.request_timeout.max(DISCOVERY_REQUEST_TIMEOUT),
         )
+    }
+
+    fn tag_deployment(
+        &self,
+        id: &str,
+        tag: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static
+    {
+        let url = self.versioned_url(["deployments", id, "tags", tag]);
+        self.run(reqwest::Method::PUT, url)
+    }
+
+    fn untag_deployment(
+        &self,
+        id: &str,
+        tag: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static
+    {
+        let url = self.versioned_url(["deployments", id, "tags", tag]);
+        self.run(reqwest::Method::DELETE, url)
+    }
+
+    fn promote_deployment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static
+    {
+        let url = self.versioned_url(["deployments", id, "promote"]);
+        self.run(reqwest::Method::POST, url)
+    }
+
+    fn drain_deployment(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static
+    {
+        let url = self.versioned_url(["deployments", id, "drain"]);
+        self.run(reqwest::Method::POST, url)
     }
 
     fn cancel_invocation(

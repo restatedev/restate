@@ -9,8 +9,8 @@
 // by the Apache License, Version 2.0.
 
 use super::{
-    ActiveServiceRevision, DeliveryOptions, Deployment, Handler, KafkaCluster, Schema,
-    ServiceRevision,
+    ActiveServiceRevision, DeliveryOptions, Deployment, DeploymentRoutes, Handler, KafkaCluster,
+    Schema, ServiceRevision,
 };
 
 use crate::config::Configuration;
@@ -22,7 +22,7 @@ use crate::invocation::{
     InvocationTargetType, ServiceType, VirtualObjectHandlerType, WorkflowHandlerType,
 };
 use crate::schema::Redaction;
-use crate::schema::deployment::DeploymentType;
+use crate::schema::deployment::{DeploymentResolver, DeploymentType, TagFallback};
 use crate::schema::invocation_target::{
     BadInputContentType, InputRules, InputValidationRule, OnMaxAttempts, OutputContentTypeRule,
     OutputRules, StatePreloadPolicy,
@@ -70,6 +70,33 @@ pub enum AllowOrphanSubscriptions {
     No,
 }
 
+/// Which deployments a removal removes. The others are reported as active, or as rerouted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RemoveDeployments<'a> {
+    /// Every deployment, even the ones that new invocations are routed to.
+    Any,
+    /// The deployments that no deployment tag routes new invocations to.
+    Untagged,
+    /// The deployments that no route leads new invocations to, if none has since the caller
+    /// checked them: each one must still be unrouted since the time that
+    /// [`DeploymentRouting::unrouted_since`](crate::schema::deployment::DeploymentRouting::unrouted_since)
+    /// told the caller, `None` if it told none.
+    Inactive(&'a HashMap<DeploymentId, Option<MillisSinceEpoch>>),
+}
+
+/// A route of new invocations: without a deployment tag, or with a tag.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route<'a> {
+    Default,
+    Tag(&'a str),
+}
+
+impl<'a> Route<'a> {
+    fn from_tag(tag: Option<&'a str>) -> Self {
+        tag.map_or(Self::Default, Self::Tag)
+    }
+}
+
 #[derive(Debug, thiserror::Error, codederror::CodedError)]
 pub(in crate::schema) enum SchemaError {
     // Those are generic and used by all schema resources
@@ -114,6 +141,11 @@ pub(in crate::schema) enum ServiceError {
     )]
     #[code(restate_errors::META0006)]
     DifferentType(String),
+    #[error(
+        "the service '{0}' would have a different type than on deployment '{1}', which new invocations of the service are routed to too. All the deployments that new invocations of a service are routed to, with or without a deployment tag, must agree on its type."
+    )]
+    #[code(restate_errors::META0018)]
+    DifferentTypeAcrossTags(String, DeploymentId),
     #[error("the handler '{0}' input content-type is not valid: {1}")]
     #[code(unknown)]
     BadInputContentType(String, BadInputContentType),
@@ -226,6 +258,11 @@ pub(in crate::schema) enum DeploymentError {
     )]
     #[code(restate_errors::META0016)]
     DifferentSupportedProtocolVersions(RangeInclusive<i32>, RangeInclusive<i32>),
+    #[error(
+        "new invocations are still routed to the deployment '{0}'. Drain it, or remove its deployment tags, first"
+    )]
+    #[code(unknown)]
+    Active(DeploymentId),
 }
 
 /// Behavior when service type changes during update
@@ -260,6 +297,9 @@ pub(in crate::schema) struct AddDeploymentRequest {
     pub(in crate::schema) discovery_response: DiscoveryResponse,
     pub(in crate::schema) allow_breaking_changes: AllowBreakingChanges,
     pub(in crate::schema) overwrite: Overwrite,
+    /// The deployment tag to route the new invocations with this tag to the deployment. `None`
+    /// routes the new invocations without a tag to it.
+    pub(in crate::schema) tag: Option<String>,
 }
 
 /// Outcome of removing deployments.
@@ -269,6 +309,11 @@ pub struct DeleteDeploymentsResult {
     pub deleted: Vec<DeploymentId>,
     /// The deployments that don't exist.
     pub not_found: Vec<DeploymentId>,
+    /// The deployments that were not deleted, because new invocations are still routed to them.
+    pub active: Vec<DeploymentId>,
+    /// The deployments that were not deleted, because a route led new invocations to them again
+    /// since the caller checked them: invocations it didn't see may have started on them.
+    pub rerouted: Vec<DeploymentId>,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -276,6 +321,8 @@ pub enum AddDeploymentResult {
     Created,
     Unchanged,
     Overwritten,
+    /// The deployment existed already, and is now bound to the requested deployment tag.
+    Tagged,
 }
 
 #[derive(Debug, Clone)]
@@ -300,10 +347,19 @@ pub struct ModifyServiceRequest {
 /// Responsible for updating the provided [`Schema`] with new
 /// schema information. It makes sure that the version of schema information
 /// is incremented on changes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::schema) struct SchemaUpdater {
     schema: Schema,
     modified: bool,
+    /// When the update happens: when the deployments it registers are created, and since when
+    /// the ones it stops routing to are unrouted.
+    now: MillisSinceEpoch,
+}
+
+impl Default for SchemaUpdater {
+    fn default() -> Self {
+        Self::new(Schema::default())
+    }
 }
 
 impl SchemaUpdater {
@@ -329,6 +385,7 @@ impl SchemaUpdater {
         Self {
             schema,
             modified: false,
+            now: MillisSinceEpoch::now(),
         }
     }
 
@@ -348,10 +405,123 @@ impl SchemaUpdater {
         self.schema
     }
 
+    /// Whether an update changed the schema.
+    pub(in crate::schema) fn is_modified(&self) -> bool {
+        self.modified
+    }
+
     fn mark_updated(&mut self) {
-        self.schema.active_service_revisions =
-            ActiveServiceRevision::create_index(self.schema.deployments.values());
+        (
+            self.schema.active_service_revisions,
+            self.schema.tagged_service_revisions,
+        ) = ActiveServiceRevision::create_indexes(&self.schema.unindexed);
         self.modified = true;
+    }
+
+    /// The routes, set up from the latest revision of each service if the schema has none yet.
+    /// Must be called before changing the deployments, so that the routes are set up from the
+    /// revisions that new invocations are routed to before the change.
+    fn routes_mut(&mut self) -> &mut DeploymentRoutes {
+        let latest = &self.schema.active_service_revisions;
+        self.schema
+            .unindexed
+            .routes
+            .get_or_insert_with(|| DeploymentRoutes::from_latest_revisions(latest))
+    }
+
+    fn get_deployment(&self, deployment_id: DeploymentId) -> Result<&Deployment, SchemaError> {
+        self.schema
+            .deployments
+            .get(&deployment_id)
+            .ok_or_else(|| SchemaError::NotFound(format!("deployment with id '{deployment_id}'")))
+    }
+
+    /// The next revision of the service: higher than its revision on every deployment, so that no
+    /// two deployments hold the same revision, whether they are routed to or not.
+    fn next_service_revision(&self, service_name: &str) -> identifiers::ServiceRevision {
+        self.schema
+            .deployments
+            .values()
+            .filter_map(|deployment| deployment.services.get(service_name))
+            .map(|service| service.revision)
+            .max()
+            .map_or(1, |revision| revision.wrapping_add(1))
+    }
+
+    /// Fails if a route leads new invocations of one of the deployment's services to it, while
+    /// another route leads them to a revision of the service with another type, on another
+    /// deployment. The type of a service decides how its invocations are keyed and locked, so all
+    /// the routes of a service must agree on it. The indexes must be up to date.
+    fn check_service_types_across_routes(
+        &self,
+        deployment_id: DeploymentId,
+    ) -> Result<(), SchemaError> {
+        let routes = || {
+            self.schema.active_service_revisions.iter().chain(
+                self.schema
+                    .tagged_service_revisions
+                    .values()
+                    .flat_map(|services| services.iter()),
+            )
+        };
+        for (service_name, routed) in routes() {
+            if routed.deployment_id != deployment_id {
+                continue;
+            }
+            let ty = routed.service_revision.ty;
+            if let Some((_, other)) = routes().find(|(other_name, other)| {
+                *other_name == service_name
+                    && other.deployment_id != deployment_id
+                    && other.service_revision.ty != ty
+            }) {
+                return Err(SchemaError::Service(ServiceError::DifferentTypeAcrossTags(
+                    service_name.clone(),
+                    other.deployment_id,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Routes the new invocations of all the deployment's services on `route` to it. The
+    /// deployments it replaces that no route leads to anymore are superseded. Returns whether
+    /// that changed the routes.
+    fn route_to_deployment(&mut self, deployment_id: DeploymentId, route: Route<'_>) -> bool {
+        let services: Vec<_> = self
+            .schema
+            .deployments
+            .get(&deployment_id)
+            .map(|deployment| deployment.services.keys().cloned().collect())
+            .unwrap_or_default();
+        if services.is_empty() {
+            return false;
+        }
+
+        let now = self.now;
+        let materialized = self.schema.unindexed.routes.is_none();
+        let routes = self.routes_mut();
+        let services_routes = match route {
+            Route::Default => &mut routes.default,
+            Route::Tag(tag) => routes.tagged.entry(tag.to_owned()).or_default(),
+        };
+        let mut changed = materialized;
+        let mut displaced = Vec::new();
+        for service_name in services {
+            match services_routes.insert(service_name, deployment_id) {
+                Some(previous) if previous == deployment_id => {}
+                previous => {
+                    changed = true;
+                    displaced.extend(previous);
+                }
+            }
+        }
+        changed |= routes.drained.remove(&deployment_id).is_some();
+        changed |= routes.superseded.remove(&deployment_id).is_some();
+        if route == Route::Default {
+            changed |= routes.tag_only.remove(&deployment_id);
+        }
+        routes.record_superseded(displaced, now);
+        changed
     }
 
     pub(in crate::schema) fn add_deployment(
@@ -363,9 +533,11 @@ impl SchemaUpdater {
             discovery_response,
             allow_breaking_changes,
             overwrite,
+            tag,
         }: AddDeploymentRequest,
     ) -> Result<(AddDeploymentResult, DeploymentId), SchemaError> {
         let mut add_deployment_result = AddDeploymentResult::Created;
+        let route = Route::from_tag(tag.as_deref());
 
         let proposed_services: HashMap<_, _> = discovery_response
             .services
@@ -414,22 +586,43 @@ impl SchemaUpdater {
                 add_deployment_result = AddDeploymentResult::Overwritten;
                 *existing_deployment_id
             } else {
-                // Not going to perform any action here
-                return Ok((AddDeploymentResult::Unchanged, *existing_deployment_id));
+                let existing_deployment_id = *existing_deployment_id;
+                // Registering a deployment again with a tag routes the tag to it. Without a tag,
+                // nothing changes: promoting a deployment is an explicit operation.
+                if let Route::Tag(tag) = route
+                    && self.route_to_deployment(existing_deployment_id, Route::Tag(tag))
+                {
+                    self.mark_updated();
+                    self.check_service_types_across_routes(existing_deployment_id)?;
+                    return Ok((AddDeploymentResult::Tagged, existing_deployment_id));
+                }
+                return Ok((AddDeploymentResult::Unchanged, existing_deployment_id));
             }
         } else {
             DeploymentId::new()
         };
 
+        if route != Route::Default {
+            // Set up the routes before adding the deployment, so that the invocations without a
+            // tag keep going where they went.
+            self.routes_mut();
+        }
+
         let mut computed_services = HashMap::with_capacity(proposed_services.len());
 
         // Compute service schemas
         for (service_name, new_service) in proposed_services {
-            let previous_service_revision = self
-                .schema
-                .active_service_revisions
-                .get(&service_name)
-                .map(|revision| revision.service_revision.as_ref());
+            // A new revision is checked against the one it replaces on its route.
+            let previous_service_revision = match route {
+                Route::Default => self.schema.active_service_revisions.get(&service_name),
+                Route::Tag(tag) => self
+                    .schema
+                    .tagged_service_revisions
+                    .get(tag)
+                    .and_then(|services| services.get(&service_name))
+                    .or_else(|| self.schema.active_service_revisions.get(&service_name)),
+            }
+            .map(|revision| revision.service_revision.as_ref());
 
             // Validate changes with previous revision, if any
             if let Some(previous_service_revision) = previous_service_revision {
@@ -447,9 +640,7 @@ impl SchemaUpdater {
                 )?;
             }
 
-            let new_revision = previous_service_revision
-                .map(|old_svc| old_svc.revision.wrapping_add(1))
-                .unwrap_or(1);
+            let new_revision = self.next_service_revision(&service_name);
             let new_service_revision = self.create_service_revision(
                 &service_name,
                 new_service,
@@ -459,6 +650,20 @@ impl SchemaUpdater {
             )?;
             computed_services.insert(service_name.to_string(), Arc::new(new_service_revision));
         }
+
+        // The services that an overwritten deployment starts serving.
+        let added_services: Vec<_> = self
+            .schema
+            .deployments
+            .get(&deployment_id)
+            .map(|existing| {
+                computed_services
+                    .keys()
+                    .filter(|service_name| !existing.services.contains_key(*service_name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
 
         self.schema.unindexed.deployments.insert(
             deployment_id,
@@ -471,16 +676,57 @@ impl SchemaUpdater {
                 delivery_options: DeliveryOptions::new(additional_headers),
                 supported_protocol_versions: discovery_response.supported_protocol_versions,
                 sdk_version: discovery_response.sdk_version,
-                created_at: MillisSinceEpoch::now(),
+                created_at: self.now,
                 metadata,
                 services: computed_services,
                 limits: None,
             },
         );
 
+        if let Some(routes) = &mut self.schema.unindexed.routes {
+            if add_deployment_result == AddDeploymentResult::Created && route != Route::Default {
+                routes.tag_only.insert(deployment_id);
+            }
+            routes.route_added_services(deployment_id, &added_services, self.now);
+        }
+        // Without routes, the latest revisions are routed to, which the new deployment has.
+        if self.schema.routes.is_some() {
+            self.route_to_deployment(deployment_id, route);
+            self.prune_dangling_routes();
+        }
+
         self.mark_updated();
+        self.check_service_types_across_routes(deployment_id)?;
 
         Ok((add_deployment_result, deployment_id))
+    }
+
+    /// Removes the routes to services that their deployment doesn't have anymore, and the tags
+    /// without routes.
+    fn prune_dangling_routes(&mut self) {
+        let Some(routes) = &mut self.schema.unindexed.routes else {
+            return;
+        };
+        let deployments = &self.schema.unindexed.deployments;
+        let exists = |service_name: &String, deployment_id: &mut DeploymentId| {
+            deployments
+                .get(deployment_id)
+                .is_some_and(|deployment| deployment.services.contains_key(service_name))
+        };
+        routes.default.retain(exists);
+        for services in routes.tagged.values_mut() {
+            services.retain(exists);
+        }
+        routes.tagged.retain(|_, services| !services.is_empty());
+        routes
+            .drained
+            .retain(|deployment_id, _| deployments.contains_key(deployment_id));
+        routes
+            .superseded
+            .retain(|deployment_id, _| deployments.contains_key(deployment_id));
+        routes
+            .tag_only
+            .retain(|deployment_id| deployments.contains_key(deployment_id));
     }
 
     fn create_deployment_ty(
@@ -809,10 +1055,9 @@ impl SchemaUpdater {
                     )?;
                 }
 
-                let new_revision = match (existing_service_revision, previous_service_revision) {
-                    (Some(existing), _) => existing.revision,
-                    (None, Some(active)) => active.revision.wrapping_add(1),
-                    (None, None) => 1,
+                let new_revision = match existing_service_revision {
+                    Some(existing) => existing.revision,
+                    None => self.next_service_revision(&service_name),
                 };
                 let service_revision = self.create_service_revision(
                     &service_name,
@@ -842,6 +1087,12 @@ impl SchemaUpdater {
                 computed_services.insert(service_name, Arc::new(service_revision));
             }
 
+            let added_services: Vec<_> = computed_services
+                .keys()
+                .filter(|service_name| !existing_deployment.services.contains_key(*service_name))
+                .cloned()
+                .collect();
+
             self.schema.unindexed.deployments.insert(
                 deployment_id,
                 Deployment {
@@ -866,36 +1117,190 @@ impl SchemaUpdater {
                 },
             );
 
+            if let Some(routes) = &mut self.schema.unindexed.routes {
+                routes.route_added_services(deployment_id, &added_services, self.now);
+            }
+            self.prune_dangling_routes();
             self.mark_updated();
+            self.check_service_types_across_routes(deployment_id)?;
 
             Ok(())
         }
     }
 
-    /// Removes the given deployments. The active service revisions are rebuilt once, as that
-    /// scans all the remaining deployments.
+    /// Removes the given deployments, the ones that `which` allows. The active service revisions
+    /// are rebuilt once, as that scans all the remaining deployments.
+    ///
+    /// When a removed deployment received the new invocations without a tag of a service, they go
+    /// to the deployment with the latest revision of the service among the ones that the routes
+    /// without a tag may fall back to, if any: never one that was drained, that a tag routes to,
+    /// or that only tags have routed to. While tags route the service, only to a revision of the
+    /// same type as theirs.
     pub fn remove_deployments(
         &mut self,
         deployment_ids: impl IntoIterator<Item = DeploymentId>,
+        which: RemoveDeployments<'_>,
     ) -> DeleteDeploymentsResult {
         let mut result = DeleteDeploymentsResult::default();
         for deployment_id in deployment_ids {
-            if self
-                .schema
-                .unindexed
-                .deployments
-                .remove(&deployment_id)
-                .is_some()
-            {
-                result.deleted.push(deployment_id);
-            } else {
+            if !self.schema.deployments.contains_key(&deployment_id) {
                 result.not_found.push(deployment_id);
+                continue;
+            }
+            let routing = self.schema.get_deployment_routing(&deployment_id);
+            let removable = match which {
+                RemoveDeployments::Any => true,
+                RemoveDeployments::Untagged => routing.tags.is_empty(),
+                RemoveDeployments::Inactive(_) => !routing.is_active(),
+            };
+            if !removable {
+                result.active.push(deployment_id);
+            } else if let RemoveDeployments::Inactive(checked) = which
+                && checked.get(&deployment_id) != Some(&routing.unrouted_since())
+            {
+                result.rerouted.push(deployment_id);
+            } else {
+                self.schema.unindexed.deployments.remove(&deployment_id);
+                result.deleted.push(deployment_id);
             }
         }
-        if !result.deleted.is_empty() {
+        if result.deleted.is_empty() {
+            return result;
+        }
+
+        if let Some(routes) = &mut self.schema.unindexed.routes {
+            let deployments = &self.schema.unindexed.deployments;
+            let orphaned: Vec<_> = routes
+                .default
+                .iter()
+                .filter(|(_, deployment_id)| !deployments.contains_key(*deployment_id))
+                .map(|(service_name, _)| service_name.clone())
+                .collect();
+            for service_name in orphaned {
+                // The type of the service that the tags still route, see
+                // check_service_types_across_routes.
+                let tagged_ty = routes
+                    .tagged
+                    .values()
+                    .filter_map(|services| {
+                        deployments
+                            .get(services.get(&service_name)?)?
+                            .services
+                            .get(&service_name)
+                    })
+                    .map(|service| service.ty)
+                    .next();
+                let fallback = deployments
+                    .values()
+                    .filter(|deployment| routes.is_default_fallback(deployment.id))
+                    .filter_map(|deployment| {
+                        let service = deployment.services.get(&service_name)?;
+                        tagged_ty
+                            .is_none_or(|ty| ty == service.ty)
+                            .then_some((service.revision, deployment.id))
+                    })
+                    .max();
+                match fallback {
+                    Some((_, deployment_id)) => {
+                        routes.default.insert(service_name, deployment_id);
+                        routes.superseded.remove(&deployment_id);
+                    }
+                    None => {
+                        routes.default.remove(&service_name);
+                    }
+                }
+            }
+        }
+        self.prune_dangling_routes();
+        self.mark_updated();
+        result
+    }
+
+    /// Routes the new invocations with the tag to the deployment, for all its services.
+    pub(in crate::schema) fn tag_deployment(
+        &mut self,
+        deployment_id: DeploymentId,
+        tag: &str,
+    ) -> Result<(), SchemaError> {
+        self.get_deployment(deployment_id)?;
+        if self.route_to_deployment(deployment_id, Route::Tag(tag)) {
+            self.mark_updated();
+            self.check_service_types_across_routes(deployment_id)?;
+        }
+        Ok(())
+    }
+
+    /// Stops routing the new invocations with the tag to the deployment. A deployment that no
+    /// route leads to afterwards counts as drained since now.
+    pub(in crate::schema) fn untag_deployment(
+        &mut self,
+        deployment_id: DeploymentId,
+        tag: &str,
+    ) -> Result<(), SchemaError> {
+        self.get_deployment(deployment_id)?;
+        let now = self.now;
+        let Some(routes) = &mut self.schema.unindexed.routes else {
+            return Ok(());
+        };
+        let Some(services) = routes.tagged.get_mut(tag) else {
+            return Ok(());
+        };
+        let routed_services = services.len();
+        services.retain(|_, id| *id != deployment_id);
+        if services.len() == routed_services {
+            return Ok(());
+        }
+        if services.is_empty() {
+            routes.tagged.remove(tag);
+        }
+        if !routes.is_routed(deployment_id) {
+            routes.drained.entry(deployment_id).or_insert(now);
+        }
+        self.mark_updated();
+        Ok(())
+    }
+
+    /// Routes the new invocations without a tag to the deployment, for all its services. The
+    /// tags that route to the deployment keep doing so.
+    pub(in crate::schema) fn promote_deployment(
+        &mut self,
+        deployment_id: DeploymentId,
+    ) -> Result<(), SchemaError> {
+        self.get_deployment(deployment_id)?;
+        if self.route_to_deployment(deployment_id, Route::Default) {
+            self.mark_updated();
+            self.check_service_types_across_routes(deployment_id)?;
+        }
+        Ok(())
+    }
+
+    /// Stops routing new invocations to the deployment, with or without a tag. Its invocations
+    /// that started already keep running on it. The deployment counts as drained since no route
+    /// has led to it: since now, unless it was drained or superseded already.
+    pub(in crate::schema) fn drain_deployment(
+        &mut self,
+        deployment_id: DeploymentId,
+    ) -> Result<(), SchemaError> {
+        self.get_deployment(deployment_id)?;
+        let now = self.now;
+        let materialized = self.schema.unindexed.routes.is_none();
+        let routes = self.routes_mut();
+        let routed = routes.is_routed(deployment_id);
+        routes.default.retain(|_, id| *id != deployment_id);
+        for services in routes.tagged.values_mut() {
+            services.retain(|_, id| *id != deployment_id);
+        }
+        routes.tagged.retain(|_, services| !services.is_empty());
+        let newly_drained = !routes.drained.contains_key(&deployment_id);
+        let unrouted_since = routes.superseded.remove(&deployment_id).unwrap_or(now);
+        routes
+            .drained
+            .entry(deployment_id)
+            .or_insert(unrouted_since);
+        if materialized || routed || newly_drained {
             self.mark_updated();
         }
-        result
+        Ok(())
     }
 
     pub(in crate::schema) fn add_subscription(
@@ -1207,12 +1612,15 @@ impl SchemaUpdater {
         Ok(())
     }
 
+    /// Modifies the revision of the service that new invocations with the deployment tag `tag`
+    /// are routed to. That changes it on every route that leads to the same revision.
     pub(in crate::schema) fn modify_service(
         &mut self,
         name: &str,
+        tag: Option<&str>,
         modify_service_request: ModifyServiceRequest,
     ) -> Result<(), SchemaError> {
-        self.apply_change_to_active_service_revision(name, |svc| {
+        self.apply_change_to_active_service_revision(name, tag, |svc| {
             if let Some(new_public_value) = modify_service_request.public {
                 svc.public = new_public_value;
                 // Cleanup generated OpenAPI
@@ -1252,10 +1660,13 @@ impl SchemaUpdater {
     fn apply_change_to_active_service_revision(
         &mut self,
         svc_name: &str,
+        tag: Option<&str>,
         mutate: impl FnOnce(&mut ServiceRevision) -> Result<(), SchemaError>,
     ) -> Result<(), SchemaError> {
         // Find related deployment
-        let Some(active_service_revision) = self.schema.active_service_revisions.get_mut(svc_name)
+        let Some(active_service_revision) =
+            self.schema
+                .active_service_revision(svc_name, tag, TagFallback::None)
         else {
             return Ok(());
         };

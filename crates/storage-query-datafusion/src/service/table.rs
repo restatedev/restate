@@ -21,8 +21,10 @@ use tokio::sync::mpsc::Sender;
 use restate_types::live::Live;
 use restate_types::schema::service::{ServiceMetadata, ServiceMetadataResolver};
 
-use super::schema::{SysServiceBuilder, SysServiceTable};
-use crate::service::row::append_service_row;
+use super::schema::{
+    SysServiceBuilder, SysServiceDeploymentBuilder, SysServiceDeploymentTable, SysServiceTable,
+};
+use crate::service::row::{append_service_deployment_row, append_service_row};
 use crate::statistics::{SERVICE_ROW_ESTIMATE, TableStatisticsBuilder};
 use crate::table_providers::{GenericTableProvider, Scan};
 use crate::table_util::Builder;
@@ -92,5 +94,59 @@ async fn for_each_state(
     if !builder.empty() {
         let result = builder.finish();
         let _ = tx.send(result).await;
+    }
+}
+
+impl SysServiceDeploymentTable {
+    pub(crate) fn create_provider(
+        resolver: Live<impl ServiceMetadataResolver + Send + Sync + 'static>,
+    ) -> Arc<dyn TableProvider> {
+        let schema = SysServiceDeploymentBuilder::schema();
+        let statistics =
+            TableStatisticsBuilder::new(schema).with_num_rows_estimate(SERVICE_ROW_ESTIMATE);
+        Arc::new(
+            GenericTableProvider::new(
+                SysServiceDeploymentBuilder::schema(),
+                Arc::new(ServiceRoutesScanner(resolver)),
+            )
+            .with_statistics(statistics.build()),
+        )
+    }
+}
+
+#[derive(Clone, derive_more::Debug)]
+#[debug("ServiceRoutesScanner")]
+struct ServiceRoutesScanner<SMR>(Live<SMR>);
+
+impl<SMR: ServiceMetadataResolver + Sync + Send + 'static> Scan for ServiceRoutesScanner<SMR> {
+    fn scan(
+        &self,
+        projection: SchemaRef,
+        _filters: &[Expr],
+        batch_size: usize,
+        _limit: Option<usize>,
+    ) -> SendableRecordBatchStream {
+        let schema = projection.clone();
+        let mut stream_builder = RecordBatchReceiverStream::builder(projection, 16);
+        let tx = stream_builder.tx();
+
+        let rows = self.0.pinned().list_service_routes();
+        stream_builder.spawn(async move {
+            let mut builder = SysServiceDeploymentBuilder::new(schema);
+            for (tag, service) in rows {
+                append_service_deployment_row(&mut builder, tag, service);
+                if builder.num_rows() >= batch_size
+                    && tx.send(builder.finish_and_new()).await.is_err()
+                {
+                    // The consumer hung up; stop producing.
+                    return Ok(());
+                }
+            }
+            if !builder.empty() {
+                let _ = tx.send(builder.finish()).await;
+            }
+            Ok(())
+        });
+        stream_builder.build()
     }
 }

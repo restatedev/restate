@@ -53,7 +53,7 @@ use restate_types::journal_v2::{
 };
 use restate_types::live::{Live, LiveLoad};
 use restate_types::schema::deployment::DeploymentResolver;
-use restate_types::schema::invocation_target::InvocationTargetResolver;
+use restate_types::schema::invocation_target::{InvocationTargetResolver, RetryPolicyRevision};
 use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
 use restate_util_time::DurationExt;
@@ -588,9 +588,14 @@ where
         )
     )]
     fn handle_vqueue_invoke(&mut self, options: &InvokerOptions, mut command: VQueueInvokeCommand) {
+        // Until the invocation is pinned to a deployment, the retry policy of the revision that
+        // its deployment tag routes it to applies.
         let (mut retry_iter, on_max_attempts) =
             self.schemas.live_load().resolve_invocation_retry_policy(
-                None,
+                RetryPolicyRevision::Routed {
+                    deployment_tag: command.deployment_tag.as_deref(),
+                    fallback: command.tag_fallback,
+                },
                 command.invocation_target.service_name(),
                 command.invocation_target.handler_name(),
             );
@@ -1816,7 +1821,7 @@ mod tests {
     use restate_types::journal_v2::{Command, Encoder, Entry, OutputCommand, OutputResult};
     use restate_types::live::Constant;
     use restate_types::retries::{RetryIter, RetryPolicy};
-    use restate_types::schema::deployment::Deployment;
+    use restate_types::schema::deployment::{Deployment, TagFallback};
     use restate_types::schema::invocation_target::{
         InvocationAttemptOptions, InvocationTargetMetadata, OnMaxAttempts,
     };
@@ -1900,6 +1905,8 @@ mod tests {
                     invocation_target,
                     limit_key: LimitKey::None,
                     idempotency_key: None,
+                    deployment_tag: None,
+                    tag_fallback: TagFallback::None,
                 },
             )
         }
@@ -2082,7 +2089,7 @@ mod tests {
 
         fn resolve_invocation_retry_policy(
             &self,
-            _: Option<&DeploymentId>,
+            _: RetryPolicyRevision<'_>,
             _: impl AsRef<str>,
             _: impl AsRef<str>,
         ) -> (RetryIter<'static>, OnMaxAttempts) {
@@ -2169,6 +2176,8 @@ mod tests {
                 invocation_target,
                 LimitKey::None,
                 None,
+                None,
+                TagFallback::None,
             )
             .unwrap();
 
@@ -2697,6 +2706,106 @@ mod tests {
         );
     }
 
+    /// Until an invocation is pinned to a deployment, the retry policy of the revision that its
+    /// deployment tag routes it to applies.
+    #[test(restate_core::test(flavor = "local"))]
+    async fn retry_policy_follows_the_deployment_tag_until_pinned() {
+        #[derive(Clone)]
+        struct TaggedResolver;
+        impl InvocationTargetResolver for TaggedResolver {
+            fn resolve_latest_invocation_target(
+                &self,
+                _: impl AsRef<str>,
+                _: impl AsRef<str>,
+            ) -> Option<InvocationTargetMetadata> {
+                None
+            }
+            fn resolve_latest_service_type(&self, _: impl AsRef<str>) -> Option<ServiceType> {
+                None
+            }
+            fn resolve_invocation_attempt_options(
+                &self,
+                _: &DeploymentId,
+                _: impl AsRef<str>,
+                _: impl AsRef<str>,
+            ) -> Option<InvocationAttemptOptions> {
+                None
+            }
+            fn resolve_invocation_retry_policy(
+                &self,
+                revision: RetryPolicyRevision<'_>,
+                _: impl AsRef<str>,
+                _: impl AsRef<str>,
+            ) -> (RetryIter<'static>, OnMaxAttempts) {
+                // The revision of the release candidate kills where the others pause.
+                let on_max_attempts = match revision {
+                    RetryPolicyRevision::Routed {
+                        deployment_tag: Some("rc"),
+                        fallback: TagFallback::DefaultIfMissing,
+                    } => OnMaxAttempts::Kill,
+                    _ => OnMaxAttempts::Pause,
+                };
+                (
+                    RetryPolicy::fixed_delay(Duration::from_millis(1), Some(1)).into_iter(),
+                    on_max_attempts,
+                )
+            }
+        }
+
+        let invoker_options = InvokerOptionsBuilder::default()
+            .inactivity_timeout(FriendlyDuration::ZERO)
+            .abort_timeout(FriendlyDuration::ZERO)
+            .build()
+            .unwrap();
+        let invocation_id = InvocationId::mock_random();
+        let (_, _status_tx, mut effects_rx, mut service_inner) =
+            ServiceInner::mock((), TaggedResolver, EmptyStorageReader);
+        service_inner.handle_vqueue_invoke(
+            &invoker_options,
+            VQueueInvokeCommand {
+                qid: VQueueId::custom(invocation_id.partition_key(), invocation_id.to_string()),
+                permit: ReservedResources::new_empty(),
+                invocation_id,
+                fencing_token: 0,
+                invocation_target: InvocationTarget::mock_virtual_object(),
+                limit_key: LimitKey::None,
+                idempotency_key: None,
+                deployment_tag: Some(ReString::from_static("rc")),
+                tag_fallback: TagFallback::DefaultIfMissing,
+            },
+        );
+
+        // Both attempts fail before the invocation is pinned to a deployment.
+        for attempt in 0..2 {
+            if attempt > 0 {
+                service_inner.process_retry_timers(&invoker_options).await;
+            }
+            service_inner
+                .handle_invocation_task_failed(
+                    invocation_id,
+                    InvokerError::SdkV2(SdkInvocationErrorV2::unknown()),
+                    LocalMemoryPool::unlimited(),
+                    tokio::time::Instant::now(),
+                )
+                .await;
+            if attempt == 0 {
+                // A transient error event might be proposed.
+                let _ = effects_rx.try_recv();
+            }
+        }
+
+        let effect = effects_rx
+            .try_recv()
+            .expect("expected an effect once the attempts are exhausted");
+        assert_that!(
+            *effect.effect,
+            pat!(Effect {
+                invocation_id: eq(invocation_id),
+                kind: pat!(EffectKind::Failed(_))
+            })
+        );
+    }
+
     #[test(restate_core::test(flavor = "local", start_paused = true))]
     async fn retry_iter_updates_on_pinned_deployment_and_not_reset_on_same_dp() {
         use restate_types::service_protocol::ServiceProtocolVersion;
@@ -2728,16 +2837,16 @@ mod tests {
             }
             fn resolve_invocation_retry_policy(
                 &self,
-                deployment_id: Option<&DeploymentId>,
+                revision: RetryPolicyRevision<'_>,
                 _service_name: impl AsRef<str>,
                 _handler_name: impl AsRef<str>,
             ) -> (RetryIter<'static>, OnMaxAttempts) {
                 // Both cases max attempts = 2, but OnMaxAttempts switches
                 let iter = RetryPolicy::fixed_delay(std::time::Duration::from_millis(1), Some(2))
                     .into_iter();
-                match deployment_id {
-                    None => (iter, OnMaxAttempts::Pause),
-                    Some(_) => (iter, OnMaxAttempts::Kill),
+                match revision {
+                    RetryPolicyRevision::Routed { .. } => (iter, OnMaxAttempts::Pause),
+                    RetryPolicyRevision::Pinned(_) => (iter, OnMaxAttempts::Kill),
                 }
             }
         }
@@ -3198,6 +3307,8 @@ mod tests {
                     invocation_target: InvocationTarget::mock_service(),
                     limit_key,
                     idempotency_key: None,
+                    deployment_tag: None,
+                    tag_fallback: TagFallback::None,
                 },
             );
         };
@@ -3352,6 +3463,8 @@ mod tests {
                 invocation_target: InvocationTarget::mock_service(),
                 limit_key: LimitKey::None,
                 idempotency_key: None,
+                deployment_tag: None,
+                tag_fallback: TagFallback::None,
             },
         );
         let awaiting = || UnresolvedFuture::Single(NotificationId::CompletionId(1));

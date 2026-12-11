@@ -9,9 +9,10 @@
 // by the Apache License, Version 2.0.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use bytes::Bytes;
 use http::StatusCode;
+use serde::Deserialize;
 use tracing::{debug, warn};
 
 use restate_admin_rest_model::services::ListServicesResponse;
@@ -30,8 +31,29 @@ use restate_types::{Scope, schema};
 use restate_wal_protocol::v2;
 use restate_wal_protocol::v2::commands;
 
+use super::deployments::check_deployment_tags_supported;
 use super::error::*;
 use crate::state::AdminServiceState;
+
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+pub struct DeploymentTagParams {
+    /// Deployment tag. If set, the revision of the service that the tag routes new invocations
+    /// to, instead of the one that the invocations without a tag go to. Since v1.8.2.
+    pub tag: Option<String>,
+}
+
+impl DeploymentTagParams {
+    /// The deployment tag, validated.
+    pub(crate) fn validated(self) -> Result<Option<String>, MetaApiError> {
+        let Some(tag) = self.tag else {
+            return Ok(None);
+        };
+        schema::deployment::validate_deployment_tag(&tag)
+            .map_err(|err| MetaApiError::InvalidField("tag", err.to_string()))?;
+        check_deployment_tags_supported()?;
+        Ok(Some(tag))
+    }
+}
 
 /// List services
 ///
@@ -67,6 +89,7 @@ where
     tag = "service",
     params(
         ("service" = String, Path, description = "Fully qualified service name."),
+        DeploymentTagParams,
     ),
     responses(
         (status = 200, description = "Service metadata including type, revision, handlers, and configuration", body = ServiceMetadata),
@@ -76,13 +99,15 @@ where
 pub async fn get_service<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
+    Query(tag): Query<DeploymentTagParams>,
 ) -> Result<Json<ServiceMetadata>, MetaApiError>
 where
     Metadata: MetadataService,
 {
+    let tag = tag.validated()?;
     state
         .schema_registry
-        .get_service(&service_name)
+        .get_service(&service_name, tag.as_deref())
         .map(Into::into)
         .ok_or_else(|| MetaApiError::ServiceNotFound(service_name))
 }
@@ -97,6 +122,7 @@ where
     tag = "service",
     params(
         ("service" = String, Path, description = "Fully qualified service name."),
+        DeploymentTagParams,
     ),
     responses(
         (status = 200, description = "OpenAPI 3.1 specification document describing the service's API", body = serde_json::Value),
@@ -106,10 +132,12 @@ where
 pub async fn get_service_openapi<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
+    Query(tag): Query<DeploymentTagParams>,
 ) -> Result<Json<serde_json::Value>, MetaApiError>
 where
     Metadata: MetadataService,
 {
+    let tag = tag.validated()?;
     // TODO return correct vnd type
     // TODO accept content negotiation for yaml
     let ingress_address = TaskCenter::with_current(|tc| {
@@ -119,7 +147,7 @@ where
     });
     state
         .schema_registry
-        .get_service_openapi(&service_name, ingress_address)
+        .get_service_openapi(&service_name, tag.as_deref(), ingress_address)
         .map(Into::into)
         .ok_or_else(|| MetaApiError::ServiceNotFound(service_name))
 }
@@ -127,6 +155,7 @@ where
 /// Modify service configuration
 ///
 /// Updates the configuration of a registered service, such as public visibility, retention policies, and timeout settings.
+/// With `tag`, it updates the revision of the service that the deployment tag routes new invocations to.
 /// Note: Service re-discovery will update these settings based on the service endpoint configuration.
 #[utoipa::path(
     patch,
@@ -135,6 +164,7 @@ where
     tag = "service",
     params(
         ("service" = String, Path, description = "Fully qualified service name."),
+        DeploymentTagParams,
     ),
     responses(
         (status = 200, description = "Service configuration updated successfully", body = ServiceMetadata),
@@ -144,6 +174,7 @@ where
 pub async fn modify_service<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
+    Query(tag): Query<DeploymentTagParams>,
     Json(ModifyServiceRequest {
         public,
         idempotency_retention,
@@ -156,6 +187,7 @@ pub async fn modify_service<Metadata, Discovery, Telemetry, Invocations, Transpo
 where
     Metadata: MetadataService,
 {
+    let tag = tag.validated()?;
     let modify_request = schema::registry::ModifyServiceRequest {
         public,
         idempotency_retention,
@@ -173,12 +205,17 @@ where
         && modify_request.abort_timeout.is_none()
     {
         // No need to do anything
-        return get_service(State(state), Path(service_name)).await;
+        return get_service(
+            State(state),
+            Path(service_name),
+            Query(DeploymentTagParams { tag }),
+        )
+        .await;
     }
 
     let response = state
         .schema_registry
-        .modify_service(service_name, modify_request)
+        .modify_service(service_name, tag, modify_request)
         .await
         .inspect_err(|e| warn_it!(e))?;
 
@@ -217,9 +254,10 @@ where
     Metadata: MetadataService,
     Transport: TransportConnect,
 {
-    if let Some(svc) = state.schema_registry.get_service(&service_name) {
-        if !svc.ty.has_state() {
-            return Err(MetaApiError::UnsupportedOperation("modify state", svc.ty));
+    // The type of a service is the same on all routes, a service might only have tagged ones.
+    if let Some(ty) = state.schema_registry.get_any_service_type(&service_name) {
+        if !ty.has_state() {
+            return Err(MetaApiError::UnsupportedOperation("modify state", ty));
         }
     } else if new_state.is_empty() {
         // could be a deleted service; we still want to allow state to be cleared, so lets continue given that the new state is empty

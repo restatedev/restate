@@ -129,6 +129,10 @@ message IngestionDefaults {
     optional string key = 6;
     // Total headers size should not exceed a max of 2KiB (keys + values)
     map<string, string> headers = 8;
+    // Deployment tag that routes the invocations, and the calls and sends they
+    // make, to the deployments of the tag. Requires the server option
+    // `experimental-enable-deployment-tags`. Since v1.8.2
+    optional string deployment_tag = 14;
 }
 
 message IngestionInvocation {
@@ -181,6 +185,11 @@ message IngestionInvocation {
     optional string tracestate = 12;
 
     bytes payload = 13;
+
+    // Deployment tag that routes the invocation, and the calls and sends it
+    // makes, to the deployments of the tag. Requires the server option
+    // `experimental-enable-deployment-tags`. Since v1.8.2
+    optional string deployment_tag = 14;
 }
 
 message IngestionRequest {

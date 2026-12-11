@@ -21,6 +21,7 @@ use restate_types::invocation::{
     AttachInvocationRequest, InvocationQuery, InvocationTarget, PurgeInvocationRequest,
     SubmitNotificationSink,
 };
+use restate_types::schema::deployment::TagFallback;
 use restate_worker_api::invoker::Effect;
 
 use super::*;
@@ -123,6 +124,8 @@ async fn complete_already_completed_invocation() {
         &InvocationStatus::Completed(CompletedInvocation {
             vqueue_id: None,
             limit_key: LimitKey::None,
+            deployment_tag: None,
+            tag_fallback: TagFallback::None,
             invocation_target: invocation_target.clone(),
             created_using_restate_version: RestateVersion::current(),
             source: Source::Ingress(PartitionProcessorRpcRequestId::new()),

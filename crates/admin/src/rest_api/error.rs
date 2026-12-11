@@ -178,9 +178,9 @@ impl utoipa::IntoResponses for InvalidRequestBodyError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Graceful deployment deletion (force=false) is not yet supported")]
+#[error("Graceful deployment deletion (force=false) requires Admin API v6")]
 pub(crate) struct GracefulDeploymentDeletionNotSupportedError;
-impl_meta_api_error!(GracefulDeploymentDeletionNotSupportedError: NOT_IMPLEMENTED "Not implemented. Graceful deployment deletion (force=false) is not yet supported.");
+impl_meta_api_error!(GracefulDeploymentDeletionNotSupportedError: NOT_IMPLEMENTED "Not implemented. Graceful deployment deletion (force=false) requires Admin API v6.");
 
 #[derive(Debug, thiserror::Error)]
 #[error("The requested invocation '{0}' does not exist")]
@@ -332,6 +332,8 @@ pub enum MetaApiError {
     Internal(String),
     #[error("Conflict: {0}")]
     Conflict(String),
+    #[error("Unavailable: {0}")]
+    Unavailable(String),
     #[error("PUT deployment is deprecated, use PATCH instead")]
     DeprecatedPutDeployment,
     #[error("bad scope: {0}")]
@@ -351,6 +353,7 @@ impl IntoResponse for MetaApiError {
             | MetaApiError::BadScope(_) => StatusCode::BAD_REQUEST,
             MetaApiError::Schema(error) => error.status_code(),
             MetaApiError::Conflict(_) => StatusCode::CONFLICT,
+            MetaApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             MetaApiError::DeprecatedPutDeployment => StatusCode::METHOD_NOT_ALLOWED,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -396,6 +399,10 @@ impl utoipa::IntoResponses for MetaApiError {
             "500".to_string(),
             RefOr::Ref(Ref::from_response_name("InternalServerError")),
         );
+        responses.insert(
+            "503".to_string(),
+            RefOr::Ref(Ref::from_response_name("ServiceUnavailable")),
+        );
         responses
     }
 }
@@ -429,6 +436,10 @@ pub mod meta_api_error {
     /// Internal server error
     #[derive(utoipa::ToResponse)]
     pub struct InternalServerError(super::ErrorDescriptionResponse);
+
+    /// Service unavailable
+    #[derive(utoipa::ToResponse)]
+    pub struct ServiceUnavailable(super::ErrorDescriptionResponse);
 }
 
 impl From<ShutdownError> for MetaApiError {

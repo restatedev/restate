@@ -84,6 +84,13 @@ pub trait PartitionFeatures {
         self.has_feature(PartitionFeatureChange::RetireJournalV1)
     }
 
+    /// Whether new invocations record their deployment tag.
+    ///
+    /// *Since v1.8.2*
+    fn is_deployment_tags_enabled(&self) -> bool {
+        self.has_feature(PartitionFeatureChange::EnableDeploymentTags)
+    }
+
     /// Whether vqueue entries record their lifecycle more precisely: every run of an entry
     /// records `started`, and an invocation's entry enters Finished at the invocation's
     /// completion time.

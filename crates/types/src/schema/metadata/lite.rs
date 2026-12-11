@@ -41,6 +41,9 @@ pub struct SchemaUnindexedLite {
     // TODO(v1.10): Remove together with `SchemaUnindexed::bilrost_encoded`.
     #[bilrost(tag(5))]
     pub(super) bilrost_encoded: bool,
+    // See `SchemaUnindexed::routes`. The partition processors resolve deployments on it.
+    #[bilrost(tag(6))]
+    pub(super) routes: Option<DeploymentRoutes>,
 }
 
 impl SchemaUnindexedLite {
@@ -66,6 +69,7 @@ impl SchemaUnindexedLite {
             subscriptions,
             kafka_clusters,
             bilrost_encoded,
+            routes,
         }: &SchemaUnindexed,
     ) -> Self {
         Self {
@@ -77,6 +81,7 @@ impl SchemaUnindexedLite {
             subscriptions: subscriptions.clone(),
             kafka_clusters: kafka_clusters.clone(),
             bilrost_encoded: *bilrost_encoded,
+            routes: routes.clone(),
         }
     }
 
@@ -99,6 +104,7 @@ impl From<SchemaUnindexedLite> for SchemaUnindexed {
             subscriptions,
             kafka_clusters,
             bilrost_encoded,
+            routes,
         }: SchemaUnindexedLite,
     ) -> Self {
         Self {
@@ -110,6 +116,7 @@ impl From<SchemaUnindexedLite> for SchemaUnindexed {
             subscriptions,
             kafka_clusters,
             bilrost_encoded,
+            routes,
         }
     }
 }

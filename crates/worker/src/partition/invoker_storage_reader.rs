@@ -191,14 +191,17 @@ impl InvocationReaderTransaction for InvokerStorageReaderTransaction<'_> {
                 JournalKind::V1
             };
 
-            Ok(Some(JournalMetadata::new(
-                invoked_status.journal_metadata.length,
-                invoked_status.journal_metadata.span_context,
-                invoked_status.pinned_deployment,
-                invoked_status.timestamps.modification_time(),
-                random_seed,
-                journal_kind,
-            )))
+            Ok(Some(
+                JournalMetadata::new(
+                    invoked_status.journal_metadata.length,
+                    invoked_status.journal_metadata.span_context,
+                    invoked_status.pinned_deployment,
+                    invoked_status.timestamps.modification_time(),
+                    random_seed,
+                    journal_kind,
+                )
+                .with_deployment_tag(invoked_status.deployment_tag, invoked_status.tag_fallback),
+            ))
         } else {
             Ok(None)
         }

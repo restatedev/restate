@@ -14,6 +14,7 @@ use anyhow::Result;
 use cling::prelude::*;
 
 use restate_admin_rest_model::deployments::ServiceNameRevPair;
+use restate_admin_rest_model::version::AdminApiVersion;
 use restate_cli_util::ui::watcher::Watch;
 use restate_types::schema::service::ServiceMetadata;
 
@@ -22,7 +23,7 @@ use crate::clients::datafusion_helpers::count_deployment_active_inv_by_method;
 use crate::clients::{AdminClient, AdminClientInterface, Deployment};
 use crate::ui::deployments::{
     active_invocations_field, calculate_deployment_status, deployment_info_fields,
-    deployment_status_field, latest_service, service_item,
+    deployment_status_field, deployment_tags_field, service_item,
 };
 use crate::ui::fmt::{Field, Formatter, IfEmpty, OutputFormatter};
 use crate::ui::service_handlers::handler_description;
@@ -70,6 +71,8 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
         .into_body()
         .await?;
 
+    let tags =
+        (client.admin_api_version >= AdminApiVersion::V6).then(|| deployment.tags().to_vec());
     let (deployment_id, deployment, services) =
         Deployment::from_detailed_deployment_response(deployment);
 
@@ -87,6 +90,7 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
         Field::new(deployment_id.to_string()),
     )];
     deployment_fields.extend(deployment_info_fields(&deployment));
+    deployment_fields.extend(deployment_tags_field(tags.as_deref().unwrap_or_default()));
 
     if opts.extra {
         let total_active_inv = active_inv.iter().flatten().map(|x| x.inv_count).sum();
@@ -102,6 +106,7 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
         let status = calculate_deployment_status(
             &deployment_id,
             &service_rev_pairs,
+            tags.as_deref(),
             total_active_inv,
             &latest_services,
         );
@@ -120,11 +125,8 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
     f.title("🤖", "Services");
     let mut items = f.start_items("services");
     for service in &services {
-        let Some(latest_service) = latest_service(&latest_services, service) else {
-            continue;
-        };
         let mut item = items.item();
-        service_item(&mut item, service, latest_service);
+        service_item(&mut item, service, &latest_services);
 
         let mut handlers: Vec<_> = service.handlers.values().collect();
         handlers.sort_by(|a, b| a.name.cmp(&b.name));

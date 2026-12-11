@@ -85,6 +85,7 @@ pub mod registry;
 pub mod rules;
 pub mod scheduler;
 pub mod service;
+pub mod service_deployment;
 pub mod state;
 pub mod stats;
 pub mod user_limits;

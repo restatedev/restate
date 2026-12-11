@@ -23,6 +23,7 @@ use restate_admin_rest_model::deployments::{
     ServiceNameRevPair,
 };
 use restate_admin_rest_model::invocations::BATCH_OPERATION_MAX_SIZE;
+use restate_admin_rest_model::version::AdminApiVersion;
 use restate_cli_util::ui::stylesheet::Style;
 use restate_cli_util::{CliContext, c_eprintln, c_println, c_success, exit};
 use restate_types::identifiers::DeploymentId;
@@ -34,7 +35,7 @@ use crate::clients::{AdminClient, AdminClientInterface, DataFusionHttpClient, De
 use crate::error::RestateCliError;
 use crate::ui::deployments::{
     DeploymentStatus, active_invocations_field, calculate_deployment_status,
-    deployment_info_fields, deployment_status_field, latest_service, service_item,
+    deployment_info_fields, deployment_status_field, deployment_tags_field, service_item,
 };
 use crate::ui::fmt::{
     DryRun, Field, Formatter, IfEmpty, IncludeFormatting, Outcome, OutputFormatter,
@@ -42,11 +43,13 @@ use crate::ui::fmt::{
 
 /// Remove drained deployments
 ///
-/// A deployment is drained when newer deployments serve the latest revision of all its
-/// services, and none of its invocations are still in flight (invocations keep running on the
-/// deployment they started on). Check with `restate deployments describe <id> --extra`.
-/// Removing a deployment that isn't drained is refused unless --force. Several deployments
-/// can be removed at once, confirming them together.
+/// A deployment is drained when no new invocations are routed to it anymore (newer
+/// deployments serve the latest revision of all its services, no deployment tag routes to it,
+/// or it was drained with `restate deployments drain`), and none of its invocations are still
+/// in flight (invocations keep running on the deployment they started on). Check with
+/// `restate deployments describe <id> --extra`. Removing a deployment that isn't drained is
+/// refused unless --force, by the server too since Restate v1.8.2. Several deployments can be
+/// removed at once, confirming them together.
 #[derive(Run, Parser, Collect, Clone)]
 #[clap(visible_alias = "rm")]
 #[cling(run = "run_remove")]
@@ -81,6 +84,8 @@ struct Inspected {
     deployment_id: DeploymentId,
     deployment: Deployment,
     services: Vec<ServiceMetadata>,
+    /// The deployment tags that route to the deployment.
+    tags: Vec<String>,
     status: DeploymentStatus,
     total_active_inv: i64,
 }
@@ -96,6 +101,9 @@ async fn inspect(
         .await?
         .into_body()
         .await?;
+    // Servers before Admin API v6 don't tell the deployment tags.
+    let tags =
+        (client.admin_api_version >= AdminApiVersion::V6).then(|| deployment.tags().to_vec());
     let (deployment_id, deployment, services) =
         Deployment::from_detailed_deployment_response(deployment);
     let service_rev_pairs: Vec<_> = services
@@ -108,6 +116,7 @@ async fn inspect(
     let status = calculate_deployment_status(
         &deployment_id,
         &service_rev_pairs,
+        tags.as_deref(),
         total_active_inv,
         latest_services,
     );
@@ -116,6 +125,7 @@ async fn inspect(
         deployment_id,
         deployment,
         services,
+        tags: tags.unwrap_or_default(),
         status,
         total_active_inv,
     })
@@ -126,11 +136,18 @@ impl Inspected {
     fn risk(&self) -> Option<String> {
         let Self {
             deployment_id,
+            tags,
             status,
             total_active_inv,
             ..
         } = self;
         match status {
+            DeploymentStatus::Active if !tags.is_empty() => Some(format!(
+                "Deployment {deployment_id} is still Active. The deployment tags [{}] route new \
+                 invocations to it. Removing this deployment will cause those invocations to \
+                 fail. Untag or drain it first.",
+                tags.join(", ")
+            )),
             DeploymentStatus::Active => Some(format!(
                 "Deployment {deployment_id} is still Active. This means that it hosts the latest \
                  revision of some of your services as indicated above. Removing this deployment \
@@ -155,6 +172,7 @@ impl Inspected {
         let mut deployment_fields =
             vec![("deployment_id".to_owned(), Field::new(self.deployment_id))];
         deployment_fields.extend(deployment_info_fields(&self.deployment));
+        deployment_fields.extend(deployment_tags_field(&self.tags));
         deployment_fields.push(("status".to_owned(), deployment_status_field(self.status)));
         deployment_fields.push((
             "active_invocations".to_owned(),
@@ -165,11 +183,8 @@ impl Inspected {
         f.title("🤖", "Services");
         let mut items = f.start_items("services");
         for service in &self.services {
-            let Some(latest_service) = latest_service(latest_services, service) else {
-                continue;
-            };
             let mut item = items.item();
-            service_item(&mut item, service, latest_service);
+            service_item(&mut item, service, latest_services);
             item.finish()?;
         }
         items.finish();
@@ -254,8 +269,10 @@ pub async fn run_remove(State(env): State<CliEnv>, opts: &Remove) -> Result<()> 
         "Are you sure you want to remove these deployments?",
     )?;
 
-    //TODO: Use opts.force when the server implements the false + validation case!
-    let failed = remove_deployments(&client, &deployments, true).await;
+    // Since Admin API v6, the server checks again that the deployments are drained, atomically.
+    // Older servers only remove with force.
+    let force = opts.force || client.admin_api_version < AdminApiVersion::V6;
+    let failed = remove_deployments(&client, &deployments, force).await;
 
     // One row per deployment: `removed`, or why it wasn't.
     let failures: HashMap<_, _> = failed.iter().map(|f| (f.deployment_id, f)).collect();
@@ -332,6 +349,8 @@ impl From<FailedDeploymentDeletion> for NotRemoved {
             deployment_id: failure.deployment_id,
             outcome: match failure.reason {
                 DeploymentDeletionFailureReason::NotFound => "not_found",
+                DeploymentDeletionFailureReason::Active => "active",
+                DeploymentDeletionFailureReason::Draining => "draining",
                 DeploymentDeletionFailureReason::Unknown => "failed",
             },
             error: Some(failure.error.into()),

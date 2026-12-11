@@ -25,6 +25,7 @@ use crate::invocation::{
     InvocationRetention, InvocationTargetType, ServiceType, WorkflowHandlerType,
 };
 use crate::retries::RetryIter;
+use crate::schema::deployment::TagFallback;
 
 pub const DEFAULT_IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(60 * 60 * 24);
 pub const DEFAULT_WORKFLOW_COMPLETION_RETENTION: Duration = Duration::from_secs(60 * 60 * 24);
@@ -45,6 +46,57 @@ pub trait InvocationTargetResolver {
     /// Resolve latest service type, for the given service name
     fn resolve_latest_service_type(&self, service_name: impl AsRef<str>) -> Option<ServiceType>;
 
+    /// Like [`Self::resolve_latest_invocation_target`], for an invocation whose revision isn't
+    /// known, such as one whose output is requested: the revision that new invocations without a
+    /// deployment tag are routed to, else the latest one that a tag routes them to, else the
+    /// latest one of any deployment, such as a drained one, that has the handler.
+    fn resolve_any_invocation_target(
+        &self,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<InvocationTargetMetadata> {
+        self.resolve_latest_invocation_target(service_name, handler_name)
+    }
+
+    /// Like [`Self::resolve_latest_invocation_target`], for a new invocation with the deployment
+    /// tag `tag`.
+    fn resolve_latest_invocation_target_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<InvocationTargetMetadata> {
+        match (tag, fallback) {
+            (None, _) | (Some(_), TagFallback::DefaultIfMissing) => {
+                self.resolve_latest_invocation_target(service_name, handler_name)
+            }
+            (Some(_), TagFallback::None) => None,
+        }
+    }
+
+    /// Like [`Self::resolve_latest_service_type`], for a new invocation with the deployment tag
+    /// `tag`.
+    fn resolve_service_type_with_tag(
+        &self,
+        service_name: impl AsRef<str>,
+        tag: Option<&str>,
+        fallback: TagFallback,
+    ) -> Option<ServiceType> {
+        match (tag, fallback) {
+            (None, _) | (Some(_), TagFallback::DefaultIfMissing) => {
+                self.resolve_latest_service_type(service_name)
+            }
+            (Some(_), TagFallback::None) => None,
+        }
+    }
+
+    /// Resolves the type of the service on any route, with or without a tag. The type of a
+    /// service is the same on all routes.
+    fn resolve_any_service_type(&self, service_name: impl AsRef<str>) -> Option<ServiceType> {
+        self.resolve_latest_service_type(service_name)
+    }
+
     /// Resolve attempt options
     fn resolve_invocation_attempt_options(
         &self,
@@ -57,13 +109,26 @@ pub trait InvocationTargetResolver {
     ///
     /// This will apply all the different levels of configuration, from more granular handler level configuration up to restate-server configuration file.
     ///
-    /// If deployment id is not provided, the last service/handler configuration will be applied instead.
+    /// The service/handler configuration comes from the `revision` of the service.
     fn resolve_invocation_retry_policy(
         &self,
-        deployment_id: Option<&DeploymentId>,
+        revision: RetryPolicyRevision<'_>,
         service_name: impl AsRef<str>,
         handler_name: impl AsRef<str>,
     ) -> (RetryIter<'static>, OnMaxAttempts);
+}
+
+/// The revision of the service that the retry policy of an invocation comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryPolicyRevision<'a> {
+    /// The revision on the deployment that the invocation is pinned to.
+    Pinned(&'a DeploymentId),
+    /// For an invocation that isn't pinned yet, the revision that a new invocation with the
+    /// deployment tag is routed to.
+    Routed {
+        deployment_tag: Option<&'a str>,
+        fallback: TagFallback,
+    },
 }
 
 #[derive(
@@ -638,7 +703,7 @@ pub mod test_util {
 
         fn resolve_invocation_retry_policy(
             &self,
-            _: Option<&DeploymentId>,
+            _: RetryPolicyRevision<'_>,
             _: impl AsRef<str>,
             _: impl AsRef<str>,
         ) -> (RetryIter<'static>, OnMaxAttempts) {

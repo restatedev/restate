@@ -20,7 +20,8 @@ use restate_storage_query_api::tables::{
     nodes::Nodes, partition_features::PartitionFeatures,
     partition_replica_set::PartitionReplicaSet, partition_state::PartitionState,
     partitions::Partitions, promise::Promise, registry::Registry, rules::Rules,
-    scheduler::Scheduler, service::Service, state::State, vqueue_entry_status::VqueueEntryStatus,
+    scheduler::Scheduler, service::Service, service_deployment::ServiceDeployment, state::State,
+    vqueue_entry_status::VqueueEntryStatus,
 };
 
 pub use restate_storage_query_api::schema::rows::TableColumn;
@@ -68,6 +69,7 @@ pub const ALL_TABLE_DOCS: &[StaticTableDocs] = &[
     table_docs!(Rules),
     table_docs!(Scheduler),
     table_docs!(Service),
+    table_docs!(ServiceDeployment),
     table_docs!(State),
     table_docs!(VqueueEntryStatus),
     table_docs!(DeploymentStats),

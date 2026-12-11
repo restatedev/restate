@@ -56,7 +56,9 @@ use restate_types::partitions::PartitionFeatureChange;
 use restate_types::protobuf::cluster::DetailedRunMode;
 use restate_types::schema::Schema;
 use restate_types::storage::{StorageDecodeError, StorageEncodeError};
-use restate_types::{GenerationalNodeId, RESTATE_VERSION_1_9_0, SemanticRestateVersion};
+use restate_types::{
+    GenerationalNodeId, RESTATE_VERSION_1_8_2, RESTATE_VERSION_1_9_0, SemanticRestateVersion,
+};
 use restate_util_string::format_restring;
 use restate_util_time::DurationExt;
 use restate_vqueues::context::{HasVQueues, HasVQueuesMut};
@@ -648,6 +650,12 @@ where
                 feature_changes.push(PartitionFeatureChange::EnableInvocationStatusOutputBlob);
             }
 
+            // A leader elected before all workers run v1.8.2 proposes it later, see
+            // LeaderState::maybe_enable_deployment_tags.
+            if should_enable_deployment_tags(config, processor.fsm().features()) {
+                feature_changes.push(PartitionFeatureChange::EnableDeploymentTags);
+            }
+
             // Its barrier arm runs after the ones above, such as the vqueues migration.
             if (on_by_default_from_1_9 || config.common.experimental.is_retire_journal_v1_enabled())
                 && !processor.fsm().features().is_journal_v1_retired()
@@ -969,6 +977,21 @@ where
         Ok(())
     }
 
+    /// Lets a leader that was elected before every worker ran v1.8.2 propose that the partition
+    /// records deployment tags, once they do.
+    pub fn maybe_enable_deployment_tags(
+        &mut self,
+        processor: &impl Processor,
+        config: &Configuration,
+    ) -> Result<(), Error> {
+        if let State::Leader(leader_state) = &mut self.state
+            && should_enable_deployment_tags(config, processor.fsm().features())
+        {
+            leader_state.propose_deployment_tags(processor)?;
+        }
+        Ok(())
+    }
+
     /// Runs the leadership state tasks. This depends on the current state value:
     ///
     /// * Follower: Nothing to do
@@ -1064,6 +1087,19 @@ impl<T> LeadershipState<T> {
             }
         }
     }
+}
+
+/// Whether a leader should propose that the partition records the deployment tag of new
+/// invocations. Every replica must record it from the same log position on, and replicas may run
+/// on any worker: with the option enabled, once every worker, disabled ones included, runs v1.8.2
+/// or newer.
+fn should_enable_deployment_tags(config: &Configuration, features: impl PartitionFeatures) -> bool {
+    config.common.experimental.is_deployment_tags_enabled()
+        && !features.is_deployment_tags_enabled()
+        && Metadata::with_current(|m| {
+            m.nodes_config_ref()
+                .all_workers_including_disabled_run_at_least(&RESTATE_VERSION_1_8_2)
+        })
 }
 
 #[derive(Debug, derive_more::From)]
@@ -1346,6 +1382,144 @@ mod tests {
         Ok(())
     }
 
+    /// A leader elected while a worker still runs v1.8.1 doesn't propose that the partition
+    /// records deployment tags, but proposes it once every worker runs v1.8.2, and only once.
+    #[test(restate_core::test(flavor = "local"))]
+    async fn leader_proposes_deployment_tags_once_every_worker_is_upgraded()
+    -> googletest::Result<()> {
+        use restate_bifrost::LogReadStream;
+        use restate_types::RestateVersion;
+        use restate_types::nodes_config::{NodeConfig, Role};
+
+        let mut config = Configuration::default();
+        config.common.experimental.set_deployment_tags(true);
+        restate_types::config::set_current_config(config);
+
+        let env = TestCoreEnv::create_with_single_node(0, 0).await;
+        let metadata = env.metadata.clone();
+        let metadata_writer = env.metadata_writer.clone();
+        let set_worker_version = async |version: &str| {
+            let mut nodes = metadata.nodes_config_snapshot().as_ref().clone();
+            nodes.upsert_node(
+                NodeConfig::builder()
+                    .name("worker".to_owned())
+                    .current_generation(GenerationalNodeId::new(1, 1))
+                    .address("unix:/run/f.sock".parse().unwrap())
+                    .roles(Role::Worker.into())
+                    .binary_version(RestateVersion::new(version.to_owned()))
+                    .build(),
+            );
+            nodes.increment_version();
+            metadata_writer.update(Arc::new(nodes)).await.unwrap();
+        };
+        set_worker_version("1.8.1").await;
+
+        RocksDbManager::init();
+        let bifrost = Bifrost::init_in_memory(env.metadata_writer).await;
+        let replica_set_states = PartitionReplicaSetStates::default();
+        let partition_store_manager = PartitionStoreManager::create(true).await?;
+        let ingress = IngestionClient::new(
+            "testing",
+            env.networking.clone(),
+            env.metadata.updateable_partition_table(),
+            PartitionRouting::new(replica_set_states.clone(), TaskCenter::current()),
+            NonZeroUsize::new(10 * 1024 * 1024).unwrap(),
+            SessionOptions::default(),
+        );
+        let mut node_ctx = NodeContext::new(
+            NODE_ID,
+            Configuration::live(),
+            replica_set_states,
+            RuleBookCacheHandle::detached(),
+            bifrost.clone(),
+            InvokerCapacity::new_unlimited(),
+            PartitionLeaderHandlesRegistry::default(),
+        );
+        let mut partition_store = partition_store_manager.open(&PARTITION, None).await?;
+        let mut ctx = ProcessorRawContext::new(Arc::new(PARTITION), PersistedFeatures::default());
+        let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();
+        let mut state = LeadershipState::new(PARTITION_ID, ingress, leader_query_tx);
+        state
+            .run_for_leader(
+                &mut ctx,
+                &node_ctx,
+                Box::new(LeadershipInfo {
+                    version: Version::MIN,
+                    leader_epoch: LeaderEpoch::from(1),
+                    current_config: PartitionConfiguration::default().into(),
+                    next_config: None,
+                }),
+            )
+            .await?;
+
+        let mut reader = bifrost
+            .create_reader(PARTITION_ID.into(), KeyFilter::Any, Lsn::OLDEST, Lsn::MAX)
+            .expect("valid reader");
+        async fn next_barrier(reader: &mut LogReadStream) -> commands::VersionBarrierCommand {
+            reader
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .try_decode::<Envelope<Raw>>()
+                .unwrap()
+                .unwrap()
+                .into_typed::<VersionBarrierCommand>()
+                .into_inner()
+                .unwrap()
+        }
+        let announce_leader: commands::AnnounceLeaderCommand = reader
+            .next()
+            .await
+            .unwrap()?
+            .try_decode::<Envelope<Raw>>()
+            .unwrap()?
+            .into_typed::<AnnounceLeaderCommand>()
+            .into_inner()
+            .unwrap();
+        state
+            .on_announce_leader(
+                &mut node_ctx,
+                &mut ctx,
+                &mut partition_store,
+                announce_leader.leader_epoch,
+            )
+            .await?;
+        let barrier = next_barrier(&mut reader).await;
+        let deployment_tags = PartitionFeatureChange::EnableDeploymentTags.id();
+        assert!(!barrier.feature_changes.contains(&deployment_tags));
+        ctx.set_enabled_features_in_memory(
+            barrier
+                .feature_changes
+                .into_iter()
+                .map(|id| PartitionFeatureChange::from_repr(id).expect("known feature change"))
+                .collect(),
+        );
+        state
+            .finish_becoming_leader(&mut node_ctx, &mut ctx, &mut partition_store)
+            .await?;
+        assert!(matches!(state.state, State::Leader(_)));
+        state.maybe_enable_deployment_tags(&ctx, &Configuration::pinned())?;
+
+        set_worker_version("1.8.2").await;
+        state.maybe_enable_deployment_tags(&ctx, &Configuration::pinned())?;
+        state.maybe_enable_deployment_tags(&ctx, &Configuration::pinned())?;
+        let barrier = next_barrier(&mut reader).await;
+        assert_eq!(barrier.feature_changes, vec![deployment_tags]);
+        assert_eq!(barrier.version, *restate_types::RESTATE_VERSION_1_8_2);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), reader.next())
+                .await
+                .is_err()
+        );
+
+        state.step_down().await;
+        TaskCenter::current()
+            .shutdown_node("test_completed", 0)
+            .await;
+        Ok(())
+    }
+
     /// Both an earlier partition feature and the index registry's local version floor cause
     /// the next leader to propose the riding features, even with no other changes queued.
     /// Byte offsets ride along with the index registry's floor.
@@ -1542,6 +1716,7 @@ mod tests {
                 vq_lifecycle_refined: true,
                 invocation_status_output_blob: true,
                 journal_v1_retired: true,
+                deployment_tags: true,
             },
         );
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();

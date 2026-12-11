@@ -17,6 +17,7 @@ use restate_limiter::Level;
 use restate_types::identifiers::{EntryIndex, InvocationId};
 use restate_types::invocation::{FencingToken, InvocationTarget};
 use restate_types::journal_v2::{CommandIndex, NotificationId};
+use restate_types::schema::deployment::TagFallback;
 use restate_types::vqueues::VQueueId;
 use restate_types::{LimitKey, Scope};
 use restate_util_string::ReString;
@@ -175,6 +176,8 @@ impl SuspensionDemand {
 }
 
 pub trait InvokerHandle {
+    /// Invokes the invocation. Its `deployment_tag` and `tag_fallback` choose the retry policy
+    /// until the invocation is pinned to a deployment.
     #[allow(clippy::too_many_arguments)]
     fn vqueue_invoke(
         &mut self,
@@ -185,6 +188,8 @@ pub trait InvokerHandle {
         invocation_target: InvocationTarget,
         limit_key: LimitKey<ReString>,
         idempotency_key: Option<ReString>,
+        deployment_tag: Option<ReString>,
+        tag_fallback: TagFallback,
     ) -> Result<(), NotRunningError>;
 
     fn notify_notification(

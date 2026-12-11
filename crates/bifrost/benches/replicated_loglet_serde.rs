@@ -35,6 +35,7 @@ use restate_types::net::codec::{WireDecode, WireEncode};
 use restate_types::net::log_server::{LogServerRequestHeader, Store, StoreFlags};
 use restate_types::net::replicated_loglet::{Append, CommonRequestHeader};
 use restate_types::net::{CURRENT_PROTOCOL_VERSION, RpcRequest, Service};
+use restate_types::schema::deployment::TagFallback;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::{GenerationalNodeId, RestateVersion};
 use restate_wal_protocol::{Command, Destination, Envelope};
@@ -80,6 +81,8 @@ fn invoke_cmd() -> Command {
         journal_retention_duration: Default::default(),
         idempotency_key: Some(idempotency_key),
         limit_key: Default::default(),
+        deployment_tag: None,
+        tag_fallback: TagFallback::None,
         response_sink: Some(
             restate_types::invocation::ServiceInvocationResponseSink::Ingress { request_id },
         ),

@@ -31,6 +31,7 @@ use restate_types::invocation::{
     InvocationTarget, ServiceInvocationSpanContext, Source, VirtualObjectHandlerType,
 };
 use restate_types::journal_v2::UnresolvedFuture;
+use restate_types::schema::deployment::TagFallback;
 use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::Seq;
 use restate_types::{LimitKey, RestateVersion};
@@ -84,6 +85,8 @@ fn invoked_status(invocation_target: InvocationTarget) -> InvocationStatus {
         created_using_restate_version: RestateVersion::current(),
         vqueue_id: None,
         limit_key: LimitKey::None,
+        deployment_tag: None,
+        tag_fallback: TagFallback::None,
         journal_metadata: JournalMetadata::initialize(ServiceInvocationSpanContext::empty()),
         pinned_deployment: None,
         response_sinks: BTreeSet::new(),
@@ -112,6 +115,8 @@ fn suspended_status(invocation_target: InvocationTarget) -> InvocationStatus {
             invocation_target,
             vqueue_id: None,
             limit_key: LimitKey::None,
+            deployment_tag: None,
+            tag_fallback: TagFallback::None,
             created_using_restate_version: RestateVersion::current(),
             journal_metadata: JournalMetadata::initialize(ServiceInvocationSpanContext::empty()),
             pinned_deployment: None,

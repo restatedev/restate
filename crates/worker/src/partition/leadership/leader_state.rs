@@ -23,7 +23,7 @@ use itertools::Itertools;
 use metrics::counter;
 use tokio::time::Instant;
 use tokio_stream::wrappers::{UnboundedReceiverStream, WatchStream};
-use tracing::{debug, trace};
+use tracing::{debug, info, trace};
 
 use restate_bifrost::{CommitToken, WrittenRecords};
 use restate_core::{Metadata, MetadataKind, TaskCenter, TaskHandle, TaskId};
@@ -41,14 +41,18 @@ use restate_types::logs::BodyWithKeys;
 use restate_types::logs::Keys;
 use restate_types::net::ingest::IngestRecord;
 use restate_types::net::partition_processor::PartitionProcessorRpcError;
+use restate_types::partitions::PartitionFeatureChange;
 use restate_types::schema::SchemaUnindexedLite;
 use restate_types::sharding::KeyRange;
-use restate_types::{RESTATE_VERSION_1_7_0, SemanticRestateVersion, Version, Versioned, vqueues};
+use restate_types::{
+    RESTATE_VERSION_1_7_0, RESTATE_VERSION_1_8_2, SemanticRestateVersion, Version, Versioned,
+    vqueues,
+};
 use restate_vqueues::VQueueEvent;
 use restate_vqueues::context::HasVQueues;
 use restate_vqueues::scheduler::Decisions;
 use restate_vqueues::{SchedulerService, VQueueHandle, VQueuesMeta};
-use restate_wal_protocol::control::UpdatePartitionDurabilityCommand;
+use restate_wal_protocol::control::{UpdatePartitionDurabilityCommand, VersionBarrierCommand};
 use restate_wal_protocol::timer::TimerKeyValue;
 #[cfg(test)]
 use restate_wal_protocol::v2::{Command, CommandWithKeys};
@@ -130,6 +134,9 @@ pub struct LeaderState {
     _leader_query_guard: LeaderQueryGuard,
     self_proposer_capacity: PollMemoryPool,
     self_proposer_scheduler: SelfProposerScheduler,
+    /// Whether this leader proposed that the partition records deployment tags. It doesn't
+    /// propose it again until the barrier is applied, which enables the feature.
+    deployment_tags_proposed: bool,
 }
 
 impl LeaderState {
@@ -193,7 +200,37 @@ impl LeaderState {
                     partition_id,
                 ),
             ),
+            deployment_tags_proposed: false,
         }
+    }
+
+    /// Proposes that the partition records the deployment tag of new invocations from the
+    /// barrier's log position on, unless this leader proposed it already.
+    pub(super) fn propose_deployment_tags(
+        &mut self,
+        processor: &impl Processor,
+    ) -> Result<(), Error> {
+        if self.deployment_tags_proposed {
+            return Ok(());
+        }
+        let change = PartitionFeatureChange::EnableDeploymentTags;
+        self.self_proposer
+            .self_propose_unaccounted(VersionBarrierCommand {
+                version: change
+                    .min_required_version()
+                    .max(processor.fsm().min_restate_version())
+                    .clone(),
+                partition_key_range: Keys::RangeInclusive(processor.key_range().into()),
+                human_reason: Some("Record the deployment tags of new invocations".to_owned()),
+                feature_changes: vec![change.id()],
+            })?;
+        self.deployment_tags_proposed = true;
+        info!(
+            partition_id = %self.partition_id,
+            "Proposed to record the deployment tags of new invocations, now that every worker runs {}",
+            *RESTATE_VERSION_1_8_2
+        );
+        Ok(())
     }
 
     /// Test-only access to the fencing-token map, so tests in the parent module can mint/inspect
@@ -1113,6 +1150,8 @@ impl LeaderState {
                 key,
                 invocation_target,
                 idempotency_key,
+                deployment_tag,
+                tag_fallback,
             } => {
                 let metas = processor.vqueues();
                 let slot = metas.get(vq_handle).expect("vqueue meta must be in cache");
@@ -1141,6 +1180,8 @@ impl LeaderState {
                         invocation_target,
                         slot.meta().limit_key().clone(),
                         idempotency_key,
+                        deployment_tag,
+                        tag_fallback,
                     )
                     .map_err(Error::Invoker)?
             }

@@ -31,6 +31,8 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "min_service_protocol_version", ty: "UInt32", description: "Minimum supported protocol version." },
         SqlColumnDoc { name: "max_service_protocol_version", ty: "UInt32", description: "Maximum supported protocol version." },
         SqlColumnDoc { name: "services", ty: "Utf8 List", description: "List of service names registered by this deployment." },
+        SqlColumnDoc { name: "tags", ty: "Utf8 List", description: "The deployment tags that route new invocations of at least one of the deployment's services to it. Since v1.8.2." },
+        SqlColumnDoc { name: "draining", ty: "Boolean", description: "Whether the deployment was drained: no route leads new invocations to it anymore, while its invocations in flight keep running on it. Since v1.8.2." },
     ] },
     SqlTableDoc { name: "sys_inbox", description: "Invocations queued for a Virtual Object or Workflow key. Only one invocation runs at a time per key; the others wait here, ordered by `sequence_number`.", columns: &[
         SqlColumnDoc { name: "partition_key", ty: "UInt64", description: "Internal column that is used for partitioning the services invocations. Can be ignored." },
@@ -116,6 +118,14 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "public", ty: "Boolean", description: "Whether the service is accessible through the ingress endpoint or not." },
         SqlColumnDoc { name: "ty", ty: "Utf8", description: "The service type. Either `service` or `virtual_object` or `workflow`." },
         SqlColumnDoc { name: "deployment_id", ty: "Utf8", description: "The ID of the latest deployment" },
+    ] },
+    SqlTableDoc { name: "sys_service_deployment", description: "The deployments that new invocations of each service are routed to. One row per service and route: the deployment that the invocations without a deployment tag go to, and the one of each tag. Since v1.8.2.", columns: &[
+        SqlColumnDoc { name: "name", ty: "Utf8", description: "The name of the registered user service." },
+        SqlColumnDoc { name: "tag", ty: "Utf8", description: "The deployment tag of the route. NULL for the invocations without a tag." },
+        SqlColumnDoc { name: "revision", ty: "UInt64", description: "The revision of the service that the route leads to." },
+        SqlColumnDoc { name: "public", ty: "Boolean", description: "Whether the service is accessible through the ingress endpoint or not." },
+        SqlColumnDoc { name: "ty", ty: "Utf8", description: "The service type. Either `service` or `virtual_object` or `workflow`." },
+        SqlColumnDoc { name: "deployment_id", ty: "Utf8", description: "The ID of the deployment that the route leads to." },
     ] },
     SqlTableDoc { name: "state", description: "State of Virtual Objects and Workflows. One row per state key of each Virtual Object or Workflow instance.", columns: &[
         SqlColumnDoc { name: "partition_key", ty: "UInt64", description: "Internal column that is used for partitioning the services invocations. Can be ignored." },
@@ -255,6 +265,7 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "target_service_ty", ty: "Utf8", description: "The service type. Either `service` or `virtual_object` or `workflow`." },
         SqlColumnDoc { name: "scope", ty: "Utf8", description: "The scope of the invocation for vqueue partitioning, if scoped. NULL for unscoped invocations. Since v1.7.0." },
         SqlColumnDoc { name: "limit_key", ty: "Utf8", description: "The limit key that was used for the invocation. NULL if no limit key was set. Since v1.7.0." },
+        SqlColumnDoc { name: "deployment_tag", ty: "Utf8", description: "The deployment tag of the invocation, which routes it and the calls and sends it makes. NULL if it has none. Since v1.8.2." },
         SqlColumnDoc { name: "idempotency_key", ty: "Utf8", description: "Idempotency key, if any." },
         SqlColumnDoc { name: "invoked_by", ty: "Utf8", description: "Either: * `ingress` if the invocation was created externally. * `service` if the invocation was created by another Restate service. * `subscription` if the invocation was created by a subscription (e.g. Kafka). * `restart_as_new` if the invocation was created by restarting an old invocation as new. * `ingress_ingestion` if the invocation was created by the ingestion API." },
         SqlColumnDoc { name: "invoked_by_service_name", ty: "Utf8", description: "The name of caller service if `invoked_by = 'service'`." },
@@ -305,4 +316,4 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
     ] },
 ];
 
-pub static SQL_TABLES_HELP: &str = "Queryable introspection tables:\n  sys_blob, sys_deployment, sys_inbox, sys_journal, sys_journal_events, sys_locks, sys_promise, sys_rules, sys_scheduler, sys_service, state, sys_user_limits, sys_vqueue_entry_status, sys_vqueue_meta, sys_vqueues, sys_invocation\n\nRun `restate sql describe <table>` for a table's columns.";
+pub static SQL_TABLES_HELP: &str = "Queryable introspection tables:\n  sys_blob, sys_deployment, sys_inbox, sys_journal, sys_journal_events, sys_locks, sys_promise, sys_rules, sys_scheduler, sys_service, sys_service_deployment, state, sys_user_limits, sys_vqueue_entry_status, sys_vqueue_meta, sys_vqueues, sys_invocation\n\nRun `restate sql describe <table>` for a table's columns.";

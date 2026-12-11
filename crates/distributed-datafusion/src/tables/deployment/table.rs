@@ -21,7 +21,7 @@ use tokio::sync::mpsc::Sender;
 use restate_storage_query_api::tables::deployment::{Deployment, DeploymentColumn};
 use restate_types::identifiers::ServiceRevision;
 use restate_types::live::Live;
-use restate_types::schema::deployment::{self, DeploymentResolver};
+use restate_types::schema::deployment::{self, DeploymentResolver, DeploymentRouting};
 
 use super::row::append_deployment_row;
 use super::schema::{SysDeploymentBuilder, SysDeploymentTable};
@@ -63,7 +63,15 @@ impl<DMR: DeploymentResolver + Sync + Send + 'static> Scan for DeploymentMetadat
         let mut stream_builder = RecordBatchReceiverStream::builder(projection, 16);
         let tx = stream_builder.tx();
 
-        let rows = self.0.pinned().get_deployments();
+        let resolver = self.0.pinned();
+        let rows = resolver
+            .get_deployments()
+            .into_iter()
+            .map(|(deployment, services)| {
+                let routing = resolver.get_deployment_routing(&deployment.id);
+                (deployment, services, routing)
+            })
+            .collect();
         stream_builder.spawn(async move {
             for_each_state(schema, tx, rows, batch_size, limit).await;
             Ok(())
@@ -72,16 +80,22 @@ impl<DMR: DeploymentResolver + Sync + Send + 'static> Scan for DeploymentMetadat
     }
 }
 
+type DeploymentRow = (
+    deployment::Deployment,
+    Vec<(String, ServiceRevision)>,
+    DeploymentRouting,
+);
+
 async fn for_each_state(
     schema: SchemaRef,
     tx: Sender<datafusion::common::Result<RecordBatch>>,
-    rows: Vec<(deployment::Deployment, Vec<(String, ServiceRevision)>)>,
+    rows: Vec<DeploymentRow>,
     batch_size: usize,
     limit: Option<usize>,
 ) {
     let mut builder = SysDeploymentBuilder::new(schema.clone());
-    for (deployment, services) in rows.into_iter().take(limit.unwrap_or(usize::MAX)) {
-        append_deployment_row(&mut builder, deployment, services);
+    for (deployment, services, routing) in rows.into_iter().take(limit.unwrap_or(usize::MAX)) {
+        append_deployment_row(&mut builder, deployment, services, routing);
         if builder.num_rows() >= batch_size {
             let batch = builder.finish();
             if tx.send(batch).await.is_err() {

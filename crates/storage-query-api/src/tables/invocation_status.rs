@@ -99,6 +99,10 @@ define_schema! {
             /// Since v1.7.0.
             #[starts_with]
             limit_key: Option<ReString> => DataType::Utf8,
+            /// The deployment tag of the invocation, which routes it and the calls and sends it
+            /// makes. NULL if it has none.
+            /// Since v1.8.2.
+            deployment_tag: Option<ReString> => DataType::Utf8,
             /// Idempotency key, if any.
             idempotency_key: Option<ReString> => DataType::LargeUtf8,
             /// Either:

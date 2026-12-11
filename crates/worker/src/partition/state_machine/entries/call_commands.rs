@@ -127,6 +127,8 @@ where
             journal_retention_duration,
             idempotency_key,
             limit_key,
+            // Calls, sends and delayed sends follow the tag of the invocation making them.
+            deployment_tag: caller_invocation_metadata.deployment_tag.clone(),
             ..ServiceInvocation::initialize(
                 invocation_id,
                 invocation_target,
@@ -338,6 +340,110 @@ mod tests {
                 matchers::entry_eq(call_invocation_id_completion)
             ]
         );
+
+        test_env.shutdown().await;
+    }
+
+    /// Partitions record the deployment tag once every replica knows it, and the calls, sends
+    /// and delayed sends of an invocation inherit its tag.
+    #[restate_core::test]
+    async fn calls_and_sends_inherit_the_deployment_tag() {
+        use restate_storage_api::invocation_status_table::ReadInvocationStatusTable;
+        use restate_types::identifiers::PartitionProcessorRpcRequestId;
+        use restate_types::invocation::{ServiceInvocation, Source};
+        use restate_types::partitions::PartitionFeatureChange;
+        use restate_util_string::ReString;
+        use restate_wal_protocol::v2::commands;
+
+        let tag = Some(ReString::from_static("rc"));
+        let mut test_env = TestEnv::create().await;
+        let start_tagged = |invocation_target: InvocationTarget| {
+            let invocation_id = InvocationId::mock_generate(&invocation_target);
+            let invocation = ServiceInvocation {
+                deployment_tag: tag.clone(),
+                ..ServiceInvocation::initialize(
+                    invocation_id,
+                    invocation_target,
+                    Source::Ingress(PartitionProcessorRpcRequestId::new()),
+                )
+            };
+            (
+                invocation_id,
+                commands::InvokeCommand::test_envelope(invocation),
+            )
+        };
+
+        // Before the partition records tags, it drops them.
+        let (untagged, command) = start_tagged(InvocationTarget::mock_virtual_object());
+        test_env.apply(command).await;
+        let status = test_env
+            .storage
+            .get_invocation_status(&untagged)
+            .await
+            .unwrap();
+        assert_that!(
+            status.get_invocation_metadata().unwrap().deployment_tag,
+            none()
+        );
+
+        test_env.enable_feature(PartitionFeatureChange::EnableDeploymentTags);
+        let (invocation_id, command) = start_tagged(InvocationTarget::mock_virtual_object());
+        test_env.apply(command).await;
+        fixtures::mock_pinned_deployment_v5(&mut test_env, invocation_id).await;
+        let status = test_env
+            .storage
+            .get_invocation_status(&invocation_id)
+            .await
+            .unwrap();
+        assert_that!(
+            status.get_invocation_metadata().unwrap().deployment_tag,
+            eq(tag.clone())
+        );
+
+        let callee_invocation_target =
+            InvocationTarget::mock_from_service_id(ServiceId::mock_random());
+        let call_id = InvocationId::mock_generate(&callee_invocation_target);
+        let delayed_send_id = InvocationId::mock_generate(&callee_invocation_target);
+        let actions = test_env
+            .apply_multiple([
+                invoker_entry_effect(
+                    invocation_id,
+                    CallCommand {
+                        request: CallRequest::mock(call_id, callee_invocation_target.clone()),
+                        invocation_id_completion_id: 1,
+                        result_completion_id: 2,
+                        name: Default::default(),
+                    },
+                ),
+                invoker_entry_effect(
+                    invocation_id,
+                    OneWayCallCommand {
+                        request: CallRequest::mock(
+                            delayed_send_id,
+                            callee_invocation_target.clone(),
+                        ),
+                        invoke_time: MillisSinceEpoch::after(Duration::from_secs(60)),
+                        invocation_id_completion_id: 3,
+                        name: Default::default(),
+                    },
+                ),
+            ])
+            .await;
+        for callee in [call_id, delayed_send_id] {
+            assert_that!(
+                actions,
+                contains(pat!(Action::NewOutboxMessage {
+                    message: pat!(
+                        restate_storage_api::outbox_table::OutboxMessage::ServiceInvocation(pat!(
+                            restate_types::invocation::ServiceInvocation {
+                                invocation_id: eq(callee),
+                                deployment_tag: eq(tag.clone()),
+                            }
+                        ))
+                    )
+                }))
+            );
+        }
 
         test_env.shutdown().await;
     }

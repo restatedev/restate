@@ -1352,6 +1352,24 @@ experimental! {
     ///
     /// Since v1.8.2
     write_blob_table,
+
+    /// # Deployment tags
+    ///
+    /// Lets the admin API register deployments with a tag, bind and unbind tags, promote a
+    /// deployment to receive the invocations without a tag, and drain a deployment. A request to
+    /// the ingress with the `x-restate-deployment-tag` header runs on the deployment that the tag
+    /// routes its service to, and the calls, sends and delayed sends that invocation makes inherit
+    /// its tag. Partitions record the tag of new invocations once their leader runs with this
+    /// option enabled, and every worker node runs v1.8.2 or newer.
+    ///
+    /// Only enable once all nodes run v1.8.2 or newer, and enable it on all of them. Once a
+    /// deployment was tagged, promoted or drained, you **cannot** roll back to a Restate-server
+    /// version older than v1.8.2: older versions ignore the routes and send every new invocation
+    /// to the latest revision of its service. Once a partition records tags, it cannot run on a
+    /// Restate-server version older than v1.8.2 either.
+    ///
+    /// Since v1.8.2
+    deployment_tags,
 }
 
 serde_with::with_prefix!(pub prefix_tokio_console "tokio_console_");

@@ -8,35 +8,54 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::collections::HashMap;
-use std::time::SystemTime;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, SystemTime};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
+use datafusion::arrow::array::{AsArray, RecordBatch};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{DataType, Int64Type, UInt32Type};
+use futures::TryStreamExt;
 use http::{Method, Uri};
+use itertools::Itertools;
 use serde::Deserialize;
+use tracing::debug;
 
 use restate_admin_rest_model::deployments::*;
 use restate_admin_rest_model::invocations::BATCH_OPERATION_MAX_SIZE;
 use restate_admin_rest_model::version::AdminApiVersion;
 use restate_errors::warn_it;
+use restate_storage_query_api::{QueryOptions, SessionOptions};
 use restate_types::config::Configuration;
 use restate_types::deployment::{HttpDeploymentAddress, LambdaDeploymentAddress};
 use restate_types::identifiers::{DeploymentId, InvalidLambdaARN, ServiceRevision};
+use restate_types::nodes_config::{NodesConfiguration, Role};
 use restate_types::schema;
-use restate_types::schema::deployment::{Deployment, DeploymentType};
+use restate_types::schema::deployment::{
+    Deployment, DeploymentRouting, DeploymentType, validate_deployment_tag,
+};
 use restate_types::schema::registry::{
     AddDeploymentResult, AllowBreakingChanges, ApplyMode, DeleteDeploymentsResult, DiscoveryClient,
-    MetadataService, Overwrite, TelemetryClient, effective_http_patch_inputs, validate_http_auth,
+    MetadataService, Overwrite, RemoveDeployments, TelemetryClient, effective_http_patch_inputs,
+    validate_http_auth,
 };
 use restate_types::schema::service::ServiceMetadata;
+use restate_types::time::MillisSinceEpoch;
+use restate_types::{PlainNodeId, RESTATE_VERSION_1_8_2, SemanticRestateVersion};
 
 use super::error::*;
 use crate::generate_meta_api_error;
 use crate::state::AdminServiceState;
+
+/// How long after no route leads new invocations to a deployment anymore, because it was drained
+/// or other deployments replaced it, its removal without force waits. Until then, nodes that
+/// haven't seen the change yet might still start invocations on it, which don't show up in flight
+/// yet.
+const DRAIN_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 /// Register deployment
 ///
@@ -83,6 +102,12 @@ where
             ..
         } => (*force, *breaking, *dry_run),
     };
+    let tag = payload.tag().map(str::to_owned);
+    if let Some(tag) = &tag {
+        validate_tag(tag)?;
+        check_deployment_tags_supported()?;
+        check_partitions_record_deployment_tags(&state).await?;
+    }
     let (allow_breaking, overwrite) =
         // Force defaults to true only in admin api version 1 or 2
         if force.unwrap_or(version == AdminApiVersion::V1 || version == AdminApiVersion::V2) {
@@ -142,6 +167,7 @@ where
                 allow_breaking,
                 overwrite,
                 apply_mode,
+                tag,
             }
         }
         RegisterDeploymentRequest::Lambda {
@@ -164,6 +190,7 @@ where
             allow_breaking,
             overwrite,
             apply_mode,
+            tag,
         },
     };
 
@@ -194,6 +221,7 @@ where
                 StatusCode::CREATED
             }
         }
+        AddDeploymentResult::Tagged => StatusCode::OK,
     };
 
     Ok((
@@ -230,8 +258,9 @@ where
         .schema_registry
         .get_deployment_and_services(deployment_id)
         .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id))?;
+    let routing = state.schema_registry.get_deployment_routing(deployment_id);
 
-    Ok(to_detailed_deployment_response(deployment, services).into())
+    Ok(to_detailed_deployment_response(deployment, services, routing).into())
 }
 
 /// List deployments
@@ -256,7 +285,10 @@ where
         .schema_registry
         .list_deployments()
         .into_iter()
-        .map(|(deployment, services)| to_deployment_response(deployment, services))
+        .map(|(deployment, services)| {
+            let routing = state.schema_registry.get_deployment_routing(deployment.id);
+            to_deployment_response(deployment, services, routing)
+        })
         .collect();
 
     ListDeploymentsResponse { deployments }.into()
@@ -270,7 +302,9 @@ pub struct DeleteDeploymentParams {
 
 /// Delete deployment
 ///
-/// Delete a deployment. Currently, only forced deletions are supported.
+/// Delete a deployment. Without `force`, the deployment is deleted only if no route leads new
+/// invocations to it, with or without a deployment tag, and it has no invocations in flight: see
+/// `POST /deployments/{deployment}/drain`. Deleting without `force` requires Admin API v6.
 /// **Use with caution**: forcing a deployment deletion can break in-flight invocations.
 #[utoipa::path(
     delete,
@@ -288,21 +322,34 @@ pub struct DeleteDeploymentParams {
 )]
 pub async fn delete_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Extension(version): Extension<AdminApiVersion>,
     Path(deployment_id): Path<DeploymentId>,
     Query(DeleteDeploymentParams { force }): Query<DeleteDeploymentParams>,
 ) -> Result<StatusCode, DeleteDeploymentError>
 where
     Metadata: MetadataService,
 {
-    if force != Some(true) {
-        return Err(GracefulDeploymentDeletionNotSupportedError.into());
-    }
-    state
+    let checked;
+    let which = if force == Some(true) {
+        forced_removal(version)
+    } else {
+        check_safe_removal_supported(version)?;
+        let RemovalCheck { removable, failed } = check_removal(&state, &[deployment_id]).await?;
+        if let Some(failure) = failed.into_iter().next() {
+            return Err(removal_failure_error(failure).into());
+        }
+        checked = removable;
+        RemoveDeployments::Inactive(&checked)
+    };
+    let result = state
         .schema_registry
-        .delete_deployment(deployment_id)
+        .delete_deployments([deployment_id], which)
         .await
         .inspect_err(|e| warn_it!(e))
         .map_err(MetaApiError::from)?;
+    if let Some(failure) = not_deleted(&state, result, which).into_iter().next() {
+        return Err(removal_failure_error(failure).into());
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -319,7 +366,8 @@ generate_meta_api_error!(BulkDeleteDeploymentsError: [InvalidRequestBodyError, B
 /// Deployments that can't be deleted, e.g. because they don't exist, are reported in `failed`, with a
 /// machine-readable `reason`, without failing the others.
 ///
-/// Currently, only forced deletions are supported.
+/// Without `force`, only the deployments that no route leads new invocations to, and that have no
+/// invocations in flight, are deleted. Deleting without `force` requires Admin API v6.
 /// **Use with caution**: forcing a deployment deletion can break in-flight invocations.
 #[utoipa::path(
     post,
@@ -332,36 +380,49 @@ generate_meta_api_error!(BulkDeleteDeploymentsError: [InvalidRequestBodyError, B
         (status = 400, response = meta_api_error::BadRequest),
         GracefulDeploymentDeletionNotSupportedError,
         (status = 500, response = meta_api_error::InternalServerError),
+        (status = 503, response = meta_api_error::ServiceUnavailable),
     )
 )]
 pub async fn bulk_delete_deployments<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Extension(version): Extension<AdminApiVersion>,
     payload: Result<Json<BulkDeleteDeploymentsRequest>, JsonRejection>,
 ) -> Result<Json<BulkDeleteDeploymentsResponse>, BulkDeleteDeploymentsError>
 where
     Metadata: MetadataService,
 {
     let Json(request) = payload.map_err(InvalidRequestBodyError)?;
-    let deployment_ids = validate_bulk_delete(request)?;
+    let force = request.force;
+    let deployment_ids = validate_bulk_delete(request, version)?;
 
-    let DeleteDeploymentsResult { deleted, not_found } = state
+    let checked;
+    let (which, mut failed, deployment_ids) = if force {
+        (forced_removal(version), vec![], deployment_ids)
+    } else {
+        let deployment_ids: Vec<_> = deployment_ids.into_iter().unique().collect();
+        let RemovalCheck { removable, failed } = check_removal(&state, &deployment_ids).await?;
+        let deployment_ids = deployment_ids
+            .into_iter()
+            .filter(|id| removable.contains_key(id))
+            .collect();
+        checked = removable;
+        (
+            RemoveDeployments::Inactive(&checked),
+            failed,
+            deployment_ids,
+        )
+    };
+
+    let result = state
         .schema_registry
-        .delete_deployments(deployment_ids)
+        .delete_deployments(deployment_ids, which)
         .await
         .inspect_err(|e| warn_it!(e))
         .map_err(MetaApiError::from)?;
+    let succeeded = result.deleted.clone();
+    failed.extend(not_deleted(&state, result, which));
 
-    Ok(Json(BulkDeleteDeploymentsResponse {
-        succeeded: deleted,
-        failed: not_found
-            .into_iter()
-            .map(|deployment_id| FailedDeploymentDeletion {
-                deployment_id,
-                reason: DeploymentDeletionFailureReason::NotFound,
-                error: MetaApiError::DeploymentNotFound(deployment_id).to_string(),
-            })
-            .collect(),
-    }))
+    Ok(Json(BulkDeleteDeploymentsResponse { succeeded, failed }))
 }
 
 /// Validates the whole bulk delete request before deleting anything, and returns the deployments
@@ -371,14 +432,578 @@ fn validate_bulk_delete(
         deployment_ids,
         force,
     }: BulkDeleteDeploymentsRequest,
+    version: AdminApiVersion,
 ) -> Result<Vec<DeploymentId>, BulkDeleteDeploymentsError> {
     if deployment_ids.len() > BATCH_OPERATION_MAX_SIZE {
         return Err(BatchTooLargeError(deployment_ids.len(), BATCH_OPERATION_MAX_SIZE).into());
     }
     if !force && !deployment_ids.is_empty() {
-        return Err(GracefulDeploymentDeletionNotSupportedError.into());
+        check_safe_removal_supported(version)?;
     }
     Ok(deployment_ids)
+}
+
+/// Fails for clients older than Admin API v6, which only know forced removals: without force, they
+/// expect a `501 Not Implemented`, not reasons for keeping a deployment that they don't know.
+fn check_safe_removal_supported(
+    version: AdminApiVersion,
+) -> Result<(), GracefulDeploymentDeletionNotSupportedError> {
+    if version != AdminApiVersion::Unknown && version < AdminApiVersion::V6 {
+        return Err(GracefulDeploymentDeletionNotSupportedError);
+    }
+    Ok(())
+}
+
+/// Which deployments a forced removal removes. Clients older than Admin API v6 don't know
+/// deployment tags, so they would tell a tagged deployment without invocations in flight drained:
+/// they can't remove one.
+fn forced_removal(version: AdminApiVersion) -> RemoveDeployments<'static> {
+    if version != AdminApiVersion::Unknown && version < AdminApiVersion::V6 {
+        RemoveDeployments::Untagged
+    } else {
+        RemoveDeployments::Any
+    }
+}
+
+/// Why the deployments that a removal didn't delete weren't.
+fn not_deleted<Metadata: MetadataService, Discovery, Telemetry, Invocations, Transport>(
+    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+    DeleteDeploymentsResult {
+        not_found,
+        active,
+        rerouted,
+        ..
+    }: DeleteDeploymentsResult,
+    which: RemoveDeployments<'_>,
+) -> Vec<FailedDeploymentDeletion> {
+    let not_found = not_found
+        .into_iter()
+        .map(|deployment_id| FailedDeploymentDeletion {
+            deployment_id,
+            reason: DeploymentDeletionFailureReason::NotFound,
+            error: MetaApiError::DeploymentNotFound(deployment_id).to_string(),
+        });
+    let active = active
+        .into_iter()
+        .map(|deployment_id| FailedDeploymentDeletion {
+            deployment_id,
+            reason: DeploymentDeletionFailureReason::Active,
+            error: active_error(state, deployment_id, which),
+        });
+    let rerouted = rerouted
+        .into_iter()
+        .map(|deployment_id| FailedDeploymentDeletion {
+            deployment_id,
+            reason: DeploymentDeletionFailureReason::Draining,
+            error: format!(
+                "New invocations were routed to the deployment '{deployment_id}' while checking for its invocations in flight. Retry to check them again."
+            ),
+        });
+    not_found.chain(active).chain(rerouted).collect()
+}
+
+/// The error of a single deployment removal that failed.
+fn removal_failure_error(failure: FailedDeploymentDeletion) -> MetaApiError {
+    match failure.reason {
+        DeploymentDeletionFailureReason::NotFound => {
+            MetaApiError::DeploymentNotFound(failure.deployment_id)
+        }
+        _ => MetaApiError::Conflict(failure.error),
+    }
+}
+
+/// Why `deployment_id` was not removed, although it exists.
+fn active_error<Metadata: MetadataService, Discovery, Telemetry, Invocations, Transport>(
+    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+    deployment_id: DeploymentId,
+    which: RemoveDeployments<'_>,
+) -> String {
+    let routing = state.schema_registry.get_deployment_routing(deployment_id);
+    if which == RemoveDeployments::Untagged {
+        format!(
+            "The deployment '{deployment_id}' is bound to the deployment tags [{}]. Removing it requires Admin API v6: upgrade the client, or remove the tags first.",
+            routing.tags.join(", ")
+        )
+    } else {
+        active_deployment_error(deployment_id, &routing)
+    }
+}
+
+fn active_deployment_error(deployment_id: DeploymentId, routing: &DeploymentRouting) -> String {
+    let mut routes = Vec::with_capacity(routing.tags.len() + 1);
+    if routing.default {
+        routes.push("the invocations without a deployment tag".to_owned());
+    }
+    if !routing.tags.is_empty() {
+        routes.push(format!(
+            "the invocations with the deployment tags [{}]",
+            routing.tags.join(", ")
+        ));
+    }
+    format!(
+        "New invocations are still routed to the deployment '{deployment_id}': {}. Route them to another deployment, or drain this one, first, or remove it with force.",
+        routes.join(" and ")
+    )
+}
+
+/// How long the removal of a deployment that no route has led to since `unrouted_since` still
+/// has to wait at `now`.
+fn drain_grace_remaining(
+    unrouted_since: MillisSinceEpoch,
+    now: MillisSinceEpoch,
+) -> Option<Duration> {
+    let elapsed = Duration::from_millis(now.as_u64().saturating_sub(unrouted_since.as_u64()));
+    DRAIN_GRACE_PERIOD
+        .checked_sub(elapsed)
+        .filter(|remaining| !remaining.is_zero())
+}
+
+/// Which deployments a removal without force may remove.
+struct RemovalCheck {
+    /// Since when no route has led new invocations to each deployment that may be removed, as
+    /// the removal must verify it still is.
+    removable: HashMap<DeploymentId, Option<MillisSinceEpoch>>,
+    /// Why the others can't be removed.
+    failed: Vec<FailedDeploymentDeletion>,
+}
+
+/// Checks which of `deployment_ids` can be removed without force: the ones that exist, that no
+/// route has led new invocations to for long enough, and that have no invocations in flight.
+async fn check_removal<Metadata: MetadataService, Discovery, Telemetry, Invocations, Transport>(
+    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+    deployment_ids: &[DeploymentId],
+) -> Result<RemovalCheck, MetaApiError> {
+    let now = MillisSinceEpoch::now();
+    let mut removable = HashMap::with_capacity(deployment_ids.len());
+    let mut failed = vec![];
+    for &deployment_id in deployment_ids {
+        if state
+            .schema_registry
+            .get_deployment(deployment_id)
+            .is_none()
+        {
+            failed.push(FailedDeploymentDeletion {
+                deployment_id,
+                reason: DeploymentDeletionFailureReason::NotFound,
+                error: MetaApiError::DeploymentNotFound(deployment_id).to_string(),
+            });
+            continue;
+        }
+        let routing = state.schema_registry.get_deployment_routing(deployment_id);
+        if routing.is_active() {
+            failed.push(FailedDeploymentDeletion {
+                deployment_id,
+                reason: DeploymentDeletionFailureReason::Active,
+                error: active_deployment_error(deployment_id, &routing),
+            });
+        } else if let Some(remaining) = routing
+            .unrouted_since()
+            .and_then(|unrouted_since| drain_grace_remaining(unrouted_since, now))
+        {
+            failed.push(FailedDeploymentDeletion {
+                deployment_id,
+                reason: DeploymentDeletionFailureReason::Draining,
+                error: format!(
+                    "New invocations stopped being routed to the deployment '{deployment_id}' too recently to tell whether invocations started on it. Retry in {}ms.",
+                    remaining.as_millis()
+                ),
+            });
+        } else {
+            removable.insert(deployment_id, routing.unrouted_since());
+        }
+    }
+
+    let inactive: Vec<_> = removable.keys().copied().collect();
+    for (deployment_id, in_flight) in count_in_flight_invocations(state, &inactive).await? {
+        removable.remove(&deployment_id);
+        failed.push(FailedDeploymentDeletion {
+            deployment_id,
+            reason: DeploymentDeletionFailureReason::Draining,
+            error: format!(
+                "The deployment '{deployment_id}' still has {in_flight} invocations in flight. Wait for them to complete, or kill or cancel them, first."
+            ),
+        });
+    }
+    Ok(RemovalCheck { removable, failed })
+}
+
+/// The invocations in flight on each of the deployments that has any, from the statistics tables
+/// when they answer, or else from the invocation statuses.
+async fn count_in_flight_invocations<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+    deployment_ids: &[DeploymentId],
+) -> Result<Vec<(DeploymentId, i64)>, MetaApiError> {
+    if deployment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let ids = deployment_ids.iter().map(|id| format!("'{id}'")).join(", ");
+    let stats_tables = state.index_catalog.borrow().stats_tables;
+    if stats_tables {
+        match count_query(
+            state,
+            &format!(
+                "SELECT deployment_id, CAST(SUM(num_entries) AS BIGINT) AS in_flight \
+                 FROM sys_deployment_stats \
+                 WHERE deployment_id IN ({ids}) AND (stage IS NULL OR stage != 'finished') \
+                 GROUP BY deployment_id"
+            ),
+        )
+        .await
+        {
+            Ok(in_flight) => return Ok(in_flight),
+            Err(err) => debug!(
+                "Counting the invocations in flight with the statistics tables failed, counting them with the invocation statuses: {err}"
+            ),
+        }
+    }
+    count_query(
+        state,
+        &format!(
+            "SELECT pinned_deployment_id, COUNT(*) AS in_flight \
+             FROM sys_invocation_status \
+             WHERE pinned_deployment_id IN ({ids}) AND status != 'completed' \
+             GROUP BY pinned_deployment_id"
+        ),
+    )
+    .await
+}
+
+/// Runs `query`, which counts the invocations in flight of each deployment, and returns the
+/// deployments that have any.
+async fn count_query<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+    query: &str,
+) -> Result<Vec<(DeploymentId, i64)>, MetaApiError> {
+    let unavailable = |err: &dyn std::fmt::Display| {
+        MetaApiError::Unavailable(format!(
+            "cannot tell whether the deployments have invocations in flight: {err}"
+        ))
+    };
+
+    let session = state
+        .query_engine
+        .create_session(SessionOptions {
+            apply_rate_limit: false,
+            ..SessionOptions::built_in("deployment-removal")
+        })
+        .map_err(|err| unavailable(&err))?;
+    let result = session
+        .execute(query, QueryOptions {})
+        .await
+        .map_err(|err| unavailable(&err))?;
+    let batches: Vec<RecordBatch> = result
+        .stream
+        .try_collect()
+        .await
+        .map_err(|err| unavailable(&err))?;
+    // A node that didn't answer leaves its partitions out of the count.
+    if let Some(warning) = result.diagnostics.warnings().first() {
+        return Err(unavailable(&format!(
+            "node {} didn't answer: {}",
+            warning.node_id, warning.message
+        )));
+    }
+
+    let mut in_flight = vec![];
+    for batch in &batches {
+        let ids = cast(batch.column(0), &DataType::Utf8).map_err(|err| unavailable(&err))?;
+        let counts = cast(batch.column(1), &DataType::Int64).map_err(|err| unavailable(&err))?;
+        for (id, count) in ids
+            .as_string::<i32>()
+            .iter()
+            .zip(counts.as_primitive::<Int64Type>().iter())
+        {
+            if let (Some(id), Some(count)) = (id, count)
+                && count > 0
+            {
+                in_flight.push((id.parse().map_err(|err| unavailable(&err))?, count));
+            }
+        }
+    }
+    Ok(in_flight)
+}
+
+/// Fails unless deployment tags are enabled, and every node that routes new invocations, or
+/// changes the routes, runs Restate v1.8.2 or newer: older ones ignore the routes.
+pub(crate) fn check_deployment_tags_supported() -> Result<(), MetaApiError> {
+    if !Configuration::pinned()
+        .common
+        .experimental
+        .is_deployment_tags_enabled()
+    {
+        return Err(MetaApiError::Conflict(
+            "deployment tags, promoting and draining deployments require the server option experimental-enable-deployment-tags".to_owned(),
+        ));
+    }
+    let outdated = restate_core::Metadata::with_current(|m| outdated_nodes(&m.nodes_config_ref()));
+    if !outdated.is_empty() {
+        return Err(MetaApiError::Conflict(format!(
+            "deployment tags, promoting and draining deployments require all nodes to run Restate {} or newer, but [{}] don't",
+            *RESTATE_VERSION_1_8_2,
+            outdated.iter().join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// The admin, ingress and worker nodes, disabled ones included, that last started with a release
+/// older than v1.8.2, or didn't record their version.
+fn outdated_nodes(nodes: &NodesConfiguration) -> Vec<PlainNodeId> {
+    nodes
+        .iter()
+        .filter(|(_, node)| {
+            [Role::Admin, Role::HttpIngress, Role::Worker]
+                .into_iter()
+                .any(|role| node.has_role(role))
+                && !node
+                    .binary_version
+                    .as_ref()
+                    .and_then(|version| SemanticRestateVersion::try_from(version).ok())
+                    .is_some_and(|version| {
+                        version.release_is_equal_or_newer_than(&RESTATE_VERSION_1_8_2)
+                    })
+        })
+        .map(|(node_id, _)| node_id)
+        .sorted()
+        .collect()
+}
+
+/// Fails unless every partition records the deployment tag of new invocations. Before, a
+/// partition drops the tag, and the invocations go where the invocations without a tag go.
+async fn check_partitions_record_deployment_tags<
+    Metadata,
+    Discovery,
+    Telemetry,
+    Invocations,
+    Transport,
+>(
+    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+) -> Result<(), MetaApiError> {
+    let unavailable = |err: &dyn std::fmt::Display| {
+        MetaApiError::Unavailable(format!(
+            "cannot tell whether the partitions record deployment tags: {err}"
+        ))
+    };
+    let session = state
+        .query_engine
+        .create_session(SessionOptions {
+            apply_rate_limit: false,
+            schemas: vec!["cluster".into()],
+            ..SessionOptions::built_in("deployment-tags")
+        })
+        .map_err(|err| unavailable(&err))?;
+    // Partition features are enabled at the same log position on all replicas: once one replica
+    // reports it, the invocations created after record their tag on all of them.
+    let result = session
+        .execute(
+            "SELECT DISTINCT partition_id FROM cluster.partition_features \
+             WHERE kind = 'partition' AND source = 'replica' AND feature = 'deployment_tags'",
+            QueryOptions {},
+        )
+        .await
+        .map_err(|err| unavailable(&err))?;
+    let batches: Vec<RecordBatch> = result
+        .stream
+        .try_collect()
+        .await
+        .map_err(|err| unavailable(&err))?;
+    let unanswered = result.diagnostics.warnings();
+    let mut recording = HashSet::new();
+    for batch in &batches {
+        let partitions =
+            cast(batch.column(0), &DataType::UInt32).map_err(|err| unavailable(&err))?;
+        recording.extend(partitions.as_primitive::<UInt32Type>().iter().flatten());
+    }
+
+    let missing: Vec<_> = restate_core::Metadata::with_current(|m| m.partition_table_snapshot())
+        .iter_ids()
+        .filter(|partition_id| !recording.contains(&u32::from(**partition_id)))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        // A node that didn't answer may hold the only replica that reports a partition.
+        if !unanswered.is_empty() {
+            return Err(unavailable(&format!(
+                "the nodes [{}] didn't answer",
+                unanswered.iter().map(|warning| &warning.node_id).join(", ")
+            )));
+        }
+        return Err(MetaApiError::Conflict(format!(
+            "the partitions [{}] don't record deployment tags yet. A partition records them once its leader runs on a node with experimental-enable-deployment-tags, and every worker node runs Restate {} or newer",
+            missing.iter().join(", "),
+            *RESTATE_VERSION_1_8_2
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tag(tag: &str) -> Result<(), MetaApiError> {
+    validate_deployment_tag(tag).map_err(|err| MetaApiError::InvalidField("tag", err.to_string()))
+}
+
+/// Tag deployment
+///
+/// Routes the new invocations with the deployment tag to this deployment, for all its services: the
+/// requests to the ingress with the header `x-restate-deployment-tag: <tag>`, and the calls and
+/// sends they make. Requires the server option `experimental-enable-deployment-tags`.
+#[utoipa::path(
+    put,
+    path = "/deployments/{deployment}/tags/{tag}",
+    operation_id = "tag_deployment",
+    tag = "deployment",
+    params(
+        ("deployment" = String, Path, description = "Deployment identifier"),
+        ("tag" = String, Path, description = "Deployment tag"),
+    ),
+    responses(
+        (status = 200, description = "The deployment, with the deployment tags that route to it.", body = DetailedDeploymentResponse),
+        MetaApiError
+    )
+)]
+pub async fn tag_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Path((deployment_id, tag)): Path<(DeploymentId, String)>,
+) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
+where
+    Metadata: MetadataService,
+{
+    validate_tag(&tag)?;
+    check_deployment_tags_supported()?;
+    check_partitions_record_deployment_tags(&state).await?;
+    let (deployment, services) = state
+        .schema_registry
+        .tag_deployment(deployment_id, tag)
+        .await
+        .inspect_err(|e| warn_it!(e))?;
+    Ok(Json(routed_deployment_response(
+        &state, deployment, services,
+    )))
+}
+
+/// Untag deployment
+///
+/// Stops routing the new invocations with the deployment tag to this deployment. A deployment that
+/// no route leads to afterwards is drained. Its invocations in flight keep running on it.
+#[utoipa::path(
+    delete,
+    path = "/deployments/{deployment}/tags/{tag}",
+    operation_id = "untag_deployment",
+    tag = "deployment",
+    params(
+        ("deployment" = String, Path, description = "Deployment identifier"),
+        ("tag" = String, Path, description = "Deployment tag"),
+    ),
+    responses(
+        (status = 200, description = "The deployment, with the deployment tags that route to it.", body = DetailedDeploymentResponse),
+        MetaApiError
+    )
+)]
+pub async fn untag_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Path((deployment_id, tag)): Path<(DeploymentId, String)>,
+) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
+where
+    Metadata: MetadataService,
+{
+    validate_tag(&tag)?;
+    check_deployment_tags_supported()?;
+    let (deployment, services) = state
+        .schema_registry
+        .untag_deployment(deployment_id, tag)
+        .await
+        .inspect_err(|e| warn_it!(e))?;
+    Ok(Json(routed_deployment_response(
+        &state, deployment, services,
+    )))
+}
+
+/// Promote deployment
+///
+/// Routes the new invocations without a deployment tag to this deployment, for all its services.
+/// The deployment tags that route to it keep doing so, so a deployment tested with a tag can take
+/// over without a gap. Requires the server option `experimental-enable-deployment-tags`.
+#[utoipa::path(
+    post,
+    path = "/deployments/{deployment}/promote",
+    operation_id = "promote_deployment",
+    tag = "deployment",
+    params(
+        ("deployment" = String, Path, description = "Deployment identifier"),
+    ),
+    responses(
+        (status = 200, description = "The promoted deployment.", body = DetailedDeploymentResponse),
+        MetaApiError
+    )
+)]
+pub async fn promote_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Path(deployment_id): Path<DeploymentId>,
+) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
+where
+    Metadata: MetadataService,
+{
+    check_deployment_tags_supported()?;
+    let (deployment, services) = state
+        .schema_registry
+        .promote_deployment(deployment_id)
+        .await
+        .inspect_err(|e| warn_it!(e))?;
+    Ok(Json(routed_deployment_response(
+        &state, deployment, services,
+    )))
+}
+
+/// Drain deployment
+///
+/// Stops routing new invocations to this deployment, with or without a deployment tag. Its
+/// invocations in flight keep running on it: once they complete, `DELETE
+/// /deployments/{deployment}` removes it. The services whose new invocations without a tag went to
+/// this deployment have no deployment for them anymore, until another one is promoted or
+/// registered. Requires the server option `experimental-enable-deployment-tags`.
+#[utoipa::path(
+    post,
+    path = "/deployments/{deployment}/drain",
+    operation_id = "drain_deployment",
+    tag = "deployment",
+    params(
+        ("deployment" = String, Path, description = "Deployment identifier"),
+    ),
+    responses(
+        (status = 200, description = "The drained deployment.", body = DetailedDeploymentResponse),
+        MetaApiError
+    )
+)]
+pub async fn drain_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Path(deployment_id): Path<DeploymentId>,
+) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
+where
+    Metadata: MetadataService,
+{
+    check_deployment_tags_supported()?;
+    let (deployment, services) = state
+        .schema_registry
+        .drain_deployment(deployment_id)
+        .await
+        .inspect_err(|e| warn_it!(e))?;
+    Ok(Json(routed_deployment_response(
+        &state, deployment, services,
+    )))
+}
+
+fn routed_deployment_response<
+    Metadata: MetadataService,
+    Discovery,
+    Telemetry,
+    Invocations,
+    Transport,
+>(
+    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+    deployment: Deployment,
+    services: Vec<ServiceMetadata>,
+) -> DetailedDeploymentResponse {
+    let routing = state.schema_registry.get_deployment_routing(deployment.id);
+    to_detailed_deployment_response(deployment, services, routing)
 }
 
 /// Update deployment
@@ -448,7 +1073,7 @@ where
                     .get_deployment_and_services(deployment_id)
                     .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id))?;
 
-                return Ok(to_detailed_deployment_response(deployment, services).into());
+                return Ok(routed_deployment_response(&state, deployment, services).into());
             }
 
             if let Some(uri) = &uri {
@@ -509,7 +1134,7 @@ where
                     .get_deployment_and_services(deployment_id)
                     .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id))?;
 
-                return Ok(to_detailed_deployment_response(deployment, services).into());
+                return Ok(routed_deployment_response(&state, deployment, services).into());
             }
 
             (
@@ -546,7 +1171,9 @@ where
         .await
         .inspect_err(|e| warn_it!(e))?;
 
-    Ok(Json(to_detailed_deployment_response(deployment, services)))
+    Ok(Json(routed_deployment_response(
+        &state, deployment, services,
+    )))
 }
 
 fn to_register_response(
@@ -582,6 +1209,9 @@ fn to_deployment_response(
         ..
     }: Deployment,
     services: Vec<(String, ServiceRevision)>,
+    DeploymentRouting {
+        tags, drained_at, ..
+    }: DeploymentRouting,
 ) -> DeploymentResponse {
     match ty {
         DeploymentType::Http {
@@ -607,6 +1237,8 @@ fn to_deployment_response(
                 .collect(),
             info,
             auth: auth.map(Into::into),
+            tags,
+            draining: drained_at.is_some(),
         }),
         DeploymentType::Lambda {
             arn,
@@ -629,6 +1261,8 @@ fn to_deployment_response(
                 .map(|(name, revision)| ServiceNameRevPair { name, revision })
                 .collect(),
             info,
+            tags,
+            draining: drained_at.is_some(),
         }),
     }
 }
@@ -646,6 +1280,9 @@ fn to_detailed_deployment_response(
         ..
     }: Deployment,
     services: Vec<ServiceMetadata>,
+    DeploymentRouting {
+        tags, drained_at, ..
+    }: DeploymentRouting,
 ) -> DetailedDeploymentResponse {
     match ty {
         DeploymentType::Http {
@@ -668,6 +1305,8 @@ fn to_detailed_deployment_response(
             services,
             info,
             auth: auth.map(Into::into),
+            tags,
+            draining: drained_at.is_some(),
         }),
         DeploymentType::Lambda {
             arn,
@@ -687,6 +1326,8 @@ fn to_detailed_deployment_response(
             sdk_version,
             services,
             info,
+            tags,
+            draining: drained_at.is_some(),
         }),
     }
 }
@@ -794,22 +1435,96 @@ mod tests {
             StatusCode::UNSUPPORTED_MEDIA_TYPE
         );
 
-        let validate = |len, force| {
-            validate_bulk_delete(BulkDeleteDeploymentsRequest {
-                deployment_ids: (0..len).map(|_| DeploymentId::new()).collect(),
-                force,
-            })
+        let validate = |len, force, version| {
+            validate_bulk_delete(
+                BulkDeleteDeploymentsRequest {
+                    deployment_ids: (0..len).map(|_| DeploymentId::new()).collect(),
+                    force,
+                },
+                version,
+            )
         };
-        // An empty list succeeds, even without force.
-        assert!(validate(0, false).unwrap().is_empty());
-        assert_eq!(validate(2, true).unwrap().len(), 2);
+        // An empty list succeeds, with or without force.
+        assert!(validate(0, false, AdminApiVersion::V5).unwrap().is_empty());
+        assert_eq!(validate(2, true, AdminApiVersion::V5).unwrap().len(), 2);
+        for version in [AdminApiVersion::V6, AdminApiVersion::Unknown] {
+            assert_eq!(validate(1, false, version).unwrap().len(), 1);
+        }
+        // Clients before Admin API v6 only know forced removals.
         assert!(matches!(
-            validate(1, false),
+            validate(1, false, AdminApiVersion::V5),
             Err(BulkDeleteDeploymentsError::GracefulDeploymentDeletionNotSupportedError(_))
         ));
         assert!(matches!(
-            validate(BATCH_OPERATION_MAX_SIZE + 1, true),
+            validate(BATCH_OPERATION_MAX_SIZE + 1, true, AdminApiVersion::V6),
             Err(BulkDeleteDeploymentsError::BatchTooLargeError(_))
         ));
+    }
+
+    #[test]
+    fn removal_guards() {
+        // Clients before Admin API v6 can't tell a tagged deployment is active.
+        assert_eq!(
+            forced_removal(AdminApiVersion::V5),
+            RemoveDeployments::Untagged
+        );
+        for version in [AdminApiVersion::V6, AdminApiVersion::Unknown] {
+            assert_eq!(forced_removal(version), RemoveDeployments::Any);
+        }
+
+        let unrouted_since = MillisSinceEpoch::new(10_000);
+        assert_eq!(
+            drain_grace_remaining(unrouted_since, MillisSinceEpoch::new(11_000)),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(
+            drain_grace_remaining(unrouted_since, MillisSinceEpoch::new(15_000)),
+            None
+        );
+        // A clock behind the drain time waits the whole grace period.
+        assert_eq!(
+            drain_grace_remaining(unrouted_since, MillisSinceEpoch::new(9_000)),
+            Some(DRAIN_GRACE_PERIOD)
+        );
+
+        let error = active_deployment_error(
+            DeploymentId::new(),
+            &DeploymentRouting {
+                default: true,
+                tags: vec!["rc".to_owned()],
+                ..Default::default()
+            },
+        );
+        assert!(error.contains("without a deployment tag") && error.contains("[rc]"));
+    }
+
+    #[test]
+    fn nodes_routing_invocations_must_know_deployment_tags() {
+        use restate_types::nodes_config::{NodeConfig, Role};
+        use restate_types::{GenerationalNodeId, RestateVersion};
+
+        let mut nodes = NodesConfiguration::new_for_testing();
+        let mut add = |id: u32, role: Role, version: Option<&str>| {
+            let mut node = NodeConfig::builder()
+                .name(format!("node-{id}"))
+                .current_generation(GenerationalNodeId::new(id, 1))
+                .address("unix:/run/f.sock".parse().unwrap())
+                .roles(role.into())
+                .binary_version(RestateVersion::current())
+                .build();
+            node.binary_version = version.map(|v| RestateVersion::new(v.to_owned()));
+            nodes.upsert_node(node);
+        };
+        add(1, Role::Admin, Some("1.8.2"));
+        add(2, Role::Worker, Some("1.8.2-dev"));
+        add(3, Role::HttpIngress, Some("1.8.1"));
+        add(4, Role::Worker, None);
+        // Log servers don't route invocations.
+        add(5, Role::LogServer, Some("1.7.0"));
+
+        assert_eq!(
+            outdated_nodes(&nodes),
+            vec![PlainNodeId::new(3), PlainNodeId::new(4)]
+        );
     }
 }

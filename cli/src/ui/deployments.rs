@@ -16,7 +16,6 @@ use crate::ui::datetime::DateTimeExt;
 use crate::ui::fmt::{Field, OutputFormatter};
 use crate::ui::service_handlers::{service_type_label, service_type_machine};
 use restate_admin_rest_model::deployments::{HttpAuth, ServiceNameRevPair};
-use restate_cli_util::c_eprintln;
 use restate_cli_util::ui::console::Styled;
 use restate_cli_util::ui::stylesheet::Style;
 use restate_types::deployment;
@@ -26,13 +25,14 @@ use restate_types::schema::service::ServiceMetadata;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum DeploymentStatus {
-    /// An active endpoint is an endpoint that has the latest revision of one or more services.
+    /// An active endpoint is an endpoint that new invocations of one or more services are routed
+    /// to: it has their latest revision, or a deployment tag routes them to it.
     Active,
-    /// A draining endpoint is an endpoint that has all of its services replaced
-    /// by higher revisions on other endpoints, but it still has pinned invocations.
+    /// A draining endpoint is an endpoint that no new invocations are routed to anymore, but it
+    /// still has pinned invocations.
     Draining,
-    /// A draining endpoint is an endpoint that has all of its services replaced
-    /// by higher revisions on other endpoints, and it has NO pinned invocations.
+    /// A drained endpoint is an endpoint that no new invocations are routed to anymore, and it
+    /// has NO pinned invocations.
     Drained,
 }
 
@@ -52,32 +52,43 @@ pub fn render_transport_protocol(deployment: &Deployment) -> String {
     }
 }
 
+/// The status of a deployment. `tags` are the deployment tags that route new invocations to it,
+/// `None` for servers that don't tell them (before Admin API v6).
 pub fn calculate_deployment_status(
     deployment_id: &DeploymentId,
     owned_services: &[ServiceNameRevPair],
+    tags: Option<&[String]>,
     active_inv: i64,
     latest_services: &HashMap<String, ServiceMetadata>,
 ) -> DeploymentStatus {
-    let mut status = DeploymentStatus::Draining;
-
-    for svc in owned_services {
-        if let Some(latest_svc) = latest_services.get(&svc.name) {
-            if &latest_svc.deployment_id == deployment_id {
-                status = DeploymentStatus::Active;
-                break;
+    let active = tags.is_some_and(|tags| !tags.is_empty())
+        || owned_services.iter().any(|svc| {
+            match latest_services.get(&svc.name) {
+                Some(latest_svc) => &latest_svc.deployment_id == deployment_id,
+                // A server that tells the tags may have no route without a tag for a service.
+                // An older one always has one: if it's missing, err on the side of assuming
+                // it's an active endpoint.
+                None => tags.is_none(),
             }
-        } else {
-            // We couldn't find that service in latest_services? that's odd but
-            // we'll ignore and err on the side of assuming it's an active endpoint.
-            status = DeploymentStatus::Active;
-        }
-    }
+        });
 
-    if status == DeploymentStatus::Draining && active_inv == 0 {
-        status = DeploymentStatus::Drained;
+    if active {
+        DeploymentStatus::Active
+    } else if active_inv == 0 {
+        DeploymentStatus::Drained
+    } else {
+        DeploymentStatus::Draining
     }
+}
 
-    status
+/// The deployment tags routing to a deployment as a [`Field`], `None` when there are none.
+pub fn deployment_tags_field(tags: &[String]) -> Option<(String, Field)> {
+    (!tags.is_empty()).then(|| {
+        (
+            "tags".to_owned(),
+            Field::with_display(tags.to_vec(), tags.join(", ")),
+        )
+    })
 }
 
 /// Deployment status as a [`Field`] for the output formatter:
@@ -273,28 +284,13 @@ pub fn deployment_info_fields(deployment: &Deployment) -> Vec<(String, Field)> {
     rows
 }
 
-/// The latest revision of `service`, from `latest_services`. Warns and returns `None`
-/// when it's missing, which a deployment can't cause by itself.
-pub fn latest_service<'a>(
-    latest_services: &'a HashMap<String, ServiceMetadata>,
-    service: &ServiceMetadata,
-) -> Option<&'a ServiceMetadata> {
-    let latest = latest_services.get(&service.name);
-    if latest.is_none() {
-        c_eprintln!(
-            "Service {} is not found in the latest set of services. This is unexpected.",
-            service.name
-        );
-    }
-    latest
-}
-
 /// A deployment's service as an item of the `services` list: its name, type and
-/// revision, telling whether that is the latest one.
+/// revision, telling whether that is the latest one: the one that new invocations without a
+/// deployment tag are routed to. With deployment tags, a service can have none.
 pub fn service_item(
     f: &mut impl OutputFormatter,
     service: &ServiceMetadata,
-    latest_service: &ServiceMetadata,
+    latest_services: &HashMap<String, ServiceMetadata>,
 ) {
     // Human output is one `Label: value` line each (no aligned key/value table).
     f.value("name", Field::styled(service.name.as_str(), Style::Info));
@@ -305,6 +301,20 @@ pub fn service_item(
             format!("Type: {}", service_type_label(&service.ty)),
         ),
     );
+    let Some(latest_service) = latest_services.get(&service.name) else {
+        f.value(
+            "revision",
+            Field::with_display(
+                service.revision,
+                format!(
+                    "Revision: {} [{}]",
+                    service.revision,
+                    Styled(Style::Notice, "Not routed to without a deployment tag")
+                ),
+            ),
+        );
+        return;
+    };
     let is_latest = service.revision == latest_service.revision;
     let latest = if is_latest {
         format!("[{}]", Styled(Style::Success, "Latest"))

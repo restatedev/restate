@@ -9,5 +9,11 @@
 // by the Apache License, Version 2.0.
 
 use restate_storage_query_api::tables::service::Service;
+use restate_storage_query_api::tables::service_deployment::ServiceDeployment;
 
 crate::tables::table_adapter!(pub(crate) SysServiceTable, SysServiceBuilder, Service);
+crate::tables::table_adapter!(
+    pub(crate) SysServiceDeploymentTable,
+    SysServiceDeploymentBuilder,
+    ServiceDeployment
+);

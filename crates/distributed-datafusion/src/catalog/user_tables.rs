@@ -21,7 +21,7 @@ use crate::tables::most_active_targets::SysMostActiveTargetsTable;
 use crate::tables::promise::SysPromiseTable;
 use crate::tables::rules::schema::SysRulesTable;
 use crate::tables::scheduler_status::schema::SysSchedulerTable;
-use crate::tables::service::schema::SysServiceTable;
+use crate::tables::service::schema::{SysServiceDeploymentTable, SysServiceTable};
 use crate::tables::state::StateTable;
 use crate::tables::stats::deployment_stats::schema::SysDeploymentStatsTable;
 use crate::tables::stats::scope_stats::schema::SysScopeStatsTable;
@@ -82,6 +82,11 @@ impl RegisterTable for MetadataTables {
             "public",
             &SysServiceTable::identity(),
             SysServiceTable::create_provider(self.sources.clone()),
+        )?;
+        inventory.add::<SysServiceDeploymentTable>(
+            "public",
+            &SysServiceDeploymentTable::identity(),
+            SysServiceDeploymentTable::create_provider(self.sources.clone()),
         )?;
         inventory.add::<SysDeploymentTable>(
             "public",

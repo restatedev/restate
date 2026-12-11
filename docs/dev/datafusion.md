@@ -253,6 +253,7 @@ node warnings.
 **Non-partitioned tables** (cluster-wide metadata):
 - `sys_deployment` - Registered deployments
 - `sys_service` - Registered services
+- `sys_service_deployment` - Deployments that new invocations of each service are routed to, without a deployment tag and with each tag
 - `sys_rules` - Concurrency limit rules
 - `nodes` - Cluster nodes
 - `partitions` - Partition metadata

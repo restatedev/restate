@@ -95,6 +95,7 @@ use restate_types::invocation::{
 use restate_types::limit_key::parse_limit_key;
 use restate_types::live::Live;
 use restate_types::logs::{BodyWithKeys, Keys};
+use restate_types::schema::deployment::{TagFallback, validate_deployment_tag};
 use restate_types::schema::invocation_target::{DeploymentStatus, InvocationTargetResolver};
 use restate_types::sharding::{PartitionKey, WithPartitionKey};
 use restate_types::time::MillisSinceEpoch;
@@ -370,23 +371,25 @@ where
 
         let service = settings.service.as_deref();
         let handler = settings.handler.as_deref();
+        let deployment_tag =
+            parse_deployment_tag(settings.deployment_tag.as_deref()).map_err(Error::BadRequest)?;
 
         match (service, handler) {
             (None, None) => Ok(()),
             (Some(service), None) => schemas
-                .resolve_latest_service_type(service)
+                .resolve_service_type_with_tag(service, deployment_tag, TagFallback::None)
                 .map(|_| ())
-                .ok_or_else(|| NotFoundError::UnknownService {
-                    service: service.to_owned(),
-                }),
+                .ok_or_else(|| not_found(&*schemas, service, None, deployment_tag)),
             (None, Some(_)) => return Err(Error::BadRequest(BadRequestError::MissingService)),
             (Some(service), Some(handler)) => schemas
-                .resolve_latest_invocation_target(service, handler)
+                .resolve_latest_invocation_target_with_tag(
+                    service,
+                    handler,
+                    deployment_tag,
+                    TagFallback::None,
+                )
                 .map(|_| ())
-                .ok_or_else(|| NotFoundError::UnknownHandler {
-                    service: service.to_owned(),
-                    handler: handler.to_owned(),
-                }),
+                .ok_or_else(|| not_found(&*schemas, service, Some(handler), deployment_tag)),
         }
         .map_err(|err| {
             // A lookup miss is only conclusive once the schema has been loaded.
@@ -669,26 +672,30 @@ where
                 BadRequestError::MissingHandler,
             ))?;
 
+        let deployment_tag = parse_deployment_tag(
+            record
+                .deployment_tag
+                .as_deref()
+                .or(state.defaults.deployment_tag.as_deref()),
+        )
+        .map_err(|err| Error::BadRequestWithOffset(record.offset, err))?;
+
         let schemas = self.schemas.pinned();
+        // A tag routes the invocation strictly: it never falls back to the routes without a tag.
         let target_meta = schemas
-            .resolve_latest_invocation_target(service, handler)
+            .resolve_latest_invocation_target_with_tag(
+                service,
+                handler,
+                deployment_tag,
+                TagFallback::None,
+            )
             .ok_or_else(|| {
                 if !schemas.valid() {
                     Error::SchemaNotReadyWithOffset(record.offset)
-                } else if schemas.resolve_latest_service_type(service).is_none() {
-                    Error::NotFoundWithOffset(
-                        record.offset,
-                        NotFoundError::UnknownService {
-                            service: service.to_owned(),
-                        },
-                    )
                 } else {
                     Error::NotFoundWithOffset(
                         record.offset,
-                        NotFoundError::UnknownHandler {
-                            service: service.to_owned(),
-                            handler: handler.to_owned(),
-                        },
+                        not_found(&*schemas, service, Some(handler), deployment_tag),
                     )
                 }
             })?;
@@ -870,6 +877,7 @@ where
         invocation.with_retention(invocation_retention);
         invocation.execution_time = execution_time;
         invocation.limit_key = limit_key;
+        invocation.deployment_tag = deployment_tag.map(ReString::from);
 
         let dedup = match state.dedup_mode {
             DedupMode::None => Dedup::None,
@@ -884,6 +892,54 @@ where
             invocation.partition_key(),
             Envelope::new(dedup, InvokeCommand::from(invocation)),
         ))
+    }
+}
+
+/// Parses the deployment tag of a record or of the stream's defaults. Empty means no tag.
+fn parse_deployment_tag(tag: Option<&str>) -> Result<Option<&str>, BadRequestError> {
+    let Some(tag) = tag.filter(|tag| !tag.is_empty()) else {
+        return Ok(None);
+    };
+    if !Configuration::pinned()
+        .common
+        .experimental
+        .is_deployment_tags_enabled()
+    {
+        return Err(BadRequestError::InvalidDeploymentTag(
+            "deployment tags are disabled, enable them with experimental-enable-deployment-tags"
+                .to_owned(),
+        ));
+    }
+    validate_deployment_tag(tag)
+        .map_err(|err| BadRequestError::InvalidDeploymentTag(err.to_string()))?;
+    Ok(Some(tag))
+}
+
+/// Why a service or handler can't be resolved with the deployment tag.
+fn not_found(
+    schemas: &impl InvocationTargetResolver,
+    service: &str,
+    handler: Option<&str>,
+    deployment_tag: Option<&str>,
+) -> NotFoundError {
+    match (
+        schemas.resolve_service_type_with_tag(service, deployment_tag, TagFallback::None),
+        handler,
+        deployment_tag,
+    ) {
+        (Some(_), Some(handler), _) => NotFoundError::UnknownHandler {
+            service: service.to_owned(),
+            handler: handler.to_owned(),
+        },
+        (None, _, Some(tag)) if schemas.resolve_any_service_type(service).is_some() => {
+            NotFoundError::NoDeploymentForTag {
+                service: service.to_owned(),
+                tag: tag.to_owned(),
+            }
+        }
+        _ => NotFoundError::UnknownService {
+            service: service.to_owned(),
+        },
     }
 }
 
@@ -1075,6 +1131,8 @@ enum BadRequestError {
     UnknownDeduplicationMode,
     #[error("Headers are exceeding maximum allowed size")]
     HeadersMaxSizeReached,
+    #[error("Invalid deployment tag: {0}")]
+    InvalidDeploymentTag(String),
 }
 
 /// The referenced invocation target does not exist in the current schema. Maps
@@ -1085,6 +1143,8 @@ enum NotFoundError {
     UnknownService { service: String },
     #[error("Unknown service handler {service}/{handler}")]
     UnknownHandler { service: String, handler: String },
+    #[error("The deployment tag {tag} doesn't route the service {service} to any deployment")]
+    NoDeploymentForTag { service: String, tag: String },
 }
 
 #[derive(Debug, Clone, Hash)]

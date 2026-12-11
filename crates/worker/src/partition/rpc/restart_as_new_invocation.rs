@@ -208,6 +208,7 @@ where
                 completed_invocation.invocation_target,
             );
             invocation_request_header.headers = headers;
+            invocation_request_header.deployment_tag = completed_invocation.deployment_tag;
             invocation_request_header.with_retention(InvocationRetention {
                 completion_retention: completed_invocation.completion_retention_duration,
                 journal_retention: completed_invocation.journal_retention_duration,
@@ -216,10 +217,14 @@ where
 
             // Final bundling of the service invocation
             let invocation_request = InvocationRequest::new(invocation_request_header, payload);
-            let service_invocation = ServiceInvocation::from_request(
-                invocation_request,
-                invocation::Source::RestartAsNew(invocation_id),
-            );
+            let service_invocation = ServiceInvocation {
+                // The new invocation keeps the fallback of the one it restarts.
+                tag_fallback: completed_invocation.tag_fallback,
+                ..ServiceInvocation::from_request(
+                    invocation_request,
+                    invocation::Source::RestartAsNew(invocation_id),
+                )
+            };
 
             // Propose the usual Invoke command
             let cmd = commands::InvokeCommand::from(service_invocation);
@@ -258,9 +263,12 @@ where
             PatchDeploymentId::PinToLatest | PatchDeploymentId::PinTo { .. } => {
                 // Retrieve the deployment
                 let Some(deployment) = (match patch_deployment_id {
+                    // The latest deployment that a new invocation like this one is routed to.
                     PatchDeploymentId::PinToLatest => {
-                        self.schemas.resolve_latest_deployment_for_service(
+                        self.schemas.resolve_latest_deployment_for_service_with_tag(
                             completed_invocation.invocation_target.service_name(),
+                            completed_invocation.deployment_tag.as_deref(),
+                            completed_invocation.tag_fallback,
                         )
                     }
                     PatchDeploymentId::PinTo { id } => self.schemas.get_deployment(&id),

@@ -456,52 +456,25 @@ macro_rules! define_data_type {
 ///     }
 ///
 ///
-///     fn finish(mut self) -> Vec<ArrayRef> {
-///         let arrays = [
-///             {
-///                 self.name.as_mut().map(|e| {
-///                     ::datafusion::arrow::array::ArrayBuilder::finish(e)
+///     fn finish_columns(
+///         &mut self,
+///         projected_schema: &Schema,
+///         num_rows: usize,
+///         reserve_next: bool,
+///     ) -> Result<Vec<ArrayRef>> {
+///         projected_schema.fields().iter().map(|field| match field.name().as_str() {
+///             "name" => {
+///                 let builder = self.name.as_mut().expect("projected column has a builder");
+///                 Ok(if reserve_next {
+///                     BuilderCapacity::finish_and_new(builder)
+///                 } else {
+///                     ArrayBuilder::finish(builder)
 ///                 })
-///             }, {
-///                 self.age.as_mut().map(|e| {
-///                     ::datafusion::arrow::array::ArrayBuilder::finish(e)
-///                 })
-///             }, {
-///                 self.secret.as_mut().map(|e| {
-///                     ::datafusion::arrow::array::ArrayBuilder::finish(e)
-///                 })
-///             }, {
-///                 self.birth_date.as_mut().map(|e| {
-///                     ::datafusion::arrow::array::ArrayBuilder::finish(e)
-///                 })
-///             },
-///         ];
-///
-///         arrays.into_iter().flatten().collect()
-///     }
-///
-///     fn finish_and_new(&mut self) -> Vec<ArrayRef> {
-///         let arrays = [
-///             {
-///                 self.name.as_mut().map(|e| {
-///                     BuilderCapacity::finish_and_new(e)
-///                 })
-///             }, {
-///                 self.age.as_mut().map(|e| {
-///                     BuilderCapacity::finish_and_new(e)
-///                 })
-///             }, {
-///                 self.secret.as_mut().map(|e| {
-///                     BuilderCapacity::finish_and_new(e)
-///                 })
-///             }, {
-///                 self.birth_date.as_mut().map(|e| {
-///                     BuilderCapacity::finish_and_new(e)
-///                 })
-///             },
-///         ];
-///
-///         arrays.into_iter().flatten().collect()
+///             }
+///             // ...
+///             _ if field.is_nullable() => Ok(new_null_array(field.data_type(), num_rows)),
+///             name => Err(DataFusionError::Internal(format!("unknown projected column {name}"))),
+///         }).collect()
 ///     }
 /// }
 /// impl UserBuilder {
@@ -546,14 +519,14 @@ macro_rules! define_data_type {
 ///         self.rows_inserted_so_far == 0
 ///     }
 ///
-///     pub fn finish(self) -> RecordBatch {
-///         let arrays = self.arrays.finish();
-///         RecordBatch::try_new(self.projected_schema, arrays).unwrap()
+///     pub fn finish(mut self) -> Result<RecordBatch> {
+///         let arrays = self.arrays.finish_columns(&self.projected_schema, self.rows_inserted_so_far, false)?;
+///         RecordBatch::try_new(self.projected_schema, arrays)
 ///     }
 ///
-///     pub fn finish_and_new(&mut self) -> RecordBatch {
-///         let arrays = self.arrays.finish_and_new();
-///         RecordBatch::try_new(self.projected_schema, arrays).unwrap()
+///     pub fn finish_and_new(&mut self) -> Result<RecordBatch> {
+///         let arrays = self.arrays.finish_columns(&self.projected_schema, self.rows_inserted_so_far, true)?;
+///         RecordBatch::try_new(self.projected_schema.clone(), arrays)
 ///     }
 /// }
 /// ```
@@ -678,32 +651,30 @@ macro_rules! define_table {
                     }
              }
 
-             fn finish(mut self) -> Vec<::datafusion::arrow::array::ArrayRef> {
-                let arrays = [
-                    $(  {
-                        self.$element.as_mut().map(|e| {
-                            ::datafusion::arrow::array::ArrayBuilder::finish(e)
-                        })
-
-                        },
-                    )+
-                ];
-
-                arrays.into_iter().flatten().collect()
-            }
-
-            fn finish_and_new(&mut self) -> Vec<::datafusion::arrow::array::ArrayRef> {
-                let arrays = [
-                    $(  {
-                        self.$element.as_mut().map(|e| {
-                            $crate::table_macro::BuilderCapacity::finish_and_new(e)
-                        })
-
-                        },
-                    )+
-                ];
-
-                arrays.into_iter().flatten().collect()
+            /// The arrays of the projected columns, in their order. Reserves the buffers of the
+            /// next batch if `reserve_next`.
+            fn finish_columns(
+                &mut self,
+                projected_schema: &::datafusion::arrow::datatypes::Schema,
+                num_rows: usize,
+                reserve_next: bool,
+            ) -> ::datafusion::common::Result<Vec<::datafusion::arrow::array::ArrayRef>> {
+                projected_schema.fields().iter().map(|field| {
+                    match field.name().as_str() {
+                        $(stringify!($element) => {
+                            let builder = self.$element.as_mut().expect("projected column has a builder");
+                            Ok(if reserve_next {
+                                $crate::table_macro::BuilderCapacity::finish_and_new(builder)
+                            } else {
+                                ::datafusion::arrow::array::ArrayBuilder::finish(builder)
+                            })
+                        },)+
+                        // A nullable column this version doesn't know, e.g. one that a newer
+                        // coordinator projects during a rolling upgrade, is unknown: NULL.
+                        _ if field.is_nullable() => Ok(::datafusion::arrow::array::new_null_array(field.data_type(), num_rows)),
+                        name => Err(::datafusion::common::DataFusionError::Internal(format!("unknown projected column {name}"))),
+                    }
+                }).collect()
             }
         }
 
@@ -756,8 +727,8 @@ macro_rules! define_table {
                 self.rows_inserted_so_far == 0
             }
 
-            fn finish(self) -> ::datafusion::common::Result<::datafusion::arrow::record_batch::RecordBatch> {
-                let arrays = self.arrays.finish();
+            fn finish(mut self) -> ::datafusion::common::Result<::datafusion::arrow::record_batch::RecordBatch> {
+                let arrays = self.arrays.finish_columns(&self.projected_schema, self.rows_inserted_so_far, false)?;
                 // We add the row count as it wouldn't otherwise work with queries that
                 // just run aggregate functions (e.g. COUNT(*)) without selecting fields.
                 let options = ::datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(self.rows_inserted_so_far));
@@ -767,7 +738,7 @@ macro_rules! define_table {
             fn finish_and_new(&mut self) -> ::datafusion::common::Result<::datafusion::arrow::record_batch::RecordBatch> {
                 let rows_inserted_so_far = self.rows_inserted_so_far;
                 self.rows_inserted_so_far = 0;
-                let arrays = self.arrays.finish_and_new();
+                let arrays = self.arrays.finish_columns(&self.projected_schema, rows_inserted_so_far, true)?;
                 // We add the row count as it wouldn't otherwise work with queries that
                 // just run aggregate functions (e.g. COUNT(*)) without selecting fields.
                 let options = ::datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(rows_inserted_so_far));
@@ -799,3 +770,45 @@ pub(crate) use define_fmt;
 pub(crate) use define_primitive_trait;
 pub(crate) use define_sort_order;
 pub(crate) use define_table;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, UInt64Type};
+
+    use crate::table_util::Builder;
+
+    define_table!(test_table(first: DataType::UInt64, second: DataType::LargeUtf8));
+
+    /// A nullable column this version doesn't know reads as NULL, at its position in the
+    /// projection; an unknown column that can't be NULL fails the scan.
+    #[test]
+    fn unknown_projected_columns() {
+        let projection = Arc::new(Schema::new(vec![
+            Field::new("second", DataType::LargeUtf8, true),
+            Field::new("newer", DataType::Utf8, true),
+            Field::new("first", DataType::UInt64, true),
+        ]));
+        let mut builder = TestTableBuilder::new(Arc::clone(&projection));
+        {
+            let mut row = builder.row();
+            row.first(1);
+            row.second("one");
+        }
+        let batch = builder.finish().unwrap();
+        assert_eq!(batch.schema(), projection);
+        assert_eq!(batch.column(0).as_string::<i64>().value(0), "one");
+        assert_eq!(batch.column(1).null_count(), 1);
+        assert_eq!(batch.column(2).as_primitive::<UInt64Type>().value(0), 1);
+
+        let mut builder = TestTableBuilder::new(Arc::new(Schema::new(vec![Field::new(
+            "newer",
+            DataType::Utf8,
+            false,
+        )])));
+        builder.row();
+        assert!(builder.finish().is_err());
+    }
+}

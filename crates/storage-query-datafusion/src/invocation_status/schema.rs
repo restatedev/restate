@@ -78,6 +78,11 @@ define_table!(sys_invocation_status(
     /// Since v1.7.0.
     limit_key: DataType::LargeUtf8,
 
+    /// The deployment tag of the invocation, which routes it and the calls and sends it
+    /// makes. NULL if it has none.
+    /// Since v1.8.2.
+    deployment_tag: DataType::LargeUtf8,
+
     /// Idempotency key, if any.
     idempotency_key: DataType::LargeUtf8,
 

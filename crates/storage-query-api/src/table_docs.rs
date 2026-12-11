@@ -28,7 +28,8 @@ use crate::LogicalSchema;
 use crate::schema::rows::TableColumn;
 use crate::tables::{
     blob, deployment, invocation_state, invocation_status, journal, journal_events, locks, promise,
-    rules, scheduler, service, state, user_limits, vqueue_entry_status, vqueue_meta,
+    rules, scheduler, service, service_deployment, state, user_limits, vqueue_entry_status,
+    vqueue_meta,
 };
 
 /// The documentation of one table: its name, its description and its columns.
@@ -88,6 +89,7 @@ pub fn all_table_docs() -> Vec<TableDocs> {
         docs!(rules::Rules),
         docs!(scheduler::Scheduler),
         docs!(service::Service),
+        docs!(service_deployment::ServiceDeployment),
         docs!(state::State),
         docs!(user_limits::UserLimits),
         docs!(vqueue_entry_status::VqueueEntryStatus),
@@ -127,6 +129,7 @@ pub fn sys_invocation_table_docs() -> TableDocs {
         status("target_service_ty"),
         status("scope"),
         status("limit_key"),
+        status("deployment_tag"),
         status("idempotency_key"),
         status("invoked_by"),
         status("invoked_by_service_name"),

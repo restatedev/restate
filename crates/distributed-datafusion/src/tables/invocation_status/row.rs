@@ -54,6 +54,11 @@ pub(super) fn append_row(
     {
         row.fmt_limit_key(key);
     }
+    if row.is_deployment_tag_defined()
+        && let Some(tag) = status.deployment_tag()?
+    {
+        row.deployment_tag(tag);
+    }
     if row.is_idempotency_key_defined()
         && let Some(key) = status.idempotency_key()?
     {

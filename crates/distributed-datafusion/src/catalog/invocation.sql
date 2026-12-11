@@ -9,6 +9,7 @@ CREATE VIEW restate.public.sys_invocation AS SELECT
     ss.target_service_ty,
     ss.scope,
     ss.limit_key,
+    ss.deployment_tag,
     ss.idempotency_key,
     ss.invoked_by,
     ss.invoked_by_service_name,

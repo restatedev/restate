@@ -27,7 +27,8 @@ use restate_cli_util::CliContext;
 use restate_cli_util::ui::console::Styled;
 use restate_cli_util::ui::stylesheet::Style;
 use restate_cli_util::{c_eprintln, c_error, c_indent_table, c_indentln};
-use restate_types::identifiers::LambdaARN;
+use restate_types::identifiers::{DeploymentId, LambdaARN};
+use restate_types::schema::deployment::validate_deployment_tag;
 use restate_types::schema::service::ServiceMetadata;
 
 use crate::cli_env::CliEnv;
@@ -59,6 +60,7 @@ use crate::ui::service_handlers::{
         "restate deployments register arn:aws:lambda:eu-central-1:123456789012:function:greeter:3 --dry-run",
         "restate deployments register http://localhost:9080 --force --yes   # overwrite, during development",
         "restate deployments register connect://greeter-v1                  # a service connected to Restate Cloud with connect()",
+        "restate deployments register http://greeter-v2:9080 --tag canary   # only requests with x-restate-deployment-tag: canary",
     ],
     learn_more: "https://docs.restate.dev/services/versioning",
 ))]
@@ -141,6 +143,14 @@ pub struct Register {
     /// HTTP/2, e.g. local dev servers like `wrangler dev`: discovery then fails with `META0014`.
     #[clap(long = "use-http1.1")]
     use_http_11: bool,
+
+    /// Deployment tag: only the requests with the header `x-restate-deployment-tag: <TAG>`, and
+    /// the calls and sends they make, start their invocations on this deployment. The requests
+    /// without the header keep going where they went. Registering an endpoint that is already
+    /// registered with a tag binds the tag to it. Needs a server with the
+    /// `experimental-enable-deployment-tags` option
+    #[clap(long, value_name = "TAG")]
+    tag: Option<String>,
 
     /// Endpoint of the deployment: an HTTP URL, an AWS Lambda function ARN, or
     /// `connect://<name>` for a service connected to a Restate Cloud environment
@@ -334,6 +344,9 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
             client.base_url
         );
     }
+    if let Some(tag) = &discover_opts.tag {
+        validate_tag(tag, client.admin_api_version)?;
+    }
     infer_deployment_metadata_from_environment(&mut metadata);
 
     let id_token_auth = discover_opts.gcp_id_token
@@ -407,6 +420,7 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
             force: Some(force),
             dry_run,
             auth: id_token_auth.clone(),
+            tag: discover_opts.tag.clone(),
         },
         DeploymentEndpoint::Lambda(arn) => RegisterDeploymentRequest::Lambda {
             arn: arn.to_string(),
@@ -416,6 +430,7 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
             breaking,
             force: Some(force),
             dry_run,
+            tag: discover_opts.tag.clone(),
         },
         DeploymentEndpoint::Connect(_) => unreachable!("resolved to a URL above"),
     };
@@ -549,7 +564,14 @@ async fn register(
     if dry_run_result.status_code() == StatusCode::CONFLICT {
         progress.finish_and_clear();
         let api_error = dry_run_result.into_api_error().await?;
-        return Err(RestateCliError::from(api_error)
+        // Other conflicts, such as a service type that differs from the one a deployment tag
+        // routes to, can't be registered with --breaking either.
+        let breaking = api_error.body.restate_code.as_deref() == Some(BREAKING_CHANGE_CODE);
+        let error = RestateCliError::from(api_error);
+        if !breaking {
+            return Err(error.into());
+        }
+        return Err(error
             .with_context(vec!["Breaking changes detected".to_owned()])
             .with_next_step(
                 format!(
@@ -564,6 +586,9 @@ async fn register(
         progress.finish_and_clear();
         // Admin API V3 returns OK if the deployment already exists and force = false.
         let dry_run_result = dry_run_result.into_body().await?;
+        if let Some(tag) = &discover_opts.tag {
+            return tag_existing_deployment(discover_opts, &client, dry_run_result.id, tag).await;
+        }
         let mut f = Formatter::new();
         f.detail(
             "deployment",
@@ -655,6 +680,84 @@ async fn register(
     print_registration_result(f, registration_result)
 }
 
+/// Checks a deployment tag before sending it: servers before Admin API v6 ignore it.
+fn validate_tag(tag: &str, admin_api_version: AdminApiVersion) -> Result<()> {
+    validate_deployment_tag(tag)
+        .map_err(|err| RestateCliError::bad_input(format!("Invalid --tag: {err}")))?;
+    if admin_api_version < AdminApiVersion::V6 {
+        return Err(RestateCliError::bad_input(
+            "--tag requires a Restate server that supports Admin API v6 (Restate v1.8.2 or newer)",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Registering an endpoint that is already registered with a tag binds the tag to the existing
+/// deployment.
+async fn tag_existing_deployment(
+    discover_opts: &Register,
+    client: &AdminClient,
+    deployment_id: DeploymentId,
+    tag: &str,
+) -> Result<()> {
+    let existing = client
+        .get_deployment(deployment_id.to_string())
+        .await?
+        .into_body()
+        .await?;
+    let mut f = Formatter::new();
+    f.detail(
+        "deployment",
+        [
+            (
+                "deployment_id",
+                Field::styled(deployment_id.to_string(), Style::Info),
+            ),
+            ("tag", Field::new(tag)),
+        ],
+    );
+    if existing.tags().iter().any(|existing| existing == tag) {
+        f.nothing_to_do(format!(
+            "This endpoint is already registered, and the deployment tag '{tag}' routes to it."
+        ));
+        return f.finish();
+    }
+    f.value(
+        "changes",
+        Field::with_display(
+            serde_json::json!([{"deployment_id": deployment_id, "change": "tag", "tag": tag}]),
+            format!(
+                "This endpoint is already registered as deployment {deployment_id}: the \
+                 deployment tag '{tag}' will route new invocations of its services to it."
+            ),
+        ),
+    );
+    f.confirm(
+        &discover_opts.dry_run,
+        &format!("Are you sure you want to tag deployment {deployment_id} with '{tag}'?"),
+    )?;
+    client
+        .tag_deployment(&deployment_id.to_string(), tag)
+        .await?
+        .into_body()
+        .await?;
+    f.outcome(
+        "result",
+        Field::with_display(
+            "tagged",
+            format!("Deployment {deployment_id} tagged with '{tag}'"),
+        ),
+        Outcome::Success,
+    );
+    f.next_step(
+        &format!("restate deployments describe {deployment_id}"),
+        "see the deployment's tags",
+        IncludeFormatting::Yes,
+    );
+    f.finish()
+}
+
 /// Print the outcome of a successful registration, pointing at read-only follow-ups.
 fn print_registration_result(mut f: Formatter, result: RegisterDeploymentResponse) -> Result<()> {
     f.detail(
@@ -702,6 +805,10 @@ const CHANGE_HEADERS: [&str; 5] = ["service", "change", "revision", "service_typ
 /// Why re-registering an already registered endpoint changes nothing.
 const ALREADY_REGISTERED_NOTE: &str = "This endpoint is already registered and registration is \
     idempotent, so nothing was changed.";
+
+/// The Restate error code of a registration that `--breaking` allows: a service changing its
+/// type from the revision it replaces.
+const BREAKING_CHANGE_CODE: &str = "META0006";
 
 /// Context for a failed discovery: the most common cause is an endpoint the server
 /// can't reach.

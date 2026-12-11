@@ -8,14 +8,16 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use restate_types::schema::deployment::{Deployment, DeploymentRouting, DeploymentType};
+
 use super::schema::SysDeploymentBuilder;
-use restate_types::schema::deployment::{Deployment, DeploymentType};
 
 #[inline]
 pub(crate) fn append_deployment_row(
     builder: &mut SysDeploymentBuilder,
     deployment: Deployment,
     service_names: impl IntoIterator<Item = impl AsRef<str>>,
+    routing: DeploymentRouting,
 ) {
     let mut row = builder.row();
     row.fmt_id(deployment.id);
@@ -39,4 +41,6 @@ pub(crate) fn append_deployment_row(
     );
     row.max_service_protocol_version(deployment.supported_protocol_versions.end().unsigned_abs());
     row.services(service_names.into_iter().map(|s| Some(s)));
+    row.tags(routing.tags.iter().map(Some));
+    row.draining(routing.drained_at.is_some());
 }

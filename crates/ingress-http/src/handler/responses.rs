@@ -31,14 +31,16 @@ impl<Schemas, Dispatcher> Handler<Schemas, Dispatcher>
 where
     Schemas: InvocationTargetResolver + Versioned,
 {
-    /// Resolves the metadata used to set the content type of an invocation output.
+    /// Resolves the metadata used to set the content type of an invocation output. The
+    /// invocation may have run on any revision of its service, such as one that only a deployment
+    /// tag routes to, or a drained one.
     pub(crate) fn resolve_output_metadata(
         &self,
         invocation_target: &InvocationTarget,
     ) -> Result<InvocationTargetMetadata, HandlerError> {
         let schemas = self.schemas.pinned();
         schemas
-            .resolve_latest_invocation_target(
+            .resolve_any_invocation_target(
                 invocation_target.service_name(),
                 invocation_target.handler_name(),
             )
