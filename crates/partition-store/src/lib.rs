@@ -39,6 +39,7 @@ pub mod outbox_table;
 mod owned_iter;
 mod partition_db;
 mod partition_store;
+mod partition_store_layout;
 mod partition_store_manager;
 mod partition_store_snapshot;
 #[cfg(any(test, feature = "test-util"))]
@@ -68,6 +69,7 @@ pub use partition_db::{
     ApproximateBytes, DroppedPartitionStore, PartitionDb, RangeEstimate, Share,
 };
 pub use partition_store::*;
+pub use partition_store_layout::PartitionStoreLayout;
 pub use partition_store_manager::*;
 pub use partition_store_snapshot::PartitionStoreSnapshot;
 pub use query_read::{
