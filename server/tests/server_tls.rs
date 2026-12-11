@@ -39,7 +39,9 @@ use restate_core::network::tls::{
     PROTOCOL_VERSIONS, crypto_provider, install_default_crypto_provider,
 };
 use restate_local_cluster_runner::node::{BinarySource, NodeSpec, StartedNode};
-use restate_types::config::{Configuration, FabricTlsOptions, ServerTlsOptions, TlsMode};
+use restate_types::config::{
+    Configuration, FabricTlsOptions, ServerTlsOptions, TlsMode, TlsVersion,
+};
 use restate_util_time::NonZeroFriendlyDuration;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
@@ -217,6 +219,7 @@ fn fabric_tls(
 ) -> FabricTlsOptions {
     FabricTlsOptions {
         mode,
+        min_version: TlsVersion::default(),
         cert_file: cert_file.to_owned(),
         key_file: key_file.to_owned(),
         ca_files: vec![ca_cert.to_owned()],
@@ -674,14 +677,19 @@ async fn verify_require_mode_with_rotation(
         NonZeroFriendlyDuration::from_millis_unchecked(ROTATION_REFRESH.as_millis() as u64);
 
     let mut config = base_config();
-    *config.common.fabric_tls_mut() = Some(fabric_tls(
+    let mut fabric = fabric_tls(
         &cert_file,
         &key_file,
         &pki.ca_cert,
         TlsMode::Require,
         refresh,
-    ));
-    config.ingress.tls = inheriting_server_tls(TlsMode::Require, Some(refresh));
+    );
+    // Require TLS 1.3 via `[tls]` (inherited by admin), while ingress explicitly allows TLS 1.2.
+    fabric.min_version = TlsVersion::V1_3;
+    *config.common.fabric_tls_mut() = Some(fabric);
+    let mut ingress_tls = inheriting_server_tls(TlsMode::Require, Some(refresh));
+    ingress_tls.min_version = Some(TlsVersion::V1_2);
+    config.ingress.tls = ingress_tls;
     config.admin.tls = inheriting_server_tls(TlsMode::Require, Some(refresh));
 
     let _node = start_single_node("server_tls_require", config, ports).await?;
@@ -719,6 +727,36 @@ async fn verify_require_mode_with_rotation(
             "require mode must reject plaintext on {url}"
         );
     }
+
+    // Verify `min-version` enforcement: admin inherited `1.3` from `[tls]` and must reject a
+    // TLS 1.2-only client, while ingress overrode `min-version = "1.2"` and must accept it.
+    let tls12_probe = |port: u16, ca_cert: PathBuf| async move {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<ProtocolVersion>> {
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from_pem_file(&ca_cert)?)?;
+            let config = ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS12])?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let mut conn =
+                ClientConnection::new(Arc::new(config), ServerName::try_from("localhost")?)?;
+            let mut stream = std::net::TcpStream::connect(Ports::loopback(port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            conn.complete_io(&mut stream)?;
+            Ok(conn.protocol_version())
+        })
+        .await?
+    };
+    assert_eq!(
+        tls12_probe(ports.ingress, pki.ca_cert.clone()).await?,
+        Some(ProtocolVersion::TLSv1_2),
+        "ingress with min-version = 1.2 must accept TLS 1.2 clients"
+    );
+    assert!(
+        tls12_probe(ports.admin, pki.ca_cert.clone()).await.is_err(),
+        "admin inheriting min-version = 1.3 must reject TLS 1.2 clients"
+    );
 
     // The pod is serving generation A; observe it on the ingress and admin listeners.
     let leaf_a = cert_a.cert.der().as_ref().to_vec();
@@ -858,6 +896,7 @@ async fn server_tls_mtls_subject_authorization() -> googletest::Result<()> {
     let mut config = base_config();
     config.ingress.tls = ServerTlsOptions {
         mode: TlsMode::Require,
+        min_version: None,
         cert_file: Some(pki.server_cert.clone()),
         key_file: Some(pki.server_key.clone()),
         ca_files: vec![pki.ca_cert.clone()],
@@ -867,6 +906,7 @@ async fn server_tls_mtls_subject_authorization() -> googletest::Result<()> {
     };
     config.admin.tls = ServerTlsOptions {
         mode: TlsMode::Require,
+        min_version: None,
         cert_file: Some(pki.server_cert.clone()),
         key_file: Some(pki.server_key.clone()),
         ca_files: vec![pki.ca_cert.clone()],

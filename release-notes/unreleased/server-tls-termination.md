@@ -50,10 +50,19 @@ increasing.
 
 TLS uses the same post-quantum-first key exchange policy as fabric TLS (preferring hybrid ML-KEM
 such as `X25519MLKEM768` where the peer supports it, with pure `MLKEM1024` and classical ECDHE
-fallbacks). Certificates are reloaded from disk every 60 seconds by default. This also changes the
-default `refresh-interval` of the existing `[tls]` section from `1h` to `1m`; set it explicitly on
-`[tls]` (and on `[ingress.tls]` / `[admin.tls]` if desired, as `refresh-interval` is not inherited)
-to keep the old interval.
+fallbacks). Operators can restrict listeners to TLS 1.3 only via `min-version = "1.3"` (default
+`"1.2"`): setting `min-version` on `[tls]` applies to fabric and is inherited by `[ingress.tls]`
+and `[admin.tls]` unless overridden per listener.
+
+For outbound HTTPS calls to HTTP deployments and service discovery, `[worker.invoker]` now
+supports `tls-ca-files` (additional PEM-encoded trusted CA bundles), `tls-use-system-roots`
+(default `true`; set `false` together with `tls-ca-files` to override OS roots completely), and
+`tls-min-version` (`"1.2"` or `"1.3"`, default `"1.2"`).
+
+Certificates are reloaded from disk every 60 seconds by default. This also changes the default
+`refresh-interval` of the existing `[tls]` section from `1h` to `1m`; set it explicitly on `[tls]`
+(and on `[ingress.tls]` / `[admin.tls]` if desired, as `refresh-interval` is not inherited) to
+keep the old interval.
 
 Prometheus metrics report loaded certificate expiry, active connections, and connection transport
 for each listener under the `listener` label.

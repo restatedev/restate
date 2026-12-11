@@ -12,9 +12,24 @@ use rustls::SupportedCipherSuite;
 use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
-/// Protocol versions offered by Restate's default TLS crypto policy.
+use restate_types::config::TlsVersion;
+
+/// Protocol versions offered by Restate's default TLS crypto policy (TLS 1.3 + TLS 1.2).
 pub const PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
     &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+/// Protocol versions offered when `min-version = "1.3"` is configured.
+const TLS13_ONLY_VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+/// Returns the rustls protocol version slice permitted by `min_version`.
+pub const fn protocol_versions(
+    min_version: TlsVersion,
+) -> &'static [&'static rustls::SupportedProtocolVersion] {
+    match min_version {
+        TlsVersion::V1_2 => PROTOCOL_VERSIONS,
+        TlsVersion::V1_3 => TLS13_ONLY_VERSIONS,
+    }
+}
 
 /// Key exchange groups offered by Restate's TLS crypto policy, post-quantum first.
 ///
@@ -262,6 +277,47 @@ mod tests {
                 .negotiated_key_exchange_group()
                 .map(|group| group.name()),
             Some(NamedGroup::X25519)
+        );
+    }
+
+    #[test]
+    fn tls13_min_version_rejects_tls12_clients_and_accepts_tls13() {
+        let pki = test_pki();
+        let tls13_server = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(protocol_versions(TlsVersion::V1_3))
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![pki.cert.clone()], pki.key.clone_key())
+            .unwrap();
+
+        let tls13_client = client_config_with(
+            crypto_provider(),
+            protocol_versions(TlsVersion::V1_3),
+            Arc::clone(&pki.roots),
+        );
+        let (client, server) = policy_handshake(tls13_client, tls13_server.clone());
+        assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(server.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+
+        // A TLS 1.2-only client must be rejected by the TLS 1.3-only server.
+        let tls12_client = client_config_with(
+            x25519_only_provider(),
+            &[&rustls::version::TLS12],
+            Arc::clone(&pki.roots),
+        );
+        let mut client = ClientConnection::new(
+            Arc::new(tls12_client),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(Arc::new(tls13_server)).unwrap();
+        let failed = (0..8).any(|_| {
+            transfer(&mut client, &mut server).is_err()
+                || transfer(&mut server, &mut client).is_err()
+        });
+        assert!(
+            failed,
+            "TLS 1.2 client must be rejected when min-version is 1.3"
         );
     }
 }

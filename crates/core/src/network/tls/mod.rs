@@ -19,7 +19,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{info, warn};
 
 use restate_clock::WallClock;
-use restate_types::config::{FabricTlsOptions, ResolvedServerTlsOptions};
+use restate_types::config::{FabricTlsOptions, ResolvedServerTlsOptions, TlsVersion};
 
 use crate::metric_definitions::{
     TLS_CERT_EXPIRY_SECONDS, TLS_CERT_LAST_RELOAD_SECONDS, TLS_CERT_RELOAD_ERRORS_TOTAL,
@@ -39,7 +39,9 @@ pub use acceptor::{
     accept_tcp_transport,
 };
 pub use materials::load_certs_from_file;
-pub use policy::{PROTOCOL_VERSIONS, crypto_provider, install_default_crypto_provider};
+pub use policy::{
+    PROTOCOL_VERSIONS, crypto_provider, install_default_crypto_provider, protocol_versions,
+};
 
 use materials::{RawIdentity, RawTlsMaterials, build_client_config, build_server_config};
 
@@ -69,6 +71,20 @@ impl TlsClientConfig {
         ca_files: &[impl AsRef<Path>],
         allowed_subject_names: &[S],
     ) -> anyhow::Result<Self> {
+        Self::new_with_min_version(
+            identity,
+            ca_files,
+            allowed_subject_names,
+            TlsVersion::default(),
+        )
+    }
+
+    pub fn new_with_min_version<S: AsRef<str>>(
+        identity: Option<ClientIdentityFiles<'_>>,
+        ca_files: &[impl AsRef<Path>],
+        allowed_subject_names: &[S],
+        min_version: TlsVersion,
+    ) -> anyhow::Result<Self> {
         let identity = identity
             .map(|id| RawIdentity::read_blocking(id.cert_file, id.key_file))
             .transpose()?;
@@ -78,20 +94,21 @@ impl TlsClientConfig {
             .iter()
             .map(|n| n.as_ref().to_owned())
             .collect();
-        let client = build_client_config(&materials, &allowed, &[b"h2".to_vec()])?;
+        let client = build_client_config(&materials, &allowed, &[b"h2".to_vec()], min_version)?;
         Ok(Self {
             config: Arc::new(ArcSwap::from_pointee(client)),
         })
     }
 
     pub fn from_fabric_options(opts: &FabricTlsOptions) -> anyhow::Result<Self> {
-        Self::new(
+        Self::new_with_min_version(
             Some(ClientIdentityFiles {
                 cert_file: &opts.cert_file,
                 key_file: &opts.key_file,
             }),
             &opts.ca_files,
             &opts.allowed_subject_names,
+            opts.min_version,
         )
     }
 
@@ -123,6 +140,7 @@ pub struct ServerTlsSpec {
     pub allowed_subject_names: Vec<String>,
     pub refresh_interval: Duration,
     pub alpn_protocols: Vec<Vec<u8>>,
+    pub min_version: TlsVersion,
 }
 
 impl ServerTlsSpec {
@@ -136,6 +154,7 @@ impl ServerTlsSpec {
             allowed_subject_names: opts.allowed_subject_names.clone(),
             refresh_interval: *opts.refresh_interval,
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            min_version: opts.min_version,
         }
     }
 
@@ -153,6 +172,7 @@ impl ServerTlsSpec {
             allowed_subject_names: opts.allowed_subject_names,
             refresh_interval: *opts.refresh_interval,
             alpn_protocols,
+            min_version: opts.min_version,
         }
     }
 }
@@ -204,6 +224,7 @@ impl TlsServerConfig {
             &materials,
             &spec.allowed_subject_names,
             &[b"h2".to_vec()],
+            spec.min_version,
         )?);
         let not_after = materials.leaf_not_after()?;
         let digest = materials.digest();
@@ -338,6 +359,7 @@ impl TlsReloader {
                 materials,
                 &self.spec.allowed_subject_names,
                 &[b"h2".to_vec()],
+                self.spec.min_version,
             )?)),
             None => None,
         };

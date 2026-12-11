@@ -477,6 +477,21 @@ impl TlsMode {
     }
 }
 
+/// Minimum TLS protocol version accepted or offered by a listener or client.
+///
+/// Since v1.9.0
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub enum TlsVersion {
+    /// Allow TLS 1.2 and TLS 1.3 (default).
+    #[default]
+    #[serde(rename = "1.2")]
+    V1_2,
+    /// Require TLS 1.3 only.
+    #[serde(rename = "1.3")]
+    V1_3,
+}
+
 /// TLS configuration for fabric inter-node communication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -486,6 +501,12 @@ pub struct FabricTlsOptions {
     /// Default: `off`. See [`TlsMode`] for the rolling-enablement sequence.
     #[serde(default)]
     pub mode: TlsMode,
+
+    /// Minimum TLS protocol version (`"1.2"` or `"1.3"`). Default: `"1.2"`.
+    ///
+    /// Since v1.9.0
+    #[serde(default)]
+    pub min_version: TlsVersion,
 
     /// Path to the PEM-encoded server certificate.
     pub cert_file: PathBuf,
@@ -604,6 +625,13 @@ pub struct ServerTlsOptions {
     #[serde(default)]
     pub mode: TlsMode,
 
+    /// Minimum TLS protocol version (`"1.2"` or `"1.3"`). Inherits `[tls].min-version` when
+    /// unset, or defaults to `"1.2"`.
+    ///
+    /// Since v1.9.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<TlsVersion>,
+
     /// Path to the PEM-encoded server certificate. Inherited from `[tls]` when unset.
     ///
     /// Since v1.9.0
@@ -715,6 +743,10 @@ impl ServerTlsOptions {
         };
         Ok(Some(ResolvedServerTlsOptions {
             mode: self.mode,
+            min_version: self
+                .min_version
+                .or_else(|| shared.map(|shared| shared.min_version))
+                .unwrap_or_default(),
             cert_file,
             key_file,
             ca_files,
@@ -731,6 +763,7 @@ impl ServerTlsOptions {
 #[derive(Debug, Clone)]
 pub struct ResolvedServerTlsOptions {
     pub mode: TlsMode,
+    pub min_version: TlsVersion,
     pub cert_file: PathBuf,
     pub key_file: PathBuf,
     pub ca_files: Vec<PathBuf>,
@@ -2980,6 +3013,63 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.cert_file, PathBuf::from("/certs/shared.crt"));
         assert_eq!(resolved.key_file, PathBuf::from("/certs/shared.key"));
+        assert_eq!(resolved.min_version, TlsVersion::V1_2);
+
+        // `min-version` inherits from `[tls]` when unset on a listener, and can be overridden.
+        let mut json = config_with_random_tcp_ports();
+        json["tls"] = json!({
+            "mode": "off",
+            "min-version": "1.3",
+            "cert-file": "/certs/shared.crt",
+            "key-file": "/certs/shared.key",
+        });
+        json["ingress"]["tls"] = json!({ "mode": "require", "min-version": "1.2" });
+        json["admin"]["tls"] = json!({ "mode": "require" });
+        let config: Configuration = serde_json::from_value(json).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config
+                .ingress
+                .tls
+                .resolve("ingress.tls", config.common.raw_tls())
+                .unwrap()
+                .unwrap()
+                .min_version,
+            TlsVersion::V1_2
+        );
+        assert_eq!(
+            config
+                .admin
+                .tls
+                .resolve("admin.tls", config.common.raw_tls())
+                .unwrap()
+                .unwrap()
+                .min_version,
+            TlsVersion::V1_3
+        );
+
+        // Outbound HTTP TLS rejects `tls-use-system-roots = false` with empty `tls-ca-files`.
+        let mut json = config_with_random_tcp_ports();
+        json["worker"]["invoker"]["tls-use-system-roots"] = json!(false);
+        let config: Configuration = serde_json::from_value(json.clone()).unwrap();
+        assert!(config.validate().is_err());
+
+        json["worker"]["invoker"]["tls-ca-files"] =
+            json!("/certs/custom-ca.pem,/certs/extra-ca.pem");
+        json["worker"]["invoker"]["tls-min-version"] = json!("1.3");
+        let config: Configuration = serde_json::from_value(json).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.worker.invoker.service_client.http.tls_ca_files,
+            vec![
+                PathBuf::from("/certs/custom-ca.pem"),
+                PathBuf::from("/certs/extra-ca.pem"),
+            ]
+        );
+        assert_eq!(
+            config.worker.invoker.service_client.http.tls_min_version,
+            TlsVersion::V1_3
+        );
     }
 
     #[test]

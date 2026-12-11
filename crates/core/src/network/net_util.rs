@@ -602,6 +602,7 @@ mod tests {
             allowed_subject_names: Vec::new(),
             refresh_interval: Duration::from_secs(60),
             alpn_protocols: vec![b"h2".to_vec()],
+            min_version: restate_types::config::TlsVersion::default(),
         };
         let (server, _reloader) = TlsServerConfig::from_spec(spec).unwrap();
         let acceptor = TcpTlsAcceptor::new(server, TlsEnforcement::Required);

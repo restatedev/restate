@@ -21,8 +21,10 @@ use sha2::{Digest, Sha256};
 use x509_parser::prelude::*;
 use zeroize::Zeroizing;
 
+use restate_types::config::TlsVersion;
+
 use super::ServerTlsSpec;
-use super::policy::{PROTOCOL_VERSIONS, crypto_provider};
+use super::policy::{crypto_provider, protocol_versions};
 use super::verifier::{SubjectNameClientVerifier, SubjectNameServerVerifier};
 
 /// PEM identity read from disk in one snapshot. Private key bytes are zeroized
@@ -227,7 +229,7 @@ pub(super) fn build_server_config(
 
     let provider = Arc::new(crypto_provider());
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(PROTOCOL_VERSIONS)?;
+        .with_protocol_versions(protocol_versions(spec.min_version))?;
 
     let builder = if spec.require_client_auth {
         if spec.allowed_subject_names.is_empty() {
@@ -269,6 +271,7 @@ pub(super) fn build_client_config(
     materials: &RawTlsMaterials,
     allowed_subject_names: &[String],
     alpn_protocols: &[Vec<u8>],
+    min_version: TlsVersion,
 ) -> anyhow::Result<ClientConfig> {
     let provider = Arc::new(crypto_provider());
     let root_store = build_root_store(&materials.ca_files, &materials.ca_bytes)?;
@@ -290,7 +293,7 @@ pub(super) fn build_client_config(
     };
 
     let builder = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(PROTOCOL_VERSIONS)?
+        .with_protocol_versions(protocol_versions(min_version))?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
