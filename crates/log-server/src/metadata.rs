@@ -8,6 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use ahash::{HashMap, HashMapExt};
@@ -186,6 +187,9 @@ struct LogletStateInner {
     sequencer: OnceLock<GenerationalNodeId>,
     local: watch::Sender<LocalLogletProgress>,
     known_global_tail: GlobalTailTracker,
+    /// TODO(v1.10): remove. Whether the writer has trimmed the loglet since
+    /// the node started. See [`LogletState::first_trim_since_start`].
+    trimmed_since_start: AtomicBool,
 }
 
 impl LogletState {
@@ -207,6 +211,7 @@ impl LogletState {
                 sequencer,
                 local,
                 known_global_tail,
+                trimmed_since_start: AtomicBool::new(false),
             }),
         }
     }
@@ -214,6 +219,16 @@ impl LogletState {
     /// The loglet this state belongs to. The writer keys the loglet's writes by it.
     pub fn loglet_id(&self) -> LogletId {
         self.inner.loglet_id
+    }
+
+    /// TODO(v1.10): remove. True for the loglet's first trim since the node
+    /// started, false afterwards. Older versions could leave records behind a
+    /// trim, so the writer deletes the whole trimmed prefix on this trim.
+    ///
+    /// Each loglet has one state per process (see [`LogletStateMap`]), so this
+    /// holds once per loglet until the node restarts. Only the writer calls it.
+    pub(crate) fn first_trim_since_start(&self) -> bool {
+        !self.inner.trimmed_since_start.swap(true, Ordering::Relaxed)
     }
 
     pub fn sequencer(&self) -> Option<&GenerationalNodeId> {

@@ -255,7 +255,7 @@ impl LogServerRequestHeader {
 #[derive(Debug, Clone, IntoProst, FromProst, bilrost::Message, NetSerde)]
 #[prost(target = "crate::protobuf::log_server_common::ResponseHeader")]
 pub struct LogServerResponseHeader {
-    /// The position after the last locally committed record on this node
+    /// Exclusive durable local tail, including progress covered by persisted trim.
     #[bilrost(1)]
     pub local_tail: LogletOffset,
     /// The node's view of the last global tail of the loglet. If unknown, it
@@ -269,6 +269,7 @@ pub struct LogServerResponseHeader {
     pub status: Status,
     /// Inclusive local logical trim point. `INVALID` means no trim is known,
     /// including responses from older servers. This does not imply persistence.
+    /// A known trim point is below `local_tail`.
     #[bilrost(5)]
     pub trim_point: LogletOffset,
 }

@@ -493,6 +493,13 @@ impl<S: LogStore> LogletWorker<S> {
             return;
         }
 
+        // Durable trim covers both normal stores and repairs. Logical trim
+        // alone cannot acknowledge a store: the covering deletion may still fail.
+        if local.durable_trim_point() >= last_offset {
+            task.on_complete(&local, known_global_tail, Status::Ok);
+            return;
+        }
+
         if !is_repair {
             // Full duplicate fast-path: if the entire store range has already been
             // accepted, skip the write entirely. Not applicable to repair stores
@@ -1313,6 +1320,42 @@ mod tests {
         assert_that!(info.local_tail, eq(LogletOffset::new(18)));
         assert_that!(info.trim_point, eq(LogletOffset::INVALID));
         assert_that!(info.sealed, eq(true));
+
+        // Repair retries below trim succeed without restoring the prefix. An
+        // overlapping repair still stores its untrimmed suffix on a sealed log.
+        let (msg, reply) = ServiceMessage::fake_rpc(
+            Trim {
+                header: LogServerRequestHeader::new(LOGLET, LogletOffset::new(18)),
+                trim_point: LogletOffset::new(5),
+            },
+            Some(LOGLET.into()),
+            PEER,
+            None,
+        );
+        worker.meta_tx().send(msg);
+        assert_eq!(reply.await?.status, Status::Ok);
+        for first in [1, 5] {
+            let (msg, reply) = ServiceMessage::fake_rpc(
+                Store {
+                    header: LogServerRequestHeader::new(LOGLET, LogletOffset::new(18)),
+                    timeout_at: None,
+                    sequencer: SEQUENCER,
+                    known_archived: LogletOffset::INVALID,
+                    first_offset: LogletOffset::new(first),
+                    flags: StoreFlags::IgnoreSeal,
+                    payloads: payloads.clone().into(),
+                },
+                Some(LOGLET.into()),
+                PEER,
+                None,
+            );
+            worker.data_tx().send(msg);
+            let stored: Stored = reply.await?;
+            assert_eq!(stored.status, Status::Ok);
+            assert_eq!(stored.trim_point, LogletOffset::new(5));
+            assert_eq!(stored.local_tail, LogletOffset::new(18));
+            assert!(stored.sealed);
+        }
         Ok(())
     }
 
