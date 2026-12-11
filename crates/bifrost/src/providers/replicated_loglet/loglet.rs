@@ -449,13 +449,20 @@ mod tests {
     use restate_types::config::{Configuration, set_current_config};
     use restate_types::health::HealthStatus;
     use restate_types::live::Live;
-    use restate_types::logs::{Keys, LogletId};
+    use restate_types::logs::builder::BuilderError;
+    use restate_types::logs::metadata::{
+        Chain, LogletParams, Logs, ProviderKind, new_single_node_loglet_params,
+    };
+    use restate_types::logs::{Keys, LogletId, Lsn};
     use restate_types::net::listener::AddressBook;
+    use restate_types::nodes_config::{NodesConfigError, NodesConfiguration, StorageState};
     use restate_types::replication::{NodeSet, ReplicationProperty};
-    use restate_types::{GenerationalNodeId, PlainNodeId};
+    use restate_types::{GenerationalNodeId, PlainNodeId, Version};
     use restate_util_bytecount::NonZeroByteCount;
 
     use crate::loglet::{AppendError, Loglet};
+    use crate::providers::replicated_loglet::Factory;
+    use crate::{BifrostService, ErrorRecoveryStrategy};
 
     struct TestEnv {
         pub loglet: Arc<dyn Loglet>,
@@ -515,13 +522,24 @@ mod tests {
         Ok(())
     }
 
-    /// Holds a paused test clock still while a trim runs.
+    /// Runs `fut` while holding a paused test clock still.
     ///
-    /// A trim waits for the log-server's RocksDB writer, which runs on its own
-    /// thread. The test runtime sees no work meanwhile, so a paused clock would
-    /// jump to the next timer and time out the trim's RPC attempts before the
-    /// commit lands. Tokio doesn't auto-advance a paused clock while a blocking
-    /// task runs, so each trim keeps one running until it returns.
+    /// Trims and seals wait for the log-server's RocksDB writer, which runs on its
+    /// own thread. The test runtime sees no work meanwhile, so a paused clock would
+    /// jump to the next timer and time out their RPC attempts before the commit
+    /// lands. Tokio doesn't auto-advance a paused clock while a blocking task runs,
+    /// so one runs until `fut` returns.
+    async fn hold_clock_during<T>(fut: impl Future<Output = T>) -> T {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // Returns once `release` is dropped, also if this future is cancelled.
+        let clock_held = tokio::task::spawn_blocking(move || released.recv());
+        let output = fut.await;
+        drop(release);
+        let _ = clock_held.await;
+        output
+    }
+
+    /// Holds a paused test clock still while a trim runs. See [`hold_clock_during`].
     struct HoldClockDuringTrims(Arc<dyn Loglet>);
 
     #[async_trait]
@@ -570,13 +588,7 @@ mod tests {
         }
 
         async fn trim(&self, trim_point: LogletOffset) -> std::result::Result<(), OperationError> {
-            let (release, released) = std::sync::mpsc::channel::<()>();
-            // Returns once `release` is dropped, also if this trim is cancelled.
-            let clock_held = tokio::task::spawn_blocking(move || released.recv());
-            let result = self.0.trim(trim_point).await;
-            drop(release);
-            let _ = clock_held.await;
-            result
+            hold_clock_during(self.0.trim(trim_point)).await
         }
 
         async fn seal(&self) -> std::result::Result<(), OperationError> {
@@ -834,5 +846,127 @@ mod tests {
             crate::loglet::loglet_tests::seal_empty(env.loglet)
         })
         .await
+    }
+
+    /// Reading past a sealed segment continues at the next segment's first record.
+    ///
+    /// A replicated loglet whose nodes are all disabled reports `LogletOffset::MAX`
+    /// as its trim point, so its sealed segment reads as a trim gap. That gap must
+    /// end at the segment's last LSN.
+    #[test(restate_core::test(start_paused = true))]
+    async fn trim_gap_of_sealed_segment_ends_at_its_tail() -> Result<()> {
+        const LOG_ID: LogId = LogId::new(100);
+        const MY_NODE: PlainNodeId = PlainNodeId::new(1);
+
+        let config = Configuration::default();
+        set_current_config(config.clone());
+        RocksDbManager::init();
+
+        // This node runs a log-server, the replicated loglet provider and the
+        // in-memory loglet provider.
+        let mut address_book = AddressBook::new(restate_types::config::node_filepath(""));
+        let mut node_env =
+            TestCoreEnvBuilder::with_incoming_only_connector().add_mock_nodes_config();
+        let mut server_builder = NetworkServerBuilder::new(&mut address_book);
+        let log_server = LogServerService::create(
+            HealthStatus::default(),
+            Live::from_value(config),
+            node_env.metadata.clone(),
+            &mut node_env.router_builder,
+            &mut server_builder,
+        )
+        .await?;
+        let replicated = Factory::new(
+            node_env.networking.clone(),
+            RecordCache::new(0),
+            &mut node_env.router_builder,
+        );
+        let node_env = node_env.build().await;
+        log_server
+            .start(node_env.metadata_writer.clone())
+            .await
+            .into_test_result()?;
+        let svc = BifrostService::new(node_env.metadata_writer.clone())
+            .with_factory(replicated)
+            .enable_in_memory_loglet();
+        let bifrost = svc.handle();
+        svc.start().await.into_test_result()?;
+
+        // Segment 0 is a replicated loglet on this node, holding LSNs 1..=10.
+        let params = LogletParams::from(
+            ReplicatedLogletParams {
+                loglet_id: LogletId::new(LOG_ID, SegmentIndex::default()),
+                sequencer: GenerationalNodeId::new(1, 1),
+                replication: ReplicationProperty::new(NonZeroU8::new(1).unwrap()),
+                nodeset: NodeSet::from_single(MY_NODE),
+            }
+            .serialize()?,
+        );
+        node_env
+            .metadata_writer
+            .global_metadata()
+            .read_modify_write(|logs: Option<Arc<Logs>>| {
+                let mut builder = logs
+                    .expect("logs exist")
+                    .as_ref()
+                    .clone()
+                    .try_into_builder()?;
+                builder.add_log(LOG_ID, Chain::new(ProviderKind::Replicated, params.clone()))?;
+                Ok::<_, BuilderError>(builder.build())
+            })
+            .await?;
+        let mut appender = bifrost.create_appender(LOG_ID, ErrorRecoveryStrategy::Wait)?;
+        for i in 1..=10 {
+            let lsn = appender.append(format!("segment-0-{i}")).await?;
+            assert_that!(lsn, eq(Lsn::new(i)));
+        }
+
+        // Seal segment 0 and continue in an in-memory segment, holding LSNs 11..=15.
+        hold_clock_during(bifrost.admin().seal_and_extend_chain(
+            LOG_ID,
+            None,
+            Version::MIN,
+            ProviderKind::InMemory,
+            new_single_node_loglet_params(ProviderKind::InMemory),
+        ))
+        .await?;
+        for i in 11..=15 {
+            let lsn = appender.append(format!("segment-1-{i}")).await?;
+            assert_that!(lsn, eq(Lsn::new(i)));
+        }
+
+        // Disable segment 0's only node.
+        node_env
+            .metadata_writer
+            .global_metadata()
+            .read_modify_write(|nodes_config: Option<Arc<NodesConfiguration>>| {
+                let mut nodes_config = nodes_config
+                    .expect("nodes configuration exists")
+                    .as_ref()
+                    .clone();
+                let mut node = nodes_config.find_node_by_id(MY_NODE)?.clone();
+                node.log_server_config.storage_state = StorageState::Disabled;
+                nodes_config.upsert_node(node);
+                nodes_config.increment_version();
+                Ok::<_, NodesConfigError>(nodes_config)
+            })
+            .await?;
+
+        let mut reader = bifrost.create_reader(LOG_ID, KeyFilter::Any, Lsn::OLDEST, Lsn::MAX)?;
+        // Segment 0 reads as one trim gap that ends at its last LSN...
+        let gap = reader.next().await.expect("reader is alive")?;
+        assert_that!(gap.sequence_number(), eq(Lsn::OLDEST));
+        assert_that!(gap.trim_gap_to_sequence_number(), eq(Some(Lsn::new(10))));
+        assert_that!(reader.read_pointer(), eq(Lsn::new(11)));
+        // ...and reading continues with segment 1's records.
+        for i in 11..=15 {
+            let record = reader.next().await.expect("reader is alive")?;
+            assert_that!(record.sequence_number(), eq(Lsn::new(i)));
+            assert_that!(
+                record.decode_unchecked::<String>(),
+                eq(format!("segment-1-{i}"))
+            );
+        }
+        Ok(())
     }
 }
