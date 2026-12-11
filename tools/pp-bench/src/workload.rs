@@ -30,7 +30,7 @@ use bytes::BytesMut;
 use hdrhistogram::Histogram;
 
 use restate_cli_util::{c_println, c_success};
-use restate_partition_store::PartitionStoreManager;
+use restate_partition_store::{PartitionStoreLayout, PartitionStoreManager};
 use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_types::SemanticRestateVersion;
@@ -95,7 +95,9 @@ pub async fn run(
     // -----------------------------------------------------------------------
     RocksDbManager::init();
 
-    let manager = PartitionStoreManager::create(true).await?;
+    let cluster_name = Configuration::pinned().common.cluster_name().to_owned();
+    let layout = PartitionStoreLayout::prepare(cluster_name, Some(true)).await?;
+    let manager = PartitionStoreManager::create_with_layout(layout).await?;
     let mut partition_store = manager
         .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
         .await?;

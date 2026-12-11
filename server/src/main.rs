@@ -269,14 +269,19 @@ fn main() {
             let telemetry = telemetry::Telemetry::create(&Configuration::pinned());
             telemetry.start();
 
-            let node = Node::create(Configuration::live(), prometheus, address_book).await;
-            if let Err(err) = node {
-                handle_error(err);
-            }
-            // We ignore errors since we will wait for shutdown below anyway.
-            // This starts node roles and the rest of the system async under tasks managed by
-            // the TaskCenter.
-            let _ = TaskCenter::spawn(TaskKind::SystemBoot, "init", node.unwrap().start());
+            // Create the node inside the boot task, so shutdown signals are handled meanwhile:
+            // startup may convert the partition-store layout, which can take a while.
+            // Shutdown aborts this task, and the conversion stops after its current step.
+            let _ = TaskCenter::spawn(TaskKind::SystemBoot, "init", async move {
+                let node = Node::create(Configuration::live(), prometheus, address_book).await;
+                if TaskCenter::is_shutdown_requested() {
+                    return Ok(());
+                }
+                match node {
+                    Ok(node) => node.start().await,
+                    Err(err) => handle_error(err),
+                }
+            });
 
             let tc_cancel_token = TaskCenter::current().shutdown_token();
             let config_update_watcher = Configuration::watcher();
