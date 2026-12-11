@@ -136,6 +136,8 @@ pub fn sys_invocation_table_docs() -> TableDocs {
         status("restarted_from"),
         status("pinned_deployment_id"),
         status("pinned_service_protocol_version"),
+        status("affinity_deployment_id"),
+        status("affinity_policy"),
         status("trace_id"),
         status("journal_size"),
         status("journal_commands_size"),

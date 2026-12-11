@@ -18,6 +18,8 @@ CREATE VIEW restate.public.sys_invocation AS SELECT
     ss.restarted_from,
     ss.pinned_deployment_id,
     ss.pinned_service_protocol_version,
+    ss.affinity_deployment_id,
+    ss.affinity_policy,
     ss.trace_id,
     ss.journal_size,
     ss.journal_commands_size,
