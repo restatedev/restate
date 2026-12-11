@@ -42,6 +42,8 @@ message ResponseHeader {
   uint32 local_tail = 2;
   uint32 known_global_tail = 3;
   bool sealed = 4;
+  // Inclusive logical trim; zero when unknown. Does not imply persistence.
+  uint32 trim_point = 5;
 }
 
 message DigestEntry {

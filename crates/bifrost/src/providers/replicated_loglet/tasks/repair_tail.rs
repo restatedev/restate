@@ -374,7 +374,7 @@ mod tests {
     use restate_core::TestCoreEnvBuilder;
     use restate_memory::MemoryLease;
     use restate_types::GenerationalNodeId;
-    use restate_types::logs::{LogletId, TailState};
+    use restate_types::logs::{LogletId, SequenceNumber, TailState};
     use restate_types::replication::{NodeSet, ReplicationProperty};
 
     use crate::LogEntry;
@@ -385,6 +385,7 @@ mod tests {
     fn digest(known_global_tail: LogletOffset) -> Digest {
         Digest::new(
             TailState::Open(LogletOffset::new(8)),
+            LogletOffset::INVALID,
             known_global_tail,
             Vec::new(),
         )

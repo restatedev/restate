@@ -57,7 +57,9 @@ impl OnComplete for SealStorageTask {
 
                 );
             }
-            reply_to.send(Sealed::new(*local_tail, global_tail).with_status(status));
+            reply_to.send(
+                Sealed::new(*local_tail, local.trim_point(), global_tail).with_status(status),
+            );
         }
     }
 }

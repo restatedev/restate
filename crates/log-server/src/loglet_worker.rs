@@ -504,10 +504,11 @@ impl<S: LogStore> LogletWorker<S> {
                 return;
             } else if self.staging_local_tail > last_offset {
                 // 1. staging_local_tail is always >= local_tail.
-                // 2. staging_local_tail is only advanced when local tail advances are legal (but
-                //    not yet durable).
+                // 2. staging_local_tail advances when a store or a trim is enqueued, before
+                //    it is durable.
                 //
-                // This means that this batch is in flight. Latch on it.
+                // So a store or trim reaching this batch's last offset is in flight. Latch
+                // on it.
                 //
                 // Also, respond with stored if the global tail has already
                 // moved beyond this store which indicates that this is an extra store.
@@ -650,12 +651,16 @@ impl<S: LogStore> LogletWorker<S> {
                 };
                 let records = match result {
                     Ok(records) => records,
-                    Err(_) => Records::new(
-                        *loglet_state.local_progress().tail(),
-                        loglet_state.known_global_tail(),
-                        from_offset,
-                    )
-                    .with_status(Status::Disabled),
+                    Err(_) => {
+                        let local = loglet_state.local_progress();
+                        Records::new(
+                            *local.tail(),
+                            local.trim_point(),
+                            loglet_state.known_global_tail(),
+                            from_offset,
+                        )
+                        .with_status(Status::Disabled)
+                    }
                 };
                 // ship the response to the original connection
                 reciprocal.send(records);
@@ -685,12 +690,16 @@ impl<S: LogStore> LogletWorker<S> {
                 };
                 let digest = match result {
                     Ok(digest) => digest,
-                    Err(_) => Digest::new(
-                        *loglet_state.local_progress().tail(),
-                        loglet_state.known_global_tail(),
-                        Default::default(),
-                    )
-                    .with_status(Status::Disabled),
+                    Err(_) => {
+                        let local = loglet_state.local_progress();
+                        Digest::new(
+                            *local.tail(),
+                            local.trim_point(),
+                            loglet_state.known_global_tail(),
+                            Default::default(),
+                        )
+                        .with_status(Status::Disabled)
+                    }
                 };
                 // ship the response to the original connection
                 reciprocal.send(digest);
@@ -712,21 +721,26 @@ impl<S: LogStore> LogletWorker<S> {
             return;
         }
 
-        // Clip below the local tail; INVALID if nothing is below it.
-        let clipped_trim_point = local.cap_trim_point(msg.trim_point);
-        let mut task = TrimStorageTask::new(clipped_trim_point, reciprocal);
+        let mut task = TrimStorageTask::new(new_trim_point, reciprocal);
 
-        // Already covered by logical trim; overlapping trims may still be in flight.
-        if local.trim_point() >= clipped_trim_point {
+        // Only persisted coverage can acknowledge a trim. Logical coverage may
+        // belong to an overlapping trim that is still in flight.
+        if local.durable_trim_point() >= new_trim_point {
             task.on_complete(&local, known_global_tail, Status::Ok);
             return;
         }
 
-        // Eagerly publish logical trim on the local-progress watch.
-        self.loglet_state.update_trim_point(clipped_trim_point);
+        // Publish the part already below the durable tail. The writer publishes
+        // the rest together with the advanced tail after persisting the trim.
+        self.loglet_state
+            .update_trim_point(local.cap_trim_point(new_trim_point));
 
         // The writer completes this request after the trim is durably committed.
-        self.writer.enqueue_trim(task);
+        if self.writer.enqueue_trim(task) {
+            self.staging_local_tail = self.staging_local_tail.max(new_trim_point.next());
+        }
+        // On enqueue failure, leave the write-disable watcher enabled so it
+        // still drains pending requests through on_writes_disabled().
     }
 
     /// Enqueues a seal if one hasn't been enqueued yet for this worker.
@@ -800,7 +814,10 @@ impl OnComplete for NotifyTailUpdate {
         status: Status,
     ) {
         if let Some(reply_to) = self.reply_to.take() {
-            reply_to.send(TailUpdated::new(*local.tail(), global_tail).with_status(status));
+            reply_to.send(
+                TailUpdated::new(*local.tail(), local.trim_point(), global_tail)
+                    .with_status(status),
+            );
         }
     }
 }
@@ -1529,12 +1546,12 @@ mod tests {
         assert_that!(trimmed.local_tail, eq(LogletOffset::OLDEST));
         assert_that!(trimmed.sealed, eq(false));
 
-        // The loglet has knowledge of global tail of 10, it should accept trims up to 9 but it
-        // won't move trim point beyond its local tail.
+        // Global tail 10 allows trimming missing local records. Persisting trim
+        // to 3 must advance both the live and recovered local tail to 4.
         let (msg, msg_reply) = ServiceMessage::fake_rpc(
             Trim {
                 header: LogServerRequestHeader::new(LOGLET, LogletOffset::new(10)),
-                trim_point: LogletOffset::new(9),
+                trim_point: LogletOffset::new(3),
             },
             Some(LOGLET.into()),
             SEQUENCER,
@@ -1544,11 +1561,10 @@ mod tests {
 
         let trimmed: Trimmed = msg_reply.await?;
         assert_that!(trimmed.status, eq(Status::Ok));
-        assert_that!(trimmed.local_tail, eq(LogletOffset::OLDEST));
+        assert_that!(trimmed.local_tail, eq(LogletOffset::new(4)));
         assert_that!(trimmed.sealed, eq(false));
 
-        // Trimming an empty local log must not move trim to OLDEST or make
-        // recovery advance the tail past an offset that was never stored.
+        // The persisted trim covers these offsets even though none were stored.
         let recovered = log_store.load_loglet_state(LOGLET).await?;
         assert_that!(
             (
@@ -1557,9 +1573,9 @@ mod tests {
                 recovered.local_progress().tail_offset(),
             ),
             eq((
-                LogletOffset::INVALID,
-                LogletOffset::INVALID,
-                LogletOffset::OLDEST,
+                LogletOffset::new(3),
+                LogletOffset::new(3),
+                LogletOffset::new(4),
             ))
         );
 
@@ -1585,6 +1601,13 @@ mod tests {
         assert_that!(stored.status, eq(Status::Ok));
         assert_that!(stored.local_tail, eq(LogletOffset::new(7)));
 
+        // Publish logical trim as if an overlapping trim were still in flight.
+        // The next request must persist it rather than acknowledge logical coverage.
+        loglet_state.update_trim_point(LogletOffset::new(5));
+        assert_eq!(
+            loglet_state.local_progress().durable_trim_point(),
+            LogletOffset::new(3)
+        );
         // trim to 5
         let (msg, msg_reply) = ServiceMessage::fake_rpc(
             Trim {
@@ -1602,6 +1625,19 @@ mod tests {
         assert_that!(trimmed.status, eq(Status::Ok));
         assert_that!(trimmed.local_tail, eq(LogletOffset::new(7)));
         assert_that!(trimmed.sealed, eq(false));
+
+        assert_eq!(
+            loglet_state.local_progress().durable_trim_point(),
+            LogletOffset::new(5)
+        );
+        assert_eq!(
+            log_store
+                .load_loglet_state(LOGLET)
+                .await?
+                .local_progress()
+                .durable_trim_point(),
+            LogletOffset::new(5)
+        );
 
         // Attempt to read. We expect to see a trim gap (1->5, 6 (data-record))
         let (msg, msg_reply) = ServiceMessage::fake_rpc(
@@ -1658,10 +1694,10 @@ mod tests {
 
         let trimmed: Trimmed = msg_reply.await?;
         assert_that!(trimmed.status, eq(Status::Ok));
-        assert_that!(trimmed.local_tail, eq(LogletOffset::new(7)));
+        assert_that!(trimmed.local_tail, eq(LogletOffset::new(10)));
         assert_that!(trimmed.sealed, eq(false));
 
-        // Attempt to read again. We expect to see a trim gap (1->6)
+        // Attempt to read again. We expect to see a trim gap (1->9).
         let (msg, msg_reply) = ServiceMessage::fake_rpc(
             GetRecords {
                 header: LogServerRequestHeader::new(LOGLET, LogletOffset::INVALID),
@@ -1680,27 +1716,63 @@ mod tests {
 
         let mut records: Records = msg_reply.await?;
         assert_that!(records.status, eq(Status::Ok));
-        assert_that!(records.local_tail, eq(LogletOffset::new(7)));
-        assert_that!(records.next_offset, eq(LogletOffset::new(7)));
+        assert_that!(records.local_tail, eq(LogletOffset::new(10)));
+        assert_that!(records.next_offset, eq(LogletOffset::new(10)));
         assert_that!(records.sealed, eq(false));
         assert_that!(records.records.len(), eq(1));
         let (offset, record) = records.records.pop().unwrap();
         assert_that!(offset, eq(LogletOffset::from(1)));
         assert_that!(record.is_trim_gap(), eq(true));
         let gap = record.try_unwrap_trim_gap().unwrap();
-        assert_that!(gap.to, eq(LogletOffset::new(6)));
+        assert_that!(gap.to, eq(LogletOffset::new(9)));
 
         // Make sure that we can load the local-tail correctly when loading the loglet_state
         let loglet_state_map = LogletStateMap::default();
         let loglet_state = loglet_state_map.get_or_load(LOGLET, &log_store).await?;
         assert_that!(
             loglet_state.local_progress().trim_point(),
-            eq(LogletOffset::new(6))
+            eq(LogletOffset::new(9))
         );
         assert_that!(
             loglet_state.local_progress().tail_offset(),
-            eq(LogletOffset::new(7))
+            eq(LogletOffset::new(10))
         );
+
+        // A sealed replica can still catch up by trimming, including at the
+        // highest legal trim point. Sealing must remain irreversible.
+        let (msg, reply) = ServiceMessage::fake_rpc(
+            Seal {
+                header: LogServerRequestHeader::new(LOGLET, LogletOffset::new(10)),
+                sequencer: SEQUENCER,
+            },
+            Some(LOGLET.into()),
+            SEQUENCER,
+            None,
+        );
+        worker.meta_tx().send(msg);
+        let sealed: Sealed = reply.await?;
+        assert_eq!(sealed.status, Status::Ok);
+        let (msg, reply) = ServiceMessage::fake_rpc(
+            Trim {
+                header: LogServerRequestHeader::new(LOGLET, LogletOffset::MAX),
+                trim_point: LogletOffset::MAX.prev(),
+            },
+            Some(LOGLET.into()),
+            SEQUENCER,
+            None,
+        );
+        worker.meta_tx().send(msg);
+        let trimmed: Trimmed = reply.await?;
+        assert_eq!(trimmed.status, Status::Ok);
+        assert_eq!(trimmed.local_tail, LogletOffset::MAX);
+        assert!(trimmed.sealed);
+        let recovered = log_store.load_loglet_state(LOGLET).await?;
+        assert_eq!(recovered.local_progress().tail_offset(), LogletOffset::MAX);
+        assert_eq!(
+            recovered.local_progress().durable_trim_point(),
+            LogletOffset::MAX.prev()
+        );
+        assert!(recovered.local_progress().is_sealed());
 
         Ok(())
     }

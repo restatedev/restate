@@ -134,8 +134,9 @@ impl RocksDbLogStore {
     /// 1. Tail first. The writer moves the tail only after a write is stored,
     ///    so the snapshot taken next holds every record below it.
     /// 2. Then the RocksDB snapshot.
-    /// 3. Trim point last. The loglet worker moves it before deleting records,
-    ///    so it covers every deletion the snapshot holds.
+    /// 3. Trim point last. Before deletion, the writer refreshes the trim
+    ///    published by the worker to cover any earlier appends that committed
+    ///    since trim admission. It covers every deletion below the captured tail.
     ///
     /// For example, with records 1..=3 stored, a trim to 2 runs between steps 1
     /// and 3. Whether or not records 1 and 2 are gone from the snapshot, step 3
@@ -383,10 +384,12 @@ impl LogStore for RocksDbLogStore {
             // point to adjust our known_global_tail
             let known_global_tail = known_global_tail.max(trim_point.next());
 
+            let mut local = LocalLogletProgress::new(local_tail, is_sealed, trim_point);
+            local.update_durable_trim_point(trim_point);
             Ok(LogletState::new(
                 loglet_id,
                 sequencer,
-                LocalLogletProgress::new(local_tail, is_sealed, trim_point),
+                local,
                 known_global_tail,
             ))
         })
@@ -511,7 +514,11 @@ impl LogStore for RocksDbLogStore {
             }
 
             Ok(Records {
-                header: LogServerResponseHeader::new(*local.tail(), snapshot.known_global_tail),
+                header: LogServerResponseHeader::new(
+                    *local.tail(),
+                    local.trim_point(),
+                    snapshot.known_global_tail,
+                ),
                 next_offset: read_pointer,
                 records,
             })
@@ -625,7 +632,11 @@ impl LogStore for RocksDbLogStore {
             }
 
             Ok(Digest {
-                header: LogServerResponseHeader::new(*local.tail(), snapshot.known_global_tail),
+                header: LogServerResponseHeader::new(
+                    *local.tail(),
+                    local.trim_point(),
+                    snapshot.known_global_tail,
+                ),
                 entries,
             })
         })
@@ -825,24 +836,30 @@ mod tests {
             loglet_id,
             None,
             LocalLogletProgress::new(LogletOffset::OLDEST, false, LogletOffset::INVALID),
-            LogletOffset::OLDEST,
+            LogletOffset::new(10),
         );
         let mut writer = log_store.new_loglet_writer(&loglet_state);
-        let (reciprocal, _rx) = restate_core::network::Reciprocal::mock();
-        let task = StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal);
-        assert!(writer.enqueue_store(
-            LogletOffset::OLDEST,
-            LogletOffset::OLDEST,
-            vec![Record::from("read-only".to_owned())].into(),
-            task,
-        ));
+        let (reciprocal, rx) = restate_core::network::Reciprocal::mock();
+        let task = TrimStorageTask::new(LogletOffset::new(9), reciprocal);
+        assert!(writer.enqueue_trim(task));
+        assert_eq!(rx.recv().await.status, Status::Disabled);
 
         assert_eq!(
             writer_owner.wait_for_exit().await.expect("writer exited"),
             WriterExit::Failsafe
         );
         assert!(!log_store.state().accepting_writes());
-        log_store.load_loglet_state(loglet_id).await?;
+        // A failed trim must not manufacture durable tail or trim progress.
+        let recovered = log_store.load_loglet_state(loglet_id).await?;
+        assert_eq!(loglet_state.local_progress(), recovered.local_progress());
+        assert_eq!(
+            recovered.local_progress().tail_offset(),
+            LogletOffset::OLDEST
+        );
+        assert_eq!(
+            recovered.local_progress().durable_trim_point(),
+            LogletOffset::INVALID
+        );
         writer_owner
             .shutdown()
             .await
@@ -1141,7 +1158,9 @@ mod tests {
         // snapshots has started.
         let (reciprocal, reply) = Reciprocal::mock();
         assert!(writer.enqueue_trim(TrimStorageTask::new(LogletOffset::new(4), reciprocal)));
-        assert_eq!(reply.recv().await.status, Status::Ok);
+        let reply = reply.recv().await;
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.trim_point, LogletOffset::new(4));
 
         let (reciprocal, reply) = Reciprocal::mock();
         assert!(writer.enqueue_store(
@@ -1150,12 +1169,27 @@ mod tests {
             vec![Record::from("record 5".to_owned())].into(),
             StoreStorageTask::new(loglet_id, MemoryLease::unlinked(), reciprocal),
         ));
-        assert_eq!(reply.recv().await.status, Status::Ok);
+        let reply = reply.recv().await;
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.trim_point, LogletOffset::new(4));
         let (reciprocal, reply) = Reciprocal::mock();
         assert!(writer.enqueue_seal(SealStorageTask::new(loglet_id, reciprocal)));
-        assert_eq!(reply.recv().await.status, Status::Ok);
+        let reply = reply.recv().await;
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.trim_point, LogletOffset::new(4));
         state.notify_known_global_tail(LogletOffset::new(6));
         let after_writes = log_store.read_snapshot(&state)?;
+
+        let info = grpc
+            .get_loglet_info(tonic::Request::new(GetLogletInfoRequest {
+                loglet_id: *loglet_id,
+            }))
+            .await?
+            .into_inner()
+            .info
+            .unwrap();
+        assert_eq!(info.trim_point, 4);
+        assert_eq!(info.header.unwrap().trim_point, 4);
 
         // As in node shutdown, stop the writer before shutting down the database.
         drop(writer);
@@ -1240,6 +1274,7 @@ mod tests {
                 for header in [&records.header, &digest.header] {
                     assert_eq!(header.status, Status::Ok);
                     assert_eq!(header.local_tail, LogletOffset::new(tail));
+                    assert_eq!(header.trim_point, LogletOffset::new(trim));
                     assert_eq!(header.known_global_tail, LogletOffset::new(global_tail));
                     assert_eq!(header.sealed, sealed);
                 }

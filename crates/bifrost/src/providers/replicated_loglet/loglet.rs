@@ -498,13 +498,13 @@ mod tests {
             .await
             .into_test_result()?;
 
-        let loglet = Arc::new(ReplicatedLoglet::new(
+        let loglet = Arc::new(HoldClockDuringTrims(Arc::new(ReplicatedLoglet::new(
             LogId::new(1),
             SegmentIndex::from(1),
             loglet_params,
             node_env.networking.clone(),
             record_cache.clone(),
-        ));
+        ))));
 
         let env = TestEnv {
             loglet,
@@ -513,6 +513,75 @@ mod tests {
 
         future(env).await?;
         Ok(())
+    }
+
+    /// Holds a paused test clock still while a trim runs.
+    ///
+    /// A trim waits for the log-server's RocksDB writer, which runs on its own
+    /// thread. The test runtime sees no work meanwhile, so a paused clock would
+    /// jump to the next timer and time out the trim's RPC attempts before the
+    /// commit lands. Tokio doesn't auto-advance a paused clock while a blocking
+    /// task runs, so each trim keeps one running until it returns.
+    struct HoldClockDuringTrims(Arc<dyn Loglet>);
+
+    #[async_trait]
+    impl Loglet for HoldClockDuringTrims {
+        fn id(&self) -> Option<LogletId> {
+            self.0.id()
+        }
+
+        fn debug_str(&self) -> Cow<'static, str> {
+            self.0.debug_str()
+        }
+
+        async fn create_read_stream(
+            self: Arc<Self>,
+            filter: KeyFilter,
+            from: LogletOffset,
+            to: Option<LogletOffset>,
+        ) -> std::result::Result<SendableLogletReadStream, OperationError> {
+            Arc::clone(&self.0)
+                .create_read_stream(filter, from, to)
+                .await
+        }
+
+        fn watch_tail(&self) -> BoxStream<'static, TailState<LogletOffset>> {
+            self.0.watch_tail()
+        }
+
+        async fn enqueue_batch(
+            &self,
+            payloads: Arc<[Record]>,
+        ) -> std::result::Result<LogletCommit, OperationError> {
+            self.0.enqueue_batch(payloads).await
+        }
+
+        async fn find_tail(
+            &self,
+            opts: FindTailOptions,
+        ) -> std::result::Result<TailState<LogletOffset>, OperationError> {
+            self.0.find_tail(opts).await
+        }
+
+        async fn get_trim_point(
+            &self,
+        ) -> std::result::Result<Option<LogletOffset>, OperationError> {
+            self.0.get_trim_point().await
+        }
+
+        async fn trim(&self, trim_point: LogletOffset) -> std::result::Result<(), OperationError> {
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            // Returns once `release` is dropped, also if this trim is cancelled.
+            let clock_held = tokio::task::spawn_blocking(move || released.recv());
+            let result = self.0.trim(trim_point).await;
+            drop(release);
+            let _ = clock_held.await;
+            result
+        }
+
+        async fn seal(&self) -> std::result::Result<(), OperationError> {
+            self.0.seal().await
+        }
     }
 
     // ** Single-node replicated-loglet smoke tests **

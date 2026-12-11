@@ -36,7 +36,7 @@ use super::record_format::DataRecordEncoder;
 use super::store::{Cf, LogStoreColumnFamilies};
 
 use crate::logstore::{LogStoreState, WriteDisableReason};
-use crate::metadata::{LocalLogletProgress, LogletState};
+use crate::metadata::LogletState;
 use crate::metric_definitions::LOG_SERVER_WRITE_BATCH_SIZE_BYTES;
 use crate::tasks::{
     SealStorageTask, StoreStorageTask, SyncGlobalTailStorageTask, TrimStorageTask, WriteStorageTask,
@@ -341,6 +341,7 @@ struct LogletBatch {
     loglet_state: LogletState,
     /// max committed offset for the current batch.
     max_offset: Option<LogletOffset>,
+    max_trim_point: Option<LogletOffset>,
     notify_seal: bool,
     tasks: SmallVec<[Box<dyn WriteStorageTask>; 2]>,
 }
@@ -350,6 +351,7 @@ impl LogletBatch {
         Self {
             loglet_state,
             max_offset: None,
+            max_trim_point: None,
             notify_seal: false,
             tasks: SmallVec::new(),
         }
@@ -433,6 +435,15 @@ impl LogStoreWriter<'_> {
                         batch.sync_write_is_required = true;
                         loglet_batch.notify_seal = true;
                     }
+                    if let MetadataUpdate::UpdateTrimPoint { new_trim_point } = metadata_update {
+                        // Earlier queued appends may have advanced the durable
+                        // tail since trim admission. Cover their records before
+                        // deletion so snapshots cannot observe unreported holes.
+                        let state = &loglet_batch.loglet_state;
+                        state.update_trim_point(
+                            state.local_progress().cap_trim_point(new_trim_point),
+                        );
+                    }
                     Self::update_metadata(
                         self.metadata_cf,
                         &mut batch.write_batch,
@@ -464,6 +475,8 @@ impl LogStoreWriter<'_> {
                         );
                     }
                     Some(DataUpdate::TrimLogRecords { trim_point }) => {
+                        loglet_batch.max_trim_point =
+                            loglet_batch.max_trim_point.max(Some(trim_point));
                         Self::trim_log_records(
                             self.data_cf,
                             &mut batch.write_batch,
@@ -604,25 +617,26 @@ impl LogStoreWriter<'_> {
                     let LogletBatch {
                         loglet_state,
                         max_offset,
+                        max_trim_point,
                         notify_seal,
                         tasks,
                     } = loglet_batch;
 
                     // Publish local progress before completing any requests.
+                    let mut local = loglet_state.local_progress();
                     if let Some(max_offset) = max_offset {
-                        loglet_state.notify_local_progress(LocalLogletProgress::new(
-                            max_offset.next(),
-                            notify_seal,
-                            LogletOffset::INVALID,
-                        ));
-                    } else if notify_seal {
-                        loglet_state.notify_local_progress(LocalLogletProgress::new(
-                            LogletOffset::INVALID,
-                            true,
-                            LogletOffset::INVALID,
-                        ));
+                        local.update_tail(max_offset.next());
                     }
-
+                    if notify_seal {
+                        local.seal();
+                    }
+                    if let Some(trim_point) = max_trim_point {
+                        // Persisted trim covers missing records as well. Recovery
+                        // derives the same tail from the trim metadata.
+                        local.update_tail(trim_point.next());
+                        local.update_durable_trim_point(trim_point);
+                    }
+                    loglet_state.notify_local_progress(local);
                     let local = loglet_state.local_progress();
                     // Notify tasks
                     for mut task in tasks {

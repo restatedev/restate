@@ -40,6 +40,7 @@ impl Drop for TrimStorageTask {
                 Trimmed::new(
                     TailState::new(false, LogletOffset::INVALID),
                     LogletOffset::INVALID,
+                    LogletOffset::INVALID,
                 )
                 .with_status(Status::Disabled),
             );
@@ -55,7 +56,9 @@ impl OnComplete for TrimStorageTask {
         status: Status,
     ) {
         if let Some(reply_to) = self.reply_to.take() {
-            reply_to.send(Trimmed::new(*local.tail(), global_tail).with_status(status));
+            reply_to.send(
+                Trimmed::new(*local.tail(), local.trim_point(), global_tail).with_status(status),
+            );
         }
     }
 }

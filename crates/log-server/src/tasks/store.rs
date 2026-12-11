@@ -68,6 +68,7 @@ impl Drop for StoreStorageTask {
                 Stored::new(
                     TailState::new(false, LogletOffset::INVALID),
                     LogletOffset::INVALID,
+                    LogletOffset::INVALID,
                 )
                 .with_status(Status::Disabled),
             );
@@ -94,7 +95,9 @@ impl OnComplete for StoreStorageTask {
                 Instant::now().duration_since(self.processing_started_at.unwrap_or_else(Instant::now)).friendly(),
 
             );
-            reply_to.send(Stored::new(*local_tail, global_tail).with_status(status));
+            reply_to.send(
+                Stored::new(*local_tail, local.trim_point(), global_tail).with_status(status),
+            );
         }
     }
 }

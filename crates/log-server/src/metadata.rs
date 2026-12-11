@@ -67,19 +67,21 @@ impl LogletStateMap {
     }
 }
 
-/// A loglet's durable tail and seal status, together with its logical trim point.
+/// A loglet's durable tail and seal status, with logical and durable trim points.
 ///
-/// Tail and trim only move forward, and sealing is irreversible. Trim is published
-/// before deletion is persisted; it must stay below the durable tail. An unknown
-/// (`INVALID`) tail can only carry an unknown trim point.
+/// Tail and trim only move forward, and sealing is irreversible. Logical trim
+/// may be published before deletion is persisted; durable trim advances only
+/// after persistence. Both stay below the durable tail. An unknown (`INVALID`)
+/// tail can only carry unknown trim points.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalLogletProgress {
     tail: TailState<LogletOffset>,
     trim_point: MonotonicOffset<LogletOffset>,
+    durable_trim_point: MonotonicOffset<LogletOffset>,
 }
 
 impl LocalLogletProgress {
-    /// Creates progress with an explicit logical trim point.
+    /// Creates progress with an explicit logical trim point and unknown durable trim.
     ///
     /// # Panics
     /// Panics if a known trim point is at or beyond the tail.
@@ -91,6 +93,7 @@ impl LocalLogletProgress {
         Self {
             tail: TailState::new(sealed, tail),
             trim_point: MonotonicOffset::new(trim_point),
+            durable_trim_point: MonotonicOffset::new(LogletOffset::INVALID),
         }
     }
 
@@ -109,6 +112,11 @@ impl LocalLogletProgress {
             "trim point must be below the local tail"
         );
         self.trim_point.combine(trim_point)
+    }
+
+    /// Publishes a persisted trim, also advancing logical trim if needed.
+    pub fn update_durable_trim_point(&mut self, trim_point: LogletOffset) -> bool {
+        self.update_trim_point(trim_point) | self.durable_trim_point.combine(trim_point)
     }
 
     /// Returns whether this changed an open tail to sealed.
@@ -132,6 +140,12 @@ impl LocalLogletProgress {
         self.trim_point.offset()
     }
 
+    /// Inclusive trim point whose deletion is persisted, or `INVALID` if
+    /// unknown. Only this point, not the logical trim, can acknowledge a trim.
+    pub const fn durable_trim_point(&self) -> LogletOffset {
+        self.durable_trim_point.offset()
+    }
+
     /// The offsets a read can return: after the trim point and before the tail.
     pub fn readable(&self) -> OffsetRange<LogletOffset> {
         OffsetRange::new(self.trim_point().next(), self.tail_offset())
@@ -148,8 +162,10 @@ impl LocalLogletProgress {
 
 impl Merge for LocalLogletProgress {
     fn merge(&mut self, other: Self) -> bool {
-        // Both fields must merge even when the tail or seal changes.
-        self.tail.merge(other.tail) | self.trim_point.merge(other.trim_point)
+        // Every field must merge even when the tail or seal changes.
+        self.tail.merge(other.tail)
+            | self.trim_point.merge(other.trim_point)
+            | self.durable_trim_point.merge(other.durable_trim_point)
     }
 }
 
@@ -209,13 +225,13 @@ impl LogletState {
         self.inner.sequencer.set(sequencer).is_ok()
     }
 
-    /// Copies durable tail/seal and logical trim, releasing the watch lock before returning.
+    /// Copies local progress, releasing the watch lock before returning.
     pub fn local_progress(&self) -> LocalLogletProgress {
         *self.inner.local.borrow()
     }
 
-    /// Merges published progress. Tail/seal updates require a successful storage
-    /// commit; logical trim may be published before its deletion is persisted.
+    /// Merges published progress. Tail/seal and durable trim updates require a
+    /// successful storage commit; logical trim may be published before deletion.
     pub fn notify_local_progress(&self, progress: LocalLogletProgress) -> bool {
         self.inner
             .local
@@ -227,8 +243,8 @@ impl LogletState {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    /// Subscribes to tail, seal, and logical trim changes, with the initial value
-    /// marked as changed.
+    /// Subscribes to tail, seal, and both trim points, with the initial value marked
+    /// as changed.
     pub fn subscribe_local_progress(&self) -> watch::Receiver<LocalLogletProgress> {
         let mut rx = self.inner.local.subscribe();
         rx.mark_changed();
@@ -462,6 +478,18 @@ mod tests {
         assert_eq!(snapshot.trim_point(), LogletOffset::new(3));
         assert!(!snapshot.is_sealed());
         assert_eq!(independent.local_progress(), initial);
+
+        // A completed older trim advances durable coverage without losing newer
+        // logical coverage. Repeated completion does not wake the watch.
+        committed.update_durable_trim_point(LogletOffset::new(3));
+        assert!(state.notify_local_progress(committed));
+        assert!(rx.has_changed().unwrap());
+        let durable = *rx.borrow_and_update();
+        assert_eq!(durable.durable_trim_point(), LogletOffset::new(3));
+        assert_eq!(durable.trim_point(), LogletOffset::new(5));
+        assert!(durable.is_sealed());
+        assert!(!state.notify_local_progress(committed));
+        assert!(!rx.has_changed().unwrap());
 
         // Invalid trim cannot be used to manufacture durable tail progress.
         assert!(
