@@ -12,14 +12,15 @@ use restate_core::network::{ErasedReciprocal, Oneshot, Reciprocal};
 use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId};
 use restate_types::net::partition_processor::{
     AppendInvocationResponseRpcResponse, AppendInvocationRpcResponse, AppendSignalRpcResponse,
-    CancelInvocationRpcResponse, GetInvocationOutputRpcResponse, GetInvocationStatusRpcResponse,
-    KillInvocationRpcResponse, PartitionProcessorRpcError, PartitionProcessorRpcResponse,
-    PartitionProcessorWireRpc, PauseInvocationRpcResponse, PurgeInvocationRpcResponse,
-    RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
+    CanaryRpcResponse, CancelInvocationRpcResponse, GetInvocationOutputRpcResponse,
+    GetInvocationStatusRpcResponse, KillInvocationRpcResponse, PartitionProcessorRpcError,
+    PartitionProcessorRpcResponse, PartitionProcessorWireRpc, PauseInvocationRpcResponse,
+    PurgeInvocationRpcResponse, RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
 };
 
+use crate::partition::processor::commands::{canary_now, micros};
 use crate::partition::rpc as partition_rpc;
-use crate::partition::state_machine::RpcReply;
+use crate::partition::state_machine::{CanaryReply, RpcReply};
 
 /// Builds an rpc's successful response from a state machine reply.
 ///
@@ -45,6 +46,7 @@ impl FromRpcReply for PartitionProcessorRpcResponse {
             RpcReply::RestartAsNewInvocation(response) => {
                 Self::RestartAsNewInvocation(response.into())
             }
+            RpcReply::Canary(_) => return None,
         })
     }
 }
@@ -121,6 +123,25 @@ impl FromRpcReply for PauseInvocationRpcResponse {
             RpcReply::PauseInvocation(response) => Some(response.into()),
             _ => None,
         }
+    }
+}
+
+/// The leader replies once the transaction that applied the canary committed, so the reply
+/// completes the latencies up to now.
+impl FromRpcReply for CanaryRpcResponse {
+    fn from_rpc_reply(reply: RpcReply) -> Option<Self> {
+        let RpcReply::Canary(CanaryReply {
+            mut result,
+            rpc_received_at,
+            applied_at,
+        }) = reply
+        else {
+            return None;
+        };
+        let replied_at = canary_now();
+        result.commit_us = micros(replied_at.duration_since(applied_at));
+        result.total_us = micros(replied_at.duration_since(rpc_received_at));
+        Some(Self::Applied(result))
     }
 }
 

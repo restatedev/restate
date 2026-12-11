@@ -71,7 +71,8 @@ impl Header {
             | CommandKind::VersionBarrier
             | CommandKind::UpsertSchema
             | CommandKind::UpsertRuleBook
-            | CommandKind::TruncateOutbox => CommandScope::PartitionScoped,
+            | CommandKind::TruncateOutbox
+            | CommandKind::Canary => CommandScope::PartitionScoped,
             CommandKind::VQSchedulerDecisions
             | CommandKind::VQueuesPause
             | CommandKind::VQueuesResume
@@ -405,6 +406,10 @@ pub enum CommandKind {
     // * This command was _never_ produced by production code.
     //
     // __RESERVED__ PurgeVQueueMeta = 26,
+    /// A synthetic canary measuring the partition processor's latencies.
+    /// payload is bilrost encoded [`commands::CanaryCommand`]
+    /// *Since v1.8.2
+    Canary = 27,
 }
 
 impl From<CommandKind> for u16 {
@@ -443,6 +448,7 @@ impl TryFrom<u16> for CommandKind {
             23 => Self::VQueuesPause,
             24 => Self::VQueuesResume,
             25 => Self::PauseInvocation,
+            27 => Self::Canary,
             other => {
                 return Err(ConversionError::unexpected_enum_variant(
                     "CommandKind",

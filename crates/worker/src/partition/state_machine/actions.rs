@@ -21,6 +21,8 @@ use restate_types::invocation::client::{
 };
 use restate_types::journal_v2::{CommandIndex, NotificationId};
 use restate_types::message::MessageIndex;
+use restate_types::net::partition_processor::CanaryResult;
+use restate_types::time::NanosSinceEpoch;
 use restate_util_string::ReString;
 use restate_vqueues::{VQueueEvent, VQueueHandle};
 use restate_wal_protocol::timer::TimerKeyValue;
@@ -38,6 +40,16 @@ pub enum RpcReply {
     ResumeInvocation(ResumeInvocationResponse),
     PauseInvocation(PauseInvocationResponse),
     RestartAsNewInvocation(RestartAsNewInvocationResponse),
+    Canary(CanaryReply),
+}
+
+/// A canary's reply as of applying it. The leader completes the latencies once the transaction
+/// committed.
+#[derive(Debug)]
+pub struct CanaryReply {
+    pub result: CanaryResult,
+    pub rpc_received_at: NanosSinceEpoch,
+    pub applied_at: NanosSinceEpoch,
 }
 
 #[derive(derive_more::Debug, strum::IntoStaticStr)]
@@ -107,6 +119,7 @@ impl RpcReply {
             RpcReply::ResumeInvocation(_) => "ForwardResumeInvocationResponse",
             RpcReply::PauseInvocation(_) => "ForwardPauseInvocationResponse",
             RpcReply::RestartAsNewInvocation(_) => "ForwardRestartAsNewInvocationResponse",
+            RpcReply::Canary(_) => "CanaryResponse",
         }
     }
 }

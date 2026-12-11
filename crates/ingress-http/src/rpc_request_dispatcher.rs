@@ -8,7 +8,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use super::{RequestDispatcher, RequestDispatcherError};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tracing::{Instrument, debug_span, trace};
 
 use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId, WithInvocationId};
 use restate_types::invocation::client::{
@@ -19,10 +23,8 @@ use restate_types::invocation::{InvocationQuery, InvocationRequest, InvocationRe
 use restate_types::journal_v2::Signal;
 use restate_types::partition_processor::client::PartitionProcessorClientError;
 use restate_types::retries::RetryPolicy;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
-use tracing::{Instrument, debug_span, trace};
+
+use super::{RequestDispatcher, RequestDispatcherError};
 
 pub struct InvocationClientRequestDispatcher<IC> {
     invocation_client: IC,

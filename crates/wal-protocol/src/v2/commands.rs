@@ -13,11 +13,15 @@ use serde::{Deserialize, Serialize};
 pub use restate_storage_api::vqueue_table::scheduler::SchedulerDecisionsCommand;
 use restate_types::{
     bilrost_storage_encode_decode, flexbuffers_storage_encode_decode,
-    identifiers::{EntryIndex, InvocationId, WithInvocationId, WithPartitionKey},
+    identifiers::{
+        EntryIndex, InvocationId, PartitionProcessorRpcRequestId, WithInvocationId,
+        WithPartitionKey,
+    },
     invocation::{self, JournalCompletionTarget, ResponseResult},
     logs::{HasRecordKeys, Keys},
     message::MessageIndex,
     state_mut,
+    time::NanosSinceEpoch,
 };
 
 use super::sealed::Sealed;
@@ -162,6 +166,35 @@ pub struct TruncateOutboxCommand {
 }
 
 bilrost_storage_encode_decode!(TruncateOutboxCommand);
+
+/// A synthetic canary. Applying it changes no state beyond the applied LSN; the leader replies to
+/// the canary RPC with the latencies it measured. The timestamps are taken on the leader and only
+/// feed the reply.
+///
+/// *Since v1.8.2*
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct CanaryCommand {
+    #[bilrost(1)]
+    pub request_id: PartitionProcessorRpcRequestId,
+    /// When the leader received the canary RPC.
+    #[bilrost(2)]
+    pub rpc_received_at: NanosSinceEpoch,
+    /// When the leader's processor decided to propose this command.
+    ///
+    /// The record's own `created_at` can't stand in for it: it is stamped only once the leader's
+    /// self-proposer enqueues the record, so it would leave handing the canary to the
+    /// self-proposer out of the write-to-read latency.
+    #[bilrost(3)]
+    pub proposed_at: NanosSinceEpoch,
+}
+
+bilrost_storage_encode_decode!(CanaryCommand);
+
+impl HasRecordKeys for CanaryCommand {
+    fn record_keys(&self) -> Keys {
+        Keys::None
+    }
+}
 
 #[derive(
     Clone,
@@ -539,4 +572,9 @@ command! {
 command! {
     @kind=CommandKind::VQueuesResume,
     @command=VQueuesResumeCommand
+}
+
+command! {
+    @kind=CommandKind::Canary,
+    @command=CanaryCommand
 }

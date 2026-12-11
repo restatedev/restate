@@ -93,6 +93,13 @@ pub trait PartitionFeatures {
         self.has_feature(PartitionFeatureChange::EnableVqLifecycleRefined)
     }
 
+    /// Whether the partition accepts synthetic canaries.
+    ///
+    /// *Since v1.8.2*
+    fn is_canary_enabled(&self) -> bool {
+        self.has_feature(PartitionFeatureChange::EnableCanary)
+    }
+
     /// The newest Restate version the enabled changes require. Changes are enabled only by
     /// version barriers, so every replica of the partition is held to it, unlike the stored
     /// minimum version, which storage features raise on each replica on its own.
@@ -302,7 +309,8 @@ mod tests {
                 riding,
                 [
                     EnablePreflightInvocationTerminationRetention,
-                    EnableVqLifecycleRefined
+                    EnableVqLifecycleRefined,
+                    EnableCanary
                 ]
             );
         }
@@ -316,7 +324,8 @@ mod tests {
                 [
                     EnablePreflightInvocationTerminationRetention,
                     EnableByteOffsets,
-                    EnableVqLifecycleRefined
+                    EnableVqLifecycleRefined,
+                    EnableCanary
                 ]
             );
         }
@@ -326,7 +335,8 @@ mod tests {
                 .riding_along(
                     &[
                         EnablePreflightInvocationTerminationRetention,
-                        EnableVqLifecycleRefined
+                        EnableVqLifecycleRefined,
+                        EnableCanary
                     ],
                     None
                 )
@@ -338,7 +348,8 @@ mod tests {
                     &[
                         EnablePreflightInvocationTerminationRetention,
                         EnableByteOffsets,
-                        EnableVqLifecycleRefined
+                        EnableVqLifecycleRefined,
+                        EnableCanary
                     ],
                     None
                 )
@@ -348,6 +359,7 @@ mod tests {
             EnableByteOffsets,
             EnablePreflightInvocationTerminationRetention,
             EnableVqLifecycleRefined,
+            EnableCanary,
         ]);
         assert!(enabled.riding_along(&[], None).is_empty());
     }
