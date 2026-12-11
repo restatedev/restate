@@ -371,3 +371,78 @@ async fn fabric_reloader_rotates_server_and_client_together() {
 
     server_task.abort();
 }
+
+mod prop_tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const HEADERS: &[&str] = &[
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN ",
+        "",
+    ];
+    const FOOTERS: &[&str] = &[
+        "-----END PRIVATE KEY-----",
+        "-----END EC PRIVATE KEY-----",
+        "-----END ",
+        "",
+    ];
+
+    fn secret_token() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            proptest::sample::select(
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" as &[u8],
+            ),
+            16..=32,
+        )
+        .prop_map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Malformed PEM inputs embedding secret key bytes must never echo those
+        /// bytes into the formatted `Display` or `Debug` error.
+        #[test]
+        fn parse_private_key_never_leaks_key_bytes_in_errors(
+            prefix in proptest::collection::vec(any::<u8>(), 0..32),
+            header in proptest::sample::select(HEADERS),
+            sep1 in proptest::sample::select(&["", "\n", "\r\n", " ", "\\n"][..]),
+            secret in secret_token(),
+            sep2 in proptest::sample::select(&["", "\n", " ", "\\n"][..]),
+            footer in proptest::sample::select(FOOTERS),
+            suffix in proptest::collection::vec(any::<u8>(), 0..32),
+        ) {
+            let mut pem = Vec::new();
+            pem.extend_from_slice(&prefix);
+            pem.extend_from_slice(header.as_bytes());
+            pem.extend_from_slice(sep1.as_bytes());
+            pem.extend_from_slice(secret.as_bytes());
+            pem.extend_from_slice(sep2.as_bytes());
+            pem.extend_from_slice(footer.as_bytes());
+            pem.extend_from_slice(&suffix);
+
+            let err = parse_private_key(Path::new("/etc/restate/tls/key.pem"), &pem)
+                .expect_err("synthetic malformed PEM must not parse as a valid private key");
+            let display = format!("{err}");
+            let debug = format!("{err:?}");
+            prop_assert!(!display.contains(&secret), "Display leaked secret: {}", display);
+            prop_assert!(!debug.contains(&secret), "Debug leaked secret: {}", debug);
+        }
+
+        /// Arbitrary bytes must never panic in either PEM parser.
+        #[test]
+        fn pem_parsers_never_panic_on_arbitrary_bytes(
+            bytes in proptest::collection::vec(any::<u8>(), 0..512),
+        ) {
+            let _ = parse_private_key(Path::new("key.pem"), &bytes);
+            let _ = parse_certs(Path::new("cert.pem"), &bytes);
+        }
+    }
+}

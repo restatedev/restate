@@ -111,6 +111,7 @@ object_store = { version = "0.14", features = ["aws", "azure", "gcp"] }
 once_cell = { version = "1", features = ["critical-section"] }
 petgraph = { version = "0.8" }
 portable-atomic = { version = "1" }
+ppv-lite86 = { version = "0.2", default-features = false, features = ["simd", "std"] }
 proc-macro2 = { version = "1" }
 prost = { version = "0.14" }
 prost-types = { version = "0.14" }
@@ -118,6 +119,7 @@ protobuf = { version = "2", default-features = false, features = ["with-bytes"] 
 quanta = { version = "0.12" }
 quote = { version = "1" }
 rand = { version = "0.9" }
+rand_chacha = { version = "0.9", default-features = false, features = ["std"] }
 rdkafka = { git = "https://github.com/restatedev/rust-rdkafka.git", rev = "e92cad90eff797a0dc29fa524cabb89b602ae234", features = ["cmake-build", "curl-static", "gssapi-vendored", "libz-static", "ssl-vendored", "zstd"] }
 rdkafka-sys = { git = "https://github.com/restatedev/rust-rdkafka.git", rev = "e92cad90eff797a0dc29fa524cabb89b602ae234", default-features = false, features = ["cmake-build", "curl-static", "gssapi-vendored", "libz-static", "ssl-vendored", "zstd"] }
 regex = { version = "1" }

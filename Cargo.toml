@@ -221,6 +221,7 @@ prost = { version = "0.14.1" }
 prost-build = { version = "0.14.1" }
 priority-queue = { version = "2.7.0" }
 proc-macro2 = "1.0"
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 prost-dto = { version = "0.0.4" }
 prost-types = { version = "0.14.1" }
 quote = "1"

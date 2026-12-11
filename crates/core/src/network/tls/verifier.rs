@@ -59,6 +59,11 @@ pub(super) fn cert_subject_matches(
 
 /// `*`-only glob matcher; `?` is disabled so it matches literally in URIs/DNS names.
 pub(super) fn glob_match(pattern: &str, value: &str) -> bool {
+    // `wildmatch` requires a distinct single-char wildcard; passing `\0` would
+    // let a literal `\0` in `pattern` match any single character unless rejected.
+    if pattern.contains('\0') {
+        return false;
+    }
     WildMatchPattern::<'*', '\0'>::new(pattern).matches(value)
 }
 
@@ -388,5 +393,84 @@ mod tests {
                 .verify_server_cert(&self_signed, &[], &server_name, &[], now)
                 .is_err()
         );
+    }
+
+    /// Independent dynamic-programming reference oracle for `*`-only glob matching.
+    fn reference_star_match(pattern: &str, value: &str) -> bool {
+        let p: Vec<char> = pattern.chars().collect();
+        let v: Vec<char> = value.chars().collect();
+        let mut dp = vec![false; v.len() + 1];
+        dp[0] = true;
+        for &pc in &p {
+            let mut next = vec![false; v.len() + 1];
+            if pc == '*' {
+                let mut seen = false;
+                for j in 0..=v.len() {
+                    seen |= dp[j];
+                    next[j] = seen;
+                }
+            } else {
+                for j in 0..v.len() {
+                    if dp[j] && pc == v[j] {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            dp = next;
+        }
+        dp[v.len()]
+    }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        const ALPHABET: &[char] = &['a', 'b', '*', '?', '.', '/', ':', '-', '\0'];
+
+        fn small_string(max_len: usize) -> impl Strategy<Value = String> {
+            proptest::collection::vec(proptest::sample::select(ALPHABET), 0..=max_len)
+                .prop_map(|chars| chars.into_iter().collect())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn glob_match_agrees_with_star_only_oracle(
+                pattern in small_string(16),
+                value in small_string(20),
+            ) {
+                if pattern.contains('\0') {
+                    // Fail closed: NUL must never act as a single-char wildcard.
+                    prop_assert!(!glob_match(&pattern, &value));
+                } else {
+                    prop_assert_eq!(
+                        glob_match(&pattern, &value),
+                        reference_star_match(&pattern, &value),
+                        "pattern={:?} value={:?}",
+                        pattern,
+                        value
+                    );
+                }
+            }
+
+            #[test]
+            fn malformed_der_never_panics_and_fails_closed(
+                bytes in proptest::collection::vec(any::<u8>(), 0..512),
+                pattern in small_string(16),
+            ) {
+                let der = CertificateDer::from(bytes);
+                let matched = cert_subject_matches(&der, &[pattern, "*".to_owned()]);
+                // Random byte slices are overwhelmingly not valid X.509; if x509-parser
+                // rejects them, `cert_subject_matches` must fail closed without panicking.
+                if X509Certificate::from_der(der.as_ref()).is_err() {
+                    prop_assert!(!matched);
+                }
+            }
+        }
     }
 }
