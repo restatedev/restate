@@ -71,6 +71,32 @@ use crate::network_server::NetworkServer;
 use crate::query::{QueryEngineBuilder, QueryServices};
 use crate::roles::{AdminRole, IngressRole, WorkerRole};
 
+fn build_listener_tls(
+    listener: &'static str,
+    section: &str,
+    options: &restate_types::config::ServerTlsOptions,
+    shared: Option<&restate_types::config::FabricTlsOptions>,
+    advertised: &restate_types::net::address::AdvertisedAddress<
+        impl restate_types::net::address::ListenerPort,
+    >,
+) -> Result<Option<restate_core::network::tls::TcpTlsAcceptor>, anyhow::Error> {
+    use restate_core::network::tls::{ServerTlsSpec, TcpTlsAcceptor, TlsServerConfig};
+
+    let Some(resolved) = options.resolve(section, shared)? else {
+        return Ok(None);
+    };
+    resolved.validate_advertised_address(advertised)?;
+    let mode = resolved.mode;
+    let spec = ServerTlsSpec::from_resolved(
+        listener,
+        resolved,
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    );
+    let (server_config, reloader) = TlsServerConfig::from_spec(spec)?;
+    reloader.spawn()?;
+    Ok(TcpTlsAcceptor::from_mode(server_config, mode))
+}
+
 #[derive(Debug, thiserror::Error, CodedError)]
 pub enum Error {
     #[error("node failed to start due to failed safety check: {0}")]
@@ -398,6 +424,15 @@ impl Node {
         let query_services = query.create_services(&mut router_builder);
 
         let ingress_role = if config.has_role(Role::HttpIngress) {
+            let ingress_advertised = config.ingress.advertised_address(&address_book);
+            let ingress_tls = build_listener_tls(
+                "ingress",
+                "ingress.tls",
+                &config.ingress.tls,
+                config.common.raw_tls(),
+                &ingress_advertised,
+            )
+            .map_err(BuildError::InvalidConfiguration)?;
             Some(IngressRole::create(
                 updateable_config
                     .clone()
@@ -410,12 +445,22 @@ impl Node {
                 metadata.updateable_schema(),
                 metadata.updateable_partition_table(),
                 PartitionRouting::new(replica_set_states.clone(), tc.clone()),
+                ingress_tls,
             ))
         } else {
             None
         };
 
         let admin_role = if config.has_role(Role::Admin) {
+            let admin_advertised = config.admin.advertised_address(&address_book);
+            let admin_tls = build_listener_tls(
+                "admin",
+                "admin.tls",
+                &config.admin.tls,
+                config.common.raw_tls(),
+                &admin_advertised,
+            )
+            .map_err(BuildError::InvalidConfiguration)?;
             let local_rule_book_observer =
                 processor_manager.as_ref().map(|pm| pm.rule_book_observer());
 
@@ -451,6 +496,7 @@ impl Node {
                     query_engine,
                     cluster_state_refresher,
                     local_rule_book_observer,
+                    admin_tls,
                 )
                 .await?,
             )

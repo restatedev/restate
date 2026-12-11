@@ -317,6 +317,56 @@ where
         .collect()
 }
 
+/// Deserializes a path list from a list of strings, or from one comma-separated string, which is
+/// the shape an environment variable takes. An empty string is an empty list.
+pub(super) fn deserialize_pathbuf_or_list<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    #[serde(expecting = "a list of paths, or one comma-separated string")]
+    enum Repr {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match Repr::deserialize(deserializer)? {
+        Repr::List(entries) => entries.into_iter().map(PathBuf::from).collect(),
+        Repr::Text(text) if text.trim().is_empty() => Vec::new(),
+        Repr::Text(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+    })
+}
+
+/// Deserializes a string list from a list of strings, or from one comma-separated string, which is
+/// the shape an environment variable takes. An empty string is an empty list.
+pub(super) fn deserialize_string_or_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    #[serde(expecting = "a list of strings, or one comma-separated string")]
+    enum Repr {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match Repr::deserialize(deserializer)? {
+        Repr::List(entries) => entries,
+        Repr::Text(text) if text.trim().is_empty() => Vec::new(),
+        Repr::Text(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    })
+}
+
 impl<P: ListenerPort> From<&AdvertisedAddressEntry<P>> for QualifiedAddress<P> {
     fn from(entry: &AdvertisedAddressEntry<P>) -> Self {
         QualifiedAddress {
@@ -444,13 +494,18 @@ pub struct FabricTlsOptions {
     pub key_file: PathBuf,
 
     /// Paths to PEM-encoded CA certificates for verifying peer certificates.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_pathbuf_or_list"
+    )]
     pub ca_files: Vec<PathBuf>,
 
     /// Require clients to present a valid certificate (mTLS). Default: `false`.
     #[serde(default = "default_require_client_auth")]
     pub require_client_auth: bool,
 
-    /// How often to reload certificates from disk. Default: `1h`.
+    /// How often to reload certificates from disk. Default: `1m`.
     #[serde(default = "default_refresh_interval")]
     pub refresh_interval: NonZeroFriendlyDuration,
 
@@ -462,17 +517,30 @@ pub struct FabricTlsOptions {
     /// Required when `require-client-auth` is `true`. Use `["*"]` to explicitly
     /// allow any authenticated peer (CA-only trust). An empty list is a
     /// configuration error to prevent accidental fail-open.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_string_or_list"
+    )]
     pub allowed_subject_names: Vec<String>,
 }
 
 impl FabricTlsOptions {
     pub fn validate(&self) -> Result<(), anyhow::Error> {
+        if !self.mode.is_enabled() {
+            return Ok(());
+        }
         if self.require_client_auth && self.allowed_subject_names.is_empty() {
             anyhow::bail!(
                 "[tls] require-client-auth is true but allowed-subject-names is empty. \
                  Specify allowed patterns (e.g., [\"spiffe://domain/*\"]) or set [\"*\"] \
                  to explicitly allow any authenticated peer."
+            );
+        }
+        if self.ca_files.is_empty() {
+            anyhow::bail!(
+                "[tls] TLS mode is enabled but ca-files is empty. Fabric TLS requires CA trust \
+                 roots to verify peer certificates."
             );
         }
         Ok(())
@@ -520,7 +588,193 @@ fn default_require_client_auth() -> bool {
 }
 
 fn default_refresh_interval() -> NonZeroFriendlyDuration {
-    NonZeroFriendlyDuration::from_secs_unchecked(3600)
+    NonZeroFriendlyDuration::from_secs_unchecked(60)
+}
+
+/// TLS configuration for an HTTP listener such as ingress or admin.
+///
+/// Since v1.9.0
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ServerTlsOptions {
+    /// TLS enforcement mode: `off`, `allow`, `prefer`, or `require`.
+    ///
+    /// Since v1.9.0
+    #[serde(default)]
+    pub mode: TlsMode,
+
+    /// Path to the PEM-encoded server certificate. Inherited from `[tls]` when unset.
+    ///
+    /// Since v1.9.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<PathBuf>,
+
+    /// Path to the PEM-encoded private key. Inherited from `[tls]` when unset.
+    ///
+    /// Since v1.9.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
+
+    /// Paths to PEM-encoded CA certificates for verifying client certificates.
+    /// Required when `require-client-auth` is true; never inherited from `[tls]`
+    /// so fabric node certificates do not silently gain ingress/admin API access.
+    ///
+    /// Since v1.9.0
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_pathbuf_or_list"
+    )]
+    pub ca_files: Vec<PathBuf>,
+
+    /// Require clients to present a valid certificate (mTLS). Default: `false`.
+    ///
+    /// Since v1.9.0
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub require_client_auth: bool,
+
+    /// How often to reload certificates from disk. Default: `1m`.
+    ///
+    /// Since v1.9.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_interval: Option<NonZeroFriendlyDuration>,
+
+    /// Allowed subject names on client certificates. Required when `require-client-auth` is
+    /// true, and invalid otherwise. Supports `*` glob wildcards.
+    ///
+    /// Since v1.9.0
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_string_or_list"
+    )]
+    pub allowed_subject_names: Vec<String>,
+}
+
+impl ServerTlsOptions {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Resolves the effective TLS configuration of one listener, inheriting only the certificate
+    /// material from `shared` (`[tls]`). Client authentication and its allow-list are never
+    /// inherited, so an ingress/admin listener cannot silently start requiring or trusting
+    /// clients because the fabric section does.
+    pub fn resolve(
+        &self,
+        section: &str,
+        shared: Option<&FabricTlsOptions>,
+    ) -> anyhow::Result<Option<ResolvedServerTlsOptions>> {
+        if !self.mode.is_enabled() {
+            return Ok(None);
+        }
+        let cert_file = self
+            .cert_file
+            .clone()
+            .or_else(|| shared.map(|shared| shared.cert_file.clone()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[{section}] TLS mode is '{:?}' but cert-file is not set, and [tls] does not \
+                     provide one.",
+                    self.mode
+                )
+            })?;
+        let key_file = self
+            .key_file
+            .clone()
+            .or_else(|| shared.map(|shared| shared.key_file.clone()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "[{section}] TLS mode is '{:?}' but key-file is not set, and [tls] does not \
+                     provide one.",
+                    self.mode
+                )
+            })?;
+        if self.require_client_auth && self.allowed_subject_names.is_empty() {
+            anyhow::bail!(
+                "[{section}] require-client-auth is true but allowed-subject-names is empty. \
+                 Specify allowed patterns or set [\"*\"] to explicitly allow any authenticated \
+                 client."
+            );
+        }
+        if !self.require_client_auth && !self.allowed_subject_names.is_empty() {
+            anyhow::bail!(
+                "[{section}] allowed-subject-names is set but require-client-auth is false. \
+                 Set require-client-auth = true or remove allowed-subject-names."
+            );
+        }
+        let ca_files = if self.require_client_auth {
+            if self.ca_files.is_empty() {
+                anyhow::bail!(
+                    "[{section}] require-client-auth is true but ca-files is empty. \
+                     Configure ca-files explicitly on [{section}] (it is not inherited from [tls])."
+                );
+            }
+            self.ca_files.clone()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(ResolvedServerTlsOptions {
+            mode: self.mode,
+            cert_file,
+            key_file,
+            ca_files,
+            require_client_auth: self.require_client_auth,
+            refresh_interval: self
+                .refresh_interval
+                .unwrap_or_else(default_refresh_interval),
+            allowed_subject_names: self.allowed_subject_names.clone(),
+        }))
+    }
+}
+
+/// A listener's TLS configuration with every value resolved, ready to be loaded from disk.
+#[derive(Debug, Clone)]
+pub struct ResolvedServerTlsOptions {
+    pub mode: TlsMode,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+    pub ca_files: Vec<PathBuf>,
+    pub require_client_auth: bool,
+    pub refresh_interval: NonZeroFriendlyDuration,
+    pub allowed_subject_names: Vec<String>,
+}
+
+impl ResolvedServerTlsOptions {
+    pub fn validate_advertised_address<P: ListenerPort>(
+        &self,
+        address: &AdvertisedAddress<P>,
+    ) -> anyhow::Result<()> {
+        match self.mode {
+            TlsMode::Off | TlsMode::Allow => Ok(()),
+            TlsMode::Prefer => {
+                let Some(uri) = address.uri() else {
+                    warn!(
+                        "Tls mode is set to prefer, while the advertised address is a unix socket. TLS is currently not supported for unix sockets."
+                    );
+                    return Ok(());
+                };
+                if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
+                    warn!(
+                        "Advertised address '{address}' is not HTTPS, but TLS is in 'prefer' mode. Clients will connect to this listener in plaintext instead."
+                    );
+                }
+                Ok(())
+            }
+            TlsMode::Require => {
+                let Some(uri) = address.uri() else {
+                    anyhow::bail!(
+                        "Tls mode is set to required, while the advertised address is a unix socket. TLS is currently not supported for unix sockets."
+                    );
+                };
+                if uri.scheme() != Some(&http::uri::Scheme::HTTPS) {
+                    anyhow::bail!(
+                        "Advertised address '{address}' is not an HTTPS address, but TLS is in 'require' mode. Please either advertise an HTTPS address in the config or loosen the TLS mode."
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[serde_as]
@@ -1382,6 +1636,12 @@ impl CommonOptions {
         &mut self.tls
     }
 
+    /// The `[tls]` section regardless of its fabric mode, so listeners can inherit its
+    /// certificate material even when `mode = "off"` disables fabric TLS.
+    pub fn raw_tls(&self) -> Option<&FabricTlsOptions> {
+        self.tls.as_ref()
+    }
+
     pub fn fabric_tls_mode(&self) -> TlsMode {
         self.tls.as_ref().map(|t| t.mode).unwrap_or_default()
     }
@@ -2078,7 +2338,8 @@ mod tests {
 
     use crate::config::{Configuration, ControlOptions, MetadataClientKind};
     use crate::config_loader::ConfigLoaderBuilder;
-    use crate::net::address::{AdvertisedAddress, ControlPort};
+    use crate::net::address::{AdvertisedAddress, ControlPort, FabricPort};
+    use crate::net::listener::AddressBook;
 
     use super::*;
 
@@ -2439,7 +2700,7 @@ mod tests {
         assert_eq!(opts.key_file, PathBuf::from("/certs/node.key"));
         assert_eq!(opts.ca_files, vec![PathBuf::from("/certs/ca.crt")]);
         assert!(!opts.require_client_auth);
-        assert_eq!(*opts.refresh_interval, Duration::from_secs(3600));
+        assert_eq!(*opts.refresh_interval, Duration::from_secs(60));
         assert!(opts.allowed_subject_names.is_empty());
 
         let common = CommonOptions {
@@ -2499,11 +2760,336 @@ mod tests {
         }
     }
 
+    fn minimal_server_tls() -> ServerTlsOptions {
+        ServerTlsOptions {
+            mode: TlsMode::Require,
+            cert_file: Some("/certs/node.crt".into()),
+            key_file: Some("/certs/node.key".into()),
+            ca_files: vec!["/certs/ca.crt".into()],
+            ..ServerTlsOptions::default()
+        }
+    }
+
+    fn config_with_random_tcp_ports() -> serde_json::Value {
+        let mut json = serde_json::to_value(Configuration::default()).unwrap();
+        for (prefix, random_ports) in [("", true), ("ingress", true), ("admin", true)] {
+            let section = if prefix.is_empty() {
+                &mut json
+            } else {
+                &mut json[prefix]
+            };
+            section["listen-mode"] = json!("tcp");
+            section["use-random-ports"] = json!(random_ports);
+        }
+        json
+    }
+
+    #[tokio::test]
+    async fn fabric_tls_only_config_keeps_ingress_and_admin_plaintext() {
+        let mut json = config_with_random_tcp_ports();
+        json["tls"] = json!({
+            "mode": "require",
+            "cert-file": "/certs/node.crt",
+            "key-file": "/certs/node.key",
+            "ca-files": ["/certs/ca.crt"],
+            "require-client-auth": true,
+            "allowed-subject-names": ["spiffe://domain/*"],
+        });
+        let config: Configuration = serde_json::from_value(json).unwrap();
+
+        // Existing `[tls]`-only deployments must not start terminating TLS on ingress or admin.
+        assert_eq!(config.ingress.tls.mode, TlsMode::Off);
+        assert_eq!(config.admin.tls.mode, TlsMode::Off);
+        config.validate().unwrap();
+
+        let dir = restate_test_util::tempdir().unwrap();
+        let mut book = AddressBook::new(dir.path().to_owned());
+        book.bind_from_config(&config).await.unwrap();
+        assert!(
+            config
+                .common
+                .advertised_address(&book)
+                .to_string()
+                .starts_with("https://"),
+            "fabric should advertise https"
+        );
+        for address in [
+            config.ingress.advertised_address(&book).to_string(),
+            config.admin.advertised_address(&book).to_string(),
+        ] {
+            assert!(address.starts_with("http://"), "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn advertised_address_follows_each_listener_tls_mode() {
+        let mut json = config_with_random_tcp_ports();
+        json["ingress"]["tls"] = json!({ "mode": "prefer" });
+        json["admin"]["tls"] = json!({ "mode": "allow" });
+        let config: Configuration = serde_json::from_value(json).unwrap();
+
+        let dir = restate_test_util::tempdir().unwrap();
+        let mut book = AddressBook::new(dir.path().to_owned());
+        book.bind_from_config(&config).await.unwrap();
+        assert!(
+            config
+                .ingress
+                .advertised_address(&book)
+                .to_string()
+                .starts_with("https://")
+        );
+        assert!(
+            config
+                .admin
+                .advertised_address(&book)
+                .to_string()
+                .starts_with("http://")
+        );
+        // The fabric remains unaffected by listener-specific TLS modes.
+        assert!(
+            config
+                .common
+                .advertised_address(&book)
+                .to_string()
+                .starts_with("http://")
+        );
+    }
+
+    #[test]
+    fn server_tls_resolution_rejects_unsafe_client_auth_combinations() {
+        let mut tls = minimal_server_tls();
+        assert!(tls.resolve("ingress.tls", None).unwrap().is_some());
+
+        tls.allowed_subject_names = vec!["*".to_owned()];
+        tls.require_client_auth = false;
+        let err = tls.resolve("ingress.tls", None).unwrap_err();
+        assert!(
+            err.to_string().contains("require-client-auth is false"),
+            "{err}"
+        );
+
+        tls.require_client_auth = true;
+        tls.allowed_subject_names.clear();
+        let err = tls.resolve("ingress.tls", None).unwrap_err();
+        assert!(
+            err.to_string().contains("allowed-subject-names is empty"),
+            "{err}"
+        );
+
+        tls.allowed_subject_names = vec!["*".to_owned()];
+        tls.ca_files.clear();
+        let err = tls.resolve("ingress.tls", None).unwrap_err();
+        assert!(err.to_string().contains("ca-files is empty"), "{err}");
+
+        // Even when `[tls]` provides `ca-files`, ingress/admin must not inherit the fabric CA.
+        let shared = minimal_tls_config();
+        let err = tls.resolve("ingress.tls", Some(&shared)).unwrap_err();
+        assert!(
+            err.to_string().contains("not inherited from [tls]"),
+            "{err}"
+        );
+
+        // Without client auth, CA files are not needed and are dropped from the resolved spec.
+        tls.require_client_auth = false;
+        tls.allowed_subject_names.clear();
+        let resolved = tls.resolve("ingress.tls", None).unwrap().unwrap();
+        assert!(resolved.ca_files.is_empty());
+    }
+
+    #[test]
+    fn configuration_tls_validation_covers_ingress_and_admin() {
+        let mut json = config_with_random_tcp_ports();
+        json["ingress"]["tls"] = json!({ "mode": "require" });
+        let config: Configuration = serde_json::from_value(json.clone()).unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("cert-file is not set"), "{err}");
+
+        json["ingress"]["tls"] = json!({
+            "mode": "require",
+            "cert-file": "/certs/node.crt",
+            "key-file": "/certs/node.key",
+        });
+        json["ingress"]["advertised-address"] = json!("http://ingress.example.com:8080");
+        let config: Configuration = serde_json::from_value(json.clone()).unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                InvalidConfigurationError::AdvertisedAddress {
+                    key: "ingress.advertised-address",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+
+        json["ingress"]["tls"] = json!({
+            "mode": "require",
+            "cert-file": "/certs/node.crt",
+            "key-file": "/certs/node.key",
+        });
+        // Clear the earlier explicit http:// address so this case fails only because of Unix mode.
+        json["ingress"]
+            .as_object_mut()
+            .unwrap()
+            .remove("advertised-address");
+        json["ingress"]["listen-mode"] = json!("unix");
+        let config: Configuration = serde_json::from_value(json.clone()).unwrap();
+        let err = config.validate().unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("unix sockets") && message.contains("TLS"),
+            "{err}"
+        );
+
+        json["ingress"] = config_with_random_tcp_ports()["ingress"].clone();
+        json["admin"]["tls"] = json!({
+            "mode": "require",
+            "cert-file": "/certs/node.crt",
+            "key-file": "/certs/node.key",
+        });
+        json["admin"]["advertised-admin-endpoint"] = json!("unix:/run/restate/admin.sock");
+        let config: Configuration = serde_json::from_value(json.clone()).unwrap();
+        let err = config.validate().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                InvalidConfigurationError::AdvertisedAddress {
+                    key: "admin.advertised-admin-endpoint",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+
+        // `[tls]` with mode `off` is a shared certificate source for listeners that enable TLS.
+        let mut json = config_with_random_tcp_ports();
+        json["tls"] = json!({
+            "mode": "off",
+            "cert-file": "/certs/shared.crt",
+            "key-file": "/certs/shared.key",
+        });
+        json["ingress"]["tls"] = json!({ "mode": "require" });
+        let config: Configuration = serde_json::from_value(json).unwrap();
+        config.validate().unwrap();
+        let resolved = config
+            .ingress
+            .tls
+            .resolve("ingress.tls", config.common.raw_tls())
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.cert_file, PathBuf::from("/certs/shared.crt"));
+        assert_eq!(resolved.key_file, PathBuf::from("/certs/shared.key"));
+    }
+
+    #[test]
+    fn env_tls_lists_round_trip_without_rewriting_inherited_fields() {
+        let dir = restate_test_util::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let vars = [
+            ("RESTATE_TLS__MODE", "allow"),
+            ("RESTATE_TLS__CERT_FILE", "/certs/node.crt"),
+            ("RESTATE_TLS__KEY_FILE", "/certs/node.key"),
+            ("RESTATE_TLS__CA_FILES", "/etc/restate/tls/ca.crt"),
+            ("RESTATE_TLS__REQUIRE_CLIENT_AUTH", "true"),
+            ("RESTATE_TLS__ALLOWED_SUBJECT_NAMES", "*"),
+            ("RESTATE_INGRESS__TLS__MODE", "allow"),
+            ("RESTATE_ADMIN__TLS__MODE", "allow"),
+        ];
+        for (key, value) in vars {
+            // SAFETY: this test owns these unique variables for its duration.
+            unsafe { std::env::set_var(key, value) };
+        }
+
+        let load = |path: Option<PathBuf>, load_env: bool| {
+            ConfigLoaderBuilder::default()
+                .path(path)
+                .load_env(load_env)
+                .build()
+                .unwrap()
+                .load_once()
+                .unwrap()
+        };
+        let config = load(None, true);
+        for (key, _) in vars {
+            unsafe { std::env::remove_var(key) };
+        }
+
+        let shared = config.common.raw_tls().unwrap();
+        assert_eq!(shared.mode, TlsMode::Allow);
+        assert_eq!(
+            shared.ca_files,
+            vec![PathBuf::from("/etc/restate/tls/ca.crt")]
+        );
+        assert_eq!(shared.allowed_subject_names, vec!["*".to_owned()]);
+        assert!(shared.require_client_auth);
+
+        let ingress = config
+            .ingress
+            .tls
+            .resolve("ingress.tls", config.common.raw_tls())
+            .unwrap()
+            .unwrap();
+        let admin = config
+            .admin
+            .tls
+            .resolve("admin.tls", config.common.raw_tls())
+            .unwrap()
+            .unwrap();
+        for resolved in [&ingress, &admin] {
+            assert_eq!(resolved.cert_file, shared.cert_file);
+            assert_eq!(resolved.key_file, shared.key_file);
+            assert!(!resolved.require_client_auth);
+            assert!(resolved.allowed_subject_names.is_empty());
+            assert!(resolved.ca_files.is_empty());
+        }
+
+        let dump = config.dump().unwrap();
+        let dumped: toml::Value = toml::from_str(&dump).unwrap();
+        assert!(
+            dumped["ingress"]["tls"].get("cert-file").is_none(),
+            "inherited cert-file must not be written into ingress.tls"
+        );
+        std::fs::write(&config_path, dump).unwrap();
+        let reloaded = load(Some(config_path), false);
+        for (resolved, reloaded) in [
+            (
+                &ingress,
+                reloaded
+                    .ingress
+                    .tls
+                    .resolve("ingress.tls", reloaded.common.raw_tls())
+                    .unwrap()
+                    .unwrap(),
+            ),
+            (
+                &admin,
+                reloaded
+                    .admin
+                    .tls
+                    .resolve("admin.tls", reloaded.common.raw_tls())
+                    .unwrap()
+                    .unwrap(),
+            ),
+        ] {
+            assert_eq!(resolved.cert_file, reloaded.cert_file);
+            assert_eq!(resolved.key_file, reloaded.key_file);
+            assert_eq!(resolved.ca_files, reloaded.ca_files);
+            assert_eq!(resolved.require_client_auth, reloaded.require_client_auth);
+            assert_eq!(
+                resolved.allowed_subject_names,
+                reloaded.allowed_subject_names
+            );
+        }
+    }
+
     #[test]
     fn tls_config_validation() {
         let mut opts = minimal_tls_config();
         assert!(opts.validate().is_ok());
 
+        // `mode = "off"` only ignores fabric client-auth settings; enable TLS before checking them.
+        opts.mode = TlsMode::Allow;
         opts.require_client_auth = true;
         let err = opts.validate().unwrap_err();
         assert!(
