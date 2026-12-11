@@ -723,7 +723,7 @@ async fn migration_tables_serve_the_default_engine_rows() {
 #[restate_core::test]
 async fn shared_tables_preserve_v1_contracts_with_v2_metadata_strings() {
     let core = TestCoreEnv::create_with_single_node(1, 1).await;
-    let schemas = Live::from_value(Schema::default());
+    let schemas = Live::from_value(Schema::initial());
     let legacy = v1::DataFusionEnv::new(10 * 1024 * 1024, None, Some(1), &HashMap::new())
         .unwrap()
         .with_mock_clock(MockClock::new())
@@ -1010,6 +1010,93 @@ async fn deployment_rows_match_v1() {
     }
 }
 
+#[restate_core::test]
+async fn schema_tables_fail_until_schema_loads() {
+    use restate_storage_query_api::errors::{QueryExecutionError, is_schema_not_loaded};
+    use restate_types::Version;
+    use restate_types::deployment::{DeploymentAddress, Headers, HttpDeploymentAddress, Metadata};
+    use restate_types::endpoint_manifest;
+    use restate_types::schema::registry::{
+        AllowBreakingChanges, ApplyMode, DiscoveryResponse, Overwrite, RegisterDeploymentRequest,
+        SchemaRegistry, mocks::mock_arc_schema,
+    };
+
+    let core = TestCoreEnv::create_with_single_node(1, 1).await;
+    assert_eq!(core.metadata.schema_version(), Version::INVALID);
+
+    let sessions = metadata_sessions(&core, core.metadata.updateable_schema(), [None, None]).await;
+
+    // While the schema is unloaded, schema-backed queries fail synchronously with SchemaNotLoaded
+    // on both V1 and V2 (including compound queries), while non-schema queries keep answering.
+    for (idx, session) in sessions.iter().enumerate() {
+        assert_eq!(rows(session.as_ref(), "SELECT 1").await, vec![vec!["1"]]);
+        assert!(
+            rows(session.as_ref(), "SELECT * FROM sys_rules")
+                .await
+                .is_empty()
+        );
+
+        for sql in [
+            "SELECT * FROM sys_deployment",
+            "SELECT * FROM sys_service",
+            "SELECT COUNT(*) FROM sys_deployment",
+            "SELECT 'other' AS id UNION ALL SELECT id FROM sys_deployment",
+        ] {
+            let QueryExecutionError::DataFusion(err) = session
+                .execute(sql, QueryOptions {})
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("engine {idx} must fail before streaming for `{sql}`"));
+            assert!(
+                is_schema_not_loaded(&err),
+                "engine {idx} `{sql}` expected SchemaNotLoaded, got: {err}"
+            );
+        }
+    }
+
+    // Once a valid schema loads, both engines serve its deployments and services.
+    let mock_schema = mock_arc_schema();
+    mock_schema.store(Arc::new(Schema::initial()));
+    let service: endpoint_manifest::Service = serde_json::from_value(serde_json::json!({
+        "name": "greeter.Greeter",
+        "ty": "SERVICE",
+        "handlers": [{ "name": "greet" }],
+    }))
+    .unwrap();
+    let registry = SchemaRegistry::new(
+        Arc::clone(&mock_schema),
+        DiscoveryResponse::mock(vec![service]),
+        (),
+    );
+    let (_, deployment, _) = registry
+        .register_deployment(RegisterDeploymentRequest {
+            deployment_address: DeploymentAddress::Http(HttpDeploymentAddress::new(
+                "http://localhost:9080".parse().unwrap(),
+            )),
+            additional_headers: Headers::default(),
+            metadata: Metadata::default(),
+            use_http_11: false,
+            allow_breaking: AllowBreakingChanges::No,
+            overwrite: Overwrite::No,
+            apply_mode: ApplyMode::Apply,
+        })
+        .await
+        .unwrap();
+    core.metadata_writer
+        .update(mock_schema.load_full())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        first_column_of_same_rows(&sessions, "SELECT id FROM sys_deployment").await,
+        vec![deployment.id.to_string()]
+    );
+    assert_eq!(
+        first_column_of_same_rows(&sessions, "SELECT name FROM sys_service").await,
+        vec!["greeter.Greeter"]
+    );
+}
+
 /// Stands in for a co-located worker's rule-book cache.
 #[derive(Default)]
 struct WorkerRuleBook(Mutex<Arc<RuleBook>>);
@@ -1144,11 +1231,21 @@ async fn rules_rows_match_v1_and_prefer_the_worker_cache() {
 
 /// V1 and V2 sessions over the same metadata, each wired as in production. Each
 /// engine gets its own co-located worker rule-book cache.
-async fn metadata_sessions<T>(
+async fn metadata_sessions<T, S>(
     core: &TestCoreEnv<T>,
-    schemas: Live<MockSchemas>,
+    schemas: Live<S>,
     [legacy_worker, worker]: [Option<Arc<dyn RuleBookObserver>>; 2],
-) -> [Arc<dyn QuerySession>; 2] {
+) -> [Arc<dyn QuerySession>; 2]
+where
+    S: restate_types::schema::deployment::DeploymentResolver
+        + restate_types::schema::service::ServiceMetadataResolver
+        + restate_types::Versioned
+        + std::fmt::Debug
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
     let options = HashMap::from([("datafusion.execution.batch_size".to_owned(), "1".to_owned())]);
     let legacy = v1::DataFusionEnv::new(64 * 1024 * 1024, None, Some(1), &options)
         .unwrap()

@@ -31,7 +31,7 @@ use serde::Serialize;
 
 use restate_admin_rest_model::query::QueryRequest;
 use restate_core::network::TransportConnect;
-use restate_storage_query_api::errors::{QueryExecutionError, SessionError};
+use restate_storage_query_api::errors::{QueryExecutionError, SessionError, is_schema_not_loaded};
 use restate_storage_query_api::{
     QueryEngine, QueryEngineTable, QueryEngineVersion, QueryOptions, QuerySession,
     RecordBatchWriter, SessionOptions, WriteRecordBatchStream,
@@ -100,6 +100,10 @@ impl IntoResponse for QueryError {
     fn into_response(self) -> Response {
         let mut headers = http::HeaderMap::new();
         let status_code = match &self {
+            QueryError::Datafusion(err) if is_schema_not_loaded(err) => {
+                headers.insert(RETRY_AFTER_HEADER, HeaderValue::from_static("1"));
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             QueryError::Datafusion(datafusion::error::DataFusionError::Plan(_))
             | QueryError::Datafusion(datafusion::error::DataFusionError::SchemaError(_, _))
             | QueryError::Datafusion(datafusion::error::DataFusionError::SQL(_, _)) => {
@@ -930,5 +934,87 @@ mod tests {
             collect_query_headers(&headers)["x-restate-query-client"].as_bytes(),
             b"\xff"
         );
+    }
+
+    #[tokio::test]
+    async fn schema_not_loaded_returns_503_with_retry_after() {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use restate_storage_query_api::QueryResult;
+        use restate_storage_query_api::errors::SchemaNotLoaded;
+
+        struct SchemaNotLoadedSession {
+            inner: Arc<dyn QuerySession>,
+            fail_in_stream: bool,
+        }
+
+        #[tonic::async_trait]
+        impl QuerySession for SchemaNotLoadedSession {
+            fn session_id(&self) -> &str {
+                self.inner.session_id()
+            }
+
+            async fn execute(
+                &self,
+                _query: &str,
+                opts: QueryOptions,
+            ) -> Result<QueryResult, QueryExecutionError> {
+                let err = DataFusionError::External(Box::new(SchemaNotLoaded));
+                if !self.fail_in_stream {
+                    return Err(err.into());
+                }
+                let mut result = self.inner.execute("SELECT 1", opts).await?;
+                result.stream = Box::pin(RecordBatchStreamAdapter::new(
+                    result.stream.schema(),
+                    futures::stream::once(std::future::ready(Err(err))),
+                ));
+                Ok(result)
+            }
+        }
+
+        let env = DataFusionEnv::new(10 * 1024 * 1024, None, None, &HashMap::new())
+            .unwrap()
+            .with_mock_clock(restate_types::clock::MockClock::new())
+            .unwrap();
+        let inner_engine = Arc::new(DataFusionQueryEngine::from_env(env, None));
+
+        for fail_in_stream in [false, true] {
+            let inner_engine = Arc::clone(&inner_engine);
+            let engine = QueryEngine::new(QueryEngineVersion::V2, move |mut opts| {
+                opts.engine_version = None;
+                let inner = inner_engine.create_session(opts)?;
+                Ok(Arc::new(SchemaNotLoadedSession {
+                    inner,
+                    fail_in_stream,
+                }))
+            });
+            for accept in ["application/json", "application/vnd.apache.arrow.stream"] {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::ACCEPT, HeaderValue::from_static(accept));
+                let resp = query_with_engine(
+                    &engine,
+                    QueryEngineVersion::V2,
+                    false,
+                    &headers,
+                    QueryRequest {
+                        query: "SELECT * FROM sys_deployment".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "fail_in_stream={fail_in_stream}, accept={accept}"
+                );
+                assert_eq!(
+                    resp.headers()
+                        .get(RETRY_AFTER_HEADER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1"),
+                );
+                assert!(resp.headers().contains_key(QUERY_SESSION_HEADER));
+                assert_eq!(resp.headers()[QUERY_ENGINE_HEADER], "v2");
+            }
+        }
     }
 }

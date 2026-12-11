@@ -24,6 +24,7 @@ use http::{StatusCode, Uri};
 use itertools::Itertools;
 use tracing::subscriber::NoSubscriber;
 
+use crate::Versioned;
 use crate::deployment;
 use crate::deployment::{
     DeploymentAddress, Headers, HttpDeploymentAddress, LambdaDeploymentAddress,
@@ -304,6 +305,15 @@ impl<Metadata, Discovery, Telemetry> SchemaRegistry<Metadata, Discovery, Telemet
             discovery_client,
             telemetry_client,
         }
+    }
+}
+
+impl<Metadata: MetadataService, Discovery, Telemetry>
+    SchemaRegistry<Metadata, Discovery, Telemetry>
+{
+    /// Whether this node has loaded a valid schema (version >= [`crate::Version::MIN`]).
+    pub fn is_schema_valid(&self) -> bool {
+        self.metadata_service.get().valid()
     }
 }
 

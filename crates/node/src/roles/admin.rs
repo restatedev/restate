@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codederror::CodedError;
+use tracing::debug;
 
 use restate_admin::StorageAccountingTask;
 use restate_admin::cluster_controller;
@@ -23,9 +24,12 @@ use restate_core::network::NetworkServerBuilder;
 use restate_core::network::Networking;
 use restate_core::network::TransportConnect;
 use restate_core::partitions::PartitionRouting;
-use restate_core::{MetadataWriter, TaskCenter, TaskKind};
+use restate_core::{
+    Metadata, MetadataKind, MetadataWriter, TaskCenter, TaskKind, cancellation_watcher,
+};
 use restate_ingestion_client::IngestionClient;
 use restate_limiter::rule_book::RuleBookObserver;
+use restate_metadata_store::WriteError;
 use restate_service_client::{AssumeRoleCacheMode, HttpClient, ServiceClient};
 use restate_service_protocol_v4::discovery::ServiceDiscovery;
 use restate_service_protocol_v4::serdes::SerdesClient;
@@ -34,12 +38,16 @@ use restate_types::config::Configuration;
 use restate_types::health::HealthStatus;
 use restate_types::live::Live;
 use restate_types::live::LiveLoadExt;
+use restate_types::metadata::Precondition;
+use restate_types::metadata_store::keys::SCHEMA_INFORMATION_KEY;
 use restate_types::net::address::AdminPort;
 use restate_types::net::listener::AddressBook;
 use restate_types::partition_table::PartitionTable;
 use restate_types::partitions::state::PartitionReplicaSetStates;
 use restate_types::protobuf::common::AdminStatus;
 use restate_types::retries::RetryPolicy;
+use restate_types::schema::Schema;
+use restate_types::{Version, Versioned};
 use restate_wal_protocol::v2::Envelope;
 use restate_wal_protocol::v2::Raw;
 use restate_worker_api::PartitionProcessorRpcClient;
@@ -67,6 +75,7 @@ pub struct AdminRole<T> {
         PartitionProcessorRpcClient<T>,
         T,
     >,
+    metadata_writer: MetadataWriter,
     storage_accounting_task: Option<StorageAccountingTask>,
 }
 
@@ -137,7 +146,7 @@ impl<T: TransportConnect> AdminRole<T> {
                 bifrost,
                 networking,
                 server_builder,
-                metadata_writer,
+                metadata_writer.clone(),
                 refresher,
                 Arc::clone(&query_engine),
             )
@@ -152,11 +161,26 @@ impl<T: TransportConnect> AdminRole<T> {
             updateable_config,
             controller,
             admin,
+            metadata_writer,
             storage_accounting_task,
         })
     }
 
     pub fn start(self) -> Result<(), anyhow::Error> {
+        TaskCenter::spawn(
+            TaskKind::Background,
+            "ensure-initial-schema",
+            ensure_initial_schema(
+                self.metadata_writer,
+                RetryPolicy::exponential(
+                    Duration::from_secs(1),
+                    1.5,
+                    None,
+                    Some(Duration::from_secs(10)),
+                ),
+            ),
+        )?;
+
         if let Some(cluster_controller) = self.controller {
             TaskCenter::spawn(
                 TaskKind::ClusterController,
@@ -179,6 +203,150 @@ impl<T: TransportConnect> AdminRole<T> {
             self.admin.run(self.updateable_config.map(|c| &c.admin)),
         )?;
 
+        Ok(())
+    }
+}
+
+/// Backfills an empty [`Schema::initial`] for clusters provisioned before provisioning started
+/// writing one, so `schema.valid()` becomes true without blocking node start-up.
+///
+/// Waits for one retry interval so normal startup fetches win without an extra read, then confirms
+/// the key is absent via `get_version` before issuing a conditional `put`. Provisioned clusters
+/// therefore never receive a backfill write, even on slow restarts or store hiccups.
+async fn ensure_initial_schema(
+    metadata_writer: MetadataWriter,
+    retry_policy: RetryPolicy,
+) -> anyhow::Result<()> {
+    let metadata = Metadata::current();
+    if metadata.schema().valid() {
+        return Ok(());
+    }
+
+    let initial = Arc::new(Schema::initial());
+    let mut retry_iter = retry_policy.into_iter();
+    let store = metadata_writer.raw_metadata_store_client();
+    let global_metadata = metadata_writer.global_metadata();
+
+    loop {
+        let delay = retry_iter.next().expect("the retry policy is infinite");
+        tokio::select! {
+            _ = cancellation_watcher() => return Ok(()),
+            // A schema loaded from the store or a peer means there is nothing to backfill.
+            _ = metadata.wait_for_version(MetadataKind::Schema, Version::MIN) => return Ok(()),
+            _ = tokio::time::sleep(delay) => {
+                let version = tokio::select! {
+                    _ = cancellation_watcher() => return Ok(()),
+                    res = store.get_version(SCHEMA_INFORMATION_KEY.clone()) => res,
+                };
+                match version {
+                    // A schema already exists in the store; let the normal updater fetch it.
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) => {}
+                    Err(err) => {
+                        debug!("Failed to check for existing schema before backfill: {err}");
+                        continue;
+                    }
+                }
+
+                let res = tokio::select! {
+                    _ = cancellation_watcher() => return Ok(()),
+                    res = global_metadata.put(Arc::clone(&initial), Precondition::DoesNotExist) => res,
+                };
+                match res {
+                    Ok(_) | Err(WriteError::FailedPrecondition(_)) => return Ok(()),
+                    Err(err) => {
+                        debug!("Failed to backfill initial schema: {err}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use googletest::prelude::*;
+
+    use restate_core::TestCoreEnv;
+
+    use super::*;
+
+    fn fast_retry_policy() -> RetryPolicy {
+        RetryPolicy::exponential(
+            Duration::from_millis(1),
+            1.5,
+            None,
+            Some(Duration::from_millis(5)),
+        )
+    }
+
+    #[restate_core::test]
+    async fn ensure_initial_schema_backfills_empty_store() -> anyhow::Result<()> {
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
+        assert_that!(env.metadata.schema().valid(), eq(false));
+        ensure_initial_schema(env.metadata_writer.clone(), fast_retry_policy()).await?;
+        assert_that!(env.metadata.schema_version(), eq(Version::MIN));
+        assert_that!(
+            env.metadata_writer
+                .raw_metadata_store_client()
+                .get_version(SCHEMA_INFORMATION_KEY.clone())
+                .await?,
+            some(eq(Version::MIN))
+        );
+        Ok(())
+    }
+
+    #[restate_core::test]
+    async fn ensure_initial_schema_does_not_overwrite_existing_schema() -> anyhow::Result<()> {
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let mut existing = Schema::initial();
+        existing.touch();
+        let store = env.metadata_writer.raw_metadata_store_client().clone();
+        store
+            .put(
+                SCHEMA_INFORMATION_KEY.clone(),
+                &existing,
+                Precondition::DoesNotExist,
+            )
+            .await?;
+
+        ensure_initial_schema(env.metadata_writer.clone(), fast_retry_policy()).await?;
+        assert_that!(
+            store.get_version(SCHEMA_INFORMATION_KEY.clone()).await?,
+            some(eq(existing.version()))
+        );
+        Ok(())
+    }
+
+    #[restate_core::test]
+    async fn ensure_initial_schema_skips_write_when_schema_loads_during_wait() -> anyhow::Result<()>
+    {
+        let env = TestCoreEnv::create_with_single_node(1, 1).await;
+        let store = env.metadata_writer.raw_metadata_store_client().clone();
+        let long_wait = RetryPolicy::exponential(
+            Duration::from_secs(60),
+            1.5,
+            None,
+            Some(Duration::from_secs(60)),
+        );
+
+        let backfill = TaskCenter::spawn_unmanaged(
+            TaskKind::Background,
+            "test-ensure-initial-schema",
+            ensure_initial_schema(env.metadata_writer.clone(), long_wait),
+        )?;
+        // Simulate a valid schema arriving from the metadata store or a peer before the delay.
+        env.metadata_writer
+            .update(Arc::new(Schema::initial()))
+            .await?;
+
+        tokio::time::timeout(Duration::from_secs(5), backfill)
+            .await
+            .expect("backfill exits once schema becomes valid")??;
+        assert_that!(
+            store.get_version(SCHEMA_INFORMATION_KEY.clone()).await?,
+            none()
+        );
         Ok(())
     }
 }
