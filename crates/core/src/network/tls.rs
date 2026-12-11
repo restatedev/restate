@@ -584,39 +584,22 @@ impl TlsReloader {
     /// Errors are recorded in the reload-error metric and keep serving the
     /// current configuration.
     async fn reload_once(&self) -> anyhow::Result<bool> {
-        let mut snapshot = match self.read().await {
+        let (materials, digest) = match self.read_consistent_snapshot().await {
             Ok(snapshot) => snapshot,
             Err(e) => return self.fail(e),
         };
-        if snapshot.1 == self.current_digest() {
+        if digest == self.current_digest() {
             self.touch_last_reload();
             return Ok(false);
         }
 
-        // A `..data` swap replaces tls.crt, tls.key and the CA files with
-        // separate renames. If the certificate changed while we were reading,
-        // the snapshot may mix two generations, so take a fresh one before
-        // building anything from it.
-        if self.snapshot_is_torn(&snapshot.0).await {
-            snapshot = match self.read().await {
-                Ok(snapshot) => snapshot,
-                Err(e) => return self.fail(e),
-            };
-            if snapshot.1 == self.current_digest() {
-                self.touch_last_reload();
-                return Ok(false);
-            }
-        }
-        let (materials, digest) = snapshot;
-
         match self.rebuild_and_store(&materials, digest) {
             Ok(()) => Ok(true),
             Err(first_error) => {
-                // Retry once if the snapshot was still torn: a read landing
-                // between the tls.crt and tls.key renames sees a mismatched
-                // pair, and re-reading heals that instead of waiting a full
-                // refresh interval.
-                let (materials, digest) = match self.read().await {
+                // Retry once with a fresh consistent snapshot: an in-place
+                // non-symlink update replaces cert/key/CA files separately, so
+                // a read landing between writes can see a mismatched pair.
+                let (materials, digest) = match self.read_consistent_snapshot().await {
                     Ok(snapshot) => snapshot,
                     Err(e) => return self.fail(e),
                 };
@@ -639,23 +622,44 @@ impl TlsReloader {
         }
     }
 
-    async fn read(&self) -> anyhow::Result<(RawTlsMaterials, [u8; 32])> {
-        let materials = RawTlsMaterials::read(&self.spec, self.with_client).await?;
-        let digest = materials.digest();
-        Ok((materials, digest))
+    /// Reads cert, key and (when applicable) every CA file from a single
+    /// filesystem generation by verifying that the canonical target of every
+    /// file is unchanged before and after the reads. A Kubernetes `..data`
+    /// symlink swap landing mid-read changes at least one canonical path and
+    /// triggers a retry, even when the leaf cert itself was unchanged across
+    /// a multi-file CA rotation.
+    async fn read_consistent_snapshot(&self) -> anyhow::Result<(RawTlsMaterials, [u8; 32])> {
+        const MAX_ATTEMPTS: usize = 3;
+        for attempt in 0..MAX_ATTEMPTS {
+            let before = self.canonical_targets().await?;
+            let materials = RawTlsMaterials::read(&self.spec, self.with_client).await?;
+            let after = self.canonical_targets().await?;
+            if before == after {
+                let digest = materials.digest();
+                return Ok((materials, digest));
+            }
+            if attempt + 1 == MAX_ATTEMPTS {
+                anyhow::bail!(
+                    "TLS files changed concurrently during reload after {MAX_ATTEMPTS} attempts"
+                );
+            }
+        }
+        unreachable!()
     }
 
-    /// True when the certificate file no longer matches the snapshot, i.e. a
-    /// rotation happened while the snapshot was being read.
-    async fn snapshot_is_torn(&self, materials: &RawTlsMaterials) -> bool {
-        let Some(identity) = &materials.identity else {
-            return false;
-        };
-        match read_file(&self.spec.cert_file).await {
-            Ok(current) => current != identity.cert_bytes,
-            // Let the re-read below surface the actual error.
-            Err(_) => true,
+    async fn canonical_targets(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let mut paths = vec![&self.spec.cert_file, &self.spec.key_file];
+        if include_cas(&self.spec, self.with_client) {
+            paths.extend(self.spec.ca_files.iter());
         }
+        let mut targets = Vec::with_capacity(paths.len());
+        for path in paths {
+            let target = tokio::fs::canonicalize(path)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to resolve '{}': {e}", path.display()))?;
+            targets.push(target);
+        }
+        Ok(targets)
     }
 
     fn current_digest(&self) -> [u8; 32] {
@@ -1044,8 +1048,25 @@ fn parse_certs(path: &Path, pem: &[u8]) -> anyhow::Result<Vec<CertificateDer<'st
 }
 
 fn parse_private_key(path: &Path, pem: &[u8]) -> anyhow::Result<PrivateKeyDer<'static>> {
-    PrivateKeyDer::from_pem_slice(pem)
-        .map_err(|e| anyhow::anyhow!("No private key found in '{}': {e}", path.display()))
+    // Never format the underlying `pem::Error` directly: `IllegalSectionStart`
+    // and `MissingSectionEnd` embed raw line bytes, which can leak private key
+    // material into logs when a PEM is malformed (e.g. escaped `\n` on one line).
+    PrivateKeyDer::from_pem_slice(pem).map_err(|err| {
+        let reason = match err {
+            rustls::pki_types::pem::Error::NoItemsFound => "no private key PEM block found",
+            rustls::pki_types::pem::Error::IllegalSectionStart { .. } => {
+                "malformed PEM section header"
+            }
+            rustls::pki_types::pem::Error::MissingSectionEnd { .. } => {
+                "missing PEM section end marker"
+            }
+            rustls::pki_types::pem::Error::Base64Decode(_) => "invalid base64 encoding",
+            rustls::pki_types::pem::Error::SectionTooLarge => "PEM section exceeds size limit",
+            rustls::pki_types::pem::Error::Io(_) => "I/O error while reading PEM",
+            _ => "invalid PEM format",
+        };
+        anyhow::anyhow!("No private key found in '{}': {reason}", path.display())
+    })
 }
 
 #[cfg(test)]
@@ -1942,10 +1963,13 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
         let mut conn = connect_tls(addr, &client.tls_connector()).await;
         echo_roundtrip(&mut conn, b"old!").await;
 
-        // A client pinned to the old generation, for the post-rotation check.
+        // A client presenting an identity from the old CA while trusting the
+        // NEW server CA: this ensures handshake failure proves server-side
+        // rejection of the old client CA rather than client-side rejection of
+        // the new server certificate.
         let stale_dir = dir.dir.join("stale");
         std::fs::create_dir_all(&stale_dir).unwrap();
-        std::fs::write(stale_dir.join("ca.pem"), old_ca.ca_pem()).unwrap();
+        std::fs::write(stale_dir.join("ca.pem"), new_ca.ca_pem()).unwrap();
         std::fs::write(stale_dir.join("tls.crt"), &cert_pem).unwrap();
         std::fs::write(stale_dir.join("tls.key"), &key_pem).unwrap();
         let stale = TlsClientConfig::new(
@@ -1975,10 +1999,31 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
         let mut conn = connect_tls(addr, &client.tls_connector()).await;
         echo_roundtrip(&mut conn, b"new!").await;
 
-        // A client from the old generation is rejected.
+        // A client from the old CA (even though it trusts the new server CA)
+        // must be rejected by the server.
         assert!(
             handshake_rejected(addr, &stale.tls_connector()).await,
-            "clients from the previous CA generation must be rejected"
+            "server must reject client certificates from the previous CA generation"
+        );
+    }
+
+    /// Catches: formatting `rustls::pki_types::pem::Error` verbatim on private
+    /// key parse errors, which copies malformed `BEGIN` lines (including
+    /// single-line escaped-newline secrets) into error messages and logs.
+    #[test]
+    fn malformed_private_key_error_does_not_leak_key_bytes() {
+        let secret = "SUPER_SECRET_KEY_MATERIAL_DO_NOT_LOG";
+        let malformed =
+            format!("-----BEGIN PRIVATE KEY-----\\n{secret}\\n-----END PRIVATE KEY-----");
+        let err = parse_private_key(Path::new("/certs/tls.key"), malformed.as_bytes()).unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("/certs/tls.key"),
+            "error should name the key file path: {rendered}"
+        );
+        assert!(
+            !rendered.contains(secret),
+            "private key bytes must never appear in error output: {rendered}"
         );
     }
 }

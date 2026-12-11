@@ -43,7 +43,7 @@ use crate::metric_definitions::{
     TLS_CONNECTIONS_TOTAL, TLS_HANDSHAKE_ERRORS_TOTAL, TLS_HANDSHAKES_TOTAL,
 };
 use crate::network::tls::{TlsClientConfig, TlsServerConfig};
-use crate::{ShutdownError, TaskCenter, TaskKind, cancellation_watcher};
+use crate::{ShutdownError, TaskCenter, TaskKind, cancellation_token, cancellation_watcher};
 
 pub enum DNSResolution {
     // use whatever order getaddressinfo returns (http connector will use the first v4 and v6 ips it finds)
@@ -362,14 +362,14 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut configuration = Configuration::live();
-    let mut shutdown = std::pin::pin!(cancellation_watcher());
+    let listener_shutdown = cancellation_token();
     let graceful_shutdown = GracefulShutdown::new();
     let task_name: Arc<str> = Arc::from(format!("{server_name}-socket"));
 
     loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => {
+            _ = listener_shutdown.cancelled() => {
                 debug!("Shutdown requested, will stop listening to new connections");
                 drop(listeners);
                 break;
@@ -395,12 +395,18 @@ where
                         let tls = tls.clone();
                         let service = service.clone();
                         let graceful_shutdown = graceful_shutdown.watcher();
+                        let listener_shutdown = listener_shutdown.clone();
 
                         TaskCenter::spawn(TaskKind::SocketHandler, task_name.clone(), async move {
                             let stream = match negotiate_tcp_transport(
                                 tcp_stream,
                                 tls.as_ref(),
-                                cancellation_watcher(),
+                                async move {
+                                    tokio::select! {
+                                        () = listener_shutdown.cancelled() => {}
+                                        () = cancellation_watcher() => {}
+                                    }
+                                },
                             )
                             .await
                             {
@@ -988,6 +994,7 @@ mod tests {
         // The peer stays silent for 10s, then sends the TLS ClientHello prefix
         // and stalls again. A per-phase budget (15s sniff + 15s handshake)
         // would survive the extra 5s; the single shared budget must not.
+        let started = tokio::time::Instant::now();
         let (handle, addr) = negotiate_on(Some(tls.clone())).await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
         for _ in 0..16 {
@@ -1008,11 +1015,31 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        // 5s + 1ms more reaches the 15s budget measured from accept.
-        tokio::time::advance(Duration::from_secs(5) + Duration::from_millis(1)).await;
+        // Just before the 15s deadline the handshake is still pending.
+        tokio::time::advance(Duration::from_millis(4_999)).await;
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
+        assert!(
+            !handle.is_finished(),
+            "negotiation must still be pending at 14.999s"
+        );
+
+        // 2ms more crosses the 15s budget measured from accept; check readiness
+        // before awaiting so paused-time auto-advance cannot mask a 25s budget.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            handle.is_finished(),
+            "negotiation must have timed out at 15.001s, not waited for a second phase budget"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(16),
+            "elapsed simulated time {:?} exceeded the single 15s budget",
+            started.elapsed()
+        );
 
         let err = handle.await.unwrap().unwrap_err();
         assert!(
@@ -1084,5 +1111,64 @@ mod tests {
             handle.await.unwrap().unwrap(),
             Some(Either::Left(_))
         ));
+    }
+
+    /// Catches: spawning `SocketHandler` with an unlinked cancellation token
+    /// that ignores the listener task's shutdown (e.g. `AdminApiServer` shuts
+    /// down before `SocketHandler`), causing an idle TLS peer to hold the
+    /// listener open until `TLS_NEGOTIATION_TIMEOUT` (15s).
+    #[test]
+    fn listener_shutdown_cancels_pending_tls_negotiation() {
+        let dir = restate_test_util::tempdir().unwrap();
+        let tls = test_listener_tls(dir.path(), TlsMode::Require, false, vec![]);
+
+        let tc = crate::TaskCenterBuilder::default().build().unwrap();
+        let tc_handle = tc.to_handle();
+        tc.block_on(async move {
+            let mut config = Configuration::new_random_ports();
+            config.common.roles = enumset::EnumSet::only(restate_types::nodes_config::Role::Admin);
+            let mut book = restate_types::net::listener::AddressBook::new(dir.path().to_path_buf());
+            book.bind_from_config(&config).await.unwrap();
+            let addr = book
+                .get_bound_addresses::<restate_types::net::address::AdminPort>()
+                .unwrap()
+                .tcp_bind_address()
+                .unwrap();
+            let listeners = book.take_listeners::<restate_types::net::address::AdminPort>();
+
+            let service = hyper::service::service_fn(|_req: http::Request<Incoming>| async {
+                Ok::<_, std::convert::Infallible>(http::Response::new(String::new()))
+            });
+            let server_task = tc_handle
+                .run_sync(|| {
+                    TaskCenter::spawn(
+                        TaskKind::AdminApiServer,
+                        "admin-shutdown-test",
+                        async move {
+                            run_hyper_server(listeners, service, || {}, Some(tls))
+                                .await
+                                .map_err(anyhow::Error::from)
+                        },
+                    )
+                })
+                .unwrap();
+
+            // Open a TCP connection and send nothing so the handler blocks in TLS negotiation.
+            let _stalled = TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Cancel ONLY the AdminApiServer task (matching TaskCenter shutdown order,
+            // where AdminApiServer drains before SocketHandler tasks are cancelled).
+            let handle = tc_handle
+                .cancel_task(server_task)
+                .expect("server task is running");
+            let result = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            assert!(
+                result.is_ok(),
+                "listener shutdown must cancel pending TLS negotiations immediately, not wait 15s"
+            );
+        })
+        .unwrap();
+        drop(tc);
     }
 }

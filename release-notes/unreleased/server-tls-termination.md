@@ -55,7 +55,9 @@ certificate that matches `allowed-subject-names`; otherwise they will be rejecte
 
 ### Migration Guidance
 
-To serve ingress over TLS with the fabric certificate, and keep the old one-hour reload interval:
+To serve ingress over TLS with the fabric certificate while keeping the old one-hour reload
+interval on both listeners (note that `refresh-interval` is configured per listener and is not
+inherited from `[tls]`):
 
 ```toml
 [tls]
@@ -67,6 +69,7 @@ refresh-interval = "1h"
 
 [ingress.tls]
 mode = "require"
+refresh-interval = "1h"
 ```
 
 Update clients, load balancers, Kubernetes probes and Prometheus scrape configurations to use
