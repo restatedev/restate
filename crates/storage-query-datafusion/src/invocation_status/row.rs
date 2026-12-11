@@ -13,6 +13,7 @@ use restate_storage_api::protobuf_types::v1::invocation_status_v2::CompletionSta
 use restate_storage_api::protobuf_types::v1::lazy::InvocationStatusV2Lazy;
 use restate_storage_api::protobuf_types::v1::response_result::{ResponseFailure, ResponseResult};
 use restate_storage_api::protobuf_types::v1::source::Source;
+use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::errors::ConversionError;
 use restate_types::identifiers::{BaseEntryId, InvocationId, WithPartitionKey};
 use restate_types::invocation::{ServiceType, TraceId};
@@ -103,6 +104,17 @@ pub(crate) fn append_invocation_status_row<'a>(
         && let Some(key) = invocation_status.idempotency_key()?
     {
         row.idempotency_key(key)
+    }
+
+    if (row.is_affinity_deployment_id_defined() || row.is_affinity_policy_defined())
+        && let Some(affinity) = invocation_status.deployment_affinity()
+    {
+        if row.is_affinity_deployment_id_defined() {
+            row.fmt_affinity_deployment_id(affinity.deployment_id);
+        }
+        if row.is_affinity_policy_defined() {
+            row.affinity_policy(deployment_affinity_policy_name(affinity.policy));
+        }
     }
 
     if needs_invoked_by(&row) {
@@ -393,6 +405,13 @@ fn fill_pinned_deployment(
     }
 
     Ok(())
+}
+
+fn deployment_affinity_policy_name(policy: DeploymentAffinityPolicy) -> &'static str {
+    match policy {
+        DeploymentAffinityPolicy::Preferred => "preferred",
+        DeploymentAffinityPolicy::Required => "required",
+    }
 }
 
 fn needs_invoked_by(row: &SysInvocationStatusRowBuilder) -> bool {

@@ -113,6 +113,16 @@ define_table!(sys_invocation_status(
     /// This gets set after the first journal entry has been stored for this invocation.
     pinned_service_protocol_version: DataType::UInt32,
 
+    /// The ID of the deployment this invocation runs on if possible, until it is pinned to a
+    /// deployment. Set when the caller of this invocation declares a deployment affinity.
+    affinity_deployment_id: DataType::LargeUtf8,
+
+    /// The deployment affinity policy of this invocation, either:
+    /// * `preferred`: run on `affinity_deployment_id` if possible, otherwise on the latest
+    ///   deployment.
+    /// * `required`: run only on `affinity_deployment_id`, retrying until it is possible.
+    affinity_policy: DataType::LargeUtf8,
+
     /// The ID of the trace that is assigned to this invocation. Only relevant when tracing is
     /// enabled.
     trace_id: DataType::LargeUtf8,

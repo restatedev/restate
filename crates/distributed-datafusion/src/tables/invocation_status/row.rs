@@ -16,6 +16,7 @@ use restate_storage_query_api::schema::index::lane::{self, Shows};
 use restate_storage_query_api::tables::invocation_status::{
     InvocationStatusBatchBuilder, InvocationStatusRowWriter,
 };
+use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::errors::ConversionError;
 use restate_types::identifiers::{BaseEntryId, InvocationId, WithPartitionKey};
 use restate_types::invocation::{ServiceType, TraceId};
@@ -159,6 +160,19 @@ pub(super) fn append_row(
         && let Some(version) = status.service_protocol_version()?
     {
         row.pinned_service_protocol_version(version.as_repr().unsigned_abs());
+    }
+    if (row.is_affinity_deployment_id_defined() || row.is_affinity_policy_defined())
+        && let Some(affinity) = status.deployment_affinity()
+    {
+        if row.is_affinity_deployment_id_defined() {
+            row.fmt_affinity_deployment_id(affinity.deployment_id);
+        }
+        if row.is_affinity_policy_defined() {
+            row.affinity_policy(match affinity.policy {
+                DeploymentAffinityPolicy::Preferred => "preferred",
+                DeploymentAffinityPolicy::Required => "required",
+            });
+        }
     }
     if row.is_created_using_restate_version_defined() {
         row.created_using_restate_version(status.created_using_restate_version()?);
