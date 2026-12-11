@@ -163,7 +163,7 @@ pub(crate) struct MemoryBudget {
 }
 
 impl MemoryBudget {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let budget_per_partition = AtomicUsize::new(
             Configuration::pinned()
                 .worker

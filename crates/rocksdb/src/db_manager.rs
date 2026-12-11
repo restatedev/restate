@@ -25,7 +25,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use restate_core::io::{Gate, IdleTracker, IoExecutor, OwnedLease};
+use restate_core::io::{
+    Gate, IdleTracker, IoExecutor, IoTask, IoTaskError, OwnedLease, TrackedTask,
+};
 use restate_core::{ShutdownError, TaskCenter, TaskKind, cancellation_watcher};
 use restate_platform::sync::Mutex;
 use restate_types::config::{CommonOptions, Configuration};
@@ -235,6 +237,39 @@ impl RocksDbManager {
     /// work competes with opening and closing databases for the same threads.
     pub fn lifecycle_executor(&self) -> &IdleTracker<SinglePoolExecutor> {
         &self.0.lifecycle_executor
+    }
+
+    /// Runs `task` on the lifecycle pool, for work that no managed database owns, such as
+    /// the partition-store layout conversion at startup.
+    ///
+    /// Shutdown waits for every accepted task, and for what it captured to be dropped,
+    /// before stopping RocksDB's background threads, so a task may open databases of its
+    /// own. Dropping the returned future skips the task if it hasn't started; a running
+    /// task finishes, so a long one should watch a cancellation signal of its own.
+    /// Shutdown doesn't wait for what a task returns: a returned database needs its own
+    /// tracking.
+    ///
+    /// # Errors
+    /// Fails if shutdown has started or the pool refuses the task. The future fails if the
+    /// task ends without a result, for example by panicking.
+    pub fn spawn_lifecycle<O: Send + 'static>(
+        &self,
+        operation: &'static str,
+        task: impl IoTask<O>,
+    ) -> Result<impl Future<Output = Result<O, IoTaskError>> + Send + 'static, RocksError> {
+        let active = {
+            // Admit under the lock that `seal_opens` takes, as opening a database does, so
+            // no task slips in once shutdown has started.
+            let _state = self.0.state.lock();
+            if self.0.shutting_down.load(Ordering::Acquire) {
+                return Err(ShutdownError.into());
+            }
+            self.track_lifecycle()
+        };
+        Ok(self
+            .0
+            .lifecycle_executor
+            .spawn_fn(operation, TrackedTask::new(task, active))?)
     }
 
     /// Starts opening a database with the manager's shared resources and returns
