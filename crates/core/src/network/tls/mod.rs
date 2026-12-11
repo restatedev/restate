@@ -31,6 +31,9 @@ use restate_types::config::FabricTlsOptions;
 
 use crate::{ShutdownError, TaskCenter, TaskId, TaskKind, cancellation_watcher};
 
+mod policy;
+pub use policy::{PROTOCOL_VERSIONS, crypto_provider, install_default_crypto_provider};
+
 /// The process-wide fabric TLS client configuration, set once at node startup when
 /// `[tls]` is configured. Fabric TLS configuration is process-global
 /// (like [`restate_types::config::Configuration`]), and channels to fabric
@@ -180,7 +183,9 @@ fn build_server_config(opts: &FabricTlsOptions) -> anyhow::Result<ServerConfig> 
     let certs = load_certs(&opts.cert_file)?;
     let key = load_private_key(&opts.key_file)?;
 
-    let builder = ServerConfig::builder();
+    let provider = Arc::new(crypto_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(PROTOCOL_VERSIONS)?;
 
     let builder = if opts.require_client_auth {
         let mut root_store = RootCertStore::empty();
@@ -189,7 +194,8 @@ fn build_server_config(opts: &FabricTlsOptions) -> anyhow::Result<ServerConfig> 
                 root_store.add(cert)?;
             }
         }
-        let webpki_verifier = WebPkiClientVerifier::builder(Arc::new(root_store)).build()?;
+        let webpki_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), provider).build()?;
 
         // Any list containing "*" matches every subject, so the verifier would
         // be pure overhead. An empty list is rejected by validate() when client
@@ -423,13 +429,16 @@ fn build_client_config<S: AsRef<str>>(
     ca_files: &[impl AsRef<Path>],
     allowed_subject_names: &[S],
 ) -> anyhow::Result<ClientConfig> {
+    let provider = Arc::new(crypto_provider());
     let mut root_store = RootCertStore::empty();
     for ca_path in ca_files {
         for cert in load_certs(ca_path.as_ref())? {
             root_store.add(cert)?;
         }
     }
-    let webpki_verifier = WebPkiServerVerifier::builder(Arc::new(root_store)).build()?;
+    let webpki_verifier =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), Arc::clone(&provider))
+            .build()?;
 
     // Unlike the server side, the wildcard cannot short-circuit to the raw
     // webpki verifier here: webpki enforces hostname matching, which fails for
@@ -448,7 +457,8 @@ fn build_client_config<S: AsRef<str>>(
         })
     };
 
-    let builder = ClientConfig::builder()
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(PROTOCOL_VERSIONS)?
         .dangerous()
         .with_custom_certificate_verifier(verifier);
 
@@ -549,9 +559,6 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
 
     #[test]
     fn client_and_server_tls_configs_reject_mismatched_identity() {
-        // Install crypto provider for rustls in test context
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -731,7 +738,7 @@ B59DeVPRvHQIkadBguStiQ9FQQ==
     /// rejected when it does not — even though it chains to a trusted CA.
     #[test]
     fn server_verifier_enforces_subject_patterns_with_spiffe_certs() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_default_crypto_provider();
 
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

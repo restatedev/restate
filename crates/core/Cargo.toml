@@ -71,7 +71,7 @@ tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["net", "rt"] }
 tonic = { workspace = true, features = ["transport", "codegen", "gzip", "zstd", "router", "tls-ring"] }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["aws-lc-rs", "tls12"] }
 wildmatch = { workspace = true }
 x509-parser = { workspace = true }
 tonic-prost = { workspace = true }
