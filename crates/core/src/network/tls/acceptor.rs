@@ -562,4 +562,264 @@ mod tests {
             "X25519MLKEM768"
         );
     }
+
+    mod prop_tests {
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        use proptest::prelude::*;
+
+        use super::*;
+
+        /// Generates empty streams, TLS-prefixed (`0x16`) corrupt/truncated frames,
+        /// and arbitrary non-TLS plaintext payloads.
+        fn client_payload() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                Just(Vec::new()),
+                proptest::collection::vec(any::<u8>(), 0..48).prop_map(|mut tail| {
+                    let mut v = vec![0x16u8];
+                    v.append(&mut tail);
+                    v
+                }),
+                proptest::collection::vec(any::<u8>(), 1..64)
+                    .prop_filter("non-TLS first byte", |v| v[0] != 0x16),
+            ]
+        }
+
+        #[test]
+        fn acceptor_preserves_framing_and_classifies_arbitrary_prefixes() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let dir = restate_test_util::tempdir().unwrap();
+            write_test_pki(dir.path());
+            let optional = test_acceptor(dir.path(), TlsEnforcement::Optional);
+            let required = test_acceptor(dir.path(), TlsEnforcement::Required);
+
+            let (opt_listener, req_listener) = rt.block_on(async {
+                (
+                    TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                    TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                )
+            });
+            let opt_addr = opt_listener.local_addr().unwrap();
+            let req_addr = req_listener.local_addr().unwrap();
+
+            let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+                cases: 96,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            });
+            runner
+                .run(&client_payload(), |payload| {
+                    rt.block_on(async {
+                        // Optional mode
+                        let client = async {
+                            let mut c = TcpStream::connect(opt_addr).await.unwrap();
+                            if !payload.is_empty() {
+                                c.write_all(&payload).await.unwrap();
+                            }
+                            c.shutdown().await.unwrap();
+                        };
+                        let server = async {
+                            let (s, _) = opt_listener.accept().await.unwrap();
+                            optional.accept(s, std::future::pending()).await
+                        };
+                        let (_, opt_res) = tokio::join!(client, server);
+
+                        if payload.is_empty() {
+                            prop_assert!(matches!(opt_res, Ok(None)));
+                        } else if payload[0] == 0x16 {
+                            // Corrupt/truncated TLS record must fail handshake, never fall back to plaintext.
+                            prop_assert!(opt_res.is_err());
+                        } else {
+                            let mut stream = opt_res
+                                .expect("plaintext must succeed in Optional mode")
+                                .expect("non-empty plaintext must return a stream");
+                            prop_assert!(!stream.is_tls());
+                            let mut received = Vec::new();
+                            stream.read_to_end(&mut received).await.unwrap();
+                            prop_assert_eq!(received, payload.clone());
+                        }
+
+                        // Required mode
+                        let client = async {
+                            let mut c = TcpStream::connect(req_addr).await.unwrap();
+                            if !payload.is_empty() {
+                                c.write_all(&payload).await.unwrap();
+                            }
+                            c.shutdown().await.unwrap();
+                        };
+                        let server = async {
+                            let (s, _) = req_listener.accept().await.unwrap();
+                            required.accept(s, std::future::pending()).await
+                        };
+                        let (_, req_res) = tokio::join!(client, server);
+
+                        if payload.is_empty() {
+                            // Early EOF (e.g. TCP health probe) is cleanly Ok(None) in all modes.
+                            prop_assert!(matches!(req_res, Ok(None)));
+                        } else {
+                            // Non-TLS or truncated/corrupt 0x16 must fail in Required mode.
+                            prop_assert!(req_res.is_err());
+                        }
+                        Ok(())
+                    })
+                })
+                .unwrap();
+        }
+
+        /// Scoped recorder checking that `TLS_ACTIVE_CONNECTIONS` stays balanced across
+        /// mixed TLS, plaintext, early-EOF, and failing handshakes.
+        #[test]
+        fn active_connection_gauge_returns_to_zero_after_mixed_connections() {
+            struct ActiveGaugeRecorder {
+                active: Arc<AtomicI64>,
+            }
+            struct ActiveGauge(Arc<AtomicI64>);
+            impl metrics::GaugeFn for ActiveGauge {
+                fn increment(&self, value: f64) {
+                    self.0.fetch_add(value as i64, Ordering::SeqCst);
+                }
+                fn decrement(&self, value: f64) {
+                    self.0.fetch_sub(value as i64, Ordering::SeqCst);
+                }
+                fn set(&self, _value: f64) {}
+            }
+            impl metrics::Recorder for ActiveGaugeRecorder {
+                fn describe_counter(
+                    &self,
+                    _: metrics::KeyName,
+                    _: Option<metrics::Unit>,
+                    _: metrics::SharedString,
+                ) {
+                }
+                fn describe_gauge(
+                    &self,
+                    _: metrics::KeyName,
+                    _: Option<metrics::Unit>,
+                    _: metrics::SharedString,
+                ) {
+                }
+                fn describe_histogram(
+                    &self,
+                    _: metrics::KeyName,
+                    _: Option<metrics::Unit>,
+                    _: metrics::SharedString,
+                ) {
+                }
+                fn register_counter(
+                    &self,
+                    _: &metrics::Key,
+                    _: &metrics::Metadata<'_>,
+                ) -> metrics::Counter {
+                    metrics::Counter::noop()
+                }
+                fn register_gauge(
+                    &self,
+                    key: &metrics::Key,
+                    _: &metrics::Metadata<'_>,
+                ) -> metrics::Gauge {
+                    if key.name() == TLS_ACTIVE_CONNECTIONS {
+                        metrics::Gauge::from_arc(Arc::new(ActiveGauge(Arc::clone(&self.active))))
+                    } else {
+                        metrics::Gauge::noop()
+                    }
+                }
+                fn register_histogram(
+                    &self,
+                    _: &metrics::Key,
+                    _: &metrics::Metadata<'_>,
+                ) -> metrics::Histogram {
+                    metrics::Histogram::noop()
+                }
+            }
+
+            let active = Arc::new(AtomicI64::new(0));
+            let recorder = ActiveGaugeRecorder {
+                active: Arc::clone(&active),
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let dir = restate_test_util::tempdir().unwrap();
+            write_test_pki(dir.path());
+            let acceptor = test_acceptor(dir.path(), TlsEnforcement::Optional);
+            let client_cfg = Arc::new(test_client_config(dir.path()));
+
+            metrics::with_local_recorder(&recorder, || {
+                rt.block_on(async {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let mut live_streams = Vec::new();
+
+                    // 1. Valid TLS connection -> active = 1
+                    let connector = TlsConnector::from(client_cfg);
+                    let (c_res, s_res) = tokio::join!(
+                        async {
+                            let tcp = TcpStream::connect(addr).await.unwrap();
+                            connector
+                                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                                .await
+                                .unwrap()
+                        },
+                        async {
+                            let (s, _) = listener.accept().await.unwrap();
+                            acceptor.accept(s, std::future::pending()).await.unwrap()
+                        }
+                    );
+                    let _tls_client = c_res;
+                    live_streams.push(s_res.unwrap());
+                    assert_eq!(active.load(Ordering::SeqCst), 1);
+
+                    // 2. Valid plaintext connection -> active = 2
+                    let (mut p_client, s_res) = tokio::join!(
+                        async {
+                            let mut c = TcpStream::connect(addr).await.unwrap();
+                            c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+                            c
+                        },
+                        async {
+                            let (s, _) = listener.accept().await.unwrap();
+                            acceptor.accept(s, std::future::pending()).await.unwrap()
+                        }
+                    );
+                    let _ = p_client.shutdown().await;
+                    live_streams.push(s_res.unwrap());
+                    assert_eq!(active.load(Ordering::SeqCst), 2);
+
+                    // 3. Early EOF -> active stays 2
+                    let (_, s_res) = tokio::join!(
+                        async { drop(TcpStream::connect(addr).await.unwrap()) },
+                        async {
+                            let (s, _) = listener.accept().await.unwrap();
+                            acceptor.accept(s, std::future::pending()).await.unwrap()
+                        }
+                    );
+                    assert!(s_res.is_none());
+                    assert_eq!(active.load(Ordering::SeqCst), 2);
+
+                    // 4. Corrupt 0x16 handshake -> fails, active stays 2
+                    let (_, s_res) = tokio::join!(
+                        async {
+                            let mut c = TcpStream::connect(addr).await.unwrap();
+                            c.write_all(&[0x16, 0x03, 0x01, 0xff]).await.unwrap();
+                            c.shutdown().await.unwrap();
+                        },
+                        async {
+                            let (s, _) = listener.accept().await.unwrap();
+                            acceptor.accept(s, std::future::pending()).await
+                        }
+                    );
+                    assert!(s_res.is_err());
+                    assert_eq!(active.load(Ordering::SeqCst), 2);
+
+                    // Dropping all accepted streams must bring active back to 0.
+                    drop(live_streams);
+                    assert_eq!(active.load(Ordering::SeqCst), 0);
+                });
+            });
+        }
+    }
 }
