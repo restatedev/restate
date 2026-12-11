@@ -29,6 +29,7 @@ taskdump = []
 [dependencies]
 restate-workspace-hack = { workspace = true }
 
+restate-clock = { workspace = true }
 restate-core-derive = { workspace = true, optional = true }
 restate-futures-util = { workspace = true }
 restate-memory = { workspace = true }
@@ -63,10 +64,11 @@ prost = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_with = { workspace = true }
+sha2 = { workspace = true }
 static_assertions = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["tracing"] }
+tokio = { workspace = true, features = ["fs", "tracing"] }
 tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
 tokio-util = { workspace = true, features = ["net", "rt"] }
@@ -74,6 +76,7 @@ tonic = { workspace = true, features = ["transport", "codegen", "gzip", "zstd", 
 rustls = { workspace = true, features = ["aws-lc-rs", "tls12"] }
 wildmatch = { workspace = true }
 x509-parser = { workspace = true }
+zeroize = { workspace = true }
 tonic-prost = { workspace = true }
 tonic-reflection = { workspace = true }
 tower = { workspace = true }

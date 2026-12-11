@@ -221,13 +221,11 @@ impl Node {
         // channel to a fabric peer is created (including the metadata-store
         // client below, which eagerly builds its initial channels): channels
         // pick up the identity/verifier via the process-wide client config.
-        let tls_server_config = config
+        let fabric_tls = config
             .common
             .fabric_tls()
             .map(|tls_opts| {
-                use restate_core::network::tls::{
-                    TlsClientConfig, TlsServerConfig, spawn_reloader,
-                };
+                use restate_core::network::tls::{TcpTlsAcceptor, TlsServerConfig};
                 tls_opts.validate()?;
                 tls_opts.validate_advertised_address(
                     &config.common.advertised_address(&address_book),
@@ -245,22 +243,18 @@ impl Node {
                         tls_opts.validate_advertised_address(&entry.address)?;
                     }
                 }
-                let server_config = TlsServerConfig::new(tls_opts)?;
-                let client_config = TlsClientConfig::from_fabric_options(tls_opts)?;
-                spawn_reloader(
-                    tls_opts.clone(),
-                    &server_config,
-                    &client_config,
-                    *tls_opts.refresh_interval,
-                )?;
+                let (server_config, client_config, reloader) =
+                    TlsServerConfig::new_fabric_pair(tls_opts)?;
+                reloader.spawn()?;
                 // register process-wide so channels created via create_tonic_channel
                 // (metadata-store, raft, control) can dial https:// fabric peers
                 assert!(client_config.set_global());
-                Ok(server_config)
+                Ok(TcpTlsAcceptor::from_mode(server_config, tls_opts.mode))
             })
             .transpose()
-            .map_err(BuildError::InvalidConfiguration)?;
-        server_builder.set_tls(tls_server_config);
+            .map_err(BuildError::InvalidConfiguration)?
+            .flatten();
+        server_builder.set_tls(fabric_tls);
 
         let (metadata_store_role, metadata_store_client) = if config.has_role(Role::MetadataServer)
         {

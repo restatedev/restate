@@ -29,15 +29,15 @@ use tonic::transport::{Channel, Endpoint};
 use tower::Service;
 use tracing::{Instrument, Span, debug, error_span, info, instrument, trace, warn};
 
-use restate_types::config::{Configuration, TlsMode};
+use restate_types::config::Configuration;
 use restate_types::errors::GenericError;
 use restate_types::net::address::{AdvertisedAddress, GrpcPort};
 use restate_types::net::address::{ListenerPort, PeerNetAddress};
 use restate_types::net::connect_opts::{CommonClientConnectionOptions, Http2FlowControl};
 use restate_types::net::listener::Listeners;
 
-use crate::network::tls::{TlsClientConfig, TlsServerConfig};
-use crate::{ShutdownError, TaskCenter, TaskKind, cancellation_watcher};
+use crate::network::tls::{TcpTlsAcceptor, TlsClientConfig, accept_tcp_transport};
+use crate::{ShutdownError, TaskCenter, TaskKind, cancellation_token, cancellation_watcher};
 
 pub enum DNSResolution {
     // use whatever order getaddressinfo returns (http connector will use the first v4 and v6 ips it finds)
@@ -303,7 +303,7 @@ pub async fn run_hyper_server<P: ListenerPort, S, B>(
     listeners: Listeners<P>,
     service: S,
     on_stop: impl Fn(),
-    tls: Option<TlsServerConfig>,
+    tls: Option<TcpTlsAcceptor>,
 ) -> Result<(), Error>
 where
     S: hyper::service::Service<http::Request<Incoming>, Response = hyper::Response<B>>
@@ -342,7 +342,7 @@ async fn run_listener_loop<P: ListenerPort, S, B>(
     mut listeners: Listeners<P>,
     service: S,
     server_name: &'static str,
-    tls: Option<TlsServerConfig>,
+    tls: Option<TcpTlsAcceptor>,
 ) -> Result<(), Error>
 where
     S: hyper::service::Service<http::Request<Incoming>, Response = hyper::Response<B>>
@@ -356,19 +356,14 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut configuration = Configuration::live();
-    let mut shutdown = std::pin::pin!(cancellation_watcher());
+    let listener_shutdown = cancellation_token();
     let graceful_shutdown = GracefulShutdown::new();
     let task_name: Arc<str> = Arc::from(format!("{server_name}-socket"));
-    let tls_mode = if P::SUPPORTS_TLS {
-        Configuration::pinned().common.fabric_tls_mode()
-    } else {
-        TlsMode::Off
-    };
 
     loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => {
+            _ = listener_shutdown.cancelled() => {
                 debug!("Shutdown requested, will stop listening to new connections");
                 drop(listeners);
                 break;
@@ -394,21 +389,25 @@ where
                         let tls = tls.clone();
                         let service = service.clone();
                         let graceful_shutdown = graceful_shutdown.watcher();
+                        let listener_shutdown = listener_shutdown.clone();
 
                         TaskCenter::spawn(TaskKind::SocketHandler, task_name.clone(), async move {
-                            let negotiated = tokio::time::timeout(
-                                TLS_NEGOTIATION_TIMEOUT,
-                                negotiate_tcp_transport(tcp_stream, tls, tls_mode),
+                            let stream = match accept_tcp_transport(
+                                tcp_stream,
+                                tls.as_ref(),
+                                async move {
+                                    tokio::select! {
+                                        () = listener_shutdown.cancelled() => {}
+                                        () = cancellation_watcher() => {}
+                                    }
+                                },
                             )
-                            .await;
-                            let stream = match negotiated {
-                                Ok(Ok(stream)) => stream,
-                                Ok(Err(e)) => {
+                            .await
+                            {
+                                Ok(Some(stream)) => stream,
+                                Ok(None) => return Ok(()),
+                                Err(e) => {
                                     debug!("TCP transport negotiation failed: {e}");
-                                    return Ok(());
-                                }
-                                Err(_) => {
-                                    debug!("TCP transport negotiation timed out");
                                     return Ok(());
                                 }
                             };
@@ -447,50 +446,6 @@ where
     }
 
     Ok(())
-}
-
-/// Upper bound on the TLS protocol sniff + handshake for a newly accepted
-/// TCP connection. This runs in the per-connection task, so it bounds resource
-/// usage per connection rather than protecting the accept loop.
-const TLS_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Establishes the application-layer transport on a freshly accepted TCP
-/// stream: performs the TLS handshake in `require` mode; in `allow`/`prefer`
-/// modes, sniffs the first byte (0x16 = TLS ClientHello) to decide between TLS
-/// and plaintext; passes plaintext through otherwise.
-async fn negotiate_tcp_transport(
-    tcp_stream: tokio::net::TcpStream,
-    tls_config: Option<TlsServerConfig>,
-    tls_mode: TlsMode,
-) -> Result<
-    Either<tokio_rustls::server::TlsStream<tokio::net::TcpStream>, tokio::net::TcpStream>,
-    Error,
-> {
-    let acceptor = match (&tls_config, &tls_mode) {
-        (Some(config), TlsMode::Require) => Some(config.tls_acceptor()),
-        (None, TlsMode::Require) => {
-            return Err(Error::Configuration(
-                "TLS is in required mode, but no TLS configuration is present. Rejecting the connection.".to_owned(),
-            ));
-        }
-        (Some(config), TlsMode::Allow | TlsMode::Prefer) => {
-            // Note: This is a poor man's implementation for TLS sniffing. It only works for
-            // for sniffing TLS when the protocol used is HTTP as its first byte won't be 0x16 (the TLS ClientHello).
-            // If we're to ever to switch to a different plaintext protocol, we'll need to implement a proper sniffer.
-            let mut peek_buf = [0u8; 1];
-            if matches!(tcp_stream.peek(&mut peek_buf).await, Ok(1) if peek_buf[0] == 0x16) {
-                Some(config.tls_acceptor())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    match acceptor {
-        Some(acceptor) => Ok(Either::Left(acceptor.accept(tcp_stream).await?)),
-        None => Ok(Either::Right(tcp_stream)),
-    }
 }
 
 async fn serve_connection(
@@ -620,5 +575,83 @@ mod tests {
             assert!(host.parse::<AdvertisedHost>().is_err(), "{host}");
             assert!(server_name(host).is_err(), "{host}");
         }
+    }
+
+    #[test]
+    fn listener_shutdown_cancels_pending_tls_negotiation() {
+        use std::convert::Infallible;
+
+        use restate_types::net::address::AdminPort;
+        use restate_types::net::listener::AddressBook;
+
+        use crate::network::tls::{ServerTlsSpec, TlsEnforcement, TlsServerConfig};
+
+        let dir = restate_test_util::tempdir().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), key.serialize_pem()).unwrap();
+
+        let spec = ServerTlsSpec {
+            listener: "test",
+            cert_file: dir.path().join("cert.pem"),
+            key_file: dir.path().join("key.pem"),
+            ca_files: Vec::new(),
+            require_client_auth: false,
+            allowed_subject_names: Vec::new(),
+            refresh_interval: Duration::from_secs(60),
+            alpn_protocols: vec![b"h2".to_vec()],
+        };
+        let (server, _reloader) = TlsServerConfig::from_spec(spec).unwrap();
+        let acceptor = TcpTlsAcceptor::new(server, TlsEnforcement::Required);
+
+        let tc = crate::TaskCenterBuilder::default().build().unwrap();
+        let tc_handle = tc.to_handle();
+        tc.block_on(async move {
+            let mut config = Configuration::new_random_ports();
+            config.common.roles = enumset::EnumSet::only(restate_types::nodes_config::Role::Admin);
+            let mut book = AddressBook::new(dir.path().to_path_buf());
+            book.bind_from_config(&config).await.unwrap();
+            let addr = book
+                .get_bound_addresses::<AdminPort>()
+                .unwrap()
+                .tcp_bind_address()
+                .unwrap();
+            let listeners = book.take_listeners::<AdminPort>();
+
+            let svc = hyper::service::service_fn(|_req: http::Request<Incoming>| async {
+                Ok::<_, Infallible>(hyper::Response::new(String::new()))
+            });
+            let server_task = tc_handle
+                .run_sync(|| {
+                    TaskCenter::spawn(
+                        TaskKind::AdminApiServer,
+                        "admin-shutdown-test",
+                        async move {
+                            run_hyper_server(listeners, svc, || (), Some(acceptor))
+                                .await
+                                .map_err(anyhow::Error::from)
+                        },
+                    )
+                })
+                .unwrap();
+
+            // Open a TCP connection and send nothing so the handler blocks in TLS negotiation.
+            let _stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Cancel ONLY the AdminApiServer task (matching TaskCenter shutdown order).
+            let handle = tc_handle
+                .cancel_task(server_task)
+                .expect("server task is running");
+            let result = tokio::time::timeout(Duration::from_secs(2), handle).await;
+            assert!(
+                result.is_ok(),
+                "listener shutdown must cancel pending TLS negotiations immediately, not wait 15s"
+            );
+        })
+        .unwrap();
+        drop(tc);
     }
 }
