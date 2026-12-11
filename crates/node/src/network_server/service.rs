@@ -18,6 +18,7 @@ use restate_core::network::{ConnectionManager, NetworkServerBuilder};
 use restate_core::{Identification, MetadataWriter};
 use restate_tracing_instrumentation::prometheus_metrics::Prometheus;
 use restate_types::config::Configuration;
+use restate_types::config_loader::RuntimeOverridesHandle;
 
 use super::grpc_svc_handler::{MetadataProxySvcHandler, NodeCtlSvcHandler};
 use super::pprof;
@@ -32,6 +33,7 @@ impl NetworkServer {
         mut server_builder: NetworkServerBuilder,
         metadata_writer: MetadataWriter,
         prometheus: Prometheus,
+        runtime_overrides: Option<RuntimeOverridesHandle>,
     ) -> Result<(), anyhow::Error> {
         // Configure Metric Exporter
         let mut state_builder = NodeCtrlHandlerStateBuilder::default();
@@ -84,7 +86,7 @@ impl NetworkServer {
         );
 
         server_builder.register_grpc_service(
-            NodeCtlSvcHandler::new(metadata_writer)
+            NodeCtlSvcHandler::new(metadata_writer, runtime_overrides)
                 .into_server(&Configuration::pinned().networking),
             restate_core::protobuf::node_ctl_svc::FILE_DESCRIPTOR_SET,
         );

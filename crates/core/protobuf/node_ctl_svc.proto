@@ -29,6 +29,19 @@ service NodeCtlSvc {
   // Trigger manual compaction of RocksDB databases on this node.
   rpc TriggerCompaction(TriggerCompactionRequest)
       returns (TriggerCompactionResponse);
+
+  // Get the runtime configuration overrides of this node.
+  rpc GetConfigOverrides(google.protobuf.Empty) returns (ConfigOverrides);
+
+  // Set or remove runtime configuration overrides of this node. The resulting
+  // configuration is validated before it is applied; on failure, nothing
+  // changes.
+  rpc UpdateConfigOverrides(UpdateConfigOverridesRequest)
+      returns (ConfigOverrides);
+
+  // Remove all runtime configuration overrides of this node.
+  rpc ClearConfigOverrides(google.protobuf.Empty)
+      returns (google.protobuf.Empty);
 }
 
 enum ClusterFeature {
@@ -164,4 +177,19 @@ message DatabaseCompactionResult {
   bool success = 2;
   optional string error = 3;
   uint32 column_families_compacted = 4;
+}
+
+message ConfigOverrides {
+  // Dotted configuration keys (e.g. `worker.invoker.inactivity-timeout`)
+  // mapped to raw values, parsed like the values of `RESTATE_*` environment
+  // variables.
+  map<string, string> overrides = 1;
+}
+
+message UpdateConfigOverridesRequest {
+  // Overrides to set, in the format of `ConfigOverrides.overrides`
+  map<string, string> set = 1;
+  // Keys to remove, together with the overrides nested under them. Applied
+  // before `set`.
+  repeated string unset = 2;
 }

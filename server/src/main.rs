@@ -263,13 +263,19 @@ fn main() {
             }));
 
             // start config watcher
-            config_loader.start();
+            let runtime_overrides = config_loader.start();
 
             // Initialize telemetry
             let telemetry = telemetry::Telemetry::create(&Configuration::pinned());
             telemetry.start();
 
-            let node = Node::create(Configuration::live(), prometheus, address_book).await;
+            let node = Node::create(
+                Configuration::live(),
+                prometheus,
+                address_book,
+                Some(runtime_overrides),
+            )
+            .await;
             if let Err(err) = node {
                 handle_error(err);
             }

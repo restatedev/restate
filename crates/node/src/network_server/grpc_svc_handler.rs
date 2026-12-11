@@ -26,15 +26,16 @@ use restate_types::net::connect_opts::GrpcConnectionOptions;
 use restate_core::io::IoExecutor;
 use restate_core::protobuf::node_ctl_svc::node_ctl_svc_server::{NodeCtlSvc, NodeCtlSvcServer};
 use restate_core::protobuf::node_ctl_svc::{
-    DatabaseCompactionResult, GetMetadataRequest, GetMetadataResponse, IdentResponse,
-    ProvisionClusterRequest, ProvisionClusterResponse, TriggerCompactionRequest,
-    TriggerCompactionResponse, cluster_features_from_proto,
+    ConfigOverrides, DatabaseCompactionResult, GetMetadataRequest, GetMetadataResponse,
+    IdentResponse, ProvisionClusterRequest, ProvisionClusterResponse, TriggerCompactionRequest,
+    TriggerCompactionResponse, UpdateConfigOverridesRequest, cluster_features_from_proto,
 };
 use restate_core::{Identification, MetadataWriter, TaskCenter, TaskKind};
 use restate_core::{Metadata, MetadataKind};
 use restate_metadata_store::{MetadataStoreClient, ReadError, WriteError};
 use restate_rocksdb::{RocksDbManager, RocksError};
 use restate_types::config::{Configuration, NetworkingOptions};
+use restate_types::config_loader::RuntimeOverridesHandle;
 use restate_types::errors::{ConversionError, MaybeRetryableError};
 use restate_types::logs::metadata::{NodeSetSize, ProviderConfiguration};
 use restate_types::metadata::VersionedValue;
@@ -48,11 +49,27 @@ use crate::{ClusterConfiguration, provision_cluster_metadata, provisioning_featu
 
 pub struct NodeCtlSvcHandler {
     metadata_writer: MetadataWriter,
+    // Some value if this process supports runtime configuration overrides
+    runtime_overrides: Option<RuntimeOverridesHandle>,
 }
 
 impl NodeCtlSvcHandler {
-    pub fn new(metadata_writer: MetadataWriter) -> Self {
-        Self { metadata_writer }
+    pub fn new(
+        metadata_writer: MetadataWriter,
+        runtime_overrides: Option<RuntimeOverridesHandle>,
+    ) -> Self {
+        Self {
+            metadata_writer,
+            runtime_overrides,
+        }
+    }
+
+    fn runtime_overrides(&self) -> Result<&RuntimeOverridesHandle, Status> {
+        self.runtime_overrides.as_ref().ok_or_else(|| {
+            Status::unimplemented(
+                "runtime configuration overrides are not supported by this process",
+            )
+        })
     }
 
     pub fn into_server(self, config: &NetworkingOptions) -> NodeCtlSvcServer<Self> {
@@ -291,6 +308,37 @@ impl NodeCtlSvc for NodeCtlSvcHandler {
             .await
             .map(Response::new)
             .map_err(|_| Status::unavailable("compaction task was aborted"))
+    }
+
+    async fn get_config_overrides(
+        &self,
+        _request: Request<()>,
+    ) -> Result<Response<ConfigOverrides>, Status> {
+        let overrides = self.runtime_overrides()?.get();
+        Ok(Response::new(ConfigOverrides {
+            overrides: overrides.into_iter().collect(),
+        }))
+    }
+
+    async fn update_config_overrides(
+        &self,
+        request: Request<UpdateConfigOverridesRequest>,
+    ) -> Result<Response<ConfigOverrides>, Status> {
+        let request = request.into_inner();
+        let overrides = self
+            .runtime_overrides()?
+            .update(request.unset, request.set.into_iter().collect())
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        Ok(Response::new(ConfigOverrides {
+            overrides: overrides.into_iter().collect(),
+        }))
+    }
+
+    async fn clear_config_overrides(&self, _request: Request<()>) -> Result<Response<()>, Status> {
+        self.runtime_overrides()?
+            .clear()
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        Ok(Response::new(()))
     }
 }
 
