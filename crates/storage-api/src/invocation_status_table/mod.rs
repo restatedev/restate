@@ -17,7 +17,7 @@ use bytes::Bytes;
 use bytestring::ByteString;
 
 use restate_types::blob::BlobId;
-use restate_types::deployment::PinnedDeployment;
+use restate_types::deployment::{DeploymentAffinity, PinnedDeployment};
 use restate_types::errors::{InvocationError, InvocationErrorCode};
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::{
@@ -415,6 +415,19 @@ impl InvocationStatus {
         }
     }
 
+    #[inline]
+    pub fn get_deployment_affinity(&self) -> Option<DeploymentAffinity> {
+        match self {
+            InvocationStatus::Scheduled(metadata) => metadata.metadata.deployment_affinity,
+            InvocationStatus::Inboxed(metadata) => metadata.metadata.deployment_affinity,
+            InvocationStatus::Invoked(metadata)
+            | InvocationStatus::Suspended { metadata, .. }
+            | InvocationStatus::Paused(metadata) => metadata.deployment_affinity,
+            InvocationStatus::Completed(completed) => completed.deployment_affinity,
+            InvocationStatus::Free => None,
+        }
+    }
+
     /// Sequence number of the record that created this invocation, if known.
     #[inline]
     pub fn get_creation_seq(&self) -> Option<Seq> {
@@ -581,6 +594,9 @@ pub struct PreFlightInvocationMetadata {
     ///
     /// None for invocations created before this field was introduced.
     pub creation_seq: Option<Seq>,
+
+    /// Deployment to run this invocation on, until it gets pinned to a deployment.
+    pub deployment_affinity: Option<DeploymentAffinity>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -629,6 +645,7 @@ impl PreFlightInvocationMetadata {
             created_using_restate_version: service_invocation.restate_version,
             random_seed,
             creation_seq: Some(creation_seq),
+            deployment_affinity: service_invocation.deployment_affinity,
             input: PreFlightInvocationArgument::Input(PreFlightInvocationInput {
                 argument: service_invocation.argument,
                 headers: service_invocation.headers,
@@ -720,6 +737,9 @@ pub struct InFlightInvocationMetadata {
     ///
     /// None for invocations created before this field was introduced.
     pub creation_seq: Option<Seq>,
+
+    /// Deployment to run this invocation on, until it gets pinned to a deployment.
+    pub deployment_affinity: Option<DeploymentAffinity>,
 }
 
 impl InFlightInvocationMetadata {
@@ -763,6 +783,7 @@ impl InFlightInvocationMetadata {
                     hotfix_apply_cancellation_after_deployment_is_pinned: false,
                     random_seed: pre_flight_invocation_metadata.random_seed,
                     creation_seq: pre_flight_invocation_metadata.creation_seq,
+                    deployment_affinity: pre_flight_invocation_metadata.deployment_affinity,
                 },
                 Some(InvocationInput { argument, headers }),
             ),
@@ -790,6 +811,7 @@ impl InFlightInvocationMetadata {
                     hotfix_apply_cancellation_after_deployment_is_pinned: false,
                     random_seed: pre_flight_invocation_metadata.random_seed,
                     creation_seq: pre_flight_invocation_metadata.creation_seq,
+                    deployment_affinity: pre_flight_invocation_metadata.deployment_affinity,
                 },
                 None,
             ),
@@ -968,6 +990,9 @@ pub struct CompletedInvocation {
     ///
     /// None for invocations created before this field was introduced.
     pub creation_seq: Option<Seq>,
+
+    /// Deployment to run this invocation on, until it gets pinned to a deployment.
+    pub deployment_affinity: Option<DeploymentAffinity>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -1024,6 +1049,7 @@ impl CompletedInvocation {
             pinned_deployment,
             random_seed: metadata.random_seed,
             creation_seq: metadata.creation_seq,
+            deployment_affinity: metadata.deployment_affinity,
         }
     }
 
@@ -1059,6 +1085,7 @@ impl CompletedInvocation {
             pinned_deployment: in_flight_invocation_metadata.pinned_deployment,
             random_seed: in_flight_invocation_metadata.random_seed,
             creation_seq: in_flight_invocation_metadata.creation_seq,
+            deployment_affinity: in_flight_invocation_metadata.deployment_affinity,
         }
     }
 
@@ -1171,6 +1198,7 @@ mod test_util {
                 }),
                 random_seed: None,
                 creation_seq: None,
+                deployment_affinity: None,
             }
         }
 
@@ -1199,6 +1227,7 @@ mod test_util {
                 }),
                 random_seed: None,
                 creation_seq: None,
+                deployment_affinity: None,
             }
         }
     }
@@ -1227,6 +1256,7 @@ mod test_util {
                 hotfix_apply_cancellation_after_deployment_is_pinned: false,
                 random_seed: None,
                 creation_seq: None,
+                deployment_affinity: None,
             }
         }
         pub fn mock() -> Self {
@@ -1252,6 +1282,7 @@ mod test_util {
                 hotfix_apply_cancellation_after_deployment_is_pinned: false,
                 random_seed: None,
                 creation_seq: None,
+                deployment_affinity: None,
             }
         }
     }
@@ -1284,6 +1315,7 @@ mod test_util {
                 pinned_deployment: None,
                 random_seed: None,
                 creation_seq: None,
+                deployment_affinity: None,
             }
         }
         pub fn mock_neo() -> Self {
@@ -1313,6 +1345,7 @@ mod test_util {
                 pinned_deployment: None,
                 random_seed: None,
                 creation_seq: None,
+                deployment_affinity: None,
             }
         }
     }

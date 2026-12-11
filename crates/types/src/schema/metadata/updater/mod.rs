@@ -14,7 +14,7 @@ use super::{
 };
 
 use crate::config::Configuration;
-use crate::deployment::{DeploymentAddress, Headers};
+use crate::deployment::{DeploymentAddress, DeploymentAffinityPolicy, Headers};
 use crate::endpoint_manifest::HandlerType;
 use crate::errors::GenericError;
 use crate::identifiers::{DeploymentId, SubscriptionId};
@@ -632,13 +632,20 @@ impl SchemaUpdater {
             retry_policy_on_max_attempts
         );
 
+        let service_deployment_affinity = service.deployment_affinity;
         let handlers = service
             .handlers
             .into_iter()
             .map(|h| {
                 Ok((
                     h.name.to_string(),
-                    Handler::from_schema(service_name.as_ref(), service_type, public, h)?,
+                    Handler::from_schema(
+                        service_name.as_ref(),
+                        service_type,
+                        public,
+                        service_deployment_affinity,
+                        h,
+                    )?,
                 ))
             })
             .collect::<Result<HashMap<_, _>, SchemaError>>()?;
@@ -692,6 +699,7 @@ impl SchemaUpdater {
             retry_policy_max_interval,
             retry_policy_on_max_attempts,
             preemptable: service.preemptable,
+            deployment_affinity: deployment_affinity_from_manifest(service_deployment_affinity),
             service_openapi_cache: Default::default(),
         })
     }
@@ -1288,6 +1296,7 @@ impl Handler {
         service_name: &str,
         service_type: ServiceType,
         is_service_public: bool,
+        service_deployment_affinity: Option<endpoint_manifest::DeploymentAffinity>,
         handler: endpoint_manifest::Handler,
     ) -> Result<Self, ServiceError> {
         let ty = match (service_type, handler.ty) {
@@ -1415,6 +1424,10 @@ impl Handler {
             public: handler.ingress_private.map(bool::not),
             retry_policy_on_max_attempts,
             preemptable: handler.preemptable,
+            // Resolved here, so that the invoker reads it from the handler alone.
+            deployment_affinity: deployment_affinity_from_manifest(
+                handler.deployment_affinity.or(service_deployment_affinity),
+            ),
         })
     }
 
@@ -1567,6 +1580,19 @@ fn state_preload_policy_discovery(
         // A whitelist without an explicit flag still expresses selective preloading.
         None if !eager_state_keys.is_empty() => Some(StatePreloadPolicy::Partial(eager_state_keys)),
         None => None,
+    }
+}
+
+/// `NONE` is spelled out in the manifest only so that a handler can opt out of the service setting.
+fn deployment_affinity_from_manifest(
+    deployment_affinity: Option<endpoint_manifest::DeploymentAffinity>,
+) -> Option<DeploymentAffinityPolicy> {
+    match deployment_affinity? {
+        endpoint_manifest::DeploymentAffinity::None => None,
+        endpoint_manifest::DeploymentAffinity::Preferred => {
+            Some(DeploymentAffinityPolicy::Preferred)
+        }
+        endpoint_manifest::DeploymentAffinity::Required => Some(DeploymentAffinityPolicy::Required),
     }
 }
 

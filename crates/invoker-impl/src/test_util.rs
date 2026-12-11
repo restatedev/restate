@@ -79,6 +79,7 @@ impl InvocationReaderTransaction for EmptyStorageReaderTransaction {
             0,
             ServiceInvocationSpanContext::empty(),
             None,
+            None,
             MillisSinceEpoch::UNIX_EPOCH,
             0,
             JournalKind::V2,

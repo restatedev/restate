@@ -293,6 +293,9 @@ message InvocationStatusV2 {
   // Sequence number of the record that created this invocation. Combined with
   // the invocation id, it forms the canonical id of this invocation.
   optional uint64 creation_seq = 36;
+
+  // Deployment this invocation should run on until it is pinned to one.
+  optional DeploymentAffinity deployment_affinity = 40;
 }
 
 
@@ -357,6 +360,8 @@ message InvocationStatusV2Lazy {
   // Binary-encoded vqueue id. Empty if this invocation was not migrated to vqueues.
   optional bytes vqueue_id = 34;
   optional uint64 creation_seq = 36;
+
+  optional DeploymentAffinity deployment_affinity = 40;
 }
 
 message VirtualObjectStatus {
@@ -448,6 +453,18 @@ message ServiceInvocation {
   // "level1" or "level1/level2" which requires parsing on read. Check whether a dedicated
   // Protobuf message would be faster to serialize/deserialize.
   string limit_key = 15;
+  optional DeploymentAffinity deployment_affinity = 16;
+}
+
+// Deployment a new invocation should run on, until it gets pinned to a deployment.
+message DeploymentAffinity {
+  enum Policy {
+    POLICY_UNKNOWN = 0;
+    PREFERRED = 1;
+    REQUIRED = 2;
+  }
+  string deployment_id = 1;
+  Policy policy = 2;
 }
 
 message StateMutation {
@@ -618,6 +635,8 @@ message Entry {
     SpanContext span_context = 3;
     Duration completion_retention_duration = 4;
     Duration journal_retention_duration = 5;
+    // Deployment affinity the caller requests for the callee.
+    optional DeploymentAffinity.Policy deployment_affinity_policy = 6;
   }
 
   enum EntryType {

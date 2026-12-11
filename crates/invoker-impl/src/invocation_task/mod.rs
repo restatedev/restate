@@ -36,13 +36,13 @@ use restate_memory::{
 };
 use restate_service_client::{ResponseBody, ServiceClient, ServiceClientError};
 use restate_types::LimitKey;
-use restate_types::deployment::PinnedDeployment;
-use restate_types::identifiers::InvocationId;
+use restate_types::deployment::{DeploymentAffinityPolicy, PinnedDeployment};
+use restate_types::identifiers::{DeploymentId, InvocationId};
 use restate_types::invocation::{FencingToken, InvocationTarget};
 use restate_types::journal_v2::raw::RawNotification;
 use restate_types::journal_v2::{self, CommandIndex, NotificationId, UnresolvedFuture};
 use restate_types::live::Live;
-use restate_types::schema::deployment::DeploymentResolver;
+use restate_types::schema::deployment::{Deployment, DeploymentResolver};
 use restate_types::schema::invocation_target::{
     InvocationAttemptOptions, InvocationTargetResolver, StatePreloadPolicy,
 };
@@ -51,7 +51,7 @@ use restate_util_bytecount::{ByteCount, NonZeroByteCount};
 use restate_util_string::ReString;
 use restate_worker_api::invoker::InvocationReaderError;
 use restate_worker_api::invoker::invocation_reader::{
-    EagerState, InvocationReader, InvocationReaderTransaction,
+    EagerState, InvocationReader, InvocationReaderTransaction, JournalMetadata,
 };
 
 use super::Notification;
@@ -320,6 +320,8 @@ pub(super) struct InvocationTask<DMR> {
     abort_timeout: Duration,
     /// Whether the invoked handler allows eager suspension, resolved per attempt.
     preemptable: bool,
+    /// Deployment affinity of the invocations this attempt calls or sends to, resolved per attempt.
+    deployment_affinity: Option<DeploymentAffinityPolicy>,
     /// Bounds the replay phase, during which the task holds a storage snapshot. Unlike the
     /// timeouts above, it cannot be overridden per service or handler.
     replay_timeout: Duration,
@@ -425,6 +427,7 @@ where
             inactivity_timeout: default_inactivity_timeout,
             abort_timeout: default_abort_timeout,
             preemptable: true,
+            deployment_affinity: None,
             replay_timeout,
             // Make sure eager_state_size_limit is capped to message size limit
             eager_state_size_limit: cmp::min(eager_state_size_limit, message_size_limit.get()),
@@ -535,63 +538,12 @@ where
         // Resolve the deployment metadata
         let schemas = self.schemas.live_load();
         let (deployment, chosen_service_protocol_version, deployment_changed) =
-            if let Some(pinned_deployment) = &journal_metadata.pinned_deployment {
-                // We have a pinned deployment that we can't change even if newer
-                // deployments have been registered for the same service.
-                let deployment_metadata = shortcircuit!(
-                    schemas
-                        .get_deployment(&pinned_deployment.deployment_id)
-                        .ok_or_else(|| InvokerError::UnknownDeployment(
-                            pinned_deployment.deployment_id
-                        ))
-                );
-
-                // todo: We should support resuming an invocation with a newer protocol version if
-                //  the endpoint supports it
-                if !pinned_deployment
-                    .service_protocol_version
-                    .is_supported_for_inflight_invocation()
-                {
-                    shortcircuit!(Err(InvokerError::ResumeWithWrongServiceProtocolVersion(
-                        pinned_deployment.service_protocol_version
-                    )));
-                }
-
-                (
-                    deployment_metadata,
-                    pinned_deployment.service_protocol_version,
-                    /* has_changed= */ false,
-                )
-            } else {
-                // We can choose the freshest deployment for the latest revision
-                // of the registered service.
-                let deployment = shortcircuit!(
-                    schemas
-                        .resolve_latest_deployment_for_service(
-                            self.invocation_target.service_name()
-                        )
-                        .ok_or(InvokerError::NoDeploymentForService)
-                );
-
-                let chosen_service_protocol_version = shortcircuit!(
-                    ServiceProtocolVersion::pick(
-                        &deployment.supported_protocol_versions,
-                        self.allow_protocol_v8
-                    )
-                    .ok_or_else(|| {
-                        InvokerError::IncompatibleServiceEndpoint(
-                            deployment.id,
-                            deployment.supported_protocol_versions.clone(),
-                        )
-                    })
-                );
-
-                (
-                    deployment,
-                    chosen_service_protocol_version,
-                    /* has_changed= */ true,
-                )
-            };
+            shortcircuit!(select_deployment(
+                schemas,
+                &self.invocation_target,
+                &journal_metadata,
+                self.allow_protocol_v8
+            ));
 
         let invocation_attempt_options = schemas
             .resolve_invocation_attempt_options(
@@ -604,6 +556,7 @@ where
                 inactivity_timeout: None,
                 state_preload_policy: StatePreloadPolicy::All,
                 preemptable: true,
+                deployment_affinity: None,
             });
 
         // Override the inactivity timeout and abort timeout, if available
@@ -614,6 +567,7 @@ where
             self.abort_timeout = abort_timeout;
         }
         self.preemptable = invocation_attempt_options.preemptable;
+        self.deployment_affinity = invocation_attempt_options.deployment_affinity;
 
         if chosen_service_protocol_version < ServiceProtocolVersion::V4 {
             // We don't support migrating from journal v2 to journal v1!
@@ -654,6 +608,110 @@ where
             )
             .await
     }
+}
+
+/// Selects the deployment to run the invocation on, the service protocol version to use, and
+/// whether the deployment was freshly chosen (i.e. not pinned yet).
+fn select_deployment(
+    schemas: &(impl DeploymentResolver + InvocationTargetResolver),
+    invocation_target: &InvocationTarget,
+    journal_metadata: &JournalMetadata,
+    allow_protocol_v8: bool,
+) -> Result<(Deployment, ServiceProtocolVersion, bool), InvokerError> {
+    if let Some(pinned_deployment) = &journal_metadata.pinned_deployment {
+        // We have a pinned deployment that we can't change even if newer
+        // deployments have been registered for the same service.
+        let deployment = schemas
+            .get_deployment(&pinned_deployment.deployment_id)
+            .ok_or(InvokerError::UnknownDeployment(
+                pinned_deployment.deployment_id,
+            ))?;
+
+        // todo: We should support resuming an invocation with a newer protocol version if
+        //  the endpoint supports it
+        if !pinned_deployment
+            .service_protocol_version
+            .is_supported_for_inflight_invocation()
+        {
+            return Err(InvokerError::ResumeWithWrongServiceProtocolVersion(
+                pinned_deployment.service_protocol_version,
+            ));
+        }
+
+        return Ok((
+            deployment,
+            pinned_deployment.service_protocol_version,
+            /* has_changed= */ false,
+        ));
+    }
+
+    if let Some(affinity) = &journal_metadata.deployment_affinity {
+        if let Some((deployment, service_protocol_version)) = select_affinity_deployment(
+            schemas,
+            invocation_target,
+            &affinity.deployment_id,
+            allow_protocol_v8,
+        ) {
+            return Ok((
+                deployment,
+                service_protocol_version,
+                /* has_changed= */ true,
+            ));
+        }
+        match affinity.policy {
+            DeploymentAffinityPolicy::Required => {
+                return Err(InvokerError::DeploymentAffinityUnavailable(
+                    affinity.deployment_id,
+                ));
+            }
+            DeploymentAffinityPolicy::Preferred => debug!(
+                "Cannot run on the preferred deployment {}, falling back to the latest deployment",
+                affinity.deployment_id
+            ),
+        }
+    }
+
+    // We can choose the freshest deployment for the latest revision
+    // of the registered service.
+    let deployment = schemas
+        .resolve_latest_deployment_for_service(invocation_target.service_name())
+        .ok_or(InvokerError::NoDeploymentForService)?;
+
+    let chosen_service_protocol_version =
+        ServiceProtocolVersion::pick(&deployment.supported_protocol_versions, allow_protocol_v8)
+            .ok_or_else(|| {
+                InvokerError::IncompatibleServiceEndpoint(
+                    deployment.id,
+                    deployment.supported_protocol_versions.clone(),
+                )
+            })?;
+
+    Ok((
+        deployment,
+        chosen_service_protocol_version,
+        /* has_changed= */ true,
+    ))
+}
+
+/// The deployment of the affinity, if it serves the target handler with a service protocol
+/// version that can run new invocations.
+fn select_affinity_deployment(
+    schemas: &(impl DeploymentResolver + InvocationTargetResolver),
+    invocation_target: &InvocationTarget,
+    deployment_id: &DeploymentId,
+    allow_protocol_v8: bool,
+) -> Option<(Deployment, ServiceProtocolVersion)> {
+    let deployment = schemas.get_deployment(deployment_id)?;
+    // Only resolves if the deployment serves the handler
+    schemas.resolve_invocation_attempt_options(
+        deployment_id,
+        invocation_target.service_name(),
+        invocation_target.handler_name(),
+    )?;
+    let service_protocol_version =
+        ServiceProtocolVersion::pick(&deployment.supported_protocol_versions, allow_protocol_v8)
+            .filter(|version| *version >= ServiceProtocolVersion::V4)?;
+    Some((deployment, service_protocol_version))
 }
 
 impl<Schemas> InvocationTask<Schemas> {
@@ -960,5 +1018,222 @@ mod tests {
 
         assert!(is_partial, "should be partial when 1 byte over");
         assert_eq!(entries.len(), 1, "only first entry should fit");
+    }
+}
+
+#[cfg(test)]
+mod select_deployment_tests {
+    use std::collections::HashSet;
+
+    use googletest::prelude::*;
+
+    use restate_types::deployment::{
+        DeploymentAddress, DeploymentAffinity, DeploymentAffinityPolicy, Headers, PinnedDeployment,
+    };
+    use restate_types::identifiers::{DeploymentId, ServiceRevision};
+    use restate_types::invocation::{InvocationTarget, ServiceInvocationSpanContext, ServiceType};
+    use restate_types::retries::RetryIter;
+    use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
+    use restate_types::schema::deployment::{Deployment, DeploymentResolver};
+    use restate_types::schema::invocation_target::{
+        InvocationAttemptOptions, InvocationTargetMetadata, InvocationTargetResolver,
+        OnMaxAttempts, StatePreloadPolicy,
+    };
+    use restate_types::schema::service::ServiceMetadata;
+    use restate_types::service_protocol::ServiceProtocolVersion;
+    use restate_types::time::MillisSinceEpoch;
+    use restate_worker_api::invoker::invocation_reader::{JournalKind, JournalMetadata};
+
+    use super::select_deployment;
+    use crate::error::InvokerError;
+
+    /// Two deployments: the latest one, and an older one that serves the target only if `served`.
+    struct MockSchemas {
+        registry: MockDeploymentMetadataRegistry,
+        served: HashSet<DeploymentId>,
+    }
+
+    impl DeploymentResolver for MockSchemas {
+        fn resolve_latest_deployment_for_service(
+            &self,
+            service_name: impl AsRef<str>,
+        ) -> Option<Deployment> {
+            self.registry
+                .resolve_latest_deployment_for_service(service_name)
+        }
+
+        fn find_deployment(
+            &self,
+            deployment_address: &DeploymentAddress,
+            additional_headers: &Headers,
+        ) -> Option<(Deployment, Vec<ServiceMetadata>)> {
+            self.registry
+                .find_deployment(deployment_address, additional_headers)
+        }
+
+        fn get_deployment(&self, deployment_id: &DeploymentId) -> Option<Deployment> {
+            self.registry.get_deployment(deployment_id)
+        }
+
+        fn get_deployment_and_services(
+            &self,
+            deployment_id: &DeploymentId,
+        ) -> Option<(Deployment, Vec<ServiceMetadata>)> {
+            self.registry.get_deployment_and_services(deployment_id)
+        }
+
+        fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
+            self.registry.get_deployments()
+        }
+    }
+
+    impl InvocationTargetResolver for MockSchemas {
+        fn resolve_latest_invocation_target(
+            &self,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
+        ) -> Option<InvocationTargetMetadata> {
+            None
+        }
+
+        fn resolve_invocation_attempt_options(
+            &self,
+            deployment_id: &DeploymentId,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
+        ) -> Option<InvocationAttemptOptions> {
+            self.served
+                .contains(deployment_id)
+                .then_some(InvocationAttemptOptions {
+                    abort_timeout: None,
+                    inactivity_timeout: None,
+                    state_preload_policy: StatePreloadPolicy::All,
+                    preemptable: true,
+                    deployment_affinity: None,
+                })
+        }
+
+        fn resolve_latest_service_type(&self, _: impl AsRef<str>) -> Option<ServiceType> {
+            None
+        }
+
+        fn resolve_invocation_retry_policy(
+            &self,
+            _: Option<&DeploymentId>,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
+        ) -> (RetryIter<'static>, OnMaxAttempts) {
+            unimplemented!("not used to select the deployment")
+        }
+    }
+
+    fn target() -> InvocationTarget {
+        InvocationTarget::service("Greeter", "greet")
+    }
+
+    fn deployment() -> Deployment {
+        let mut deployment = Deployment::mock();
+        deployment.id = DeploymentId::new();
+        deployment
+    }
+
+    /// Returns the schemas, the latest deployment id and the affinity deployment id.
+    fn schemas(
+        affinity_deployment_serves_target: bool,
+    ) -> (MockSchemas, DeploymentId, DeploymentId) {
+        let (latest, affine) = (deployment(), deployment());
+        let (latest_id, affine_id) = (latest.id, affine.id);
+
+        let mut registry = MockDeploymentMetadataRegistry::default();
+        registry.mock_deployment(latest);
+        registry.mock_deployment(affine);
+        registry.mock_latest_service(target().service_name(), latest_id);
+
+        let mut served = HashSet::from([latest_id]);
+        if affinity_deployment_serves_target {
+            served.insert(affine_id);
+        }
+        (MockSchemas { registry, served }, latest_id, affine_id)
+    }
+
+    fn journal_metadata(
+        pinned_deployment: Option<DeploymentId>,
+        deployment_affinity: Option<DeploymentAffinity>,
+    ) -> JournalMetadata {
+        JournalMetadata::new(
+            0,
+            ServiceInvocationSpanContext::empty(),
+            pinned_deployment.map(|id| PinnedDeployment::new(id, ServiceProtocolVersion::V5)),
+            deployment_affinity,
+            MillisSinceEpoch::UNIX_EPOCH,
+            0,
+            JournalKind::V2,
+        )
+    }
+
+    fn selected_deployment(
+        schemas: &MockSchemas,
+        journal_metadata: &JournalMetadata,
+    ) -> std::result::Result<DeploymentId, InvokerError> {
+        select_deployment(schemas, &target(), journal_metadata, true)
+            .map(|(deployment, _, _)| deployment.id)
+    }
+
+    #[test]
+    fn runs_on_affinity_deployment() {
+        let (schemas, _, affine_id) = schemas(true);
+        let affinity = DeploymentAffinity {
+            deployment_id: affine_id,
+            policy: DeploymentAffinityPolicy::Preferred,
+        };
+
+        assert_that!(
+            selected_deployment(&schemas, &journal_metadata(None, Some(affinity))),
+            ok(eq(affine_id))
+        );
+    }
+
+    #[test]
+    fn preferred_affinity_falls_back_to_latest_deployment() {
+        let (schemas, latest_id, affine_id) = schemas(false);
+        let affinity = DeploymentAffinity {
+            deployment_id: affine_id,
+            policy: DeploymentAffinityPolicy::Preferred,
+        };
+
+        assert_that!(
+            selected_deployment(&schemas, &journal_metadata(None, Some(affinity))),
+            ok(eq(latest_id))
+        );
+    }
+
+    #[test]
+    fn required_affinity_fails_when_deployment_unavailable() {
+        let (schemas, _, affine_id) = schemas(false);
+        let affinity = DeploymentAffinity {
+            deployment_id: affine_id,
+            policy: DeploymentAffinityPolicy::Required,
+        };
+
+        assert_that!(
+            selected_deployment(&schemas, &journal_metadata(None, Some(affinity))),
+            err(pat!(InvokerError::DeploymentAffinityUnavailable(eq(
+                affine_id
+            ))))
+        );
+    }
+
+    #[test]
+    fn pinned_deployment_wins_over_affinity() {
+        let (schemas, latest_id, affine_id) = schemas(true);
+        let affinity = DeploymentAffinity {
+            deployment_id: affine_id,
+            policy: DeploymentAffinityPolicy::Required,
+        };
+
+        assert_that!(
+            selected_deployment(&schemas, &journal_metadata(Some(latest_id), Some(affinity))),
+            ok(eq(latest_id))
+        );
     }
 }
