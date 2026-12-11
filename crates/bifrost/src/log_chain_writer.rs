@@ -14,12 +14,14 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, trace};
 
 use restate_core::{MetadataWriter, TaskCenter, TaskHandle, TaskKind, cancellation_token};
-use restate_metadata_store::ReadModifyWriteError;
+use restate_metadata_store::{ReadModifyWriteError, ReadWriteError};
 use restate_types::logs::builder::{BuilderError, LogsBuilder};
 use restate_types::logs::metadata::{
     Chain, LogletParams, Logs, ProviderKind, SealMetadata, SegmentIndex,
 };
 use restate_types::logs::{LogId, Lsn, SequenceNumber};
+use restate_types::metadata_store::keys::BIFROST_CONFIG_KEY;
+use restate_types::{Version, Versioned};
 
 use crate::Error;
 use crate::error::AdminError;
@@ -184,6 +186,26 @@ enum ChainOp {
     },
 }
 
+/// Why a batch wrote no new [`Logs`].
+#[derive(Debug)]
+enum NoWrite {
+    /// The batch held only trims, and none changed a chain of this version of the logs.
+    Unchanged(Version),
+    Failed(Error),
+}
+
+impl From<Error> for NoWrite {
+    fn from(err: Error) -> Self {
+        NoWrite::Failed(err)
+    }
+}
+
+impl From<ReadWriteError> for NoWrite {
+    fn from(err: ReadWriteError) -> Self {
+        NoWrite::Failed(err.into())
+    }
+}
+
 /// Component which coalesces multiple log-chain updates into a single [`Logs`] update. It works
 /// by draining all available [`LogChainCommand`] commands and applying them to the current logs
 /// configuration using a read-modify-write metadata operation.
@@ -231,72 +253,8 @@ impl LogChainWriter {
             }
 
             // batch-apply all collected log chain commands
-            match self
-                .metadata_writer
-                .global_metadata()
-                .read_modify_write(|logs: Option<Arc<Logs>>| {
-                    let mut builder =
-                        Arc::unwrap_or_clone(logs.ok_or(Error::LogsMetadataNotProvisioned)?)
-                            .try_into_builder()
-                            .map_err(|err| Error::Other(format!("LogsBuilder error: {err}")))?;
-
-                    for cmd in &mut buffer {
-                        match cmd.op {
-                            ChainOp::AddLog {
-                                provider,
-                                ref params,
-                                ref mut response,
-                            } => {
-                                response.stage_output(Self::add_log(
-                                    &mut builder,
-                                    cmd.log_id,
-                                    provider,
-                                    params,
-                                ));
-                            }
-                            ChainOp::Extend {
-                                last_segment_index,
-                                base_lsn,
-                                provider,
-                                ref params,
-                                ref mut response,
-                            } => {
-                                response.stage_output(Self::extend_log_chain(
-                                    &mut builder,
-                                    cmd.log_id,
-                                    last_segment_index,
-                                    base_lsn,
-                                    provider,
-                                    params,
-                                ));
-                            }
-                            ChainOp::SealChain {
-                                last_segment_index,
-                                tail_lsn,
-                                ref metadata,
-                                ref mut response,
-                            } => {
-                                response.stage_output(Self::seal_log_chain(
-                                    &mut builder,
-                                    cmd.log_id,
-                                    last_segment_index,
-                                    tail_lsn,
-                                    metadata,
-                                ));
-                            }
-                            ChainOp::TrimPrefix { trim_point } => {
-                                // ignores the error if the log is unknown.
-                                let _ = Self::trim_prefix(&mut builder, cmd.log_id, trim_point);
-                            }
-                        }
-                    }
-
-                    Ok(builder.build())
-                })
-                .await
-                .map_err(|err: ReadModifyWriteError<Error>| err.transpose())
-            {
-                Ok(_) => {
+            match self.write_batch(&mut buffer).await {
+                Ok(()) => {
                     for cmd in buffer.drain(..) {
                         cmd.complete();
                     }
@@ -307,6 +265,118 @@ impl LogChainWriter {
                     }
                 }
             }
+        }
+    }
+
+    /// Applies `batch` to the logs and writes the result to the metadata store.
+    async fn write_batch(&self, batch: &mut [LogChainCommand]) -> Result<(), Error> {
+        let mut always_write = false;
+        loop {
+            match self
+                .metadata_writer
+                .global_metadata()
+                .read_modify_write(|logs: Option<Arc<Logs>>| {
+                    Self::apply_batch(logs, batch, always_write)
+                })
+                .await
+                .map_err(ReadModifyWriteError::transpose)
+            {
+                Ok(_) => return Ok(()),
+                Err(NoWrite::Failed(err)) => return Err(err),
+                Err(NoWrite::Unchanged(seen)) => {
+                    // The batch changed nothing in this node's view of the logs, which
+                    // can lag the store. Skip the write only if the store holds the
+                    // version we saw. Otherwise write as usual: the conditional write
+                    // catches up with the store and applies the batch to its version.
+                    let stored = self
+                        .metadata_writer
+                        .raw_metadata_store_client()
+                        .get_version(BIFROST_CONFIG_KEY.clone())
+                        .await;
+                    if matches!(stored, Ok(Some(version)) if version == seen) {
+                        return Ok(());
+                    }
+                    always_write = true;
+                }
+            }
+        }
+    }
+
+    /// Applies `batch` to `logs`.
+    ///
+    /// A batch of trims that changes no chain returns [`NoWrite::Unchanged`], unless
+    /// `always_write` is set. Any other batch writes even if it changes nothing: the
+    /// write only succeeds against the latest version, and that confirms replies
+    /// such as "already sealed" weren't read from a stale view.
+    fn apply_batch(
+        logs: Option<Arc<Logs>>,
+        batch: &mut [LogChainCommand],
+        always_write: bool,
+    ) -> Result<Logs, NoWrite> {
+        let logs = logs.ok_or(Error::LogsMetadataNotProvisioned)?;
+        let seen = logs.version();
+        let mut builder = Arc::unwrap_or_clone(logs)
+            .try_into_builder()
+            .map_err(|err| Error::Other(format!("LogsBuilder error: {err}")))?;
+
+        for cmd in batch.iter_mut() {
+            match cmd.op {
+                ChainOp::AddLog {
+                    provider,
+                    ref params,
+                    ref mut response,
+                } => {
+                    response.stage_output(Self::add_log(
+                        &mut builder,
+                        cmd.log_id,
+                        provider,
+                        params,
+                    ));
+                }
+                ChainOp::Extend {
+                    last_segment_index,
+                    base_lsn,
+                    provider,
+                    ref params,
+                    ref mut response,
+                } => {
+                    response.stage_output(Self::extend_log_chain(
+                        &mut builder,
+                        cmd.log_id,
+                        last_segment_index,
+                        base_lsn,
+                        provider,
+                        params,
+                    ));
+                }
+                ChainOp::SealChain {
+                    last_segment_index,
+                    tail_lsn,
+                    ref metadata,
+                    ref mut response,
+                } => {
+                    response.stage_output(Self::seal_log_chain(
+                        &mut builder,
+                        cmd.log_id,
+                        last_segment_index,
+                        tail_lsn,
+                        metadata,
+                    ));
+                }
+                ChainOp::TrimPrefix { trim_point } => {
+                    // ignores the error if the log is unknown.
+                    let _ = Self::trim_prefix(&mut builder, cmd.log_id, trim_point);
+                }
+            }
+        }
+
+        let awaits_reply = batch
+            .iter()
+            .any(|cmd| !matches!(cmd.op, ChainOp::TrimPrefix { .. }));
+        if always_write || awaits_reply {
+            Ok(builder.build())
+        } else {
+            builder.build_if_modified().ok_or(NoWrite::Unchanged(seen))
         }
     }
 
@@ -382,6 +452,92 @@ impl LogChainWriter {
         // trim_prefix's lsn is exclusive. Trim-point is inclusive of the last trimmed lsn,
         // therefore, we need to trim _including_ the trim point.
         chain_builder.trim_prefix(trim_point.next());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use googletest::prelude::*;
+
+    use restate_core::{MetadataKind, TestCoreEnvBuilder};
+    use restate_metadata_store::MetadataStoreClient;
+    use restate_types::metadata::Precondition;
+
+    // One of the logs the test environment creates, with a single segment at LSN 1.
+    const LOG_ID: LogId = LogId::new(1);
+
+    async fn stored_logs(client: &MetadataStoreClient) -> Logs {
+        client
+            .get::<Logs>(BIFROST_CONFIG_KEY.clone())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A batch of trims writes only if it changes a chain in the stored logs, even
+    /// when this node's view of the logs lags the store. A batch with a command
+    /// that awaits a reply always writes.
+    #[restate_core::test]
+    async fn trim_batches_write_only_changes() -> googletest::Result<()> {
+        let env = TestCoreEnvBuilder::with_incoming_only_connector()
+            .build()
+            .await;
+        let client = env.metadata_store_client.clone();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let writer = LogChainWriter {
+            metadata_writer: env.metadata_writer,
+            rx,
+        };
+
+        // Another node extends the chain at LSN 10. This node hasn't seen it yet.
+        let logs = stored_logs(&client).await;
+        env.metadata
+            .wait_for_version(MetadataKind::Logs, logs.version())
+            .await?;
+        let mut builder = logs.clone().try_into_builder()?;
+        builder.chain(LOG_ID).unwrap().append_segment(
+            Lsn::new(10),
+            ProviderKind::InMemory,
+            LogletParams::from("b"),
+        )?;
+        client
+            .put(
+                BIFROST_CONFIG_KEY.clone(),
+                &builder.build(),
+                Precondition::MatchesVersion(logs.version()),
+            )
+            .await?;
+        assert_that!(env.metadata.logs_version(), eq(logs.version()));
+
+        // Trimming to 9 changes nothing in this node's view, but drops the first
+        // segment of the stored chain.
+        writer
+            .write_batch(&mut [LogChainCommand::trim_prefix(LOG_ID, Lsn::new(9))])
+            .await?;
+        let logs = stored_logs(&client).await;
+        assert_that!(logs.chain(&LOG_ID).unwrap().num_segments(), eq(1));
+
+        // The same trim against an up-to-date view changes nothing and writes nothing.
+        assert_that!(env.metadata.logs_version(), eq(logs.version()));
+        writer
+            .write_batch(&mut [LogChainCommand::trim_prefix(LOG_ID, Lsn::new(9))])
+            .await?;
+        assert_that!(stored_logs(&client).await.version(), eq(logs.version()));
+
+        // Adding a log that exists changes nothing but awaits a reply, so it writes.
+        let (_reply, add_log) =
+            LogChainCommand::add_log(LOG_ID, ProviderKind::InMemory, LogletParams::from("a"));
+        writer
+            .write_batch(&mut [LogChainCommand::trim_prefix(LOG_ID, Lsn::new(9)), add_log])
+            .await?;
+        assert_that!(
+            stored_logs(&client).await.version(),
+            eq(logs.version().next())
+        );
+
         Ok(())
     }
 }

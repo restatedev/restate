@@ -301,8 +301,8 @@ impl<C: Clock> ChainBuilder<'_, C> {
             // permanent seal but the current is not.
 
             // chain is already sealed, regardless of the input `tail_lsn` we simply
-            // return the existing sealed tail.
-            *self.modified = false;
+            // return the existing sealed tail. This changes nothing, so `modified` keeps
+            // what earlier changes to this builder set.
             return Ok(*last_entry.key());
         }
 
@@ -973,6 +973,45 @@ mod tests {
                 .get_replicated_loglet(&LogletId::from(1)),
             none()
         );
+
+        Ok(())
+    }
+
+    /// Sealing an already sealed chain changes nothing, and keeps the builder's
+    /// earlier changes to other chains.
+    #[test]
+    fn seal_of_sealed_chain_keeps_earlier_changes() -> googletest::Result<()> {
+        let mut builder = LogsBuilder::new(MockClock::new());
+        builder.add_log(
+            LogId::new(1),
+            Chain::new(ProviderKind::InMemory, LogletParams::from("a")),
+        )?;
+        builder
+            .add_log(
+                LogId::new(2),
+                Chain::new(ProviderKind::InMemory, LogletParams::from("b")),
+            )?
+            .seal(Lsn::new(10), &SealMetadata::default())?;
+        let logs = builder.build();
+
+        let mut builder = logs.clone().try_into_builder()?;
+        builder
+            .chain(LogId::new(2))
+            .unwrap()
+            .seal(Lsn::new(20), &SealMetadata::default())?;
+        assert_that!(builder.build_if_modified(), none());
+
+        let mut builder = logs.try_into_builder()?;
+        builder.chain(LogId::new(1)).unwrap().append_segment(
+            Lsn::new(5),
+            ProviderKind::InMemory,
+            LogletParams::from("c"),
+        )?;
+        builder
+            .chain(LogId::new(2))
+            .unwrap()
+            .seal(Lsn::new(20), &SealMetadata::default())?;
+        assert_that!(builder.build_if_modified(), some(anything()));
 
         Ok(())
     }
