@@ -26,6 +26,7 @@ use restate_storage_api::invocation_status_table::{
     ScanInvocationStatusTable, StatusTimestamps, WriteInvocationStatusTable,
 };
 use restate_storage_api::{StorageError, Transaction};
+use restate_types::deployment::{DeploymentAffinity, DeploymentAffinityPolicy};
 use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId};
 use restate_types::invocation::{
     InvocationTarget, ServiceInvocationSpanContext, Source, VirtualObjectHandlerType,
@@ -103,6 +104,10 @@ fn invoked_status(invocation_target: InvocationTarget) -> InvocationStatus {
         hotfix_apply_cancellation_after_deployment_is_pinned: false,
         random_seed: None,
         creation_seq: Some(Seq::new(42)),
+        deployment_affinity: Some(DeploymentAffinity {
+            deployment_id: "dp_15VqmTOnXH3Vv2pl5HOG7UB".parse().unwrap(),
+            policy: DeploymentAffinityPolicy::Required,
+        }),
     })
 }
 
@@ -132,6 +137,7 @@ fn suspended_status(invocation_target: InvocationTarget) -> InvocationStatus {
             hotfix_apply_cancellation_after_deployment_is_pinned: false,
             random_seed: None,
             creation_seq: Some(Seq::new(42)),
+            deployment_affinity: None,
         },
         awaiting_on: UnresolvedFuture::Unknown(Vec::default()),
     }

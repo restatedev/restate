@@ -16,6 +16,7 @@ use indoc::indoc;
 use serde::Serialize;
 use serde_json::Value;
 
+use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::invocation::ServiceType;
 use restate_types::schema::invocation_target::OnMaxAttempts;
 use restate_util_time::DurationExt;
@@ -77,6 +78,13 @@ pub(super) const PREEMPTABLE: &str = indoc! {
     "If true, Restate may suspend invocations of this service while they wait on an await point,
     to free up concurrency capacity for other invocations (eager suspension).
     If false, invocations only suspend when the inactivity timeout fires.
+    This is declared by the service code (SDK)."
+};
+pub(super) const DEPLOYMENT_AFFINITY: &str = indoc! {
+    "Where the invocations this service calls or sends to run:
+    'none' runs them on their latest deployment, 'preferred' on the deployment of the caller
+    if it serves them (otherwise on their latest deployment), 'required' only on the deployment
+    of the caller (failing if it doesn't serve them).
     This is declared by the service code (SDK)."
 };
 pub(super) const RETRY_POLICY: &str = indoc! {
@@ -164,6 +172,12 @@ async fn view(env: &CliEnv, opts: &View) -> Result<()> {
             service.preemptable,
             PREEMPTABLE,
         ),
+        ConfigOption::new(
+            "deployment_affinity",
+            "Deployment affinity",
+            deployment_affinity_display(service.deployment_affinity),
+            DEPLOYMENT_AFFINITY,
+        ),
         ConfigOption {
             option: "retry_policy",
             value: serde_json::to_value(retry)?,
@@ -243,6 +257,15 @@ async fn view(env: &CliEnv, opts: &View) -> Result<()> {
                 handler.preemptable.to_string(),
             );
         }
+        if handler.deployment_affinity != service.deployment_affinity {
+            let affinity = deployment_affinity_display(handler.deployment_affinity);
+            add(
+                "deployment_affinity",
+                "Deployment affinity",
+                Value::from(affinity),
+                affinity.to_owned(),
+            );
+        }
         if handler.public != service.public {
             add(
                 "public",
@@ -272,6 +295,14 @@ async fn view(env: &CliEnv, opts: &View) -> Result<()> {
     }
     f.list("handler_overrides", &overrides, IfEmpty::Nothing)?;
     f.finish()
+}
+
+fn deployment_affinity_display(affinity: Option<DeploymentAffinityPolicy>) -> &'static str {
+    match affinity {
+        None => "none",
+        Some(DeploymentAffinityPolicy::Preferred) => "preferred",
+        Some(DeploymentAffinityPolicy::Required) => "required",
+    }
 }
 
 /// A service configuration option: its value, and its documentation as detail lines.

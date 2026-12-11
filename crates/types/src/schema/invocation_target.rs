@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use restate_encoding::RestateEncoding;
 
+use crate::deployment::DeploymentAffinityPolicy;
 use crate::identifiers::DeploymentId;
 use crate::invocation::{
     InvocationRetention, InvocationTargetType, ServiceType, WorkflowHandlerType,
@@ -135,6 +136,8 @@ pub struct InvocationAttemptOptions {
     /// If false, the invoker must not suspend this invocation eagerly to free up concurrency
     /// capacity for other invocations.
     pub preemptable: bool,
+    /// Deployment affinity of the invocations this attempt calls or sends to.
+    pub deployment_affinity: Option<DeploymentAffinityPolicy>,
 }
 
 // --- Input rules
@@ -632,6 +635,7 @@ pub mod test_util {
                         inactivity_timeout: None,
                         state_preload_policy: StatePreloadPolicy::All,
                         preemptable: true,
+                        deployment_affinity: None,
                     })
             })
         }

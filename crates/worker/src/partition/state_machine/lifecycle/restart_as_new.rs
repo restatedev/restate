@@ -323,6 +323,8 @@ where
             random_seed,
             // The new invocation is created by the record being applied
             creation_seq: Some(ctx.record_lsn.into()),
+            // Only matters if the original invocation was never pinned to a deployment.
+            deployment_affinity: completed_invocation.deployment_affinity,
 
             // We don't set those
             idempotency_key: None,

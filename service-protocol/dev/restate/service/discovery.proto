@@ -29,4 +29,6 @@ enum ServiceDiscoveryProtocolVersion {
   V5 = 5;
   // add preemptable (opt out of eager suspension when concurrency capacity runs out)
   V6 = 6;
+  // add deploymentAffinity (children invocations run on the caller's deployment)
+  V7 = 7;
 }

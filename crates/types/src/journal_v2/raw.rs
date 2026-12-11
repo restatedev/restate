@@ -16,6 +16,7 @@ use enum_dispatch::enum_dispatch;
 
 use restate_util_bytecount::ByteCount;
 
+use crate::deployment::DeploymentAffinityPolicy;
 use crate::identifiers::InvocationId;
 use crate::invocation::{InvocationTarget, ServiceInvocationSpanContext};
 use crate::journal_v2::encoding::DecodingError;
@@ -149,6 +150,9 @@ pub struct CallOrSendMetadata {
     // matches the default behaviour of <= 1.3.x.
     #[serde(default)]
     pub journal_retention_duration: Duration,
+    /// Deployment affinity the caller requests for the callee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_affinity_policy: Option<DeploymentAffinityPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

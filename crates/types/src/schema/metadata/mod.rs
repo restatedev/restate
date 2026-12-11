@@ -33,7 +33,8 @@ use restate_util_time::FriendlyDuration;
 
 use crate::config::{Configuration, InvocationRetryPolicyOptions};
 use crate::deployment::{
-    DeploymentAddress, Headers, HttpDeploymentAddress, LambdaDeploymentAddress,
+    DeploymentAddress, DeploymentAffinityPolicy, Headers, HttpDeploymentAddress,
+    LambdaDeploymentAddress,
 };
 use crate::identifiers::{DeploymentId, SubscriptionId};
 use crate::invocation::{InvocationTargetType, ServiceType, WorkflowHandlerType};
@@ -629,6 +630,11 @@ struct ServiceRevision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[bilrost(tag(20))]
     preemptable: Option<bool>,
+    /// Deployment affinity of the invocations this service calls or sends to, as declared by the
+    /// service. Unset means no affinity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(tag(21))]
+    deployment_affinity: Option<DeploymentAffinityPolicy>,
 
     /// This is a cache for the computed value of ServiceOpenAPI
     #[serde(skip)]
@@ -768,6 +774,7 @@ impl ServiceRevision {
             enable_lazy_state: self.enable_lazy_state.unwrap_or(false),
             state_preload_policy: self.state_preload_policy.clone().unwrap_or_default(),
             preemptable: self.preemptable.unwrap_or(true),
+            deployment_affinity: self.deployment_affinity,
             retry_policy,
             info,
         }
@@ -880,6 +887,12 @@ struct Handler {
     #[bilrost(tag = 20)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preemptable: Option<bool>,
+    /// Deployment affinity of the invocations this handler calls or sends to. Resolved at discovery
+    /// from the handler and service settings, so readers don't need the service. Unset means no
+    /// affinity.
+    #[bilrost(tag = 21)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deployment_affinity: Option<DeploymentAffinityPolicy>,
 }
 
 impl MapAsVecItem for Handler {
@@ -952,6 +965,7 @@ impl Handler {
             enable_lazy_state: self.enable_lazy_state,
             state_preload_policy: self.state_preload_policy.clone(),
             preemptable: self.preemptable.unwrap_or(service_level_preemptable),
+            deployment_affinity: self.deployment_affinity,
             retry_policy: HandlerRetryPolicyMetadata {
                 initial_interval: self.retry_policy_initial_interval,
                 exponentiation_factor: self.retry_policy_exponentiation_factor,
@@ -1189,6 +1203,7 @@ impl InvocationTargetResolver for Schema {
                 .preemptable
                 .or(service_revision.preemptable)
                 .unwrap_or(true),
+            deployment_affinity: handler.deployment_affinity,
         })
     }
 
