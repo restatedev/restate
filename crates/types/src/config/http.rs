@@ -9,12 +9,15 @@
 // by the Apache License, Version 2.0.
 
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 
 use restate_memory::NonZeroByteCount;
 use restate_util_time::{FriendlyDuration, NonZeroFriendlyDuration};
+
+use super::common::{TlsVersion, deserialize_pathbuf_or_list};
 
 /// h2's own default; smaller budgets weaken the protection against peers that
 /// fragment their payload into many tiny DATA frames.
@@ -194,6 +197,48 @@ pub struct HttpOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     http2_data_frame_budget: Option<NonZeroByteCount>,
+
+    /// # Minimum TLS version for outbound HTTPS
+    ///
+    /// Minimum TLS protocol version (`"1.2"` or `"1.3"`) for outbound HTTPS connections to
+    /// HTTP deployments and service discovery.
+    ///
+    /// Since v1.9.0
+    ///
+    /// Default: `"1.2"`
+    #[serde(default)]
+    pub tls_min_version: TlsVersion,
+
+    /// # Trusted CA certificate files for outbound HTTPS
+    ///
+    /// Paths to PEM-encoded CA certificates trusted for outbound HTTPS requests to HTTP
+    /// deployments and service discovery. Accepts a list in TOML or a comma-separated string
+    /// in environment variables. Combined with the operating system trust store unless
+    /// `tls-use-system-roots` is set to `false`.
+    ///
+    /// Since v1.9.0
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_pathbuf_or_list"
+    )]
+    pub tls_ca_files: Vec<PathBuf>,
+
+    /// # Include system root CA certificates
+    ///
+    /// Whether outbound HTTPS requests trust the operating system's root CA store in addition
+    /// to `tls-ca-files`. Set to `false` (together with at least one entry in `tls-ca-files`)
+    /// to override system roots completely.
+    ///
+    /// Since v1.9.0
+    ///
+    /// Default: `true`
+    #[serde(default = "default_tls_use_system_roots")]
+    pub tls_use_system_roots: bool,
+}
+
+fn default_tls_use_system_roots() -> bool {
+    true
 }
 
 impl Default for HttpOptions {
@@ -216,11 +261,23 @@ impl Default for HttpOptions {
             ),
             http2_max_frame_size: NonZeroByteCount::new(NonZeroUsize::new(16 * 1024).unwrap()),
             http2_data_frame_budget: None,
+            tls_min_version: TlsVersion::default(),
+            tls_ca_files: Vec::new(),
+            tls_use_system_roots: true,
         }
     }
 }
 
 impl HttpOptions {
+    pub fn validate_tls(&self) -> anyhow::Result<()> {
+        if !self.tls_use_system_roots && self.tls_ca_files.is_empty() {
+            anyhow::bail!(
+                "[worker.invoker] tls-use-system-roots is false but tls-ca-files is empty; \
+                 configure at least one CA file or leave tls-use-system-roots = true"
+            );
+        }
+        Ok(())
+    }
     pub fn initial_stream_window_size(&self) -> u32 {
         u32::try_from(self.http2_initial_stream_window_size.as_usize())
             .unwrap_or(u32::MAX)

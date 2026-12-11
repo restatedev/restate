@@ -114,7 +114,7 @@ impl ServiceClient {
         };
 
         Ok(Self::new(
-            HttpClient::from_options(&options.http),
+            HttpClient::from_options(&options.http)?,
             LambdaClient::from_options(
                 &options.lambda,
                 &options.http.http_keep_alive_options,
@@ -134,6 +134,8 @@ impl ServiceClient {
 pub enum BuildError {
     #[error("Failed to read request identity private key: {0}")]
     SigningPrivateKeyReadError(#[from] request_identity::v1::SigningPrivateKeyReadError),
+    #[error("Failed to configure outbound HTTP TLS: {0}")]
+    TlsConfig(String),
 }
 
 impl ServiceClient {

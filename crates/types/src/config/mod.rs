@@ -570,6 +570,13 @@ impl Configuration {
             .transpose()
             .map_err(|err| InvalidConfigurationError::Tls(err.to_string()))?;
 
+        self.worker
+            .invoker
+            .service_client
+            .http
+            .validate_tls()
+            .map_err(|err| InvalidConfigurationError::Tls(err.to_string()))?;
+
         validate_listener_tls(
             "ingress.tls",
             "ingress",

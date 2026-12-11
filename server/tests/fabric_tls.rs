@@ -107,6 +107,7 @@ fn configure_tls_nodes(
 
         *node.config_mut().common.fabric_tls_mut() = Some(FabricTlsOptions {
             mode,
+            min_version: restate_types::config::TlsVersion::default(),
             cert_file: cert_path,
             key_file: key_path,
             ca_files: vec![ca_path],

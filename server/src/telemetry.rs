@@ -39,14 +39,20 @@ impl Telemetry {
         if config.common.disable_telemetry {
             Self::Disabled
         } else {
-            let client = HttpClient::from_options(&config.worker.invoker.service_client.http);
-            let session_id = ulid::Ulid::generate().to_string();
-
-            Self::Enabled(Box::new(TelemetryEnabled {
-                client,
-                session_id,
-                start_time: Instant::now(),
-            }))
+            match HttpClient::from_options(&config.worker.invoker.service_client.http) {
+                Ok(client) => {
+                    let session_id = ulid::Ulid::generate().to_string();
+                    Self::Enabled(Box::new(TelemetryEnabled {
+                        client,
+                        session_id,
+                        start_time: Instant::now(),
+                    }))
+                }
+                Err(err) => {
+                    debug!(error = %err, "Failed to initialize telemetry HTTP client; disabling telemetry");
+                    Self::Disabled
+                }
+            }
         }
     }
 

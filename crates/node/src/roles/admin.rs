@@ -107,7 +107,7 @@ impl<T: TransportConnect> AdminRole<T> {
         } else {
             Some(HttpClient::from_options(
                 &config.worker.invoker.service_client.http,
-            ))
+            )?)
         };
 
         let listeners = address_book.take_listeners::<AdminPort>();

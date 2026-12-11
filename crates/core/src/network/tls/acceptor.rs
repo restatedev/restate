@@ -365,6 +365,7 @@ mod tests {
             allowed_subject_names: Vec::new(),
             refresh_interval: Duration::from_secs(60),
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            min_version: restate_types::config::TlsVersion::default(),
         };
         let (server, _reloader) = TlsServerConfig::from_spec(spec).unwrap();
         TcpTlsAcceptor::new(server, enforcement)
@@ -529,6 +530,7 @@ mod tests {
             allowed_subject_names: Vec::new(),
             refresh_interval: Duration::from_secs(60),
             alpn_protocols: vec![b"h2".to_vec()],
+            min_version: restate_types::config::TlsVersion::default(),
         };
         let (server, _) = TlsServerConfig::from_spec(spec).unwrap();
         assert!(TcpTlsAcceptor::from_mode(server.clone(), TlsMode::Off).is_none());

@@ -52,6 +52,7 @@ pin-project = { workspace = true }
 metrics = { workspace = true }
 ring = { version = "0.17.14" }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true }
@@ -73,6 +74,7 @@ criterion = { workspace = true, features = ["async_tokio"] }
 googletest = { workspace = true }
 google-cloud-gax = { version = "1.14.0" }
 hyper = { workspace = true, features = ["server"] }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = {workspace = true}
 

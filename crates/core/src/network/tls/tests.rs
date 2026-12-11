@@ -89,6 +89,7 @@ fn spec_for(
         allowed_subject_names,
         refresh_interval: Duration::from_secs(60),
         alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        min_version: restate_types::config::TlsVersion::default(),
     }
 }
 
@@ -305,6 +306,7 @@ async fn fabric_reloader_rotates_server_and_client_together() {
 
     let opts = FabricTlsOptions {
         mode: TlsMode::Require,
+        min_version: restate_types::config::TlsVersion::default(),
         cert_file: cert_path.clone(),
         key_file: key_path.clone(),
         ca_files: vec![ca_path.clone()],

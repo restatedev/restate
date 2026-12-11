@@ -27,10 +27,13 @@ use hyper::http::uri::PathAndQuery;
 use hyper::{HeaderMap, Method, Request, Response, Uri};
 use hyper_rustls::{ConfigBuilderExt, HttpsConnector};
 use hyper_util::client::legacy::connect::HttpConnector;
-use rustls::{ClientConfig, KeyLogFile};
+use rustls::{ClientConfig, KeyLogFile, RootCertStore};
 use tower::Layer;
 
-use restate_types::config::HttpOptions;
+use restate_core::network::tls::{crypto_provider, load_certs_from_file, protocol_versions};
+use restate_types::config::{HttpOptions, TlsVersion};
+
+use crate::BuildError;
 
 use crate::pool::conn::PermittedRecvStream;
 use crate::pool::tls::TlsConnector;
@@ -76,8 +79,52 @@ pub struct HttpClient {
     h2_pool: Pool<ProxyConnector<TlsConnector<TcpConnector>>>,
 }
 
+fn build_tls_client_config(options: &HttpOptions) -> Result<ClientConfig, BuildError> {
+    options
+        .validate_tls()
+        .map_err(|e| BuildError::TlsConfig(e.to_string()))?;
+
+    if options.tls_ca_files.is_empty()
+        && options.tls_use_system_roots
+        && options.tls_min_version == TlsVersion::V1_2
+    {
+        return Ok(TLS_CLIENT_CONFIG.clone());
+    }
+
+    let mut roots = RootCertStore::empty();
+    if options.tls_use_system_roots {
+        let native = rustls_native_certs::load_native_certs();
+        if native.certs.is_empty() && !native.errors.is_empty() {
+            return Err(BuildError::TlsConfig(format!(
+                "Failed to load system root certificates: {:?}",
+                native.errors
+            )));
+        }
+        let (_added, _ignored) = roots.add_parsable_certificates(native.certs);
+    }
+    for path in &options.tls_ca_files {
+        for cert in load_certs_from_file(path).map_err(|e| BuildError::TlsConfig(e.to_string()))? {
+            roots.add(cert).map_err(|err| {
+                BuildError::TlsConfig(format!(
+                    "Failed to add CA certificate from '{}': {err}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+
+    let mut config = ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_protocol_versions(protocol_versions(options.tls_min_version))
+        .expect("policy protocol versions are supported")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.key_log = Arc::new(KeyLogFile::new());
+    Ok(config)
+}
+
 impl HttpClient {
-    pub fn from_options(options: &HttpOptions) -> HttpClient {
+    pub fn from_options(options: &HttpOptions) -> Result<HttpClient, BuildError> {
+        let tls_config = build_tls_client_config(options)?;
         let mut builder =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::default());
         builder.timer(hyper_util::rt::TokioTimer::default());
@@ -113,25 +160,23 @@ impl HttpClient {
         http_connector.set_connect_timeout(Some(options.connect_timeout.into()));
 
         let https_alpn_connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(TLS_CLIENT_CONFIG.clone())
+            .with_tls_config(tls_config.clone())
             .https_or_http()
             .enable_http1()
             .enable_http2()
             .wrap_connector(http_connector.clone());
 
         let https_h1_connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(TLS_CLIENT_CONFIG.clone())
+            .with_tls_config(tls_config.clone())
             .https_or_http()
             .enable_http1()
             .wrap_connector(http_connector.clone());
 
         let h2_pool = {
             // Use the connect_timeout as tls handshake timeout should be okay
-            let connector = pool::tls::TlsConnectorLayer::new(
-                TLS_CLIENT_CONFIG.clone(),
-                options.connect_timeout.into(),
-            )
-            .layer(pool::TcpConnector::new(options.connect_timeout.into()));
+            let connector =
+                pool::tls::TlsConnectorLayer::new(tls_config, options.connect_timeout.into())
+                    .layer(pool::TcpConnector::new(options.connect_timeout.into()));
 
             let connector = ProxyConnector::new(
                 options.http_proxy.clone(),
@@ -169,7 +214,7 @@ impl HttpClient {
             builder.build(connector)
         };
 
-        HttpClient {
+        Ok(HttpClient {
             alpn_client: builder.clone().build::<_, BoxBody>(ProxyConnector::new(
                 options.http_proxy.clone(),
                 options.no_proxy.clone(),
@@ -181,7 +226,7 @@ impl HttpClient {
                 https_h1_connector,
             )),
             h2_pool,
-        }
+        })
     }
 
     fn build_request<B>(
@@ -500,7 +545,17 @@ impl fmt::Display for FormatHyperError<'_> {
 
 #[cfg(test)]
 mod tls_tests {
-    use super::TLS_CLIENT_CONFIG;
+    use std::sync::Arc;
+
+    use rustls::pki_types::ServerName;
+    use rustls::{
+        ClientConnection, ConnectionCommon, ProtocolVersion, ServerConfig, ServerConnection,
+    };
+
+    use restate_core::network::tls::{crypto_provider, protocol_versions};
+    use restate_types::config::{HttpOptions, TlsVersion};
+
+    use super::{TLS_CLIENT_CONFIG, build_tls_client_config};
 
     /// A rustls client sends a key share only for its first group, so this decides whether calls
     /// to deployments and through Restate Cloud tunnels use post-quantum key exchange.
@@ -510,5 +565,109 @@ mod tls_tests {
             TLS_CLIENT_CONFIG.crypto_provider().kx_groups[0].name(),
             rustls::NamedGroup::X25519MLKEM768
         );
+    }
+
+    fn run_handshake(
+        client_config: rustls::ClientConfig,
+        server_config: ServerConfig,
+    ) -> Result<Option<ProtocolVersion>, rustls::Error> {
+        let mut client = ClientConnection::new(
+            Arc::new(client_config),
+            ServerName::try_from("localhost").unwrap(),
+        )?;
+        let mut server = ServerConnection::new(Arc::new(server_config))?;
+        fn transfer(
+            from: &mut ConnectionCommon<impl rustls::SideData>,
+            to: &mut ConnectionCommon<impl rustls::SideData>,
+        ) -> Result<(), rustls::Error> {
+            let mut buf = Vec::new();
+            while from.wants_write() {
+                from.write_tls(&mut buf).unwrap();
+            }
+            let mut slice = buf.as_slice();
+            while !slice.is_empty() {
+                to.read_tls(&mut slice).unwrap();
+            }
+            to.process_new_packets()?;
+            Ok(())
+        }
+        for _ in 0..16 {
+            transfer(&mut client, &mut server)?;
+            transfer(&mut server, &mut client)?;
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok(client.protocol_version());
+            }
+        }
+        panic!("handshake stalled");
+    }
+
+    #[test]
+    fn outbound_http_options_custom_ca_and_min_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_ca_and_leaf = |name: &str| {
+            let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            let ca_key = rcgen::KeyPair::generate().unwrap();
+            let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
+            let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            let leaf_key = rcgen::KeyPair::generate().unwrap();
+            let leaf = leaf_params.signed_by(&leaf_key, &ca).unwrap();
+            (
+                ca.pem(),
+                leaf.der().clone(),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+                ),
+            )
+        };
+
+        let (ca_a_pem, leaf_a, key_a) = make_ca_and_leaf("ca-a");
+        let (_ca_b_pem, leaf_b, key_b) = make_ca_and_leaf("ca-b");
+        let ca_a_path = dir.path().join("ca-a.pem");
+        std::fs::write(&ca_a_path, ca_a_pem).unwrap();
+
+        // tls_use_system_roots = false with empty tls_ca_files is rejected upfront.
+        let mut empty = HttpOptions::default();
+        empty.tls_use_system_roots = false;
+        assert!(build_tls_client_config(&empty).is_err());
+
+        // Custom CA override trusts server A and rejects server B.
+        let mut opts = HttpOptions::default();
+        opts.tls_ca_files = vec![ca_a_path];
+        opts.tls_use_system_roots = false;
+        opts.tls_min_version = TlsVersion::V1_3;
+        let client_cfg = build_tls_client_config(&opts).unwrap();
+
+        let server_a = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(protocol_versions(TlsVersion::V1_2))
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_a.clone()], key_a.clone_key())
+            .unwrap();
+        assert_eq!(
+            run_handshake(client_cfg.clone(), server_a).unwrap(),
+            Some(ProtocolVersion::TLSv1_3)
+        );
+
+        // Server signed by untrusted CA B fails.
+        let server_b = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(protocol_versions(TlsVersion::V1_3))
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_b], key_b)
+            .unwrap();
+        assert!(run_handshake(client_cfg.clone(), server_b).is_err());
+
+        // TLS 1.2-only server signed by trusted CA A is rejected when tls_min_version is 1.3.
+        let tls12_server_a = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_a], key_a)
+            .unwrap();
+        assert!(run_handshake(client_cfg, tls12_server_a).is_err());
     }
 }
