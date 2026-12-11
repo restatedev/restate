@@ -559,7 +559,92 @@ impl Configuration {
             .validate_upload_sizes()
             .map_err(InvalidConfigurationError::InvalidSnapshotUploadSizes)?;
 
+        self.validate_tls()?;
         self.validate_advertised_addresses()
+    }
+
+    fn validate_tls(&self) -> Result<(), InvalidConfigurationError> {
+        self.common
+            .fabric_tls()
+            .map(FabricTlsOptions::validate)
+            .transpose()
+            .map_err(|err| InvalidConfigurationError::Tls(err.to_string()))?;
+
+        let ingress_tls = self
+            .ingress
+            .tls
+            .resolve("ingress.tls", self.common.raw_tls())
+            .map_err(|err| InvalidConfigurationError::Tls(err.to_string()))?;
+        if let Some(tls) = ingress_tls.filter(|tls| tls.mode == TlsMode::Require) {
+            if self.ingress.ingress_listener_options().listen_mode() == ListenMode::Unix {
+                return Err(InvalidConfigurationError::Tls(
+                    "[ingress.tls] TLS mode is 'require' but the ingress listener only listens on \
+                     unix sockets. TLS is not supported for unix sockets."
+                        .to_owned(),
+                ));
+            }
+            for (key, address) in [
+                (
+                    "ingress.advertised-address",
+                    self.ingress
+                        .ingress_listener_options()
+                        .configured_advertised_address(),
+                ),
+                (
+                    "ingress.advertised-ingress-endpoint",
+                    self.ingress.advertised_ingress_endpoint.as_ref(),
+                ),
+            ] {
+                if let Some(address) = address {
+                    tls.validate_advertised_address(address).map_err(|err| {
+                        InvalidConfigurationError::AdvertisedAddress {
+                            key,
+                            address: address.to_string(),
+                            reason: err.to_string(),
+                        }
+                    })?;
+                }
+            }
+        }
+
+        let admin_tls = self
+            .admin
+            .tls
+            .resolve("admin.tls", self.common.raw_tls())
+            .map_err(|err| InvalidConfigurationError::Tls(err.to_string()))?;
+        if let Some(tls) = admin_tls.filter(|tls| tls.mode == TlsMode::Require) {
+            if self.admin.admin_listener_options().listen_mode() == ListenMode::Unix {
+                return Err(InvalidConfigurationError::Tls(
+                    "[admin.tls] TLS mode is 'require' but the admin listener only listens on unix \
+                     sockets. TLS is not supported for unix sockets."
+                        .to_owned(),
+                ));
+            }
+            for (key, address) in [
+                (
+                    "admin.advertised-address",
+                    self.admin
+                        .admin_listener_options()
+                        .configured_advertised_address(),
+                ),
+                (
+                    "admin.advertised-admin-endpoint",
+                    self.admin.advertised_admin_endpoint.as_ref(),
+                ),
+            ] {
+                if let Some(address) = address {
+                    tls.validate_advertised_address(address).map_err(|err| {
+                        InvalidConfigurationError::AdvertisedAddress {
+                            key,
+                            address: address.to_string(),
+                            reason: err.to_string(),
+                        }
+                    })?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Checks the advertised addresses set in the configuration. Inferred addresses are always
@@ -735,6 +820,8 @@ pub enum InvalidConfigurationError {
     },
     #[error("invalid [worker.snapshots] setting: {0}")]
     InvalidSnapshotUploadSizes(String),
+    #[error("invalid TLS configuration: {0}")]
+    Tls(String),
     #[error("invalid {key}: {reason}")]
     AdvertisedAddressList { key: &'static str, reason: String },
 }

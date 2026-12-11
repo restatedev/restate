@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use arc_swap::ArcSwapOption;
 use enumset::EnumSet;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
@@ -54,7 +54,7 @@ use restate_metadata_server_grpc::grpc::{
 };
 use restate_metadata_store::protobuf::metadata_proxy_svc::client::MetadataStoreProxy;
 use restate_metadata_store::{MetadataStoreClient, ReadError};
-use restate_types::config::InvalidConfigurationError;
+use restate_types::config::{InvalidConfigurationError, ResolvedServerTlsOptions};
 use restate_types::logs::metadata::ProviderConfiguration;
 use restate_types::net::address::{
     AdminPort, AdvertisedAddress, ControlPort, FabricPort, HttpIngressPort, ListenerPort,
@@ -716,6 +716,7 @@ impl StartedNode {
     async fn probe_health<P: ListenerPort>(
         address: &AdvertisedAddress<P>,
         relative_url: &str,
+        tls: Option<&ResolvedServerTlsOptions>,
     ) -> bool {
         let address = match address.clone().into_address() {
             Ok(address) => address,
@@ -739,7 +740,18 @@ impl StartedNode {
             }
 
             PeerNetAddress::Http(base_url) => {
-                reqwest::Client::builder()
+                let builder = if base_url.scheme_str() == Some("https") {
+                    match Self::https_client(tls) {
+                        Ok(builder) => builder,
+                        Err(err) => {
+                            warn!("Failed to build TLS health probe client: {err}");
+                            return false;
+                        }
+                    }
+                } else {
+                    reqwest::Client::builder()
+                };
+                builder
                     .build()
                     .unwrap()
                     .get(format!("{base_url}/{relative_url}"))
@@ -755,12 +767,49 @@ impl StartedNode {
         }
     }
 
+    /// Builds a client that trusts the listener's CA and its leaf certificate, and presents a
+    /// client identity when mTLS is on.
+    fn https_client(
+        tls: Option<&ResolvedServerTlsOptions>,
+    ) -> Result<reqwest::ClientBuilder, anyhow::Error> {
+        let mut builder = reqwest::Client::builder();
+        let Some(tls) = tls else {
+            return Ok(builder);
+        };
+        // Always trust the listener's own certificate, in addition to its CA. Test nodes may use a
+        // separate CA for client authentication, and the server leaf must still be trusted here.
+        for root_file in tls.ca_files.iter().chain(std::iter::once(&tls.cert_file)) {
+            let pem = std::fs::read(root_file)
+                .with_context(|| format!("reading TLS root {}", root_file.display()))?;
+            for certificate in reqwest::Certificate::from_pem_bundle(&pem)? {
+                builder = builder.add_root_certificate(certificate);
+            }
+        }
+        if tls.require_client_auth {
+            let mut pem = std::fs::read(&tls.cert_file)
+                .with_context(|| format!("reading certificate {}", tls.cert_file.display()))?;
+            pem.extend(
+                std::fs::read(&tls.key_file)
+                    .with_context(|| format!("reading key {}", tls.key_file.display()))?,
+            );
+            builder = builder.identity(reqwest::Identity::from_pem(&pem)?);
+        }
+        Ok(builder)
+    }
+
     /// Check to see if the admin address is healthy. Returns false if this node has no admin role.
     pub async fn admin_healthy(&self) -> bool {
         let Some(address) = self.admin_address() else {
             return false;
         };
-        Self::probe_health(address, "health").await
+        let tls = self
+            .config()
+            .admin
+            .tls
+            .resolve("admin.tls", self.config().common.raw_tls())
+            .ok()
+            .flatten();
+        Self::probe_health(address, "health", tls.as_ref()).await
     }
 
     /// Check to see if the ingress address is healthy. Returns false if this node has no ingress role.
@@ -768,7 +817,14 @@ impl StartedNode {
         let Some(address) = self.ingress_address() else {
             return false;
         };
-        Self::probe_health(address, "restate/health").await
+        let tls = self
+            .config()
+            .ingress
+            .tls
+            .resolve("ingress.tls", self.config().common.raw_tls())
+            .ok()
+            .flatten();
+        Self::probe_health(address, "restate/health", tls.as_ref()).await
     }
 
     /// Check to see if the logserver is provisioned.

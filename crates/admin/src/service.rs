@@ -22,6 +22,7 @@ use tracing::{Span, debug, info, info_span};
 
 use restate_admin_rest_model::version::AdminApiVersion;
 use restate_core::network::misdirected_requests::MisdirectedRequestsLayer;
+use restate_core::network::net_util::ListenerTls;
 use restate_core::network::{TransportConnect, net_util};
 use restate_core::{MetadataWriter, TaskCenter, TaskKind};
 use restate_ingestion_client::IngestionClient;
@@ -61,6 +62,7 @@ pub struct AdminService<Metadata, Discovery, Telemetry, Invocations, Transport> 
     metadata_client: MetadataStoreClient,
     rule_book_observer: Option<Arc<dyn RuleBookObserver>>,
     replica_sets: PartitionReplicaSetStates,
+    tls: Option<ListenerTls>,
 }
 
 impl<Invocations, Transport>
@@ -97,7 +99,12 @@ where
             metadata_client,
             rule_book_observer: None,
             replica_sets: PartitionReplicaSetStates::default(),
+            tls: None,
         }
+    }
+
+    pub fn with_tls(self, tls: Option<ListenerTls>) -> Self {
+        Self { tls, ..self }
     }
 
     /// The partitions' replica sets as this node observes them. The index catalog
@@ -265,7 +272,7 @@ where
             TaskCenter::with_current(|tc| opts.advertised_address(tc.address_book()))
         );
 
-        net_util::run_hyper_server(self.listeners, service, || (), None)
+        net_util::run_hyper_server(self.listeners, service, || (), self.tls)
             .await
             .map_err(Into::into)
     }

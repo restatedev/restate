@@ -8,6 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use restate_core::network::net_util::ListenerTls;
 use restate_core::network::{Networking, TransportConnect};
 use restate_core::partitions::PartitionRouting;
 use restate_core::{TaskCenter, TaskKind};
@@ -44,6 +45,7 @@ impl<T: TransportConnect> IngressRole<T> {
         schema: Live<Schema>,
         partition_table: Live<PartitionTable>,
         partition_routing: PartitionRouting,
+        tls: Option<ListenerTls>,
     ) -> Self {
         let dispatcher = InvocationClientRequestDispatcher::new(PartitionProcessorRpcClient::new(
             networking,
@@ -57,7 +59,8 @@ impl<T: TransportConnect> IngressRole<T> {
             dispatcher,
             schema,
             health,
-        );
+        )
+        .with_tls(tls);
 
         Self { ingress_http }
     }

@@ -10,6 +10,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use codederror::CodedError;
@@ -32,6 +33,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{Span, debug, info, info_span, instrument};
 
 use restate_core::network::misdirected_requests::MisdirectedRequestsLayer;
+use restate_core::network::net_util::{ListenerTls, negotiate_tcp_transport};
 use restate_core::network::{TransportConnect, hyper_error_status};
 use restate_core::{TaskCenter, TaskCenterFutureExt, cancellation_token, task_center};
 use restate_ingestion_client::IngestionClient;
@@ -66,6 +68,7 @@ pub struct HyperServerIngress<T, Schemas, Dispatcher> {
     // Parameters to build the layers
     schemas: Live<Schemas>,
     dispatcher: Dispatcher,
+    tls: Option<ListenerTls>,
 
     health: HealthStatus<IngressStatus>,
 }
@@ -130,8 +133,13 @@ where
             ingress_options,
             schemas,
             dispatcher,
+            tls: None,
             health,
         }
+    }
+
+    pub fn with_tls(self, tls: Option<ListenerTls>) -> Self {
+        Self { tls, ..self }
     }
 
     #[instrument(
@@ -147,6 +155,7 @@ where
             mut ingress_options,
             schemas,
             dispatcher,
+            tls,
             health,
         } = self;
 
@@ -282,7 +291,14 @@ where
             Span::current().record("server.address", socket_addr.ip().to_string());
             Span::current().record("server.port", socket_addr.port());
         }
-        info!("Ingress HTTP listening");
+        if let Some(tls) = &tls {
+            info!(
+                mode = ?tls.mode(),
+                "Ingress HTTP listening with TLS enabled"
+            );
+        } else {
+            info!("Ingress HTTP listening");
+        }
         health.update(IngressStatus::Ready);
 
         let mut inflight = TaskTracker::default();
@@ -298,13 +314,14 @@ where
                     let options = ingress_options.live_load();
                     match stream {
                         Either::Left(tcp_stream) => {
-                            Self::handle_connection(
+                            Self::handle_tcp_connection(
                                 tcp_stream,
                                 peer_addr,
                                 service.clone(),
                                 options,
                                 shutdown.child_token(),
                                 force_shutdown.child_token(),
+                                tls.clone(),
                                 &mut inflight,
                             )?;
                         }
@@ -361,7 +378,128 @@ where
     ) -> anyhow::Result<()>
     where
         S: AsyncWrite + AsyncRead + Unpin + Send + 'static,
-        F: Send,
+        F: Send + 'static,
+        B: http_body::Body + Send + 'static,
+        <B as http_body::Body>::Data: Send + 'static,
+        <B as http_body::Body>::Error: Into<GenericError>,
+        H: tower::Service<
+                Request<Incoming>,
+                Response = Response<B>,
+                Error = Infallible,
+                Future = F,
+            > + Clone
+            + Send
+            + 'static,
+    {
+        // Copied out before the spawn so the connection task only captures scalars instead of
+        // cloning the whole options struct per connection.
+        let http2_max_concurrent_streams = ingress_options.http2_max_concurrent_streams();
+        let keep_alive_interval = ingress_options.http2_keep_alive_interval();
+        let keep_alive_timeout = ingress_options.http2_keep_alive_timeout();
+        let tracker = inflight.clone();
+
+        inflight.spawn(
+            Self::serve_connection(
+                stream,
+                remote_peer,
+                handler,
+                http2_max_concurrent_streams,
+                keep_alive_interval,
+                keep_alive_timeout,
+                drain,
+                force_shutdown,
+                tracker,
+            )
+            .in_current_tc(),
+        );
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_tcp_connection<H, F, B>(
+        tcp_stream: tokio::net::TcpStream,
+        remote_peer: SocketAddress,
+        handler: H,
+        ingress_options: &IngressOptions,
+        drain: CancellationToken,
+        force_shutdown: CancellationToken,
+        tls: Option<ListenerTls>,
+        inflight: &mut TaskTracker,
+    ) -> anyhow::Result<()>
+    where
+        F: Send + 'static,
+        B: http_body::Body + Send + 'static,
+        <B as http_body::Body>::Data: Send + 'static,
+        <B as http_body::Body>::Error: Into<GenericError>,
+        H: tower::Service<
+                Request<Incoming>,
+                Response = Response<B>,
+                Error = Infallible,
+                Future = F,
+            > + Clone
+            + Send
+            + 'static,
+    {
+        let http2_max_concurrent_streams = ingress_options.http2_max_concurrent_streams();
+        let keep_alive_interval = ingress_options.http2_keep_alive_interval();
+        let keep_alive_timeout = ingress_options.http2_keep_alive_timeout();
+        let tracker = inflight.clone();
+
+        inflight.spawn(
+            async move {
+                let cancel = async {
+                    tokio::select! {
+                        _ = drain.cancelled() => {}
+                        _ = force_shutdown.cancelled() => {}
+                    }
+                };
+                let stream = match negotiate_tcp_transport(tcp_stream, tls.as_ref(), cancel).await {
+                    Ok(Some(stream)) => stream,
+                    // Cancelled mid-negotiation or peer went away; nothing to serve.
+                    Ok(None) => return,
+                    Err(err) => {
+                        debug!("TCP transport negotiation failed: {err}");
+                        return;
+                    }
+                };
+                // Draining may have started while sniffing/handshaking.
+                if drain.is_cancelled() || force_shutdown.is_cancelled() {
+                    return;
+                }
+                Self::serve_connection(
+                    stream,
+                    remote_peer,
+                    handler,
+                    http2_max_concurrent_streams,
+                    keep_alive_interval,
+                    keep_alive_timeout,
+                    drain,
+                    force_shutdown,
+                    tracker,
+                )
+                .await
+            }
+            .in_current_tc(),
+        );
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_connection<S, H, F, B>(
+        stream: S,
+        remote_peer: SocketAddress,
+        handler: H,
+        http2_max_concurrent_streams: Option<NonZeroU32>,
+        keep_alive_interval: Option<Duration>,
+        keep_alive_timeout: Duration,
+        drain: CancellationToken,
+        force_shutdown: CancellationToken,
+        inflight: TaskTracker,
+    ) where
+        S: AsyncWrite + AsyncRead + Unpin + Send + 'static,
+        F: Send + 'static,
         B: http_body::Body + Send + 'static,
         <B as http_body::Body>::Data: Send + 'static,
         <B as http_body::Body>::Error: Into<GenericError>,
@@ -391,64 +529,56 @@ where
             force_shutdown.clone(),
         );
 
-        // Copied out before the spawn so the connection task only captures scalars instead of
-        // cloning the whole options struct per connection.
-        let http2_max_concurrent_streams = ingress_options.http2_max_concurrent_streams();
-        let keep_alive_interval = ingress_options.http2_keep_alive_interval();
-        let keep_alive_timeout = ingress_options.http2_keep_alive_timeout();
+        let mut auto_connection = auto::Builder::new(tc_executor);
+        auto_connection
+            .http2()
+            // hyper panics on keep-alive without a timer
+            .timer(hyper_util::rt::TokioTimer::default())
+            .adaptive_window(true)
+            .keep_alive_interval(keep_alive_interval)
+            .keep_alive_timeout(keep_alive_timeout);
 
-        // Spawn a tokio task to serve the connection
-        inflight.spawn(async move {
-            let mut auto_connection = auto::Builder::new(tc_executor);
+        if let Some(max_concurrent_streams) = http2_max_concurrent_streams {
             auto_connection
                 .http2()
-                // hyper panics on keep-alive without a timer
-                .timer(hyper_util::rt::TokioTimer::default())
-                .adaptive_window(true)
-                .keep_alive_interval(keep_alive_interval)
-                .keep_alive_timeout(keep_alive_timeout);
+                .max_concurrent_streams(max_concurrent_streams.get());
+        }
+        let mut serve_connection_fut =
+            std::pin::pin!(auto_connection.serve_connection(io, handler));
 
-            if let Some(max_concurrent_streams) = http2_max_concurrent_streams {
-                auto_connection
-                    .http2()
-                    .max_concurrent_streams(max_concurrent_streams.get());
-            }
-            let mut serve_connection_fut =
-                std::pin::pin!(auto_connection.serve_connection(io, handler));
-
-            let mut draining = false;
-            loop {
-                tokio::select! {
-                    res = &mut serve_connection_fut => {
-                        match res {
-                            Ok(()) => {
-                                counter!(HTTP_CONNECTION_DROPPED, "status" => "success").increment(1);
-                                break;
-                            },
-                            Err(err) => {
-                                if let Some(hyper_error) = err.downcast_ref::<hyper::Error>() {
-                                    let status = hyper_error_status(hyper_error);
-                                    counter!(HTTP_CONNECTION_DROPPED, "status" => status).increment(1);
-                                    debug!("Connection dropped: status={status}, err={hyper_error:?}");
-                                } else {
-                                    counter!(HTTP_CONNECTION_DROPPED, "status" => "server-error").increment(1);
-                                    debug!("Error when serving the connection: {:?}", err);
-                                }
-                                break;
+        let mut draining = false;
+        loop {
+            tokio::select! {
+                res = &mut serve_connection_fut => {
+                    match res {
+                        Ok(()) => {
+                            counter!(HTTP_CONNECTION_DROPPED, "status" => "success").increment(1);
+                            break;
+                        },
+                        Err(err) => {
+                            if let Some(hyper_error) = err.downcast_ref::<hyper::Error>() {
+                                let status = hyper_error_status(hyper_error);
+                                counter!(HTTP_CONNECTION_DROPPED, "status" => status).increment(1);
+                                debug!("Connection dropped: status={status}, err={hyper_error:?}");
+                            } else {
+                                counter!(HTTP_CONNECTION_DROPPED, "status" => "server-error").increment(1);
+                                debug!("Error when serving the connection: {:?}", err);
                             }
+                            break;
                         }
                     }
-                    _ = drain.cancelled(), if !draining => {
-                        // Ask clients to not send any more requests on this connection
-                        serve_connection_fut.as_mut().graceful_shutdown();
-                        draining = true;
-                    }
-                    _ = force_shutdown.cancelled() => { break; }
+                }
+                _ = drain.cancelled(), if !draining => {
+                    // Ask clients to not send any more requests on this connection
+                    serve_connection_fut.as_mut().graceful_shutdown();
+                    draining = true;
+                }
+                _ = force_shutdown.cancelled() => {
+                    counter!(HTTP_CONNECTION_DROPPED, "status" => "force-shutdown").increment(1);
+                    break;
                 }
             }
-        }.in_current_tc());
-
-        Ok(())
+        }
     }
 }
 
@@ -518,8 +648,13 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixStream;
+    use tokio::net::{TcpStream, UnixStream};
     use tracing_test::traced_test;
+
+    use restate_core::network::tls::{ServerTlsSpec, TlsServerConfig};
+    use restate_types::config::{Configuration, TlsMode};
+    use restate_types::net::listener::AddressBook as TestAddressBook;
+    use rustls::pki_types::ServerName;
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct GreetingRequest {
@@ -673,11 +808,273 @@ mod tests {
         }
     }
 
+    fn test_listener_tls(
+        dir: &std::path::Path,
+        mode: TlsMode,
+    ) -> (ListenerTls, rcgen::Certificate) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_path = dir.join("ingress.crt");
+        let key_path = dir.join("ingress.key");
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let spec = ServerTlsSpec {
+            listener: "ingress",
+            cert_file: cert_path,
+            key_file: key_path,
+            ca_files: Vec::new(),
+            require_client_auth: false,
+            allowed_subject_names: Vec::new(),
+            refresh_interval: Duration::from_secs(60),
+            alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        };
+        (
+            ListenerTls::new(TlsServerConfig::from_spec(&spec).unwrap(), mode, "ingress"),
+            cert,
+        )
+    }
+
+    async fn tcp_listeners() -> Listeners<HttpIngressPort> {
+        let dir = restate_test_util::tempdir().unwrap();
+        let mut json = serde_json::to_value(Configuration::default()).unwrap();
+        json["listen-mode"] = serde_json::json!("tcp");
+        json["use-random-ports"] = serde_json::json!(true);
+        json["ingress"]["listen-mode"] = serde_json::json!("tcp");
+        json["ingress"]["use-random-ports"] = serde_json::json!(true);
+        json["admin"]["listen-mode"] = serde_json::json!("tcp");
+        json["admin"]["use-random-ports"] = serde_json::json!(true);
+        let config: Configuration = serde_json::from_value(json).unwrap();
+        let mut book = TestAddressBook::new(dir.path().to_owned());
+        book.bind_from_config(&config).await.unwrap();
+        book.take_listeners::<HttpIngressPort>()
+    }
+
+    const GET_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    async fn first_response_line<S: AsyncReadExt + Unpin>(stream: &mut S) -> Option<String> {
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+        match read {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => None,
+            Ok(Ok(n)) => Some(String::from_utf8_lossy(&buf[..n]).into_owned()),
+        }
+    }
+
+    /// A rejecting listener must close, reset, or send a TLS alert promptly; a timeout is a failure.
+    async fn assert_rejected_promptly<S: AsyncReadExt + Unpin>(stream: &mut S) {
+        let mut buf = [0u8; 64];
+        match tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await {
+            Err(_) => panic!("listener neither rejected nor closed the plaintext connection"),
+            Ok(Err(_)) | Ok(Ok(0)) => {}
+            Ok(Ok(n)) => {
+                let response = String::from_utf8_lossy(&buf[..n]);
+                assert!(!response.starts_with("HTTP/"), "{response:?}");
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestMetrics {
+        counters: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    }
+
+    struct TestCounter {
+        name: String,
+        counters: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    }
+
+    impl TestMetrics {
+        fn install() -> Self {
+            let metrics = Self::default();
+            metrics::set_global_recorder(metrics.clone()).unwrap();
+            metrics
+        }
+
+        fn value(&self, name: &str) -> u64 {
+            self.counters
+                .lock()
+                .unwrap()
+                .get(name)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl metrics::CounterFn for TestCounter {
+        fn increment(&self, value: u64) {
+            *self
+                .counters
+                .lock()
+                .unwrap()
+                .entry(self.name.clone())
+                .or_default() += value;
+        }
+
+        fn absolute(&self, value: u64) {
+            self.counters
+                .lock()
+                .unwrap()
+                .insert(self.name.clone(), value);
+        }
+    }
+
+    impl metrics::Recorder for TestMetrics {
+        fn describe_counter(
+            &self,
+            _key: metrics::KeyName,
+            _unit: Option<metrics::Unit>,
+            _description: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_gauge(
+            &self,
+            _key: metrics::KeyName,
+            _unit: Option<metrics::Unit>,
+            _description: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_histogram(
+            &self,
+            _key: metrics::KeyName,
+            _unit: Option<metrics::Unit>,
+            _description: metrics::SharedString,
+        ) {
+        }
+
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::from_arc(Arc::new(TestCounter {
+                name: key.name().to_owned(),
+                counters: self.counters.clone(),
+            }))
+        }
+
+        fn register_gauge(
+            &self,
+            _key: &metrics::Key,
+            _metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+
+        fn register_histogram(
+            &self,
+            _key: &metrics::Key,
+            _metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    #[restate_core::test]
+    async fn tls_allow_accepts_tls_and_plaintext_and_survives_early_eof() {
+        let dir = restate_test_util::tempdir().unwrap();
+        let (tls, cert) = test_listener_tls(dir.path(), TlsMode::Allow);
+        let listeners = tcp_listeners().await;
+        let address = listeners.tcp_address().unwrap();
+        bootstrap_test_with_tls(
+            listeners,
+            MockRequestDispatcher::default(),
+            IngressOptions::default(),
+            Some(tls),
+        )
+        .await;
+
+        // An early EOF during negotiation must not wedge or count a connection.
+        drop(TcpStream::connect(address).await.unwrap());
+
+        let mut plaintext = TcpStream::connect(address).await.unwrap();
+        plaintext.write_all(GET_REQUEST).await.unwrap();
+        let line = first_response_line(&mut plaintext).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1"), "{line}");
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let mut tls_stream = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls_stream.write_all(GET_REQUEST).await.unwrap();
+        let line = first_response_line(&mut tls_stream).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1"), "{line}");
+    }
+
+    #[restate_core::test]
+    async fn tls_require_rejects_plaintext() {
+        let dir = restate_test_util::tempdir().unwrap();
+        let (tls, _) = test_listener_tls(dir.path(), TlsMode::Require);
+        let listeners = tcp_listeners().await;
+        let address = listeners.tcp_address().unwrap();
+        bootstrap_test_with_tls(
+            listeners,
+            MockRequestDispatcher::default(),
+            IngressOptions::default(),
+            Some(tls),
+        )
+        .await;
+
+        let mut plaintext = TcpStream::connect(address).await.unwrap();
+        plaintext.write_all(GET_REQUEST).await.unwrap();
+        assert_rejected_promptly(&mut plaintext).await;
+    }
+
+    #[restate_core::test]
+    async fn tls_stalled_negotiation_exits_on_shutdown_without_created_counter() {
+        let metrics = TestMetrics::install();
+        let dir = restate_test_util::tempdir().unwrap();
+        let (tls, _) = test_listener_tls(dir.path(), TlsMode::Require);
+        let listeners = tcp_listeners().await;
+        let address = listeners.tcp_address().unwrap();
+        let task = bootstrap_test_with_tls(
+            listeners,
+            MockRequestDispatcher::default(),
+            IngressOptions::default(),
+            Some(tls),
+        )
+        .await;
+
+        // EOF before the first byte must not count a connection.
+        drop(TcpStream::connect(address).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(metrics.value(HTTP_CONNECTION_CREATED), 0);
+
+        // A connection that stalls mid-negotiation must observe shutdown promptly.
+        let _stalled = TcpStream::connect(address).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let handle = TaskCenter::cancel_task(task).expect("ingress task is running");
+        tokio::time::timeout(Duration::from_secs(1), handle.cancel_and_wait())
+            .await
+            .expect("stalled TLS negotiation must exit promptly on shutdown")
+            .expect("ingress task completes");
+        assert_eq!(metrics.value(HTTP_CONNECTION_CREATED), 0);
+    }
+
     async fn bootstrap_test(
         listeners: Listeners<HttpIngressPort>,
         mock_request_dispatcher: MockRequestDispatcher,
         ingress_options: IngressOptions,
     ) {
+        bootstrap_test_with_tls(listeners, mock_request_dispatcher, ingress_options, None).await;
+    }
+
+    async fn bootstrap_test_with_tls(
+        listeners: Listeners<HttpIngressPort>,
+        mock_request_dispatcher: MockRequestDispatcher,
+        ingress_options: IngressOptions,
+        tls: Option<ListenerTls>,
+    ) -> restate_core::TaskId {
         let env = TestCoreEnv::create_with_single_node(1, 1).await;
         let health = Health::default();
 
@@ -700,7 +1097,8 @@ mod tests {
             Live::from_value(mock_schemas()),
             Arc::new(mock_request_dispatcher),
             health.ingress_status(),
-        );
-        TaskCenter::spawn(TaskKind::SystemService, "ingress", ingress.run()).unwrap();
+        )
+        .with_tls(tls);
+        TaskCenter::spawn(TaskKind::SystemService, "ingress", ingress.run()).unwrap()
     }
 }
