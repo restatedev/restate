@@ -56,10 +56,6 @@ pub struct AddressBook {
     data_dir: PathBuf,
     bound_addr: HashMap<std::any::TypeId, AddressesErased, BuildHasherDefault<IdHasher>>,
     listeners: HashMap<std::any::TypeId, ListenersErased, BuildHasherDefault<IdHasher>>,
-    /// Whether the fabric port is served with TLS ([`tls`] is configured).
-    /// Captured at bind time so advertised fabric addresses carry
-    /// the `https://` scheme without every caller threading the flag through.
-    fabric_tls_mode: TlsMode,
 }
 
 impl AddressBook {
@@ -68,7 +64,6 @@ impl AddressBook {
             data_dir,
             listeners: HashMap::with_hasher(BuildHasherDefault::new()),
             bound_addr: HashMap::with_hasher(BuildHasherDefault::new()),
-            fabric_tls_mode: TlsMode::Off,
         }
     }
 
@@ -98,21 +93,32 @@ impl AddressBook {
         for role in roles {
             match role {
                 Role::HttpIngress => {
-                    self.bind(config.ingress.ingress_listener_options(), &mut listenfd)
-                        .await?;
+                    self.bind(
+                        config.ingress.ingress_listener_options(),
+                        config.ingress.tls.mode,
+                        &mut listenfd,
+                    )
+                    .await?;
                 }
                 Role::Admin => {
-                    self.bind(config.admin.admin_listener_options(), &mut listenfd)
-                        .await?;
+                    self.bind(
+                        config.admin.admin_listener_options(),
+                        config.admin.tls.mode,
+                        &mut listenfd,
+                    )
+                    .await?;
                 }
                 _ => {}
             }
         }
 
         // Message Fabric
-        self.bind(config.common.fabric_listener_options(), &mut listenfd)
-            .await?;
-        self.fabric_tls_mode = config.common.fabric_tls_mode();
+        self.bind(
+            config.common.fabric_listener_options(),
+            config.common.fabric_tls_mode(),
+            &mut listenfd,
+        )
+        .await?;
         // todo: add NodeCtl port
 
         Ok(())
@@ -121,8 +127,13 @@ impl AddressBook {
     async fn bind<P: ListenerPort>(
         &mut self,
         listener_options: &ListenerOptions<P>,
+        tls_mode: TlsMode,
         listenfd: &mut ListenFd,
     ) -> Result<(), ListenError> {
+        self.bound_addr
+            .entry(std::any::TypeId::of::<P>())
+            .or_default()
+            .advertise_tls = tls_mode.advertises_tls() && P::SUPPORTS_TLS;
         // Note: always attempt to listen on tcp first as we don't want to attempt deleting an
         // existing unix socket file if the tcp listener fails (in case the process is already
         // running).
@@ -281,9 +292,6 @@ impl AddressBook {
         &self,
         advertised_host: Option<&AdvertisedHost>,
     ) -> AdvertisedAddress<P> {
-        // TLS is only supported for fabric port. Other listeners (admin, ingress, etc.) only support plaintext.
-        // The server should only advertise its TLS address.
-        let advertise_tls = self.fabric_tls_mode.advertises_tls() && P::SUPPORTS_TLS;
         let Some(addresses) = self.bound_addr.get(&std::any::TypeId::of::<P>()) else {
             return AdvertisedAddress::default();
         };
@@ -291,7 +299,7 @@ impl AddressBook {
             AdvertisedAddress::derive_from_bind_address(
                 SocketAddress::Socket(tcp_address),
                 advertised_host,
-                advertise_tls,
+                addresses.advertise_tls,
             )
         } else if let Some(uds_path) = &addresses.uds_path {
             AdvertisedAddress::derive_from_bind_address(
@@ -377,6 +385,7 @@ impl ListenerSocket {
 struct AddressesErased {
     tcp_bind_address: Option<SocketAddr>,
     uds_path: Option<PathBuf>,
+    advertise_tls: bool,
 }
 
 #[derive(Default)]

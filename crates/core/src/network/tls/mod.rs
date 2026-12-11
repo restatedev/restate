@@ -19,7 +19,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{info, warn};
 
 use restate_clock::WallClock;
-use restate_types::config::FabricTlsOptions;
+use restate_types::config::{FabricTlsOptions, ResolvedServerTlsOptions};
 
 use crate::metric_definitions::{
     TLS_CERT_EXPIRY_SECONDS, TLS_CERT_LAST_RELOAD_SECONDS, TLS_CERT_RELOAD_ERRORS_TOTAL,
@@ -136,6 +136,23 @@ impl ServerTlsSpec {
             allowed_subject_names: opts.allowed_subject_names.clone(),
             refresh_interval: *opts.refresh_interval,
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        }
+    }
+
+    pub fn from_resolved(
+        listener: &'static str,
+        opts: ResolvedServerTlsOptions,
+        alpn_protocols: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            listener,
+            cert_file: opts.cert_file,
+            key_file: opts.key_file,
+            ca_files: opts.ca_files,
+            require_client_auth: opts.require_client_auth,
+            allowed_subject_names: opts.allowed_subject_names,
+            refresh_interval: *opts.refresh_interval,
+            alpn_protocols,
         }
     }
 }

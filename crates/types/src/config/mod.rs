@@ -559,7 +559,56 @@ impl Configuration {
             .validate_upload_sizes()
             .map_err(InvalidConfigurationError::InvalidSnapshotUploadSizes)?;
 
+        self.validate_tls()?;
         self.validate_advertised_addresses()
+    }
+
+    fn validate_tls(&self) -> Result<(), InvalidConfigurationError> {
+        self.common
+            .fabric_tls()
+            .map(FabricTlsOptions::validate)
+            .transpose()
+            .map_err(|err| InvalidConfigurationError::Tls(err.to_string()))?;
+
+        validate_listener_tls(
+            "ingress.tls",
+            "ingress",
+            &self.ingress.tls,
+            self.common.raw_tls(),
+            self.ingress.ingress_listener_options().listen_mode(),
+            [
+                (
+                    "ingress.advertised-address",
+                    self.ingress
+                        .ingress_listener_options()
+                        .configured_advertised_address(),
+                ),
+                (
+                    "ingress.advertised-ingress-endpoint",
+                    self.ingress.advertised_ingress_endpoint.as_ref(),
+                ),
+            ],
+        )?;
+
+        validate_listener_tls(
+            "admin.tls",
+            "admin",
+            &self.admin.tls,
+            self.common.raw_tls(),
+            self.admin.admin_listener_options().listen_mode(),
+            [
+                (
+                    "admin.advertised-address",
+                    self.admin
+                        .admin_listener_options()
+                        .configured_advertised_address(),
+                ),
+                (
+                    "admin.advertised-admin-endpoint",
+                    self.admin.advertised_admin_endpoint.as_ref(),
+                ),
+            ],
+        )
     }
 
     /// Checks the advertised addresses set in the configuration. Inferred addresses are always
@@ -649,6 +698,40 @@ fn check_advertised_address<P: ListenerPort>(
     })
 }
 
+fn validate_listener_tls<P: ListenerPort>(
+    section: &'static str,
+    role: &'static str,
+    options: &ServerTlsOptions,
+    shared: Option<&FabricTlsOptions>,
+    listen_mode: ListenMode,
+    advertised: [(&'static str, Option<&AdvertisedAddress<P>>); 2],
+) -> Result<(), InvalidConfigurationError> {
+    let resolved = options
+        .resolve(section, shared)
+        .map_err(|err| InvalidConfigurationError::Tls(err.to_string()))?;
+    let Some(tls) = resolved.filter(|tls| tls.mode == TlsMode::Require) else {
+        return Ok(());
+    };
+    if listen_mode == ListenMode::Unix {
+        return Err(InvalidConfigurationError::Tls(format!(
+            "[{section}] TLS mode is 'require' but the {role} listener only listens on \
+             unix sockets. TLS is not supported for unix sockets."
+        )));
+    }
+    for (key, address) in advertised {
+        if let Some(address) = address {
+            tls.validate_advertised_address(address).map_err(|err| {
+                InvalidConfigurationError::AdvertisedAddress {
+                    key,
+                    address: address.to_string(),
+                    reason: err.to_string(),
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// The most entries an advertised address list may hold.
 const MAX_ADVERTISED_ADDRESSES: usize = 8;
 
@@ -735,6 +818,8 @@ pub enum InvalidConfigurationError {
     },
     #[error("invalid [worker.snapshots] setting: {0}")]
     InvalidSnapshotUploadSizes(String),
+    #[error("invalid TLS configuration: {0}")]
+    Tls(String),
     #[error("invalid {key}: {reason}")]
     AdvertisedAddressList { key: &'static str, reason: String },
 }
