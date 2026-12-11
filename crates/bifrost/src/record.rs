@@ -62,6 +62,18 @@ impl LogEntry<LogletOffset> {
     }
 }
 
+impl LogEntry<Lsn> {
+    /// Ends a gap at `last` if it reaches past it.
+    pub(crate) fn cap_gap_at(mut self, last: Lsn) -> Self {
+        if let MaybeRecord::TrimGap(gap) | MaybeRecord::Filtered(gap) | MaybeRecord::DataLoss(gap) =
+            &mut self.record
+        {
+            gap.to = gap.to.min(last);
+        }
+        self
+    }
+}
+
 impl<S> EstimatedMemorySize for LogEntry<S> {
     fn estimated_memory_size(&self) -> usize {
         match &self.record {

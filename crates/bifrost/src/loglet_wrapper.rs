@@ -317,7 +317,15 @@ impl Stream for LogletReadStreamWrapper {
         }
         match self.inner_read_stream.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(record))) => {
-                Poll::Ready(Some(Ok(record.with_base_lsn(self.base_lsn))))
+                let record = record.with_base_lsn(self.base_lsn);
+                // A gap must not reach past the segment: the LSNs from its tail on
+                // belong to the next segment. A loglet can report a trim point past
+                // its tail, e.g. a replicated loglet whose nodes are all disabled
+                // reports `LogletOffset::MAX`.
+                Poll::Ready(Some(Ok(match self.tail_lsn() {
+                    Some(tail) => record.cap_gap_at(tail.prev()),
+                    None => record,
+                })))
             }
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
             Poll::Ready(None) => Poll::Ready(None),
