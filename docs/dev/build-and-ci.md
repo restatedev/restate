@@ -186,7 +186,7 @@ Integration tests need a Docker image of the Restate server built from the PR/co
 **How it works:**
 
 1. The `docker` job builds the image and saves it as an OCI tarball artifact named `restate.tar`. It also saves the same file to the WarpBuild cache under a per-run key (`docker-image-restate.tar-<run_id>`), returned as the `tarballCacheKey` output
-2. **Image transfer**: Test jobs restore `restate.tar` from the WarpBuild cache, which is much faster than the artifact download (artifact downloads use a single connection and took from seconds to over 6 minutes). They fall back to the artifact if the cache has no entry, e.g. if saving failed. The artifact is also what Jepsen and manual SDK integration runs fetch by PR or commit
+2. **Image transfer**: Test jobs restore `restate.tar` from the WarpBuild cache, which is much faster than the artifact download (artifact downloads use a single connection and took from seconds to over 6 minutes). They fall back to the artifact if the cache has no entry, e.g. if saving failed. The artifact is also what manual SDK integration runs fetch by PR or commit
 3. **For SDK tests**: The workflow calls the SDK repo's `integration.yaml` with `restateCommit: ${{ github.sha }}` and `restateImageCacheKey`. The SDK workflow restores the tarball from the WarpBuild cache, or falls back to `actions/download-artifact` to fetch it from the *calling* workflow. A reusable workflow runs with the caller's repository and ref, so it finds the cache entry the `docker` job saved
 4. **For e2e tests**: The e2e job restores (or downloads) the tarball directly, loads it, and re-tags it to a known name
 
@@ -202,7 +202,7 @@ Integration tests need a Docker image of the Restate server built from the PR/co
 
 ### Jepsen Tests
 
-Jepsen tests run in [restatedev/jepsen](https://github.com/restatedev/jepsen/actions), which owns their nightly schedule. Use the [workflow inputs](https://github.com/restatedev/jepsen/blob/main/.github/workflows/jepsen.yml) to select a Restate commit, PR artifact, or container image for a manual run.
+Jepsen tests run in [restatedev/jepsen](https://github.com/restatedev/jepsen/actions). Scheduled runs are paused; dispatch the [workflow](https://github.com/restatedev/jepsen/blob/main/.github/workflows/jepsen.yml) manually from `main` (`gh workflow run jepsen.yml -R restatedev/jepsen --ref main`). It has no inputs: it runs a short smoke configuration against `ghcr.io/restatedev/restate:main`.
 
 ### Docker Build Workflow (`docker.yml`)
 

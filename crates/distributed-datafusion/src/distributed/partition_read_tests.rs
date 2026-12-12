@@ -646,7 +646,8 @@ async fn partition_scopes_share_layouts_and_cancel_idle_consumers() {
 /// A partition's read can pass its check that the consumer is still there, then
 /// ask for its snapshot only after the query has ended: here it's held between
 /// the two while other reads satisfy the query's LIMIT, the test's barrier
-/// passes, and the next query holds a snapshot of each of its four partitions.
+/// passes, the ended query's other snapshots close, and the next query holds a
+/// snapshot of each of its four partitions.
 /// The late snapshot then overlaps them: per query, at most one snapshot per
 /// partition is live, but across queries five can be, briefly, until the
 /// abandoned read's cancellation drops it.
@@ -858,6 +859,15 @@ async fn an_abandoned_read_can_admit_after_its_query_ended() {
         .await
         .unwrap()
         .unwrap();
+    // Every snapshot the ended query took closes: once its last holder lets go,
+    // which can be after the query ended. The held read has none yet.
+    let taken = std::mem::take(&mut *closures.lock());
+    for (of, at, closed) in taken {
+        assert_eq!(of, ended);
+        tokio::time::timeout(Duration::from_secs(10), closed)
+            .await
+            .unwrap_or_else(|_| panic!("the ended query's snapshot on {at} closes"));
+    }
 
     // The next query holds four snapshots: its consumer doesn't pull.
     let result = session
