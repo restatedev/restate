@@ -1230,11 +1230,16 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 }
             }
             InvocationStatus::Completed(completed) => {
+                // Duplicate sends only need the submit notification above. Without a
+                // response sink, avoid fetching the completed output from the blob table.
+                let Some(response_sink) = service_invocation.response_sink else {
+                    return Ok(None);
+                };
                 let completion_expiry_time = completed.completion_expiry_time();
                 let response_result = completed.response_result.resolve(self.storage).await?;
 
                 self.send_response_to_sinks(
-                    service_invocation.response_sink.take(),
+                    [response_sink],
                     response_result.unwrap_or_else(|| GONE_INVOCATION_ERROR.into()),
                     Some(invocation_id),
                     completion_expiry_time,
