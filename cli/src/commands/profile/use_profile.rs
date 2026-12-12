@@ -59,10 +59,10 @@ pub async fn run_use(State(env): State<CliEnv>, opts: &Use) -> Result<()> {
         }
         None => {
             let saved = env.saved_profile()?;
-            let local = LOCAL_PROFILE.as_str();
+            let local = LOCAL_PROFILE;
             let current = saved.as_deref().map(|name| {
-                if LOCAL_PROFILE == name {
-                    local.as_str()
+                if local == name {
+                    local.as_str().as_str()
                 } else {
                     name
                 }
