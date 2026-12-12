@@ -186,13 +186,9 @@ pub async fn run<S: LogStore + Sync>(
     }
     let wall_time = start.elapsed();
 
-    // Stop reporter and collect combined histogram
+    // Wait for the last producer and drain its final samples.
     drop(latency_collector);
-    reporter_handle.abort();
-    let combined = match reporter_handle.await {
-        Ok(h) => h,
-        Err(_) => hdrhistogram::Histogram::<u64>::new(3)?,
-    };
+    let combined = reporter_handle.await?;
 
     let end_snapshot = SystemSnapshot::capture(DatabaseKind::LogServer.db_name());
     let total_records = batch_count * records_per_batch as u64;
