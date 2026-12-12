@@ -31,8 +31,8 @@ use super::{
     ObjectStoreOptions, PerfStatsLevel, RocksDbOptions,
 };
 use crate::PlainNodeId;
+use crate::config::NetworkingOptions;
 use crate::config::dynamodb_store::DynamoDbOptions;
-use crate::config::{DeprecatedServiceClientOptions, NetworkingOptions};
 use crate::locality::NodeLocation;
 use crate::net::address::{AdvertisedAddress, AdvertisedHost, ListenerPort};
 use crate::net::address::{BindAddress, ControlPort, FabricPort, TokioConsolePort};
@@ -734,12 +734,6 @@ pub struct CommonOptions {
         deserialize_with = "prefix_tokio_console::deserialize"
     )]
     tokio_console_listener_options: ListenerOptions<TokioConsolePort>,
-
-    // todo: remove in Restate v1.8
-    #[serde(flatten, skip_serializing)]
-    #[cfg_attr(feature = "schemars", schemars(skip))]
-    #[deprecated(since = "1.7.0", note = "Moved to `worker.invoker.service-client`")]
-    pub(crate) service_client: DeprecatedServiceClientOptions,
 
     /// Disable prometheus metric recording and reporting. Default is `false`.
     pub disable_prometheus: bool,
@@ -1616,8 +1610,6 @@ impl Default for CommonOptions {
             default_num_partitions: 24,
             default_replication: ReplicationProperty::new_unchecked(1),
             disable_prometheus: false,
-            #[allow(deprecated)]
-            service_client: Default::default(),
             shutdown_timeout: NonZeroFriendlyDuration::from_secs_unchecked(60),
             tracing: TracingOptions::default(),
             log_filter: "warn,restate=info".to_string(),

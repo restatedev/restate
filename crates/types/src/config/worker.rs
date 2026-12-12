@@ -25,10 +25,7 @@ use super::{
     ObjectStoreOptions, RocksDbCompaction, RocksDbOptions, SelfProposerCongestionControl,
 };
 use crate::config::throttling::ThrottlingOptions;
-use crate::config::{
-    AwsLambdaOptions, DeprecatedAwsLambdaOptions, DeprecatedHttpOptions, GcpFederationOptions,
-    HttpOptions, IngestionOptions,
-};
+use crate::config::{AwsLambdaOptions, GcpFederationOptions, HttpOptions, IngestionOptions};
 use crate::identifiers::PartitionId;
 use crate::net::connect_opts::RECORD_SIZE_OVERHEAD;
 use crate::retries::RetryPolicy;
@@ -705,10 +702,6 @@ impl InvokerOptions {
     }
 
     pub(crate) fn merge(&mut self, common: &CommonOptions, opts: &NetworkingOptions) {
-        #[allow(deprecated)]
-        self.service_client
-            .apply_deprecated("worker.invoker", common.service_client.clone());
-
         if self.service_client.additional_request_headers.is_none() {
             let cluster_name_visible_ascii = common
                 .cluster_name()
@@ -876,57 +869,10 @@ impl Default for ServiceClientOptions {
 }
 
 impl ServiceClientOptions {
-    // todo: Remove in Restate v1.8
-    pub(crate) fn apply_deprecated(
-        &mut self,
-        new_base: &str,
-        deprecated: DeprecatedServiceClientOptions,
-    ) {
-        let DeprecatedServiceClientOptions {
-            http,
-            lambda,
-            request_identity_private_key_pem_file,
-            additional_request_headers,
-        } = deprecated;
-
-        self.http.apply_deprecated(new_base, http);
-        self.lambda.apply_deprecated(new_base, lambda);
-
-        super::apply_deprecated_field_optional(
-            &mut self.request_identity_private_key_pem_file,
-            request_identity_private_key_pem_file,
-            new_base,
-            "request-identity-private-key-pem-file",
-            None,
-        );
-        super::apply_deprecated_field_optional(
-            &mut self.additional_request_headers,
-            additional_request_headers,
-            new_base,
-            "additional-request-headers",
-            None,
-        );
-    }
-
     pub fn request_identity_expiration(&self) -> NonZeroFriendlyDuration {
         self.request_identity_expiration
             .max(NonZeroFriendlyDuration::from_secs_unchecked(1))
     }
-}
-
-/// Shadow of [`ServiceClientOptions`] for the deprecated `service-client` root location. Every
-/// leaf field is `Option<T>` so `None` means "user didn't set it" and `Some(_)` means "user set
-/// this value".
-// todo: Remove in Restate v1.8
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case")]
-pub(crate) struct DeprecatedServiceClientOptions {
-    #[serde(flatten)]
-    pub http: DeprecatedHttpOptions,
-    #[serde(flatten)]
-    pub lambda: DeprecatedAwsLambdaOptions,
-    pub request_identity_private_key_pem_file: Option<PathBuf>,
-    pub additional_request_headers: Option<SerdeableHeaderHashMap>,
 }
 
 /// # Storage options
@@ -1789,8 +1735,6 @@ mod serde_helpers {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     #[test]
@@ -1914,58 +1858,6 @@ mod tests {
         assert!(validate(32 * MIB, 5 * 1024 * MIB + 1).is_err());
     }
 
-    #[test]
-    fn apply_deprecated_precedence() {
-        let base = "worker.invoker";
-
-        // empty shadow: canonical is untouched.
-        let mut new = ServiceClientOptions::default();
-        new.lambda.aws_profile = Some("kept".to_owned());
-        new.apply_deprecated(base, DeprecatedServiceClientOptions::default());
-        assert_eq!(new.lambda.aws_profile.as_deref(), Some("kept"));
-
-        // deprecated-only: the value migrates from the old location into the new one
-        // (also exercises delegation into the flattened `lambda` child).
-        let mut new = ServiceClientOptions::default();
-        let deprecated = DeprecatedServiceClientOptions {
-            lambda: DeprecatedAwsLambdaOptions {
-                aws_profile: Some("old".to_owned()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        new.apply_deprecated(base, deprecated);
-        assert_eq!(new.lambda.aws_profile.as_deref(), Some("old"));
-
-        // both set: deprecated wins (preserves the user's prior effective behavior during the
-        // migration window; warning fires telling them to remove the deprecated key).
-        let mut new = ServiceClientOptions::default();
-        new.http.connect_timeout = NonZeroFriendlyDuration::from_secs_unchecked(7);
-        let deprecated = DeprecatedServiceClientOptions {
-            http: DeprecatedHttpOptions {
-                connect_timeout: Some(NonZeroFriendlyDuration::from_secs_unchecked(5)),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        new.apply_deprecated(base, deprecated);
-        assert_eq!(
-            new.http.connect_timeout,
-            NonZeroFriendlyDuration::from_secs_unchecked(5)
-        );
-
-        // an own field migrates through the same logic
-        let mut new = ServiceClientOptions::default();
-        let deprecated = DeprecatedServiceClientOptions {
-            request_identity_private_key_pem_file: Some("/key.pem".into()),
-            ..Default::default()
-        };
-        new.apply_deprecated(base, deprecated);
-        assert_eq!(
-            new.request_identity_private_key_pem_file.as_deref(),
-            Some(Path::new("/key.pem"))
-        );
-    }
     #[test]
     fn per_invocation_memory_limit_covers_message_size_limit() {
         const MIB: usize = 1024 * 1024;
