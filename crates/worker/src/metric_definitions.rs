@@ -181,7 +181,7 @@ pub(crate) fn describe_metrics() {
     describe_histogram!(
         PARTITION_RECORD_COMMITTED_TO_READ_LATENCY_SECONDS,
         Unit::Seconds,
-        "Duration between the record commit time to read time"
+        "Time from a record's creation timestamp until the partition leader reads it, including time before the log commit"
     );
 
     describe_gauge!(
