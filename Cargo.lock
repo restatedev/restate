@@ -8840,6 +8840,7 @@ dependencies = [
  "arc-swap",
  "aws-config",
  "aws-credential-types",
+ "aws-lc-rs",
  "aws-sdk-lambda",
  "aws-sdk-sts",
  "aws-sigv4",
