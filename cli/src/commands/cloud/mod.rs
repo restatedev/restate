@@ -179,8 +179,9 @@ pub enum Cloud {
     /// Prints a URL and a code to confirm in the browser (opened automatically when possible),
     /// then waits for the login to complete. Needs a person: agents can't complete it.
     Login(login::Login),
-    /// Manage Scoped Access Tokens and credentials for Restate Cloud
+    /// Experimental: manage Scoped Access Tokens and credentials for Restate Cloud
     #[clap(subcommand)]
+    #[command(hide = true)]
     Auth(auth::Auth),
     ConnectSdk(connect_sdk::ConnectSdk),
     Tunnel(tunnel::Tunnel),
