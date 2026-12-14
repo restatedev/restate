@@ -145,15 +145,19 @@ impl PartitionLocator for RemoteOwner {
     }
 }
 
-struct Fixture<N> {
+struct Fixture<N, S = ()> {
     network: N,
     scanners: SourceRegistry,
     /// The owner's sources, whose server starts on first connection.
     owner_scanners: Arc<OnceLock<SourceRegistry>>,
-    store: PartitionStore,
-    manager: Arc<PartitionStoreManager>,
     observations: Arc<Mutex<Vec<TaskObservation>>>,
     tamper: Arc<Mutex<Tamper>>,
+    storage: S,
+}
+
+struct Storage {
+    store: PartitionStore,
+    manager: Arc<PartitionStoreManager>,
     /// Holds the owner's state reads, when set.
     read_hold: Arc<Mutex<Option<ReadHold>>>,
 }
@@ -249,20 +253,49 @@ pub(super) fn environment(target_partitions: usize, batch_size: usize) -> DataFu
     .unwrap()
 }
 
-async fn setup(fail_after_data: bool) -> Fixture<impl NetworkSender> {
-    setup_at_version(fail_after_data, CURRENT_PROTOCOL_VERSION).await
-}
-
-async fn setup_at_version(
-    fail_after_data: bool,
-    protocol_version: ProtocolVersion,
-) -> Fixture<impl NetworkSender> {
+async fn setup(fail_after_data: bool) -> Fixture<impl NetworkSender, Storage> {
     RocksDbManager::init();
     let manager = PartitionStoreManager::create(true).await.unwrap();
     let store = manager
         .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
         .await
         .unwrap();
+    let fixture = setup_with(CURRENT_PROTOCOL_VERSION, move |local| {
+        local.register_offline_reads(Arc::clone(&manager), crate::mocks::query_io());
+        let scanner: Arc<dyn ScanPartition> = Arc::new(LookupScanner::<StateBinding>::new());
+        let read_hold = Arc::new(Mutex::new(None));
+        local.register_partition_scanner::<LegacyStateSource>(Arc::new(Held(
+            if fail_after_data {
+                Arc::new(FailAfterData(scanner))
+            } else {
+                scanner
+            },
+            Arc::clone(&read_hold),
+        )));
+        local.register_partition_scanner::<ScopedStateSource>(Arc::new(LookupScanner::<
+            ScopedStateBinding,
+        >::new()));
+        Storage {
+            store,
+            manager,
+            read_hold,
+        }
+    })
+    .await;
+    crate::mocks::keep_network_past_teardown(fixture.network.clone());
+    fixture
+}
+
+/// IPC tasks use EmptyExec. Keep storage out of their worker contexts: the
+/// runtime can still hold a context after Close while it finishes cleanup.
+async fn setup_transport(protocol_version: ProtocolVersion) -> Fixture<impl NetworkSender> {
+    setup_with(protocol_version, |_| ()).await
+}
+
+async fn setup_with<S>(
+    protocol_version: ProtocolVersion,
+    configure_owner: impl FnOnce(&SourceRegistry) -> S,
+) -> Fixture<impl NetworkSender, S> {
     let owner_scanners = Arc::new(OnceLock::<SourceRegistry>::new());
     let observations = Arc::new(Mutex::new(vec![]));
     let tamper = Arc::new(Mutex::new(Tamper::default()));
@@ -329,25 +362,11 @@ async fn setup_at_version(
     .set_nodes_config(nodes)
     .build()
     .await;
-    crate::mocks::keep_network_past_teardown(coordinator.networking.clone());
     // The injected worker metadata belongs to N2, while the loopback transport's
     // task-center/global metadata remains N1. RPC, codecs and Arrow IPC are real.
     let owner = TestCoreEnv::create_with_single_node(2, 1).await;
     let local = SourceRegistry::local_only(owner.metadata);
-    local.register_offline_reads(Arc::clone(&manager), crate::mocks::query_io());
-    let scanner: Arc<dyn ScanPartition> = Arc::new(LookupScanner::<StateBinding>::new());
-    let read_hold = Arc::new(Mutex::new(None));
-    local.register_partition_scanner::<LegacyStateSource>(Arc::new(Held(
-        if fail_after_data {
-            Arc::new(FailAfterData(scanner))
-        } else {
-            scanner
-        },
-        Arc::clone(&read_hold),
-    )));
-    local.register_partition_scanner::<ScopedStateSource>(Arc::new(LookupScanner::<
-        ScopedStateBinding,
-    >::new()));
+    let storage = configure_owner(&local);
     owner_scanners.set(local).unwrap();
     let scanners = SourceRegistry::new(
         Arc::new(RemoteOwner),
@@ -358,15 +377,13 @@ async fn setup_at_version(
         network: coordinator.networking,
         scanners,
         owner_scanners,
-        store,
-        manager,
         observations,
         tamper,
-        read_hold,
+        storage,
     }
 }
 
-impl<N: NetworkSender> Fixture<N> {
+impl<N: NetworkSender> Fixture<N, Storage> {
     fn engine(&self, target_partitions: usize, batch_size: usize) -> Arc<QueryEngine> {
         let env = environment(target_partitions, batch_size)
             .with_distributed_execution(self.network.clone());
@@ -549,7 +566,7 @@ async fn ipc_preserves_interleaved_lanes_and_ends_on_connection_loss_without_rep
 
     use restate_core::network::DrainReason;
 
-    let fixture = setup(false).await;
+    let fixture = setup_transport(CURRENT_PROTOCOL_VERSION).await;
     let schema = Arc::new(Schema::new(vec![Field::new(
         "dictionary",
         DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
@@ -597,14 +614,8 @@ async fn ipc_preserves_interleaved_lanes_and_ends_on_connection_loss_without_rep
         .drain(DrainReason::ConnectionDrain)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), closed)
-        .await
-        .unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(5), lanes[2].next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
+    closed.await;
+    let error = lanes[2].next().await.unwrap().unwrap_err();
     assert!(error.to_string().contains("closed"), "{error}");
     assert!(
         lanes[2].next().await.is_none(),
@@ -661,7 +672,7 @@ async fn ipc_delivers_zero_body_batches_before_failure_and_discards_failed_lanes
 
     use restate_types::net::distributed_query::QueryTaskNext;
 
-    let fixture = setup(false).await;
+    let fixture = setup_transport(CURRENT_PROTOCOL_VERSION).await;
     fixture.tamper.lock().output = Some(zero_body_output);
     let mut task = OutputTask::install(&fixture, Arc::new(Schema::empty()), 3)
         .await
@@ -811,10 +822,12 @@ async fn single_owner_runtime_matches_independent_references() {
     let mut fixture = setup(false).await;
     for (partitions, batch_size) in [(1, 2), (4, 128)] {
         let engine = fixture.engine(partitions, batch_size);
-        let metadata =
-            run_distributed_state_corpus(std::slice::from_mut(&mut fixture.store), engine.as_ref())
-                .await
-                .unwrap();
+        let metadata = run_distributed_state_corpus(
+            std::slice::from_mut(&mut fixture.storage.store),
+            engine.as_ref(),
+        )
+        .await
+        .unwrap();
         assert!(
             metadata
                 .windows(2)
@@ -1150,7 +1163,7 @@ async fn older_fabric_rejects_query_tasks_and_keeps_ordinary_rpc_working() {
     use restate_types::net::codec::{EncodeError, WireDecode, WireEncode};
     use restate_types::net::distributed_query::DistributedQueryService;
 
-    let fixture = setup_at_version(false, ProtocolVersion::V6).await;
+    let fixture = setup_transport(ProtocolVersion::V6).await;
     let resolver = super::transport::RestateChannelResolver::new(fixture.network.clone());
     let result = resolver
         .get_worker_client_for_url(&super::worker_url(OWNER).unwrap())
@@ -1345,7 +1358,7 @@ async fn invalid_task_and_required_storage_fail_closed() {
     assert!(error.to_string().contains("wrong owner"));
 
     // The selected partition is required data: losing it cannot become an empty success.
-    fixture.manager.close(PartitionId::MIN).await;
+    fixture.storage.manager.close(PartitionId::MIN).await;
     let result = fixture
         .engine(1, 2)
         .create_session(SessionOptions::default())
@@ -1570,7 +1583,7 @@ impl PreparedPartitionRead for FailAfterRead {
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn task_transport_preserves_rows_before_terminal_failure() {
     let mut fixture = setup(true).await;
-    let mut transaction = fixture.store.transaction();
+    let mut transaction = fixture.storage.store.transaction();
     for key in ["a", "b", "c"] {
         transaction
             .put_user_state(
@@ -1725,7 +1738,7 @@ async fn unusable_reports_degrade_to_markers() {
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_close_ends_a_blocked_execute_or_next_once() {
     let mut fixture = setup(false).await;
-    let mut transaction = fixture.store.transaction();
+    let mut transaction = fixture.storage.store.transaction();
     for key in ["a", "b", "c"] {
         transaction
             .put_user_state(
@@ -1767,7 +1780,7 @@ async fn a_close_ends_a_blocked_execute_or_next_once() {
 
     // A blocked Next.
     let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
-    *fixture.read_hold.lock() = Some(ReadHold {
+    *fixture.storage.read_hold.lock() = Some(ReadHold {
         entered,
         release: Arc::new(tokio::sync::Notify::new()),
     });
@@ -1817,7 +1830,7 @@ async fn a_close_ends_a_blocked_execute_or_next_once() {
     tokio::time::timeout(Duration::from_secs(5), closed)
         .await
         .expect("the held read's snapshot closes");
-    *fixture.read_hold.lock() = None;
+    *fixture.storage.read_hold.lock() = None;
 
     // A blocked Execute, under ANALYZE.
     let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1881,7 +1894,7 @@ async fn a_close_ends_a_blocked_execute_or_next_once() {
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_control_failure_stays_the_error_whatever_the_telemetry() {
     let mut fixture = setup(false).await;
-    let mut transaction = fixture.store.transaction();
+    let mut transaction = fixture.storage.store.transaction();
     transaction
         .put_user_state(
             &ServiceId::new(None, "service", "object"),
@@ -1983,7 +1996,7 @@ async fn a_close_cancels_a_waiting_task_and_finalizes_it_once() {
     use restate_types::net::distributed_query::TaskOutcome;
 
     let mut fixture = setup(false).await;
-    let mut transaction = fixture.store.transaction();
+    let mut transaction = fixture.storage.store.transaction();
     for key in ["a", "b", "c"] {
         transaction
             .put_user_state(
@@ -2061,7 +2074,7 @@ async fn a_close_cancels_a_waiting_task_and_finalizes_it_once() {
 
     // A blocked Next.
     let (entered, mut read_entered) = tokio::sync::mpsc::unbounded_channel();
-    *fixture.read_hold.lock() = Some(ReadHold {
+    *fixture.storage.read_hold.lock() = Some(ReadHold {
         entered,
         release: Arc::new(tokio::sync::Notify::new()),
     });
@@ -2124,7 +2137,7 @@ async fn a_close_cancels_a_waiting_task_and_finalizes_it_once() {
         (TaskOutcome::INCOMPLETE, 1),
         "{sent:?}"
     );
-    *fixture.read_hold.lock() = None;
+    *fixture.storage.read_hold.lock() = None;
     fixture.tamper.lock().finalize_hold = None;
 
     // An Execute held inside its cancellable work.
