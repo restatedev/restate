@@ -426,6 +426,15 @@ mod tests {
 
     use super::{Stats, WaitBucket};
 
+    /// The scheduler keeps a `VQueueState` in a slot for every vqueue of the partitions it
+    /// leads, sized to the vqueue metadata cache, so its size multiplies by hundreds of
+    /// thousands of slots per partition.
+    #[test]
+    fn vqueue_state_stays_small() {
+        let size = size_of::<super::VQueueState<restate_partition_store::PartitionDb>>();
+        assert!(size <= 296, "VQueueState grew to {size} bytes");
+    }
+
     /// Regression test for the "two open wait segments overlap" bug.
     ///
     /// Before the single-current-segment redesign, transitioning from

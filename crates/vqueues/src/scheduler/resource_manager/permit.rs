@@ -22,7 +22,9 @@ use super::ResourceManager;
 // Holds incrementally secured resources
 #[derive(Default)]
 pub struct PermitBuilder {
-    user_permit: Option<UserPermit>,
+    // Boxed: every vqueue the scheduler tracks holds a builder for its head, but only a
+    // head that is securing its resources has a user permit.
+    user_permit: Option<Box<UserPermit>>,
     system_permit: SystemPermit,
 }
 
@@ -32,7 +34,7 @@ impl PermitBuilder {
     }
 
     pub(super) fn into_user_permit(self) -> Option<UserPermit> {
-        self.user_permit
+        self.user_permit.map(|user_permit| *user_permit)
     }
 
     pub fn has_invoker_permit(&self) -> bool {
@@ -72,7 +74,7 @@ impl PermitBuilder {
     }
 
     pub(crate) fn set_user_permit(&mut self, user_permit: UserPermit) {
-        self.user_permit = Some(user_permit);
+        self.user_permit = Some(Box::new(user_permit));
     }
 }
 
