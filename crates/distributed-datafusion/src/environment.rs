@@ -381,6 +381,14 @@ impl DataFusionEnv {
             .position(|rule| rule.name() == "FilterPushdown(Post)")
             .unwrap_or(physical_rules.len());
         physical_rules.insert(post, Arc::new(crate::distributed::ScalarLookups));
+        // At parallelism 1, a join builds on its bounded input: right after
+        // DataFusion chooses the build side, before a dynamic filter ties the
+        // join to its inputs.
+        let selection = physical_rules
+            .iter()
+            .position(|rule| rule.name() == "join_selection")
+            .map_or(physical_rules.len(), |index| index + 1);
+        physical_rules.insert(selection, Arc::new(crate::distributed::BoundedBuilds));
         // After the rules that create filters, before distribution ships them.
         physical_rules.push(Arc::new(FilterBatchSize));
         physical_rules.push(Arc::new(crate::distributed::PruneSourceFilters));

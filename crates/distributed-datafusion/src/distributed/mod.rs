@@ -12,6 +12,8 @@
 
 pub(crate) mod analyze;
 pub(crate) mod analyze_view;
+mod bounded_builds;
+pub(crate) use bounded_builds::BoundedBuilds;
 pub(crate) mod capture_metrics;
 pub(crate) mod demand;
 pub(crate) mod emission;
