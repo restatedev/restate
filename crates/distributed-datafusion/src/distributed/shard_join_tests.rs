@@ -2408,8 +2408,9 @@ async fn join_filters_narrow_journal_reads_to_their_invocations() {
 
 /// A subquery that names one invocation reads only that invocation's journal
 /// entries, both as `id = (...)` and as `id IN (...)`, at any parallelism
-/// (#6264). The journal is the larger input, so the join builds on the
-/// subquery's row and relays its key to the owners, which read by it. Entries
+/// (#6264). The owners read by the subquery's value, which `=` sends them, and
+/// by the key of the join that `IN` is planned as: the journal is the larger
+/// input, so the join builds on the subquery's row and relays its key. Entries
 /// with 8 KiB names, more than the 64 MiB pool holds once a join builds on the
 /// journal, lie beside the chosen invocation, under its partition key. The
 /// query plans over the chosen invocation's owner alone, one stage, and over
@@ -2697,8 +2698,8 @@ async fn journal_entries_join_their_blobs_within_each_owner() {
     );
 }
 
-/// With DataFusion's physical scalar subqueries, as `SET` turns them on, the
-/// coordinator runs each uncorrelated subquery once, and the owner tasks whose
+/// With DataFusion's physical scalar subqueries, as V2 plans them unless a
+/// session `SET`s them off, the coordinator runs each uncorrelated subquery once, and the owner tasks whose
 /// filters and projections read its value get it with their Execute: only the
 /// slots they read, under the numbers of their own scope, a subquery without
 /// rows as a typed NULL. The rows are those of the join the planner makes of
