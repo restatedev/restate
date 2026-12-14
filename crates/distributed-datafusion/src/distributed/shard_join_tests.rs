@@ -1457,6 +1457,7 @@ fn union_in_shard_join(plan: &str) -> bool {
 /// invocation two in the V1 layout; at the first one's partition key, two
 /// invocations without a status have entries too, one in each layout, so that
 /// the layouts' rows interleave under one key.
+/// A V2 entry is named by its invocation's ID.
 async fn put_journals<N: NetworkSender>(fixture: &MultiFixture<N>) {
     let now = MillisSinceEpoch::new(1_744_010_000_000);
     for mut store in fixture.stores.iter().cloned() {
@@ -1473,7 +1474,7 @@ async fn put_journals<N: NetworkSender>(fixture: &MultiFixture<N>) {
                     Entry::from(SleepCommand {
                         wake_up_time: 1.into(),
                         completion_id: index,
-                        name: "nap".into(),
+                        name: id.to_string().into(),
                     })
                     .encode::<ServiceProtocolV4Codec>(),
                 );
@@ -2403,6 +2404,129 @@ async fn join_filters_narrow_journal_reads_to_their_invocations() {
         8,
         "{analyzed}"
     );
+}
+
+/// A subquery that names one invocation reads only that invocation's journal
+/// entries, both as `id = (...)` and as `id IN (...)`, at any parallelism
+/// (#6264). The journal is the larger input, so the join builds on the
+/// subquery's row and relays its key to the owners, which read by it. Entries
+/// with 8 KiB names, more than the 64 MiB pool holds once a join builds on the
+/// journal, lie beside the chosen invocation, under its partition key. The
+/// query plans over the chosen invocation's owner alone, one stage, and over
+/// every owner, a union of stages.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subquerys_invocation_reads_only_its_journal() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    put_journals(&fixture).await;
+    const TOP: &str = "SELECT id FROM sys_invocation_status ORDER BY journal_size DESC, id LIMIT 1";
+    let queries = ["=", "IN"].map(|op| {
+        format!(
+            "SELECT index, entry_type, name, entry_json FROM sys_journal \
+             WHERE id {op} ({TOP}) ORDER BY index"
+        )
+    });
+    // A session over `partitions` at parallelism 1 and one at 4.
+    let sessions = async |partitions: &Partitions| {
+        let mut sessions = Vec::new();
+        for parallelism in [1, 4] {
+            let env =
+                environment(parallelism, 128).with_distributed_execution(fixture.network.clone());
+            env.register_tables(UserTables::new(
+                partitions.clone(),
+                fixture.scanners.clone(),
+            ))
+            .await
+            .unwrap();
+            let engine = DataFusionQueryEngine::from_env(env, None);
+            let session = engine.create_session(SessionOptions::default()).unwrap();
+            sessions.push((parallelism, engine, session));
+        }
+        sessions
+    };
+    // A query's rows, in order, and how many journal entries the owners read
+    // for it: the fixture observes the journal's reads, and no other table's
+    // these queries read. `EXPLAIN ANALYZE` can't show them: its journal stages,
+    // which check the join's dynamic filter, report `metrics_shape_mismatch`.
+    let journal_reads = async |session: &dyn QuerySession, sql: &str| -> (Vec<String>, usize) {
+        let before = fixture.reads.lock().rows;
+        let rows = rows_of_execution(session, sql).await.0;
+        (rows, fixture.reads.lock().rows - before)
+    };
+
+    // The reference: with dynamic filters off, every owner scans its whole
+    // journal, the 80 entries of `put_journals`. Each entry is named by its
+    // invocation, so the rows are the chosen invocation's.
+    let every_owner = sessions(&fixture.partitions).await;
+    let chosen = rows_of_execution(every_owner[0].2.as_ref(), TOP).await.0[0].clone();
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let (expected, reads) = journal_reads(every_owner[0].2.as_ref(), &queries[0]).await;
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+    assert_eq!((expected.len(), reads), (3, 80), "{expected:?}");
+    assert!(
+        expected
+            .iter()
+            .all(|row| row.split('|').nth(2) == Some(&chosen)),
+        "{chosen}: {expected:?}"
+    );
+
+    let chosen: InvocationId = chosen.parse().unwrap();
+    let (partition, _) = fixture
+        .partitions
+        .0
+        .iter()
+        .find(|(_, partition)| {
+            let range = partition.key_range;
+            range.start() <= chosen.partition_key() && chosen.partition_key() <= range.end()
+        })
+        .unwrap();
+    let mut store = fixture
+        .stores
+        .iter()
+        .find(|store| store.partition_id() == *partition)
+        .unwrap()
+        .clone();
+    let entry = StoredRawEntry::new(
+        StoredRawEntryHeader::new(MillisSinceEpoch::new(1_744_010_000_000)),
+        Entry::from(SleepCommand {
+            wake_up_time: 1.into(),
+            completion_id: 1,
+            name: "x".repeat(8 * 1024).into(),
+        })
+        .encode::<ServiceProtocolV4Codec>(),
+    );
+    let beside = InvocationId::from_parts(chosen.partition_key(), InvocationUuid::from_u128(99));
+    let mut tx = store.transaction();
+    for index in 0..5_000 {
+        WriteJournalTableV2::put_journal_entry(&mut tx, &beside, index, &entry, &[], None).unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // The chosen invocation, the first of every owner's, is the first of its
+    // own owner's too.
+    let one_owner = Partitions(
+        fixture
+            .partitions
+            .0
+            .iter()
+            .filter(|(id, _)| owner(*id) == owner(*partition))
+            .cloned()
+            .collect(),
+    );
+    let one_owner = sessions(&one_owner).await;
+    for (owners, sessions) in [("one owner", &one_owner), ("every owner", &every_owner)] {
+        for (parallelism, _, session) in sessions {
+            for sql in &queries {
+                assert_eq!(
+                    journal_reads(session.as_ref(), sql).await,
+                    (expected.clone(), 3),
+                    "{owners}, parallelism {parallelism}: {sql}"
+                );
+            }
+        }
+    }
 }
 
 /// A journal entry whose content went to a blob names its blob, whose ID holds

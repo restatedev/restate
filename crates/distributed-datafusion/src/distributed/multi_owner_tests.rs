@@ -70,10 +70,12 @@ use crate::node_fan_out::{AllNodeLocator, NodeFanOutTableProvider, RoleBasedNode
 use crate::placement::{PartitionPlacement, StoragePlacementOptions};
 use crate::query_correctness::run_distributed_state_corpus;
 use crate::schema_scan::LookupScanner;
+use crate::sharding::PartitionSource;
 use crate::source_registry::{
     PartitionLocation, PartitionLocator, SourceRegistry, create_partition_locator,
 };
 use crate::table_providers::{PreparedPartitionRead, Scan, ScanPartition};
+use crate::tables::journal::{JournalV1Source, JournalV2Source};
 use crate::tables::service::schema::SysServiceTable;
 use crate::tables::state::{LegacyStateSource, ScopedStateSource, StateTable};
 use crate::tables::vqueue_entry_status::schema::SysVqueueEntryStatusTable;
@@ -255,6 +257,25 @@ impl PreparedPartitionRead for CheckedRead {
     ) -> anyhow::Result<bool> {
         self.prepared.usable(context)
     }
+}
+
+/// Replaces the scanner of `T`, if one is registered, with a [`CheckedScanner`]
+/// around it.
+fn observe<T: PartitionSource>(
+    scanners: &SourceRegistry,
+    node: GenerationalNodeId,
+    reads: &Arc<Mutex<Reads>>,
+) {
+    let Some(inner) = scanners.local_partition_scanner(&T::identity()) else {
+        return;
+    };
+    scanners.unregister_partition_scanner::<T>();
+    scanners.register_declared_scanner::<T>(Arc::new(CheckedScanner {
+        node,
+        check_owner: true,
+        inner,
+        reads: Arc::clone(reads),
+    }));
 }
 
 impl CheckedRead {
@@ -453,6 +474,9 @@ async fn setup_with_scanners(
         );
         scanners.register_offline_reads(Arc::clone(&manager), crate::mocks::query_io());
         register(node, &scanners);
+        // The journal's reads are observed too, where a fixture registers it.
+        observe::<JournalV1Source>(&scanners, node, &reads);
+        observe::<JournalV2Source>(&scanners, node, &reads);
         stats::register_scanners(&scanners, node, &reads);
         scanners.register_partition_scanner::<LegacyStateSource>(Arc::new(CheckedScanner {
             node,
