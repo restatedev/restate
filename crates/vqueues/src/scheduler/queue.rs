@@ -277,20 +277,20 @@ pub enum QueueItem<'a> {
     None,
 }
 
-// One `Stage` per `Queue`; boxing the head would add an allocation on the hot path.
-#[allow(clippy::large_enum_variant)]
+// The running-stage reader is boxed: every vqueue the scheduler tracks holds a `Stage`,
+// but only those still draining running entries need a reader.
 #[derive(derive_more::Debug)]
 enum Stage<S: VQueueStore> {
     /// Brand-new queue; running items still need to be drained first.
     New {
         already_running: NonZeroU32,
-        reader: Option<S::RunningReader>,
+        reader: Option<Box<S::RunningReader>>,
     },
     /// In running stage. Single-item head, single-shot reader.
     #[debug("Running")]
     Running {
         head: (EntryKey, SchedulerEntryValue),
-        reader: S::RunningReader,
+        reader: Box<S::RunningReader>,
         remaining: u32,
     },
     /// In inbox stage. The queue's `inbox_cache` is the source of truth
@@ -319,7 +319,7 @@ impl<S: VQueueStore> Queue<S> {
         let stage = if num_running > 0 {
             Stage::New {
                 already_running: NonZeroU32::new(num_running).unwrap(),
-                reader: Some(storage.new_run_reader(qid)),
+                reader: Some(Box::new(storage.new_run_reader(qid))),
             }
         } else {
             Stage::Inbox

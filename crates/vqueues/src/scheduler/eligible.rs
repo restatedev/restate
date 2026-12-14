@@ -74,7 +74,9 @@ pub(crate) struct EligibilityTracker {
 impl EligibilityTracker {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            delayed_eligibility: DelayQueue::with_capacity(capacity),
+            // Only vqueues whose head waits for a future `run_at` are delayed, so the
+            // queue grows on demand rather than sized for every vqueue.
+            delayed_eligibility: DelayQueue::new(),
             ready_ring: VecDeque::with_capacity(capacity),
             states: SecondaryMap::with_capacity(capacity),
         }
