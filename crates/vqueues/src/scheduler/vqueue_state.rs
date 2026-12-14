@@ -334,7 +334,7 @@ impl<S: VQueueStore> VQueueState<S> {
             storage,
             &self.unconfirmed_assignments,
             slot.vqueue_id(),
-            self.num_waiting_inbox(slot.meta()) == 0,
+            self.num_waiting_inbox(slot.meta()),
             refill_mode,
         ))?;
 
