@@ -29,6 +29,7 @@ workflows:
         - 'docker/metadata-action@v5.10.0'
         - 'docker/setup-buildx-action@v3.12.0'
         - 'docker/setup-docker-action@v4.7.0'
+        - 'sigstore/cosign-installer@v4.1.4'
     '.github/workflows/docker-refresh.yml':
         - 'actions/checkout@v4.4.0'
         - 'docker/build-push-action@v6.19.2'
@@ -36,6 +37,7 @@ workflows:
         - 'docker/metadata-action@v5.10.0'
         - 'docker/setup-buildx-action@v3.12.0'
         - 'docker/setup-docker-action@v4.7.0'
+        - 'sigstore/cosign-installer@v4.1.4'
     '.github/workflows/docker-tools.yml':
         - 'actions/checkout@v4.4.0'
         - 'depot/use-containerd-snapshotter-action@v1.1.1'
@@ -259,6 +261,11 @@ dependencies:
             - 'actions/upload-artifact@v4'
             - 'enricomi/publish-unit-test-result-action@v2'
             - 'gradle/actions@v4'
+    'sigstore/cosign-installer@v4.1.4':
+        ref: 'v4.1.4'
+        commit: 'sha1-881c63bd87e38389154debd8331404ce7ca8a3ab'
+        owner_id: 71096353
+        repo_id: 351211695
     'swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4':
         ref: 'v2.9.1'
         commit: 'sha1-c19371144df3bb44fab255c43d04cbc2ab54d1c4'
