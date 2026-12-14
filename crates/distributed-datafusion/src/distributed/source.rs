@@ -81,6 +81,7 @@ use crate::{decode_schema, encode_schema};
 
 use super::demand::{Demands, JoinInputs};
 use super::emission;
+use super::scalars::{ScalarScopes, ScalarSlotExec, ScalarSlotProto};
 
 #[cfg(test)]
 #[path = "source_tests.rs"]
@@ -1824,6 +1825,7 @@ impl_access_exec!(NodeScanExec);
 #[derive(Debug, Default)]
 pub(super) struct SourceCodec {
     pub manager: Option<SourceRegistry>,
+    pub scalar_scopes: ScalarScopes,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1859,6 +1861,11 @@ impl PhysicalExtensionCodec for SourceCodec {
         }
         if !inputs.is_empty() {
             return plan_err!("storage access leaves cannot have children");
+        }
+        let slot = ScalarSlotProto::decode(buf).map_err(|err| external(err.into()))?;
+        if slot.slot {
+            let scope = slot.scope.and_then(|id| self.scalar_scopes.resolve(id));
+            return Ok(Arc::new(ScalarSlotExec::new(scope)));
         }
         let proto = SourceProto::decode(buf).map_err(|err| external(err.into()))?;
         let descriptor = SourceDescriptor::decode(proto.descriptor.as_slice())
@@ -1903,6 +1910,12 @@ impl PhysicalExtensionCodec for SourceCodec {
         if let Some(group) = plan.downcast_ref::<PartitionReadExec>() {
             return group
                 .to_proto()
+                .encode(buf)
+                .map_err(|err| external(err.into()));
+        }
+        if let Some(slot) = plan.downcast_ref::<ScalarSlotExec>() {
+            let scope = slot.scope().map(|scope| self.scalar_scopes.register(scope));
+            return ScalarSlotProto { slot: true, scope }
                 .encode(buf)
                 .map_err(|err| external(err.into()));
         }

@@ -37,8 +37,8 @@ use restate_platform::sync::Mutex;
 use restate_types::GenerationalNodeId;
 use restate_types::net::ProtocolVersion;
 use restate_types::net::distributed_query::{
-    QueryTaskAnalyze, QueryTaskClose, QueryTaskClosed, QueryTaskExecute, QueryTaskId,
-    QueryTaskInstall, QueryTaskNext, QueryTaskReplyBody, QueryTaskRequest,
+    QueryTaskAnalyze, QueryTaskBatch, QueryTaskClose, QueryTaskClosed, QueryTaskExecute,
+    QueryTaskId, QueryTaskInstall, QueryTaskNext, QueryTaskReplyBody, QueryTaskRequest,
 };
 use restate_util_string::ReString;
 
@@ -48,6 +48,7 @@ use super::analyze::{Arrival, ReportRegistry};
 use super::ipc;
 use super::relay::RelayedFilters;
 use super::report::{digest, read_report};
+use super::scalars::StageScalars;
 
 type Tasks = Arc<Mutex<HashMap<TaskKey, RemoteTask>>>;
 
@@ -150,6 +151,8 @@ struct RemoteTask {
     connection: Connection,
     schema: SchemaRef,
     partitions: usize,
+    /// The scalar subquery values each Execute carries, if the task reads any.
+    scalars: Option<Arc<StageScalars>>,
 }
 
 struct RestateWorkerChannel {
@@ -230,9 +233,12 @@ impl WorkerChannel for RestateWorkerChannel {
         {
             return exec_err!("unsupported distributed task capability");
         }
-        let (schema, partitions) = match &request.plan {
+        let (schema, partitions, plan, scalars) = match request.plan {
             MaybeEncoded::Decoded(plan) => {
-                (plan.schema(), plan.output_partitioning().partition_count())
+                let (schema, partitions) =
+                    (plan.schema(), plan.output_partitioning().partition_count());
+                let scalars = StageScalars::of(&plan)?;
+                (schema, partitions, plan, scalars.map(Arc::new))
             }
             MaybeEncoded::Encoded(_) => {
                 return exec_err!("expected a task-specialized plan before transport encoding");
@@ -254,7 +260,7 @@ impl WorkerChannel for RestateWorkerChannel {
         };
         let install = QueryTaskInstall {
             id: id.clone(),
-            plan: request.plan.encode(ctx)?.into(),
+            plan: MaybeEncoded::Decoded(plan).encode(ctx)?.into(),
             options: task_options(ctx.session_config().options()),
             runtime_headers: headers
                 .iter()
@@ -316,6 +322,7 @@ impl WorkerChannel for RestateWorkerChannel {
                 connection: self.connection.clone(),
                 schema,
                 partitions,
+                scalars,
             },
         );
 
@@ -415,6 +422,10 @@ impl WorkerChannel for RestateWorkerChannel {
             partition_start: request.target_partition_start as u64,
             partition_end: request.target_partition_end as u64,
             filters,
+            scalars: match &task.scalars {
+                Some(scalars) => scalars.values()?,
+                None => QueryTaskBatch::default(),
+            },
         };
         if !matches!(
             rpc(&task.connection, QueryTaskRequest::Execute(execute)).await?,

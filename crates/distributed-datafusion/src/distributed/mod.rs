@@ -21,6 +21,7 @@ pub(crate) mod report;
 mod requirements;
 pub(crate) use requirements::TemplateRequirements;
 mod relay;
+mod scalars;
 pub(crate) mod source;
 mod transport;
 mod worker;
@@ -108,12 +109,12 @@ pub(crate) fn configure(config: &mut SessionConfig, network: impl NetworkSender)
 ///
 /// An uncorrelated scalar subquery, such as
 /// `vqueue_id = (SELECT id FROM sys_vqueue_meta ...)`, is planned as a join
-/// rather than as DataFusion's `ScalarSubqueryExec`. That node keeps the
-/// subquery's value on the coordinator, where the expressions that read it can
-/// only be decoded inside it; a stage that holds such an expression, such as a
-/// filter pushed into a partition's read, can't be sent to a worker. A join's
-/// subquery side is an ordinary input. Unlike the physical form, a subquery of
-/// more than one row then repeats the outer rows instead of failing.
+/// rather than as DataFusion's `ScalarSubqueryExec`, unless a session sets
+/// `enable_physical_uncorrelated_scalar_subquery` again: the coordinator then
+/// runs the subquery, and the owner tasks that read its value get it with
+/// their Execute (`scalars`). A join's subquery side is an ordinary input.
+/// Unlike the physical form, a subquery of more than one row then repeats the
+/// outer rows instead of failing.
 fn library_options(config: &mut SessionConfig) {
     config
         .options_mut()
@@ -202,6 +203,7 @@ fn coordinate(
     } else {
         plan
     };
+    let plan = scalars::stand_in_stages(plan)?;
     let plan = if plan.output_partitioning().partition_count() == 1 {
         plan
     } else {

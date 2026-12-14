@@ -1329,6 +1329,7 @@ async fn invalid_task_and_required_storage_fail_closed() {
         .unwrap();
     let wrong_owner = SourceCodec {
         manager: Some(fixture.scanners.clone()),
+        ..Default::default()
     };
     let error = wrong_owner
         .try_decode(

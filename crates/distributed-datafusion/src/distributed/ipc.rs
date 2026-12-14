@@ -105,7 +105,7 @@ impl Decoder {
             }
         };
         if first && batch.schema_ref() != &self.schema {
-            return exec_err!("remote task returned a different output schema");
+            return exec_err!("batch schema differs from the stream's expected schema");
         }
         Ok(batch)
     }
