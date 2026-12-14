@@ -22,7 +22,7 @@ use tracing::trace;
 use restate_rocksdb::RocksDbReadPerfGuard;
 use restate_storage_api::vqueue_table::CursorError;
 use restate_storage_api::vqueue_table::{
-    EntryKey, EntryValue, VQueueCursor, VQueueRunningCursor, VQueueStore,
+    EntryKey, SchedulerEntryValue, VQueueCursor, VQueueRunningCursor, VQueueStore,
 };
 use restate_storage_api::{StorageError, vqueue_table};
 use restate_types::vqueues::VQueueId;
@@ -33,8 +33,29 @@ use super::{RefillMode, UnconfirmedAssignments};
 /// The number of entries we are willing to keep in cache
 const INBOX_CACHE_CAPACITY: usize = 24;
 
+/// Makes room for one more item, growing the capacity geometrically but never past
+/// [`INBOX_CACHE_CAPACITY`].
+///
+/// The scheduler keeps a cache for every active vqueue of the partitions it leads, and
+/// most hold a few entries, so caches are sized to what they hold rather than allocated
+/// at full capacity. Callers push only while the deque holds fewer than
+/// [`INBOX_CACHE_CAPACITY`] items.
+fn reserve_one<T>(items: &mut VecDeque<T>) {
+    debug_assert!(items.len() < INBOX_CACHE_CAPACITY);
+    if items.len() == items.capacity() {
+        let target = (items.capacity() * 2).clamp(1, INBOX_CACHE_CAPACITY);
+        items.reserve_exact(target - items.len());
+    }
+}
+
+/// How many entries a refill expects to read: the inbox's waiting entries, up to
+/// [`INBOX_CACHE_CAPACITY`].
+fn expected_refill_len(num_waiting: u64) -> usize {
+    usize::try_from(num_waiting).map_or(INBOX_CACHE_CAPACITY, |n| n.min(INBOX_CACHE_CAPACITY))
+}
+
 enum Overlay {
-    Add(EntryValue),
+    Add(SchedulerEntryValue),
     Tombstone,
 }
 
@@ -81,7 +102,7 @@ struct RefillTask {
     /// `Drop` and have the worker check it between rows so it exits promptly
     /// and frees its blocking-pool slot.
     cancel: Arc<AtomicBool>,
-    handle: tokio::task::JoinHandle<Result<Vec<(EntryKey, EntryValue)>, StorageError>>,
+    handle: tokio::task::JoinHandle<Result<Vec<(EntryKey, SchedulerEntryValue)>, StorageError>>,
     /// Exclusive upper bound on the overlay's coverage. `None` until the
     /// first at-capacity event; once set, only shrinks.
     ///
@@ -104,12 +125,14 @@ impl RefillTask {
     /// Capacity/horizon handling shared by the `push_*` methods. Caller resolves
     /// duplicates first; `pos` is insertion position.
     ///
-    /// Returns `Some(pos)` to insert there, or `None` if the event was dropped.
+    /// Returns `Some(pos)` to insert there, with room for the insert, or `None` if
+    /// the event was dropped.
     fn prepare_overlay_insert(&mut self, key: EntryKey, pos: usize) -> Option<usize> {
         if self.horizon.is_some_and(|h| key >= h) {
             return None;
         }
         if self.overlay.len() < INBOX_CACHE_CAPACITY {
+            reserve_one(&mut self.overlay);
             return Some(pos);
         }
         // At capacity: shrink the horizon to seal the affected range.
@@ -150,7 +173,7 @@ impl RefillTask {
         }
     }
 
-    fn push_added_item(&mut self, key_to_add: &EntryKey, value: &EntryValue) {
+    fn push_added_item(&mut self, key_to_add: &EntryKey, value: &SchedulerEntryValue) {
         let pos = match self.overlay.binary_search_by_key(key_to_add, |&(k, _)| k) {
             Ok(pos) => {
                 let entry = self.overlay.get_mut(pos).unwrap();
@@ -162,7 +185,7 @@ impl RefillTask {
                     // (see `yield_entry` in `lib.rs`). The final storage
                     // state has the row, so the overlay must reflect that.
                     Overlay::Tombstone => {
-                        entry.1 = Overlay::Add(value.clone());
+                        entry.1 = Overlay::Add(*value);
                     }
                     // Two adds for the same key without an intervening
                     // tombstone is a real invariant violation: the partition
@@ -177,7 +200,7 @@ impl RefillTask {
         };
         if let Some(pos) = self.prepare_overlay_insert(*key_to_add, pos) {
             self.overlay
-                .insert(pos, (*key_to_add, Overlay::Add(value.clone())));
+                .insert(pos, (*key_to_add, Overlay::Add(*value)));
         }
     }
 }
@@ -245,11 +268,11 @@ impl RefillState {
 pub enum QueueItem<'a> {
     Inbox {
         key: &'a EntryKey,
-        value: &'a EntryValue,
+        value: &'a SchedulerEntryValue,
     },
     Running {
         key: &'a EntryKey,
-        value: &'a EntryValue,
+        value: &'a SchedulerEntryValue,
     },
     None,
 }
@@ -266,7 +289,7 @@ enum Stage<S: VQueueStore> {
     /// In running stage. Single-item head, single-shot reader.
     #[debug("Running")]
     Running {
-        head: (EntryKey, EntryValue),
+        head: (EntryKey, SchedulerEntryValue),
         reader: S::RunningReader,
         remaining: u32,
     },
@@ -285,7 +308,7 @@ pub(crate) struct Queue<S: VQueueStore> {
     /// `remove` / `enqueue`).
     ///
     /// Sorted ascending by EntryKey. Front = current head.
-    items: VecDeque<(EntryKey, EntryValue)>,
+    items: VecDeque<(EntryKey, SchedulerEntryValue)>,
     refill_state: RefillState,
 }
 
@@ -304,7 +327,8 @@ impl<S: VQueueStore> Queue<S> {
 
         Self {
             stage,
-            items: VecDeque::with_capacity(INBOX_CACHE_CAPACITY),
+            // Allocated when the queue reads its inbox, sized to what it holds.
+            items: VecDeque::new(),
             refill_state: Default::default(),
         }
     }
@@ -313,7 +337,7 @@ impl<S: VQueueStore> Queue<S> {
     pub fn new_closed() -> Self {
         Self {
             stage: Stage::Empty,
-            items: VecDeque::with_capacity(INBOX_CACHE_CAPACITY),
+            items: VecDeque::new(),
             refill_state: Default::default(),
         }
     }
@@ -374,16 +398,17 @@ impl<S: VQueueStore> Queue<S> {
     }
 
     /// Returns `true` iff the new item became the head of the queue.
-    pub fn enqueue(&mut self, key: &EntryKey, value: &EntryValue) -> bool {
+    pub fn enqueue(&mut self, key: &EntryKey, value: &SchedulerEntryValue) -> bool {
         match self.stage {
             Stage::New { .. } | Stage::Running { .. } => return false,
             Stage::Empty => {
-                // The cache is already allocated and empty (kept around
-                // across the previous `Inbox -> Empty` transition). Just
-                // re-seed it and flip the marker.
+                // The cache is empty, but keeps any capacity it had before
+                // the `Inbox -> Empty` transition. Just re-seed it and flip
+                // the marker.
                 assert!(self.items.is_empty());
                 assert!(!self.refill_state.is_in_flight());
-                self.items.push_back((*key, value.clone()));
+                reserve_one(&mut self.items);
+                self.items.push_back((*key, *value));
                 self.refill_state.update_anchor(Some(*key));
                 self.stage = Stage::Inbox;
                 return true;
@@ -469,7 +494,7 @@ impl<S: VQueueStore> Queue<S> {
             // this branch (we shift elements right of `pos` regardless).
             debug_assert!(pos < self.items.len());
             self.items.pop_back();
-            self.items.insert(pos, (*key, value.clone()));
+            self.items.insert(pos, (*key, *value));
 
             // Cancels the in-flight task if exists
             self.refill_state
@@ -478,7 +503,8 @@ impl<S: VQueueStore> Queue<S> {
         }
 
         // Normal path: cache below capacity.
-        self.items.insert(pos, (*key, value.clone()));
+        reserve_one(&mut self.items);
+        self.items.insert(pos, (*key, *value));
         // Anchor maintenance: if it was None (very first insert), set it to
         // this key. Otherwise the precondition above guarantees
         // `key <= anchor`, so the anchor stays put.
@@ -503,13 +529,19 @@ impl<S: VQueueStore> Queue<S> {
         }
     }
 
+    /// Advances the queue to its head when it needs advancing, refilling the inbox cache
+    /// from storage if it's empty.
+    ///
+    /// `num_waiting` is the number of inbox entries the vqueue's metadata counts as
+    /// waiting, without the unconfirmed assignments. Zero means the inbox has nothing
+    /// left to read; otherwise it sizes the cache a refill reads into.
     pub fn poll_advance_if_needed(
         &mut self,
         cx: &mut std::task::Context<'_>,
         storage: &S,
         skip: &UnconfirmedAssignments,
         qid: &VQueueId,
-        effectively_empty: bool,
+        num_waiting: u64,
         refill_mode: RefillMode,
     ) -> Poll<Result<QueueItem<'_>, StorageError>> {
         loop {
@@ -532,16 +564,16 @@ impl<S: VQueueStore> Queue<S> {
                     // Do we need to refill?
                     // We don't need to refill if we are at Inbox stage and we know no more
                     // inbox entries are available.
-                    if effectively_empty && matches!(self.stage, Stage::Inbox) {
+                    if num_waiting == 0 && matches!(self.stage, Stage::Inbox) {
                         self.stage = Stage::Empty;
                         break;
                     }
                     // A) try refill immediate refill if allowed
-                    match self.try_refill(storage, qid, skip, refill_mode) {
+                    match self.try_refill(storage, qid, skip, refill_mode, num_waiting) {
                         Ok(_) => {}
                         Err(CursorError::WouldBlock) => {
                             // B) start an async refill task
-                            self.start_refill_task(storage, qid);
+                            self.start_refill_task(storage, qid, num_waiting);
                         }
                         Err(CursorError::Other(e)) => {
                             // C) fail miserably
@@ -633,6 +665,9 @@ impl<S: VQueueStore> Queue<S> {
     /// not added to the cache, but the anchor advances past them so they are not
     /// reconsidered on the next refill.
     ///
+    /// The cache is sized for `num_waiting` entries, up to [`INBOX_CACHE_CAPACITY`],
+    /// and grows if storage holds more.
+    ///
     /// # Panics
     ///
     /// Panics if `refill_state` is not [`RefillState::Standby`]. Callers must
@@ -643,6 +678,7 @@ impl<S: VQueueStore> Queue<S> {
         qid: &VQueueId,
         skip: &UnconfirmedAssignments,
         refill_mode: RefillMode,
+        num_waiting: u64,
     ) -> Result<(), CursorError> {
         let _x = RocksDbReadPerfGuard::new("vqueue-refill-sync");
         let start = Instant::now();
@@ -661,6 +697,8 @@ impl<S: VQueueStore> Queue<S> {
             None => reader.seek_to_first(),
         }
 
+        self.items
+            .reserve_exact(expected_refill_len(num_waiting).saturating_sub(self.items.len()));
         while self.items.len() < INBOX_CACHE_CAPACITY {
             let Some((key, value)) = reader.peek()? else {
                 if self.items.is_empty() {
@@ -670,6 +708,7 @@ impl<S: VQueueStore> Queue<S> {
             };
 
             if !skip.contains_key(&key) {
+                reserve_one(&mut self.items);
                 self.items.push_back((key, value));
             }
             *refill_anchor = Some(refill_anchor.map_or(key, |a| a.max(key)));
@@ -683,7 +722,7 @@ impl<S: VQueueStore> Queue<S> {
         Ok(())
     }
 
-    fn start_refill_task(&mut self, storage: &S, qid: &VQueueId) {
+    fn start_refill_task(&mut self, storage: &S, qid: &VQueueId, num_waiting: u64) {
         assert!(!self.refill_state.is_in_flight());
         let RefillState::Standby { refill_anchor } = self.refill_state else {
             panic!("refill state must be standby");
@@ -698,11 +737,12 @@ impl<S: VQueueStore> Queue<S> {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let task_cancel = Arc::clone(&cancel);
+        let expected_len = expected_refill_len(num_waiting);
 
         let handle = tokio::task::spawn_blocking(move || {
             let _x = RocksDbReadPerfGuard::new("vqueue-refill-async");
             // collect and send the results at the end
-            let mut results = Vec::with_capacity(INBOX_CACHE_CAPACITY);
+            let mut results = Vec::with_capacity(expected_len);
 
             match refill_anchor {
                 Some(anchor) => reader.seek_after(&anchor),
@@ -742,7 +782,8 @@ impl<S: VQueueStore> Queue<S> {
             started_at: Instant::now(),
             refill_anchor,
             horizon: None,
-            overlay: VecDeque::with_capacity(INBOX_CACHE_CAPACITY),
+            // Most refills see no concurrent events; allocated on the first one.
+            overlay: VecDeque::new(),
             cancel,
             handle,
         });
@@ -811,11 +852,16 @@ impl<S: VQueueStore> Queue<S> {
         //
         // The strategy here is more complex than the blocking/inline version because
         // concurrency is hard, who knew!
-        // We need to do all that while keeping the cache capacity in check. We don't
-        // want to re-allocate/resize the cache.
+        // We need to do all that while keeping the cache capacity in check: the cache
+        // is sized for the rows read, and never grows past `INBOX_CACHE_CAPACITY`.
         //
         // We navigate both the overlays and the items in together in semi-lockstep.
         // Technically, this is a LSM-style read/compaction algorithm.
+        self.items.reserve_exact(
+            (self.items.len() + items.len())
+                .min(INBOX_CACHE_CAPACITY)
+                .saturating_sub(self.items.len()),
+        );
         for either in items
             .into_iter()
             .merge_join_by(overlay, |(key, _), (overlay_key, _)| key.cmp(overlay_key))
@@ -859,6 +905,7 @@ impl<S: VQueueStore> Queue<S> {
                         refill_anchor = self.items.back().map(|(k, _)| *k);
                         break;
                     }
+                    reserve_one(&mut self.items);
                     self.items.push_back((key, value));
                     refill_anchor = Some(key);
                 }

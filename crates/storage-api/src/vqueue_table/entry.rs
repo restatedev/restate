@@ -186,7 +186,26 @@ pub struct EntryValueRef<'a> {
     pub stats: EntryStatistics,
 }
 
-impl EntryValue {
+/// The fields of a stored [`EntryValue`] that the vqueue scheduler keeps for an entry, and
+/// hands on to the invoker with the entry's permit.
+///
+/// It decodes from an encoded [`EntryValue`], skipping the fields it doesn't declare: the
+/// entry's statistics and its pinned deployment. The scheduler caches several entries for
+/// every active vqueue of each partition it leads, so this type is kept small.
+///
+/// NOTE: keep the tags in sync with [`EntryValue`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bilrost::Message)]
+pub struct SchedulerEntryValue {
+    #[bilrost(tag(1), encoding(fixed))]
+    pub status: Status,
+    #[bilrost(tag(2))]
+    pub metadata: SchedulerEntryMetadata,
+}
+
+// Guards the per-entry footprint of the scheduler's inbox caches.
+const _: () = assert!(size_of::<SchedulerEntryValue>() == 12);
+
+impl SchedulerEntryValue {
     pub const fn weight(&self) -> NonZeroU16 {
         // The reasoning here is to give queues that need to resume invocations more
         // priority than queues that need to start new ones.
@@ -200,6 +219,40 @@ impl EntryValue {
 
         // Safety: All values are positive numbers as shown in the match above.
         unsafe { NonZeroU16::new_unchecked(weight) }
+    }
+}
+
+impl From<&EntryValue> for SchedulerEntryValue {
+    #[inline]
+    fn from(value: &EntryValue) -> Self {
+        Self {
+            status: value.status,
+            metadata: SchedulerEntryMetadata::from(&value.metadata),
+        }
+    }
+}
+
+/// The fields of [`EntryMetadata`] that the vqueue scheduler and the invoker use.
+///
+/// The pinned deployment and `needed_memory` are left out: nothing reads them from a
+/// scheduled entry, and `Option<NonZeroByteCount>` alone would double this type's size.
+///
+/// NOTE: keep the tags in sync with [`EntryMetadata`]
+#[derive(Debug, Clone, Copy, Eq, Default, PartialEq, bilrost::Message)]
+pub struct SchedulerEntryMetadata {
+    #[bilrost(tag(3), encoding(fixed))]
+    pub retry_attempts: u32,
+    #[bilrost(tag(4), encoding(fixed))]
+    pub retry_count_since_last_stored_command: u32,
+}
+
+impl From<&EntryMetadata> for SchedulerEntryMetadata {
+    #[inline]
+    fn from(value: &EntryMetadata) -> Self {
+        Self {
+            retry_attempts: value.retry_attempts,
+            retry_count_since_last_stored_command: value.retry_count_since_last_stored_command,
+        }
     }
 }
 
@@ -286,5 +339,45 @@ mod tests {
             Ordering::Less,
             "has_lock=true should sort before has_lock=false"
         );
+    }
+
+    #[test]
+    fn scheduler_entry_value_decodes_from_stored_entry_value() {
+        use std::num::NonZeroUsize;
+
+        use bilrost::{Message, OwnedMessage};
+        use restate_clock::UniqueTimestamp;
+
+        let mut stats = EntryStatistics::new(
+            UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(1_744_000_000_000))
+                .unwrap(),
+            RoughTimestamp::from(MillisSinceEpoch::new(1_744_000_000_000)),
+        );
+        stats.num_attempts = 3;
+        stats.latest_attempt_wait_stats.blocked_on_lock_ms = 17;
+        let stored = EntryValue {
+            status: Status::BackingOff,
+            metadata: EntryMetadata {
+                deployment: Some(ReString::from("dp_11nGQpCRmau6ypL82KH2TnP")),
+                needed_memory: Some(NonZeroByteCount::new(NonZeroUsize::new(32_768).unwrap())),
+                retry_attempts: 5,
+                retry_count_since_last_stored_command: 2,
+            },
+            stats,
+        };
+
+        let decoded = SchedulerEntryValue::decode(stored.encode_to_bytes()).unwrap();
+
+        assert_eq!(
+            decoded,
+            SchedulerEntryValue {
+                status: Status::BackingOff,
+                metadata: SchedulerEntryMetadata {
+                    retry_attempts: 5,
+                    retry_count_since_last_stored_command: 2,
+                },
+            }
+        );
+        assert_eq!(decoded, SchedulerEntryValue::from(&stored));
     }
 }

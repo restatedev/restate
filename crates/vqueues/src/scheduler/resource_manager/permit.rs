@@ -11,7 +11,7 @@
 use smallvec::SmallVec;
 
 use restate_futures_util::concurrency::Permit;
-use restate_storage_api::vqueue_table::EntryMetadata;
+use restate_storage_api::vqueue_table::SchedulerEntryMetadata;
 use restate_types::{LockName, Scope};
 use restate_worker_api::resources::{
     ReservedResources, SystemPermit, ThrottlingToken, UserPermitKind,
@@ -60,7 +60,7 @@ impl PermitBuilder {
 
     pub(crate) fn build(
         self,
-        metadata: EntryMetadata,
+        metadata: SchedulerEntryMetadata,
         resource_manager: &ResourceManager,
     ) -> ReservedResources {
         ReservedResources::new(

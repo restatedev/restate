@@ -17,10 +17,11 @@ use tokio::time::Instant;
 
 use restate_clock::RoughTimestamp;
 use restate_storage_api::StorageError;
-use restate_storage_api::vqueue_table::EntryMetadata;
 use restate_storage_api::vqueue_table::metadata::VQueueMeta;
 use restate_storage_api::vqueue_table::scheduler::YieldReason;
-use restate_storage_api::vqueue_table::{EntryKey, EntryValue, VQueueStore, stats::WaitStats};
+use restate_storage_api::vqueue_table::{
+    EntryKey, SchedulerEntryMetadata, SchedulerEntryValue, VQueueStore, stats::WaitStats,
+};
 use restate_types::vqueues::{EntryId, VQueueId};
 use restate_worker_api::ResourceKind;
 
@@ -291,10 +292,8 @@ impl<S: VQueueStore> VQueueState<S> {
             &mut self.current_permit,
         ) {
             AcquireOutcome::Acquired(resources) => {
-                self.unconfirmed_assignments.insert(
-                    *inbox_head_key,
-                    (resources, inbox_head_value.metadata.clone()),
-                );
+                self.unconfirmed_assignments
+                    .insert(*inbox_head_key, (resources, inbox_head_value.metadata));
 
                 let action = RunAction {
                     key: *inbox_head_key,
@@ -335,7 +334,7 @@ impl<S: VQueueStore> VQueueState<S> {
             storage,
             &self.unconfirmed_assignments,
             slot.vqueue_id(),
-            self.num_waiting_inbox(slot.meta()) == 0,
+            self.num_waiting_inbox(slot.meta()),
             refill_mode,
         ))?;
 
@@ -374,12 +373,16 @@ impl<S: VQueueStore> VQueueState<S> {
     pub fn remove_from_unconfirmed_assignments(
         &mut self,
         key: &EntryKey,
-    ) -> Option<(PermitBuilder, EntryMetadata)> {
+    ) -> Option<(PermitBuilder, SchedulerEntryMetadata)> {
         self.unconfirmed_assignments.remove(key)
     }
 
     /// Returns true if the head was changed
-    pub fn notify_enqueued(&mut self, key: &EntryKey, value: &EntryValue) -> Option<PermitBuilder> {
+    pub fn notify_enqueued(
+        &mut self,
+        key: &EntryKey,
+        value: &SchedulerEntryValue,
+    ) -> Option<PermitBuilder> {
         if self.queue.enqueue(key, value) {
             self.head_stats.reset();
             Some(self.current_permit.take())

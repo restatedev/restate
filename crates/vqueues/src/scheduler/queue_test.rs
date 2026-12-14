@@ -39,8 +39,9 @@ use restate_partition_store::{
 use restate_rocksdb::RocksDbManager;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    CursorError, EntryId, EntryKey, EntryKind, EntryMetadata, EntryValue, Options, Stage, Status,
-    VQueueCursor, VQueueRunningCursor, VQueueStore, WriteVQueueTable,
+    CursorError, EntryId, EntryKey, EntryKind, EntryMetadata, EntryValue, Options,
+    SchedulerEntryValue, Stage, Status, VQueueCursor, VQueueRunningCursor, VQueueStore,
+    WriteVQueueTable,
 };
 use restate_storage_api::{StorageError, Transaction};
 use restate_types::clock::UniqueTimestamp;
@@ -75,6 +76,11 @@ fn test_qid(partition_key: u64) -> VQueueId {
     VQueueId::custom(partition_key, "1")
 }
 
+/// The waiting count the refill tests pass to `poll_advance_if_needed`. They don't
+/// track the inbox's size, and a low count makes the cache grow as a refill fills
+/// it, so they also cover that growth.
+const NUM_WAITING: u64 = 1;
+
 /// Polls the queue once and asserts it returned `Pending`. Used to kick
 /// off an in-flight refill task so the test can interleave events while
 /// the refill thread is parked at its gate.
@@ -85,7 +91,8 @@ fn poll_once_expect_pending<S: VQueueStore>(
     qid: &VQueueId,
 ) {
     let mut cx = Context::from_waker(Waker::noop());
-    match queue.poll_advance_if_needed(&mut cx, storage, skip, qid, false, RefillMode::Async) {
+    match queue.poll_advance_if_needed(&mut cx, storage, skip, qid, NUM_WAITING, RefillMode::Async)
+    {
         Poll::Pending => {}
         Poll::Ready(Ok(item)) => panic!("expected Pending, got Ready({item:?})"),
         Poll::Ready(Err(e)) => panic!("expected Pending, got error: {e:?}"),
@@ -102,7 +109,14 @@ async fn drive_until_ready<S: VQueueStore>(
 ) {
     let mut cx = Context::from_waker(Waker::noop());
     loop {
-        match queue.poll_advance_if_needed(&mut cx, storage, skip, qid, false, RefillMode::Async) {
+        match queue.poll_advance_if_needed(
+            &mut cx,
+            storage,
+            skip,
+            qid,
+            NUM_WAITING,
+            RefillMode::Async,
+        ) {
             Poll::Ready(Ok(_)) => return,
             Poll::Ready(Err(e)) => panic!("queue error: {e:?}"),
             Poll::Pending => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
@@ -131,12 +145,94 @@ fn blocking_refill_completes_inline() {
     let skip = UnconfirmedAssignments::new();
     let mut cx = Context::from_waker(Waker::noop());
 
-    let Poll::Ready(Ok(QueueItem::Inbox { key, .. })) =
-        queue.poll_advance_if_needed(&mut cx, &storage, &skip, &qid, false, RefillMode::Blocking)
-    else {
+    let Poll::Ready(Ok(QueueItem::Inbox { key, .. })) = queue.poll_advance_if_needed(
+        &mut cx,
+        &storage,
+        &skip,
+        &qid,
+        NUM_WAITING,
+        RefillMode::Blocking,
+    ) else {
         panic!("blocking refill should complete inline");
     };
     assert_eq!(*key, entry.0);
+}
+
+/// Runs a blocking refill of `queue` from `storage`, with `num_waiting` as the
+/// metadata's waiting count.
+fn blocking_refill(
+    queue: &mut Queue<GatedStore>,
+    storage: &GatedStore,
+    qid: &VQueueId,
+    num_waiting: u64,
+) {
+    let skip = UnconfirmedAssignments::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Ok(_)) = queue.poll_advance_if_needed(
+        &mut cx,
+        storage,
+        &skip,
+        qid,
+        num_waiting,
+        RefillMode::Blocking,
+    ) else {
+        panic!("blocking refill should complete inline");
+    };
+}
+
+#[test]
+fn new_queues_allocate_no_cache() {
+    let storage = GatedStore::new(vec![]);
+    let qid = test_qid(1);
+
+    assert_eq!(Queue::new(0, &storage, &qid).items.capacity(), 0);
+    assert_eq!(Queue::<GatedStore>::new_closed().items.capacity(), 0);
+}
+
+#[test]
+fn refill_sizes_cache_to_waiting_entries() {
+    let storage = GatedStore::new((1..=3).map(entry_at_seq).collect());
+    storage.release_refill_thread();
+    let qid = test_qid(1);
+    let mut queue = Queue::new(0, &storage, &qid);
+
+    blocking_refill(&mut queue, &storage, &qid, 3);
+
+    assert_eq!(queue.items.len(), 3);
+    assert_eq!(queue.items.capacity(), 3);
+}
+
+#[test]
+fn cache_grows_past_a_stale_waiting_count_up_to_capacity() {
+    let num_entries = INBOX_CACHE_CAPACITY as u64 + 10;
+    let storage = GatedStore::new((1..=num_entries).map(entry_at_seq).collect());
+    storage.release_refill_thread();
+    let qid = test_qid(1);
+    let mut queue = Queue::new(0, &storage, &qid);
+
+    // The metadata counts fewer entries than storage holds.
+    blocking_refill(&mut queue, &storage, &qid, 5);
+
+    assert_eq!(queue.items.len(), INBOX_CACHE_CAPACITY);
+    assert_eq!(queue.items.capacity(), INBOX_CACHE_CAPACITY);
+}
+
+#[test]
+fn enqueue_into_empty_queue_grows_cache_by_need() {
+    let mut queue = Queue::<GatedStore>::new_closed();
+
+    let (first_key, first_value) = entry_at_seq(10);
+    assert!(queue.enqueue(&first_key, &SchedulerEntryValue::from(&first_value)));
+    assert_eq!(queue.items.capacity(), 1);
+
+    // Keys below the first one fall in the cache's coverage and are inserted.
+    for seq in (1..10).rev() {
+        let (key, value) = entry_at_seq(seq);
+        assert!(queue.enqueue(&key, &SchedulerEntryValue::from(&value)));
+    }
+    // Doubling from one entry: 1, 2, 4, 8, then 16 for the tenth.
+    assert_eq!(queue.items.len(), 10);
+    assert_eq!(queue.items.capacity(), 16);
 }
 
 // ---------- fake VQueueStore ----------
@@ -241,12 +337,16 @@ impl VQueueCursor for GatedReader {
         }
     }
 
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, CursorError> {
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, CursorError> {
         if !self.blocking {
             return Err(CursorError::WouldBlock);
         }
         self.block_until_released();
-        Ok(self.snapshot.get(self.cursor).cloned())
+        // Like the partition store's reader, hand out only the fields the scheduler keeps.
+        Ok(self
+            .snapshot
+            .get(self.cursor)
+            .map(|(key, value)| (*key, SchedulerEntryValue::from(value))))
     }
 }
 
@@ -257,7 +357,7 @@ struct StubRunningReader;
 
 impl VQueueRunningCursor for StubRunningReader {
     fn seek_to_first(&mut self) {}
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, StorageError> {
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, StorageError> {
         Ok(None)
     }
     fn advance(&mut self) {}
@@ -355,7 +455,7 @@ impl VQueueCursor for GatedPartitionReader {
         self.inner.advance();
     }
 
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, CursorError> {
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, CursorError> {
         self.block_until_released();
         self.inner.peek()
     }
@@ -528,13 +628,13 @@ async fn tombstone_evicted_on_overlay_overflow_leaks_deleted_row() {
 
     // Fill the overlay up to CAPACITY with the front-of-r_target adds.
     for (k, v) in &pre_adds {
-        queue.enqueue(k, v);
+        queue.enqueue(k, &SchedulerEntryValue::from(v));
     }
 
     // Trigger the overflow path. With the fix, this sets the horizon
     // and Tombstone(r_target) is preserved (the back becomes the new
     // horizon, sealing r_target from the merge).
-    queue.enqueue(&trigger_add.0, &trigger_add.1);
+    queue.enqueue(&trigger_add.0, &SchedulerEntryValue::from(&trigger_add.1));
 
     // Release the refill thread; it returns the snapshot ([r_target]).
     storage.release_refill_thread();
@@ -575,7 +675,7 @@ async fn overlay_tombstone_then_add_resurrects_row() {
     queue.remove(&target.0);
     let mut new_value = target.1.clone();
     new_value.status = Status::Scheduled;
-    queue.enqueue(&target.0, &new_value);
+    queue.enqueue(&target.0, &SchedulerEntryValue::from(&new_value));
 
     storage.release_refill_thread();
     drive_until_ready(&mut queue, &storage, &skip, &qid).await;
@@ -615,7 +715,7 @@ async fn overflowed_overlay_refills_deferred_entries() {
     // Add one extra item at the end of the queue, which overflows the overlay horizon
     let target = entry_at_seq(INBOX_CACHE_CAPACITY as u64 + 1);
     storage.replace_entries(vec![target.clone()]);
-    queue.enqueue(&target.0, &target.1);
+    queue.enqueue(&target.0, &SchedulerEntryValue::from(&target.1));
 
     storage.release_refill_thread();
     drive_until_ready(&mut queue, &storage, &skip, &qid).await;
@@ -727,9 +827,9 @@ async fn real_non_blocking_refill_merges_committed_updates() {
         queue.remove(key);
     }
     queue.remove(&replacement.0);
-    queue.enqueue(&replacement.0, &replacement.1);
+    queue.enqueue(&replacement.0, &SchedulerEntryValue::from(&replacement.1));
     for (key, value) in &added {
-        queue.enqueue(key, value);
+        queue.enqueue(key, &SchedulerEntryValue::from(value));
     }
 
     storage.release_refill_thread();
