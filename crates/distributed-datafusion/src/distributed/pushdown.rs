@@ -31,6 +31,8 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion_distributed::{NetworkBoundary, NetworkCoalesceExec, Stage};
 
+use super::scalar_lookups::ScalarLookupExec;
+
 /// Combine independent union branches on the same owner into one task. Native
 /// optimization may have flattened owner unions or placed operators on their
 /// children, so recover grouping from the completed child stages' source leaves.
@@ -113,6 +115,7 @@ pub(super) fn push_into_sources(
         || plan.is::<FilterExec>()
         || plan.is::<BufferExec>()
         || plan.is::<CooperativeExec>()
+        || plan.is::<ScalarLookupExec>()
         || plan.is::<LocalLimitExec>()
         || sort.is_some_and(SortExec::preserve_partitioning)
         || aggregate.is_some_and(|aggregate| *aggregate.mode() == AggregateMode::Partial);

@@ -375,6 +375,12 @@ impl DataFusionEnv {
                 *rule = Arc::new(crate::distributed::TemplateRequirements);
             }
         }
+        // Scalar subquery lookups offer their filters to the last filter pushdown.
+        let post = physical_rules
+            .iter()
+            .position(|rule| rule.name() == "FilterPushdown(Post)")
+            .unwrap_or(physical_rules.len());
+        physical_rules.insert(post, Arc::new(crate::distributed::ScalarLookups));
         // After the rules that create filters, before distribution ships them.
         physical_rules.push(Arc::new(FilterBatchSize));
         physical_rules.push(Arc::new(crate::distributed::PruneSourceFilters));

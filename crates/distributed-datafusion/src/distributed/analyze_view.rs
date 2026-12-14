@@ -36,7 +36,7 @@
 //!
 //! [`DistributedExec`]: datafusion_distributed::DistributedExec
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -44,6 +44,7 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Result, Statistics, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::metrics::{Count, Label, MetricType, MetricValue, MetricsSet};
+use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -56,8 +57,9 @@ use futures::StreamExt;
 use restate_platform::sync::Mutex;
 use restate_types::net::distributed_query::{QueryTaskReport, TaskOutcome};
 
-use super::analyze::{ReportRegistry, TaskReport, identity};
+use super::analyze::{ReportRegistry, TaskReport, address, identity};
 use super::report::{Budget, Encoded, MAX_NODES, charge, decode, encode};
+use super::scalars::stand_in_of;
 use super::source::source_owner;
 
 pub(super) type Reports = BTreeMap<(usize, usize), TaskReport>;
@@ -125,6 +127,9 @@ pub(super) struct Copier {
     /// Whether the coordinator's operators were observed for this execution;
     /// if not, their numbers aren't shown.
     coordinator: bool,
+    /// The identities of the stages' nodes, by address, as they were before the
+    /// execution started ([`stage_identities`]).
+    identities: HashMap<usize, Option<u64>>,
 }
 
 /// The most coordinator metrics a publication inspects.
@@ -149,6 +154,7 @@ impl Default for Copier {
             tasks: 0,
             spent: false,
             coordinator: true,
+            identities: HashMap::new(),
         }
     }
 }
@@ -500,6 +506,8 @@ impl ExecutionPlan for ReportView {
             == 0;
         let observed = owner.then(|| self.observed.clone()).flatten();
         let unobserved = observed.is_none();
+        // Before anything runs, as an owner takes its task's when it installs it.
+        let identities = stage_identities(&self.inner);
         let registry = Arc::new(ReportRegistry::default());
         let mut config = context.session_config().clone();
         config.set_extension(Arc::clone(&registry));
@@ -542,6 +550,7 @@ impl ExecutionPlan for ReportView {
             let reports = registry.finish().await;
             let mut copier = Copier {
                 coordinator: !unobserved,
+                identities,
                 ..Default::default()
             };
             let children = plan.children();
@@ -627,22 +636,15 @@ fn attach_at(
     if let Some(boundary) = plan.as_network_boundary()
         && let Stage::Local(stage) = boundary.input_stage()
     {
-        let mut nodes = Vec::new();
-        // More nodes than a report describes, or than are left to show: the
-        // stage shows as it is, counted once. The listing stops at the
-        // positions left, so stages past them cost nothing more.
-        if !stage_nodes(
-            &stage.plan,
-            &mut nodes,
-            depth + 1,
-            MAX_NODES - copier.positions,
-        ) {
-            copier.omitted = copier.omitted.saturating_add(1);
+        let Some(Listed {
+            plan: task_plan,
+            stand_in,
+            nodes,
+            depth: task_depth,
+        }) = list_stage(&stage.plan, copier, depth)
+        else {
             return Arc::clone(plan);
-        }
-        if !copier.reserve(nodes.len()) {
-            return Arc::clone(plan);
-        }
+        };
         let mut attributed = vec![MetricsSet::new(); nodes.len()];
         let mut markers = copier.snapshot(plan.metrics()).unwrap_or_default();
         let mut left_out = 0;
@@ -668,7 +670,15 @@ fn attach_at(
             ));
         }
         let mut attributed = attributed.into_iter();
-        let stage_plan = rebuild(&stage.plan, &mut attributed, reports, copier, depth + 1);
+        let mut stage_plan = rebuild(task_plan, &mut attributed, reports, copier, task_depth);
+        if let Some(stand_in) = stand_in {
+            let placeholders = stand_in
+                .subqueries()
+                .iter()
+                .map(|link| Arc::clone(&link.plan));
+            let children = std::iter::once(stage_plan).chain(placeholders).collect();
+            stage_plan = Reported::node(&stage.plan, children, None);
+        }
         return Reported::node(plan, vec![stage_plan], Some(markers));
     }
     let children = plan.children();
@@ -686,6 +696,103 @@ fn attach_at(
         None
     };
     Reported::node(plan, children, metrics)
+}
+
+/// A stage's plan as its tasks install it, listed for display ([`stage_nodes`]).
+struct Listed<'a> {
+    /// The plan the tasks install: the stage's own, or the input of the
+    /// stand-in it is sent in ([`super::scalars`]), which an owner removes.
+    plan: &'a Arc<dyn ExecutionPlan>,
+    stand_in: Option<&'a ScalarSubqueryExec>,
+    nodes: Vec<Arc<dyn ExecutionPlan>>,
+    /// The depth `plan` is at: below the stand-in's, if it has one.
+    depth: usize,
+}
+
+/// The stage `plan` of a boundary at `depth`, listed within the positions
+/// `copier` has left, which it takes. The stand-in and its placeholders take a
+/// position each, counted before anything is listed. More nodes than a report
+/// describes, or than are left to show: `None`, and the stage shows as it is,
+/// counted once. The listing stops at the positions left, so stages past them
+/// cost nothing more.
+fn list_stage<'a>(
+    plan: &'a Arc<dyn ExecutionPlan>,
+    copier: &mut Copier,
+    depth: usize,
+) -> Option<Listed<'a>> {
+    let stand_in = stand_in_of(plan);
+    let (plan, wrapper, depth) = match stand_in {
+        Some(exec) => (exec.input(), 1 + exec.subqueries().len(), depth + 2),
+        None => (plan, 0, depth + 1),
+    };
+    let left = MAX_NODES - copier.positions;
+    let mut nodes = Vec::new();
+    if wrapper > left || !stage_nodes(plan, &mut nodes, depth, left - wrapper) {
+        copier.omitted = copier.omitted.saturating_add(1);
+        return None;
+    }
+    copier.reserve(nodes.len() + wrapper).then_some(Listed {
+        plan,
+        stand_in,
+        nodes,
+        depth,
+    })
+}
+
+/// The identities of the nodes of the stages below the view's input `plan`,
+/// by address, as they are now: before an execution, they show what an
+/// owner's installed task shows, rather than what the execution found, such
+/// as a scalar subquery's value or a dynamic filter's keys. Listed as
+/// [`attach_at`] lists them, in its order and within its positions and depth:
+/// every stage the display shows has them, and nothing past it is listed.
+fn stage_identities(plan: &Arc<dyn ExecutionPlan>) -> HashMap<usize, Option<u64>> {
+    let mut walk = Copier::default();
+    let children = plan.children();
+    if walk.reserve(children.len()) {
+        for child in children {
+            walk.take_identities(child, 1);
+        }
+    }
+    walk.identities
+}
+
+impl Copier {
+    /// [`stage_identities`] of `plan` at `depth`, as [`attach_at`] walks it.
+    fn take_identities(&mut self, plan: &Arc<dyn ExecutionPlan>, depth: usize) {
+        if depth > MAX_DEPTH {
+            self.omitted = self.omitted.saturating_add(1);
+            return;
+        }
+        if let Some(boundary) = plan.as_network_boundary()
+            && let Stage::Local(stage) = boundary.input_stage()
+        {
+            if let Some(listed) = list_stage(&stage.plan, self, depth) {
+                for node in &listed.nodes {
+                    self.identities
+                        .insert(address(node), identity(node.as_ref()));
+                }
+                self.take_nested_identities(listed.plan, listed.depth);
+            }
+            return;
+        }
+        let children = plan.children();
+        if self.reserve(children.len()) {
+            for child in children {
+                self.take_identities(child, depth + 1);
+            }
+        }
+    }
+
+    /// The stages within a listed stage's `plan` at `depth`, as [`rebuild`]
+    /// reaches them.
+    fn take_nested_identities(&mut self, plan: &Arc<dyn ExecutionPlan>, depth: usize) {
+        if plan.is_network_boundary() {
+            return self.take_identities(plan, depth);
+        }
+        for child in plan.children() {
+            self.take_nested_identities(child, depth + 1);
+        }
+    }
 }
 
 /// The nodes of a stage's plan in pre-order, as its task executes it, from
@@ -816,6 +923,7 @@ fn attribute(
     );
     // The task's own metrics, such as what it sent, show on its stage whatever
     // its plan's shape.
+    let described = describes(nodes, report, &copier.identities);
     let mut dropped = size(report.unsupported);
     let mut decode = |record| copier.decode().then(|| decode(record)).flatten();
     for record in &report.task {
@@ -825,7 +933,7 @@ fn attribute(
         }
     }
     if !report.left_out.shape {
-        if describes(nodes, report) {
+        if described {
             for node in &report.nodes {
                 let set = &mut attributed[size(node.ordinal)];
                 for record in &node.metrics {
@@ -845,7 +953,11 @@ fn attribute(
 /// Whether `report` describes the stage's `nodes`: the same nodes in the same
 /// order and configuration, and metrics only for those nodes. Its size was
 /// checked as it was read.
-fn describes(nodes: &[Arc<dyn ExecutionPlan>], report: &QueryTaskReport) -> bool {
+fn describes(
+    nodes: &[Arc<dyn ExecutionPlan>],
+    report: &QueryTaskReport,
+    identities: &HashMap<usize, Option<u64>>,
+) -> bool {
     if report.shape.len() != nodes.len() {
         return false;
     }
@@ -857,7 +969,11 @@ fn describes(nodes: &[Arc<dyn ExecutionPlan>], report: &QueryTaskReport) -> bool
         };
         shape.name.as_str() == node.name()
             && usize::try_from(shape.children).is_ok_and(|count| count == children)
-            && identity(node.as_ref()) == Some(shape.identity)
+            && identities
+                .get(&address(node))
+                .copied()
+                .unwrap_or_else(|| identity(node.as_ref()))
+                == Some(shape.identity)
     });
     // Ordinals strictly increase, so each node's metrics come once.
     let mut next = 0;
@@ -1240,9 +1356,17 @@ mod tests {
                 .observed
                 .is_some()
         };
+        // Before an execution, the identities walk takes the positions the
+        // display takes, and leaves out what it leaves out.
         let shown = |plan: &Arc<dyn ExecutionPlan>| {
             let mut copier = Copier::default();
             let shown = attach(plan, &Reports::new(), &mut copier);
+            let mut identities = Copier::default();
+            identities.take_identities(plan, 1);
+            assert_eq!(
+                (identities.positions, identities.omitted),
+                (copier.positions, copier.omitted)
+            );
             (shown, copier.positions, copier.omitted)
         };
         std::thread::Builder::new()
@@ -1582,33 +1706,43 @@ mod tests {
             // Stage 5 never reported.
         ]);
         let plan = UnionExec::try_new(stages).unwrap();
-        let shown = DisplayableExecutionPlan::with_metrics(
-            attach(&plan, &reports, &mut Copier::default()).as_ref(),
-        )
-        .indent(true)
-        .to_string();
-        let stages: Vec<_> = shown.split("NetworkCoalesceExec").skip(1).collect();
-        let [first, swapped, unsupported, truncated, missing] = stages.as_slice() else {
-            panic!("{shown}")
-        };
-        assert!(first.contains("tasks_completed=1"), "{shown}");
-        assert!(
-            first.contains("FilterExec: x@0 = 1, metrics=[output_rows=5]"),
-            "{shown}"
-        );
-        assert!(first.contains("FilterExec: x@0 = 2, metrics=[]"), "{shown}");
-        assert!(swapped.contains("metrics_shape_mismatch=1"), "{shown}");
-        assert!(unsupported.contains("metrics_unsupported=1"), "{shown}");
-        assert!(truncated.contains("metrics_truncated=1"), "{shown}");
-        assert!(missing.contains("metrics_missing=1"), "{shown}");
-        for stage in [swapped, unsupported, truncated, missing] {
-            assert!(!stage.contains("output_rows"), "{shown}");
-        }
-        for stage in [first, swapped, truncated] {
-            assert!(stage.contains("transport_rows=3"), "{shown}");
-        }
-        for stage in [unsupported, missing] {
-            assert!(!stage.contains("transport_rows"), "{shown}");
+        // With the identities taken before an execution, and without them.
+        let mut snapshot = Copier::default();
+        snapshot.take_identities(&plan, 1);
+        assert!(!snapshot.identities.is_empty());
+        for identities in [HashMap::new(), snapshot.identities] {
+            let mut copier = Copier {
+                identities,
+                ..Default::default()
+            };
+            let shown = DisplayableExecutionPlan::with_metrics(
+                attach(&plan, &reports, &mut copier).as_ref(),
+            )
+            .indent(true)
+            .to_string();
+            let stages: Vec<_> = shown.split("NetworkCoalesceExec").skip(1).collect();
+            let [first, swapped, unsupported, truncated, missing] = stages.as_slice() else {
+                panic!("{shown}")
+            };
+            assert!(first.contains("tasks_completed=1"), "{shown}");
+            assert!(
+                first.contains("FilterExec: x@0 = 1, metrics=[output_rows=5]"),
+                "{shown}"
+            );
+            assert!(first.contains("FilterExec: x@0 = 2, metrics=[]"), "{shown}");
+            assert!(swapped.contains("metrics_shape_mismatch=1"), "{shown}");
+            assert!(unsupported.contains("metrics_unsupported=1"), "{shown}");
+            assert!(truncated.contains("metrics_truncated=1"), "{shown}");
+            assert!(missing.contains("metrics_missing=1"), "{shown}");
+            for stage in [swapped, unsupported, truncated, missing] {
+                assert!(!stage.contains("output_rows"), "{shown}");
+            }
+            for stage in [first, swapped, truncated] {
+                assert!(stage.contains("transport_rows=3"), "{shown}");
+            }
+            for stage in [unsupported, missing] {
+                assert!(!stage.contains("transport_rows"), "{shown}");
+            }
         }
     }
 }

@@ -370,6 +370,8 @@ impl DistributedQueryServer {
                         }
                         QueryTaskRequest::Execute(request) => {
                             #[cfg(test)]
+                            record(&self.tamper, "execute-received", &request.id, String::new());
+                            #[cfg(test)]
                             let request = {
                                 let mut request = request;
                                 let tamper = self.tamper.lock().execute_scalars.clone();
