@@ -21,6 +21,8 @@ pub(crate) mod report;
 mod requirements;
 pub(crate) use requirements::TemplateRequirements;
 mod relay;
+mod scalar_lookups;
+pub(crate) use scalar_lookups::ScalarLookups;
 mod scalars;
 pub(crate) mod source;
 mod transport;

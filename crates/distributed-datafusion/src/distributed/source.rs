@@ -24,6 +24,7 @@ use datafusion::common::config::{ConfigEntry, ConfigExtension, ConfigOptions, Ex
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics, exec_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::physical_planning_context::SubqueryIndex;
 use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col};
 use datafusion::physical_expr::utils::reassign_expr_columns;
 use datafusion::physical_expr::{
@@ -81,6 +82,7 @@ use crate::{decode_schema, encode_schema};
 
 use super::demand::{Demands, JoinInputs};
 use super::emission;
+use super::scalar_lookups::{ScalarLookup, ScalarLookupExec};
 use super::scalars::{ScalarScopes, ScalarSlotExec, ScalarSlotProto};
 
 #[cfg(test)]
@@ -1574,6 +1576,8 @@ pub(super) fn own_dynamic_filters(
                     Arc::new(join.builder().build()?.with_dynamic_filter_expr(fresh)?)
                 } else if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
                     Arc::new(aggregate.clone().with_dynamic_filter_expr(fresh)?)
+                } else if let Some(lookup) = node.downcast_ref::<ScalarLookupExec>() {
+                    Arc::new(lookup.with_filter(fresh))
                 } else {
                     return plan_err!(
                         "{} shares its dynamic filter with every copy and can't get its own",
@@ -1828,6 +1832,20 @@ pub(super) struct SourceCodec {
     pub scalar_scopes: ScalarScopes,
 }
 
+/// How [`SourceCodec`] encodes a [`ScalarLookupExec`], in fields none of its
+/// other messages has: a worker that predates it refuses its input, as a
+/// source's, and fails the install.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScalarLookupProto {
+    #[prost(message, optional, tag = "401")]
+    column: Option<PhysicalExprNode>,
+    #[prost(message, optional, tag = "402")]
+    filter: Option<PhysicalExprNode>,
+    /// The slot of the value, in the scope of the stand-in the lookup is in.
+    #[prost(uint64, tag = "403")]
+    slot: u64,
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 struct SourceProto {
     #[prost(bytes = "vec", tag = "101")]
@@ -1858,6 +1876,34 @@ impl PhysicalExtensionCodec for SourceCodec {
                 parallelism as usize,
                 group.fetch.map(|v| v as usize),
             )?));
+        }
+        let lookup = ScalarLookupProto::decode(buf).map_err(|err| external(err.into()))?;
+        if lookup.column.is_some() {
+            let [input] = inputs else {
+                return plan_err!("a scalar lookup has one input");
+            };
+            let schema = input.schema();
+            let decode = |expr: &Option<PhysicalExprNode>| match expr {
+                Some(expr) => converter.proto_to_physical_expr(
+                    expr,
+                    &schema,
+                    &PhysicalPlanDecodeContext::new(ctx, self),
+                ),
+                None => plan_err!("a scalar lookup without its filter"),
+            };
+            let filter = decode(&lookup.filter)?;
+            if !filter.is::<DynamicFilterPhysicalExpr>() {
+                return plan_err!("a scalar lookup's filter isn't dynamic");
+            }
+            let lookup = ScalarLookup {
+                column: decode(&lookup.column)?,
+                filter,
+                slot: SubqueryIndex::new(lookup.slot as usize),
+            };
+            return Ok(Arc::new(ScalarLookupExec::decoded(
+                Arc::clone(input),
+                lookup,
+            )));
         }
         if !inputs.is_empty() {
             return plan_err!("storage access leaves cannot have children");
@@ -1912,6 +1958,17 @@ impl PhysicalExtensionCodec for SourceCodec {
                 .to_proto()
                 .encode(buf)
                 .map_err(|err| external(err.into()));
+        }
+        if let Some(lookup) = plan.downcast_ref::<ScalarLookupExec>() {
+            let lookup = lookup.lookup();
+            let encode = |expr| converter.physical_expr_to_proto(expr, self).map(Some);
+            return ScalarLookupProto {
+                column: encode(&lookup.column)?,
+                filter: encode(&lookup.filter)?,
+                slot: lookup.slot.as_usize() as u64,
+            }
+            .encode(buf)
+            .map_err(|err| external(err.into()));
         }
         if let Some(slot) = plan.downcast_ref::<ScalarSlotExec>() {
             let scope = slot.scope().map(|scope| self.scalar_scopes.register(scope));

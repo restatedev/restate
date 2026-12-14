@@ -73,6 +73,7 @@ use restate_platform::sync::Mutex;
 use restate_types::net::distributed_query::QueryTaskBatch;
 
 use super::ipc;
+use super::scalar_lookups::ScalarLookupExec;
 use super::worker::protocol_error;
 
 /// Each stage of `plan` that reads scalar subqueries, inside a stand-in
@@ -128,7 +129,7 @@ pub(super) struct ScalarScope {
 }
 
 impl ScalarScope {
-    fn new(results: ScalarSubqueryResults) -> Self {
+    pub(super) fn new(results: ScalarSubqueryResults) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -249,7 +250,7 @@ fn coordinator_slots(
 
 /// `plan`'s stand-in `ScalarSubqueryExec`, if it is one: its subqueries are
 /// placeholders.
-fn stand_in_of(plan: &Arc<dyn ExecutionPlan>) -> Option<&ScalarSubqueryExec> {
+pub(super) fn stand_in_of(plan: &Arc<dyn ExecutionPlan>) -> Option<&ScalarSubqueryExec> {
     plan.downcast_ref::<ScalarSubqueryExec>().filter(|exec| {
         exec.subqueries()
             .iter()
@@ -328,6 +329,22 @@ impl TaskScalars {
                 (installed, exec.results().clone(), slots)
             }
         };
+        // A lookup reads the values the task binds, of the slots it reads.
+        let installed = installed
+            .transform_up(|node| {
+                let Some(lookup) = node.downcast_ref::<ScalarLookupExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                if !slots.contains_key(&lookup.lookup().slot.as_usize()) {
+                    return Err(protocol_error(
+                        "a scalar lookup of a slot its task doesn't read",
+                    ));
+                }
+                Ok(Transformed::yes(
+                    Arc::new(lookup.with_results(results.clone())) as Arc<dyn ExecutionPlan>,
+                ))
+            })?
+            .data;
         let mut stray = false;
         installed.apply(|node| {
             stray |= node.is::<ScalarSlotExec>();
