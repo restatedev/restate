@@ -73,6 +73,7 @@ hostname = { workspace = true }
 open = "5.3.3"
 rand = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["form", "http2"] }
+ring = "0.17.14"
 rustls = { workspace = true, features = ["aws-lc-rs"]}
 serde = { workspace = true }
 serde_json = { workspace = true }

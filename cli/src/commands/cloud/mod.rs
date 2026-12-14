@@ -8,6 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+mod auth;
 mod config_discovery;
 mod connect_sdk;
 mod deployment_name;
@@ -178,6 +179,9 @@ pub enum Cloud {
     /// Prints a URL and a code to confirm in the browser (opened automatically when possible),
     /// then waits for the login to complete. Needs a person: agents can't complete it.
     Login(login::Login),
+    /// Manage Scoped Access Tokens and credentials for Restate Cloud
+    #[clap(subcommand)]
+    Auth(auth::Auth),
     ConnectSdk(connect_sdk::ConnectSdk),
     Tunnel(tunnel::Tunnel),
     /// Deprecated: use `restate cloud tunnel`
