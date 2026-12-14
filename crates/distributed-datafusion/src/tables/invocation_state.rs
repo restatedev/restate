@@ -160,6 +160,7 @@ mod tests {
 
     use restate_types::errors::InvocationError;
     use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionId};
+    use restate_types::sharding::KeyRange;
     use restate_worker_api::invoker::InvocationErrorReport;
     use restate_worker_api::invoker::status_handle::InvocationStatusReportInner;
     use restate_worker_api::{CapturedPartitionRead, CapturedPartitionState};
@@ -170,7 +171,8 @@ mod tests {
     use super::*;
 
     /// Captured rows come in ID order, each with its key field; rows that don't
-    /// fail the read instead of passing for ordered.
+    /// fail the read instead of passing for ordered. A JOIN's partition keys
+    /// leave out the rows of other keys.
     #[restate_core::test]
     async fn captured_invoker_rows_carry_key_fields_in_id_order() {
         use datafusion::arrow::array::{Array, FixedSizeBinaryArray};
@@ -193,7 +195,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         ));
         let scanner = Arc::new(SysInvocationStateTable::create_local_scanner());
-        let read = async |ids: &[InvocationId], limit| {
+        let read = async |ids: &[InvocationId], limit, keys: &[KeyRange]| {
             let reports: Vec<_> = ids
                 .iter()
                 .map(|id| InvocationStatusReport::new(*id, InvocationStatusReportInner::default()))
@@ -208,14 +210,14 @@ mod tests {
                 timing: restate_worker_api::CaptureTiming::admitted_at(tokio::time::Instant::now()),
             });
             Arc::clone(&scanner)
-                .prepare_read(PrimaryRead::Scan, Arc::clone(&schema), None, limit)
+                .prepare_read_within(PrimaryRead::Scan, Arc::clone(&schema), None, limit, keys)
                 .unwrap()
                 .execute(context, 8, ReadMetrics::default())
                 .unwrap()
                 .try_collect::<Vec<_>>()
                 .await
         };
-        let batches = read(&ids, None).await.unwrap();
+        let batches = read(&ids, None, &[]).await.unwrap();
         let keys = batches[0]
             .column_by_name(&field)
             .unwrap()
@@ -228,17 +230,26 @@ mod tests {
         }
         let mut reversed = ids;
         reversed.reverse();
-        let error = read(&reversed, None).await.unwrap_err();
+        let error = read(&reversed, None, &[]).await.unwrap_err();
         assert!(
             error.to_string().contains("came out of the order"),
             "{error}"
         );
         // A read whose limit the first row meets stops before it checks the next.
-        let batches = read(&reversed, Some(1)).await.unwrap();
+        let batches = read(&reversed, Some(1), &[]).await.unwrap();
         assert_eq!(
             batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
             1
         );
+        let batches = read(&ids, None, &[KeyRange::new(8, 8)]).await.unwrap();
+        let found: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let column = batch.column_by_name("id").unwrap();
+                (0..batch.num_rows()).map(|row| array_value_to_string(column, row).unwrap())
+            })
+            .collect();
+        assert_eq!(found, [ids[2].to_string()]);
     }
 
     #[restate_core::test]

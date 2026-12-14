@@ -320,7 +320,34 @@ impl ScanPartition for StatusScanner {
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
-        // The partition keys the predicate allows, such as one virtual object's.
+        self.prepare(access, projection, predicate, limit, &[])
+    }
+
+    fn prepare_read_within(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        self.prepare(access, projection, predicate, limit, keys)
+    }
+}
+
+impl StatusScanner {
+    fn prepare(
+        &self,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        // What the read selects: the predicate's rows, of the partition keys a
+        // JOIN admits.
+        let predicate = crate::selection::with_partition_keys(predicate.as_ref(), keys)?;
+        // The partition keys it allows, such as one virtual object's.
         let partition_keys = InvocationStatus::candidate_shard_keys(predicate.as_slice())?;
         let scan = || -> anyhow::Result<_> {
             Ok(Arc::new(InvocationStatusKeys::prepare(
@@ -340,7 +367,8 @@ impl ScanPartition for StatusScanner {
                 // derived again from the shipped predicate, and the predicate stays
                 // residual.
                 // The status index's lanes are those of the predicate's
-                // alternatives, which the coordinator counted.
+                // alternatives, which the coordinator counted; a JOIN's keys
+                // narrow each alternative and add none.
                 // The coordinator and the worker read the same projection, so
                 // they agree on a keys-only read.
                 let (index, keys_only) = if read.name() == EntryByStatusCreated::NAME {

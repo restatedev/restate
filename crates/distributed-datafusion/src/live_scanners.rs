@@ -114,11 +114,25 @@ impl<S: LogicalSchema, R: Send + Sync + 'static> ScanPartition for LivePartition
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        self.prepare_read_within(access, projection, predicate, limit, &[])
+    }
+
+    fn prepare_read_within(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
         anyhow::ensure!(
             matches!(access, PrimaryRead::Scan),
             "live source requires a scan"
         );
-        let range = crate::selection::key_range(&(self.keys)(predicate.as_slice())?);
+        // The rows of the predicate's keys that a JOIN admits; rows are never
+        // checked here, so the combined predicate only selects keys.
+        let selecting = crate::selection::with_partition_keys(predicate.as_ref(), keys)?;
+        let range = crate::selection::key_range(&(self.keys)(selecting.as_slice())?);
         Ok(Arc::new(PreparedLiveRead {
             scanner: self,
             range,
