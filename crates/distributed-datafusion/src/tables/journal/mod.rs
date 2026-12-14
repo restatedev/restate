@@ -38,6 +38,7 @@ use crate::context::SelectPartitions;
 use crate::schema_scan::LookupScanner;
 use crate::sharding::PartitionSource;
 use crate::source_registry::SourceRegistry;
+use crate::statistics::{RowEstimate, TableStatisticsBuilder};
 use crate::table_providers::PartitionedTableProvider;
 
 mod row;
@@ -87,9 +88,17 @@ impl SysJournalTable {
         partitions: impl SelectPartitions,
         sources: &SourceRegistry,
     ) -> Arc<dyn TableProvider> {
+        // Larger than a subquery that names a few invocations, so that a hash
+        // join builds on the subquery and the journal, probed, reads only the
+        // entries the join's keys name. An invocation ID alone is no journal
+        // key: no column statistics.
+        let statistics = TableStatisticsBuilder::<Journal>::new()
+            .with_num_rows_estimate(RowEstimate::Large)
+            .build();
         Arc::new(
             PartitionedTableProvider::declared::<JournalV1Source>(partitions, sources)
-                .with_source::<JournalV2Source>(sources),
+                .with_source::<JournalV2Source>(sources)
+                .with_statistics(statistics),
         )
     }
 
