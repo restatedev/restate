@@ -423,8 +423,7 @@ const CASES: &[Case] = &[
         outcome: ExpectedOutcome::Success,
     },
     Case {
-        // Planned as a join: a worker can't decode DataFusion's physical scalar
-        // subquery in a stage it receives.
+        // The coordinator runs the subquery; the owners get its value.
         name: "uncorrelated-scalar-subquery",
         sql: "SELECT scope, service_key, key FROM state \
               WHERE service_key = (SELECT max(service_key) FROM state WHERE scope = 'tenant-a')",
