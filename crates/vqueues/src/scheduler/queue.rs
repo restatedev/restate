@@ -22,7 +22,7 @@ use tracing::trace;
 use restate_rocksdb::RocksDbReadPerfGuard;
 use restate_storage_api::vqueue_table::CursorError;
 use restate_storage_api::vqueue_table::{
-    EntryKey, EntryValue, VQueueCursor, VQueueRunningCursor, VQueueStore,
+    EntryKey, SchedulerEntryValue, VQueueCursor, VQueueRunningCursor, VQueueStore,
 };
 use restate_storage_api::{StorageError, vqueue_table};
 use restate_types::vqueues::VQueueId;
@@ -34,7 +34,7 @@ use super::{RefillMode, UnconfirmedAssignments};
 const INBOX_CACHE_CAPACITY: usize = 24;
 
 enum Overlay {
-    Add(EntryValue),
+    Add(SchedulerEntryValue),
     Tombstone,
 }
 
@@ -81,7 +81,7 @@ struct RefillTask {
     /// `Drop` and have the worker check it between rows so it exits promptly
     /// and frees its blocking-pool slot.
     cancel: Arc<AtomicBool>,
-    handle: tokio::task::JoinHandle<Result<Vec<(EntryKey, EntryValue)>, StorageError>>,
+    handle: tokio::task::JoinHandle<Result<Vec<(EntryKey, SchedulerEntryValue)>, StorageError>>,
     /// Exclusive upper bound on the overlay's coverage. `None` until the
     /// first at-capacity event; once set, only shrinks.
     ///
@@ -150,7 +150,7 @@ impl RefillTask {
         }
     }
 
-    fn push_added_item(&mut self, key_to_add: &EntryKey, value: &EntryValue) {
+    fn push_added_item(&mut self, key_to_add: &EntryKey, value: &SchedulerEntryValue) {
         let pos = match self.overlay.binary_search_by_key(key_to_add, |&(k, _)| k) {
             Ok(pos) => {
                 let entry = self.overlay.get_mut(pos).unwrap();
@@ -162,7 +162,7 @@ impl RefillTask {
                     // (see `yield_entry` in `lib.rs`). The final storage
                     // state has the row, so the overlay must reflect that.
                     Overlay::Tombstone => {
-                        entry.1 = Overlay::Add(value.clone());
+                        entry.1 = Overlay::Add(*value);
                     }
                     // Two adds for the same key without an intervening
                     // tombstone is a real invariant violation: the partition
@@ -177,7 +177,7 @@ impl RefillTask {
         };
         if let Some(pos) = self.prepare_overlay_insert(*key_to_add, pos) {
             self.overlay
-                .insert(pos, (*key_to_add, Overlay::Add(value.clone())));
+                .insert(pos, (*key_to_add, Overlay::Add(*value)));
         }
     }
 }
@@ -245,11 +245,11 @@ impl RefillState {
 pub enum QueueItem<'a> {
     Inbox {
         key: &'a EntryKey,
-        value: &'a EntryValue,
+        value: &'a SchedulerEntryValue,
     },
     Running {
         key: &'a EntryKey,
-        value: &'a EntryValue,
+        value: &'a SchedulerEntryValue,
     },
     None,
 }
@@ -266,7 +266,7 @@ enum Stage<S: VQueueStore> {
     /// In running stage. Single-item head, single-shot reader.
     #[debug("Running")]
     Running {
-        head: (EntryKey, EntryValue),
+        head: (EntryKey, SchedulerEntryValue),
         reader: S::RunningReader,
         remaining: u32,
     },
@@ -285,7 +285,7 @@ pub(crate) struct Queue<S: VQueueStore> {
     /// `remove` / `enqueue`).
     ///
     /// Sorted ascending by EntryKey. Front = current head.
-    items: VecDeque<(EntryKey, EntryValue)>,
+    items: VecDeque<(EntryKey, SchedulerEntryValue)>,
     refill_state: RefillState,
 }
 
@@ -374,7 +374,7 @@ impl<S: VQueueStore> Queue<S> {
     }
 
     /// Returns `true` iff the new item became the head of the queue.
-    pub fn enqueue(&mut self, key: &EntryKey, value: &EntryValue) -> bool {
+    pub fn enqueue(&mut self, key: &EntryKey, value: &SchedulerEntryValue) -> bool {
         match self.stage {
             Stage::New { .. } | Stage::Running { .. } => return false,
             Stage::Empty => {
@@ -383,7 +383,7 @@ impl<S: VQueueStore> Queue<S> {
                 // re-seed it and flip the marker.
                 assert!(self.items.is_empty());
                 assert!(!self.refill_state.is_in_flight());
-                self.items.push_back((*key, value.clone()));
+                self.items.push_back((*key, *value));
                 self.refill_state.update_anchor(Some(*key));
                 self.stage = Stage::Inbox;
                 return true;
@@ -469,7 +469,7 @@ impl<S: VQueueStore> Queue<S> {
             // this branch (we shift elements right of `pos` regardless).
             debug_assert!(pos < self.items.len());
             self.items.pop_back();
-            self.items.insert(pos, (*key, value.clone()));
+            self.items.insert(pos, (*key, *value));
 
             // Cancels the in-flight task if exists
             self.refill_state
@@ -478,7 +478,7 @@ impl<S: VQueueStore> Queue<S> {
         }
 
         // Normal path: cache below capacity.
-        self.items.insert(pos, (*key, value.clone()));
+        self.items.insert(pos, (*key, *value));
         // Anchor maintenance: if it was None (very first insert), set it to
         // this key. Otherwise the precondition above guarantees
         // `key <= anchor`, so the anchor stays put.

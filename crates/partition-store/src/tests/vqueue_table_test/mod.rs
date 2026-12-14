@@ -38,8 +38,8 @@ use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryStatusHeader, EntryValue, Options,
-    ReadVQueueTable, Stage, Status, StoredEntryRef, VQueueCursor, VQueueRunningCursor, VQueueStore,
-    WriteVQueueTable, stats::EntryStatistics,
+    ReadVQueueTable, SchedulerEntryValue, Stage, Status, StoredEntryRef, VQueueCursor,
+    VQueueRunningCursor, VQueueStore, WriteVQueueTable, stats::EntryStatistics,
 };
 use restate_types::clock::UniqueTimestamp;
 use restate_types::config::{Configuration, set_current_config};
@@ -121,7 +121,7 @@ fn inbox_reader(db: &crate::PartitionDb, qid: &VQueueId) -> impl VQueueCursor + 
 }
 
 /// Collects all items from an inbox cursor.
-fn collect_cursor<C: VQueueCursor>(cursor: &mut C) -> Vec<(EntryKey, EntryValue)> {
+fn collect_cursor<C: VQueueCursor>(cursor: &mut C) -> Vec<(EntryKey, SchedulerEntryValue)> {
     let mut items = Vec::new();
     cursor.seek_to_first();
     while let Ok(Some(item)) = cursor.peek() {
@@ -132,7 +132,7 @@ fn collect_cursor<C: VQueueCursor>(cursor: &mut C) -> Vec<(EntryKey, EntryValue)
 }
 
 /// Collects all items from a running cursor (different error type than inbox).
-fn collect_running<C: VQueueRunningCursor>(cursor: &mut C) -> Vec<(EntryKey, EntryValue)> {
+fn collect_running<C: VQueueRunningCursor>(cursor: &mut C) -> Vec<(EntryKey, SchedulerEntryValue)> {
     let mut items = Vec::new();
     cursor.seek_to_first();
     while let Ok(Some(item)) = cursor.peek() {
@@ -142,7 +142,7 @@ fn collect_running<C: VQueueRunningCursor>(cursor: &mut C) -> Vec<(EntryKey, Ent
     items
 }
 
-fn collect_ids(items: &[(EntryKey, EntryValue)]) -> Vec<EntryId> {
+fn collect_ids(items: &[(EntryKey, SchedulerEntryValue)]) -> Vec<EntryId> {
     items.iter().map(|(key, _)| *key.entry_id()).collect()
 }
 

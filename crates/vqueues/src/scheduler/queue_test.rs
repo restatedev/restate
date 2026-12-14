@@ -39,8 +39,9 @@ use restate_partition_store::{
 use restate_rocksdb::RocksDbManager;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    CursorError, EntryId, EntryKey, EntryKind, EntryMetadata, EntryValue, Options, Stage, Status,
-    VQueueCursor, VQueueRunningCursor, VQueueStore, WriteVQueueTable,
+    CursorError, EntryId, EntryKey, EntryKind, EntryMetadata, EntryValue, Options,
+    SchedulerEntryValue, Stage, Status, VQueueCursor, VQueueRunningCursor, VQueueStore,
+    WriteVQueueTable,
 };
 use restate_storage_api::{StorageError, Transaction};
 use restate_types::clock::UniqueTimestamp;
@@ -241,12 +242,16 @@ impl VQueueCursor for GatedReader {
         }
     }
 
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, CursorError> {
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, CursorError> {
         if !self.blocking {
             return Err(CursorError::WouldBlock);
         }
         self.block_until_released();
-        Ok(self.snapshot.get(self.cursor).cloned())
+        // Like the partition store's reader, hand out only the fields the scheduler keeps.
+        Ok(self
+            .snapshot
+            .get(self.cursor)
+            .map(|(key, value)| (*key, SchedulerEntryValue::from(value))))
     }
 }
 
@@ -257,7 +262,7 @@ struct StubRunningReader;
 
 impl VQueueRunningCursor for StubRunningReader {
     fn seek_to_first(&mut self) {}
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, StorageError> {
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, StorageError> {
         Ok(None)
     }
     fn advance(&mut self) {}
@@ -355,7 +360,7 @@ impl VQueueCursor for GatedPartitionReader {
         self.inner.advance();
     }
 
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, CursorError> {
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, CursorError> {
         self.block_until_released();
         self.inner.peek()
     }
@@ -528,13 +533,13 @@ async fn tombstone_evicted_on_overlay_overflow_leaks_deleted_row() {
 
     // Fill the overlay up to CAPACITY with the front-of-r_target adds.
     for (k, v) in &pre_adds {
-        queue.enqueue(k, v);
+        queue.enqueue(k, &SchedulerEntryValue::from(v));
     }
 
     // Trigger the overflow path. With the fix, this sets the horizon
     // and Tombstone(r_target) is preserved (the back becomes the new
     // horizon, sealing r_target from the merge).
-    queue.enqueue(&trigger_add.0, &trigger_add.1);
+    queue.enqueue(&trigger_add.0, &SchedulerEntryValue::from(&trigger_add.1));
 
     // Release the refill thread; it returns the snapshot ([r_target]).
     storage.release_refill_thread();
@@ -575,7 +580,7 @@ async fn overlay_tombstone_then_add_resurrects_row() {
     queue.remove(&target.0);
     let mut new_value = target.1.clone();
     new_value.status = Status::Scheduled;
-    queue.enqueue(&target.0, &new_value);
+    queue.enqueue(&target.0, &SchedulerEntryValue::from(&new_value));
 
     storage.release_refill_thread();
     drive_until_ready(&mut queue, &storage, &skip, &qid).await;
@@ -615,7 +620,7 @@ async fn overflowed_overlay_refills_deferred_entries() {
     // Add one extra item at the end of the queue, which overflows the overlay horizon
     let target = entry_at_seq(INBOX_CACHE_CAPACITY as u64 + 1);
     storage.replace_entries(vec![target.clone()]);
-    queue.enqueue(&target.0, &target.1);
+    queue.enqueue(&target.0, &SchedulerEntryValue::from(&target.1));
 
     storage.release_refill_thread();
     drive_until_ready(&mut queue, &storage, &skip, &qid).await;
@@ -727,9 +732,9 @@ async fn real_non_blocking_refill_merges_committed_updates() {
         queue.remove(key);
     }
     queue.remove(&replacement.0);
-    queue.enqueue(&replacement.0, &replacement.1);
+    queue.enqueue(&replacement.0, &SchedulerEntryValue::from(&replacement.1));
     for (key, value) in &added {
-        queue.enqueue(key, value);
+        queue.enqueue(key, &SchedulerEntryValue::from(value));
     }
 
     storage.release_refill_thread();

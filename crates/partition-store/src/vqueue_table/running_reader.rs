@@ -12,7 +12,7 @@ use bilrost::OwnedMessage;
 
 use restate_rocksdb::reads::{OwnedReadIterator, ScopedReads};
 use restate_storage_api::StorageError;
-use restate_storage_api::vqueue_table::{EntryKey, EntryValue, VQueueRunningCursor};
+use restate_storage_api::vqueue_table::{EntryKey, SchedulerEntryValue, VQueueRunningCursor};
 use restate_types::vqueues::VQueueId;
 use restate_util_lifecycle::Scope;
 
@@ -65,7 +65,7 @@ impl VQueueRunningCursor for VQueueRunningReader {
         self.it.next();
     }
 
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, StorageError> {
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, StorageError> {
         match self.it.item() {
             Ok(Some((key, mut value))) => {
                 debug_assert_eq!(key.len(), RunningKey::serialized_length_fixed());
@@ -73,7 +73,8 @@ impl VQueueRunningCursor for VQueueRunningReader {
                 let entry_key = <EntryKey as KeyDecode>::decode(
                     &mut &key[RunningKey::offset_of_entry_key()..],
                 )?;
-                let value = EntryValue::decode(&mut value)?;
+                // Decodes only the fields the scheduler keeps, skipping the rest of the stored value.
+                let value = SchedulerEntryValue::decode(&mut value)?;
 
                 Ok(Some((entry_key, value)))
             }

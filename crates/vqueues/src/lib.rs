@@ -40,8 +40,8 @@ use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::{EntryStatistics, WaitStats};
 use restate_storage_api::vqueue_table::{
     EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryStatusHeader,
-    EntryValue, ReadVQueueTable, Stage, Status, StoredEntryRef, VQueueDisposition,
-    WriteVQueueTable, metadata,
+    EntryValue, ReadVQueueTable, SchedulerEntryValue, Stage, Status, StoredEntryRef,
+    VQueueDisposition, WriteVQueueTable, metadata,
 };
 use restate_storage_api::{StorageError, lock_table};
 use restate_types::ServiceName;
@@ -66,7 +66,7 @@ pub enum EventDetails {
     RemovedFromInbox(EntryKey),
     EnqueuedToInbox {
         key: EntryKey,
-        value: EntryValue,
+        value: SchedulerEntryValue,
     },
     LockReleased {
         scope: Option<Scope>,
@@ -353,7 +353,10 @@ where
             // Let the scheduler know about the new entry to keep its head-of-line cache of the vqueue
             // as fresh as possible.
             let mut event = VQueueEvent::new(self.handle);
-            event.push(EventDetails::EnqueuedToInbox { key, value });
+            event.push(EventDetails::EnqueuedToInbox {
+                key,
+                value: SchedulerEntryValue::from(&value),
+            });
 
             collector.push(A::from(event));
         }
@@ -555,7 +558,7 @@ where
 
             event.push(EventDetails::EnqueuedToInbox {
                 key: modified_key,
-                value,
+                value: SchedulerEntryValue::from(&value),
             });
             collector.push(A::from(event));
         }
@@ -684,7 +687,7 @@ where
             event.push(EventDetails::RemovedFromInbox(*header.entry_key()));
             event.push(EventDetails::EnqueuedToInbox {
                 key: modified_key,
-                value,
+                value: SchedulerEntryValue::from(&value),
             });
 
             collector.push(A::from(event));
@@ -914,7 +917,7 @@ where
             // Enqueue the replaced entry now
             event.push(EventDetails::EnqueuedToInbox {
                 key: modified_key,
-                value,
+                value: SchedulerEntryValue::from(&value),
             });
 
             collector.push(A::from(event));

@@ -30,7 +30,7 @@ use restate_memory::{MemoryPool, NonZeroByteCount};
 use restate_storage_api::StorageError;
 use restate_storage_api::lock_table::LoadLocks;
 use restate_storage_api::vqueue_table::metadata::VQueueMeta;
-use restate_storage_api::vqueue_table::{EntryKey, EntryMetadata};
+use restate_storage_api::vqueue_table::{EntryKey, SchedulerEntryMetadata};
 use restate_types::vqueues::EntryKind;
 use restate_types::{LockName, Scope};
 use restate_util_string::ReString;
@@ -265,7 +265,7 @@ impl ResourceManager {
         vqueue: VQueueHandle,
         meta: &VQueueMeta,
         key: &EntryKey,
-        _metadata: &EntryMetadata,
+        _metadata: &SchedulerEntryMetadata,
         current_permit: &mut PermitBuilder,
     ) -> AcquireOutcome {
         if !current_permit.has_user_permit() {

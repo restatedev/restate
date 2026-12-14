@@ -12,7 +12,7 @@ use restate_types::vqueues::VQueueId;
 
 use crate::StorageError;
 
-use super::{EntryKey, EntryValue};
+use super::{EntryKey, SchedulerEntryValue};
 
 pub struct Options {
     /// Allows blocking IO when we need to read from the storage
@@ -41,7 +41,7 @@ pub trait VQueueCursor {
     /// Advancing the cursor.
     fn advance(&mut self);
     /// Peek item without advancing the cursor
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, CursorError>;
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, CursorError>;
 }
 
 /// Iterator over already running vqueue entries
@@ -49,7 +49,7 @@ pub trait VQueueRunningCursor {
     /// Moves the cursor to the beginning (min key) of the vqueue
     fn seek_to_first(&mut self);
     /// Peek item without advancing the cursor
-    fn peek(&mut self) -> Result<Option<(EntryKey, EntryValue)>, StorageError>;
+    fn peek(&mut self) -> Result<Option<(EntryKey, SchedulerEntryValue)>, StorageError>;
     /// Advancing the cursor. If this fails, the error is returned on the next call to peek()
     fn advance(&mut self);
 }
