@@ -1324,6 +1324,7 @@ async fn invalid_task_and_required_storage_fail_closed() {
         crate::access::Access::Scan,
         false,
         2,
+        &[],
     )
     .unwrap();
     let context = environment(1, 2).build_session_state().unwrap().task_ctx();

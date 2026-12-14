@@ -263,14 +263,41 @@ impl ScanPartition for EntryStatusScanner {
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
-        // The partition keys the predicate allows, such as those of the entry or
-        // queue IDs it names.
-        let partition_keys = VqueueEntryStatus::candidate_shard_keys(predicate.as_slice())?;
+        self.prepare(access, projection, predicate, limit, &[])
+    }
+
+    fn prepare_read_within(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        self.prepare(access, projection, predicate, limit, keys)
+    }
+}
+
+impl EntryStatusScanner {
+    fn prepare(
+        &self,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        // What the read selects: the predicate's rows, of the partition keys a
+        // JOIN admits. Rows are checked against the predicate alone.
+        let selecting = crate::selection::with_partition_keys(predicate.as_ref(), keys)?;
+        // The partition keys it allows, such as those of the entry or queue IDs
+        // the predicate names.
+        let partition_keys = VqueueEntryStatus::candidate_shard_keys(selecting.as_slice())?;
         // The scan of the predicate's keys: a scan's access, and an index read's
         // fallback, which reads the same rows.
         let scan = || -> anyhow::Result<_> {
             Ok(Arc::new(EntryStatusKeys::prepare(
-                &compile_selection::<VqueueEntryStatus>(predicate.as_ref())?,
+                &compile_selection::<VqueueEntryStatus>(selecting.as_ref())?,
                 &partition_keys,
             )?))
         };
@@ -283,7 +310,7 @@ impl ScanPartition for EntryStatusScanner {
                 // The lanes are those of its alternatives, which the coordinator
                 // counted.
                 let restriction =
-                    index_restriction::<EntryStatusByStatusCreated>(predicate.as_slice())?
+                    index_restriction::<EntryStatusByStatusCreated>(selecting.as_slice())?
                         .unwrap_or_else(|| Selection::Empty.into());
                 // An index key of another partition key is skipped before its
                 // entry status is fetched.
@@ -306,7 +333,7 @@ impl ScanPartition for EntryStatusScanner {
             PrimaryRead::Index(index) if index.name() == EntryStatusByStatusTransitioned::NAME => {
                 // As for the creation index.
                 let restriction =
-                    index_restriction::<EntryStatusByStatusTransitioned>(predicate.as_slice())?
+                    index_restriction::<EntryStatusByStatusTransitioned>(selecting.as_slice())?
                         .unwrap_or_else(|| Selection::Empty.into());
                 // An index key of another partition key is skipped before its
                 // entry status is fetched.
@@ -326,7 +353,7 @@ impl ScanPartition for EntryStatusScanner {
             }
             PrimaryRead::Index(index) if index.name() == EntryStatusByCreated::NAME => {
                 // As for the status indexes, without lanes.
-                let restriction = index_restriction::<EntryStatusByCreated>(predicate.as_slice())?
+                let restriction = index_restriction::<EntryStatusByCreated>(selecting.as_slice())?
                     .unwrap_or_else(|| Selection::Empty.into());
                 let read = Arc::new(
                     CreatedRead::prepare(restriction.union(), index.direction::<CreatedIndex>()?)?
@@ -351,7 +378,7 @@ impl ScanPartition for EntryStatusScanner {
                 // from the shipped predicate, and the predicate stays residual.
                 // The lane, the stage, is the only lane column: the union's
                 // stages are those its alternatives admit.
-                let restriction = index_restriction::<EntryByQueue>(predicate.as_slice())?
+                let restriction = index_restriction::<EntryByQueue>(selecting.as_slice())?
                     .unwrap_or_else(|| Selection::Empty.into());
                 let reads = StageReads::prepare(restriction.union())?;
                 if covers::<StageIndex>(&projection) {

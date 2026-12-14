@@ -58,7 +58,7 @@ use prost::Message;
 use restate_storage_query_api::ordering::OrderFunction;
 use restate_types::GenerationalNodeId;
 use restate_types::config::Configuration;
-use restate_types::identifiers::PartitionId;
+use restate_types::identifiers::{PartitionId, PartitionKey};
 use restate_types::partition_table::Partition;
 use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
@@ -69,6 +69,7 @@ use crate::access::{
 };
 use crate::order_key::order_key;
 use crate::placement::PartitionPlacement;
+use crate::selection::Domain;
 use crate::source_registry::{
     PartitionLocation, PartitionSourceDescriptor, SourceOrder, SourceOrders, SourceRegistry,
     SourceTerm,
@@ -237,6 +238,14 @@ struct SourceDescriptor {
     /// them ignores them; rows come in key order either way.
     #[bilrost(6)]
     orders: Vec<SourceOrder>,
+    /// The partition keys a JOIN admits from this read, in ascending ranges;
+    /// empty for every key. Rows of other keys can't match the JOIN's other
+    /// input ([`shard_joins::restrict_join_keys`]), so the read may skip them.
+    /// Apart from the predicate, which alone chooses the access and allows
+    /// lookups; a worker that predates it reads every key, and the JOIN drops
+    /// the rows.
+    #[bilrost(7)]
+    restriction: Vec<KeyRange>,
 }
 
 impl SourceDescriptor {
@@ -307,6 +316,10 @@ struct ScanPlanning {
     // Topology metadata is only needed to group complete primary keys. Scan
     // execution receives partition identities and the original predicate.
     partitions: Vec<(PartitionId, Partition)>,
+    /// The partition keys the predicate allows, before their resolution to
+    /// `partitions`: what this read can offer a JOIN's other input. `None` for
+    /// sources sharded by partition ID.
+    candidates: Option<Domain<PartitionKey>>,
 }
 
 #[derive(Debug)]
@@ -337,6 +350,7 @@ impl TableScanExec {
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
         local: bool,
+        candidates: Option<Domain<PartitionKey>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // The placeholder advertises the same partition count as the access
         // leaves produced by the first physical rule, before primary-key pruning.
@@ -356,6 +370,7 @@ impl TableScanExec {
             ordering: orders.columns(),
             limit: limit.map(|l| l as u64),
             orders: orders.0,
+            restriction: Vec::new(),
         };
         let mut plan = SourcePlan::new(descriptor, schema, predicate, None, Some(statistics))?;
         plan.planning = Some(ScanPlanning {
@@ -363,6 +378,7 @@ impl TableScanExec {
             local,
             topology,
             partitions,
+            candidates,
         });
         Ok(Arc::new(Self(plan)))
     }
@@ -386,7 +402,11 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // Before grouping, which leaves bounded inputs alone: a bounded input still
+        // narrows the other.
         let plan = plan
+            .transform_up(shard_joins::restrict_join_keys)?
+            .data
             .transform_down(|plan| shard_joins::group_join(plan, config))?
             .data;
         // While the planner's bounded sorts still sit above their sources.
@@ -426,6 +446,7 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
                 access,
                 planning.local,
                 config.execution.target_partitions,
+                &scan.0.descriptor.restriction,
             )?))
         })
         .and_then(|result| {
@@ -453,6 +474,7 @@ pub(crate) fn plan_partition_access(
     access: Access,
     local: bool,
     parallelism: usize,
+    restriction: &[KeyRange],
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let total_partitions = partitions.len();
     let keys = match &access {
@@ -461,6 +483,14 @@ pub(crate) fn plan_partition_access(
     };
     let mut owners: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (partition, metadata) in partitions {
+        // A JOIN's restriction leaves no row of a partition outside it.
+        if !restriction.is_empty()
+            && !restriction
+                .iter()
+                .any(|range| range.intersect(&metadata.key_range).is_some())
+        {
+            continue;
+        }
         let selected = keys.and_then(|keys| keys.within(metadata.key_range));
         if keys.is_some() && selected.is_none() {
             continue;
@@ -528,6 +558,7 @@ pub(crate) fn plan_partition_access(
                 ordering: orders.columns(),
                 limit: limit.map(|l| l as u64),
                 orders: orders.0.clone(),
+                restriction: restriction.to_vec(),
             };
             let source = SourcePlan::new(
                 descriptor,
@@ -568,6 +599,7 @@ impl NodeScanExec {
                 ordering: Vec::new(),
                 limit: limit.map(|l| l as u64),
                 orders: Vec::new(),
+                restriction: Vec::new(),
             },
             schema,
             None,
@@ -626,6 +658,7 @@ impl SourcePlan {
                             &schema,
                             &predicate,
                             descriptor.limit,
+                            &descriptor.restriction,
                         )
                     }
                     SourceWork::MultiGet(work) => Self::bind_partition(
@@ -636,6 +669,7 @@ impl SourcePlan {
                         &schema,
                         &predicate,
                         descriptor.limit,
+                        &descriptor.restriction,
                     ),
                     SourceWork::Unknown => plan_err!("unknown query source scope"),
                 }
@@ -734,6 +768,7 @@ impl SourcePlan {
         schema: &SchemaRef,
         predicate: &Option<Arc<dyn PhysicalExpr>>,
         limit: Option<u64>,
+        restriction: &[KeyRange],
     ) -> Result<LocalBinding> {
         let Some(reader) = manager.local_partition_scanner(table) else {
             return exec_err!("local query source '{table}' is unavailable");
@@ -754,9 +789,17 @@ impl SourcePlan {
             SourceWork::IndexScan(_) => None,
             _ => limit.map(|limit| limit as usize),
         };
-        let prepare = |access| {
+        // A JOIN's restriction narrows scans and index reads; lookups read their
+        // keys alone.
+        let prepare = |access: PrimaryRead| {
             Arc::clone(&reader)
-                .prepare_read(access, Arc::clone(schema), predicate.clone(), limit)
+                .prepare_read_within(
+                    access,
+                    Arc::clone(schema),
+                    predicate.clone(),
+                    limit,
+                    restriction,
+                )
                 .map_err(external)
         };
         // Scans prepare once from the predicate and share it across partitions;
@@ -841,6 +884,7 @@ impl SourcePlan {
                     &source.schema,
                     &source.predicate,
                     source.descriptor.limit,
+                    &source.descriptor.restriction,
                 )
                 .ok()?,
             );
@@ -870,6 +914,7 @@ impl SourcePlan {
             select: manager.primary_access(&self.descriptor.table),
             reader: manager.local_partition_scanner(&self.descriptor.table)?,
             schema: Arc::clone(&self.schema),
+            restriction: self.descriptor.restriction.clone(),
         })
     }
 
@@ -1122,6 +1167,9 @@ struct DynamicLookup {
     select: Option<crate::access::SelectPrimary>,
     reader: Arc<dyn ScanPartition>,
     schema: SchemaRef,
+    /// The partition keys a JOIN admits ([`SourceDescriptor::restriction`]),
+    /// which a scan narrowed to the filters' conditions keeps.
+    restriction: Vec<KeyRange>,
 }
 
 /// How a table scan with dynamic filters reads a partition.
@@ -1185,11 +1233,12 @@ impl DynamicLookup {
         // can't read by, such as a large build side's hash table lookup, leave
         // it reading more. Every row is still checked against the filters.
         let read = Arc::clone(&self.reader)
-            .prepare_read(
+            .prepare_read_within(
                 PrimaryRead::Scan,
                 Arc::clone(&self.schema),
                 Some(datafusion::physical_expr::conjunction(conditions)),
                 None,
+                &self.restriction,
             )
             .map_err(external)?;
         Ok(Keyed::Narrowed(read))
@@ -1721,6 +1770,18 @@ macro_rules! impl_access_exec {
                 }
                 if let Some(predicate) = &source.predicate {
                     write!(f, ", predicate={predicate}")?;
+                }
+                if !source.descriptor.restriction.is_empty() {
+                    let ranges: Vec<_> = source
+                        .descriptor
+                        .restriction
+                        .iter()
+                        .map(|range| match range.start() == range.end() {
+                            true => range.start().to_string(),
+                            false => format!("{}..={}", range.start(), range.end()),
+                        })
+                        .collect();
+                    write!(f, ", join_keys=[{}]", ranges.join(", "))?;
                 }
                 // Their number, not their state: it changes while the query runs,
                 // and a task's report must describe the plan the coordinator
