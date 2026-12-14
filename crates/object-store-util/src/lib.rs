@@ -28,6 +28,8 @@ use url::Url;
 
 use restate_types::retries::RetryPolicy;
 
+mod gcp_external_account;
+
 pub async fn create_object_store_client(
     url: Url,
     options: &restate_types::config::ObjectStoreOptions,
@@ -180,12 +182,24 @@ pub async fn create_object_store_client(
                 .with_retry(from_retry_policy(retry_policy))
                 .build()?,
         ),
-        ObjectStoreScheme::GoogleCloudStorage => Arc::new(
-            GoogleCloudStorageBuilder::from_env()
+        ObjectStoreScheme::GoogleCloudStorage => {
+            let builder = GoogleCloudStorageBuilder::from_env()
                 .with_url(url)
-                .with_retry(from_retry_policy(retry_policy))
-                .build()?,
-        ),
+                .with_retry(from_retry_policy(retry_policy));
+            // object_store cannot read workload identity federation configurations, so a
+            // process on AWS presents its AWS identity to Google itself.
+            let federated = match std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+                Ok(path) => gcp_external_account::ExternalAccountConfig::read_aws(&path)?,
+                Err(_) => None,
+            };
+            let builder = match federated {
+                Some(config) => builder.with_credentials(Arc::new(
+                    gcp_external_account::AwsFederatedCredentialProvider::new(config).await?,
+                )),
+                None => builder,
+            };
+            Arc::new(builder.build()?)
+        }
         #[cfg(any(test, feature = "test-util"))]
         ObjectStoreScheme::Local => object_store::parse_url(&url)?.0.into(),
         _ => bail!("Unsupported protocol: {url}"),
