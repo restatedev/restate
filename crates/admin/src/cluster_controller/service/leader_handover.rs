@@ -11,17 +11,21 @@
 //! Decides when the scheduler hands partition leadership to another replica.
 //!
 //! Leadership moves to a replica only once it is close to the log tail, because the partition has
-//! no leader until the new leader has applied the log up to its own announcement. This module
-//! holds the measurements (lag and replay rate of each replica) and the deferral state machine
-//! that is shared by leader switches and by reconfigurations that remove the current leader. It
-//! is pure logic over the polled partition processor statuses: all time comes from the statuses'
-//! `updated_at`, so passes that reuse the same statuses do not advance anything.
+//! no leader until the new leader has applied the log up to its own announcement. A replica is
+//! close enough once the oldest record it has not applied yet was appended less than the maximum
+//! catch-up time ago, its time lag (like PostgreSQL's `replay_lag`). To bound the time lag, the
+//! cluster controller keeps a short history of the log tails it observed.
+//!
+//! The current leader keeps leading while a handover is deferred, so a leader switch waits for as
+//! long as it takes. A reconfiguration that removes the current leader completes after the
+//! maximum wait at the latest. All time comes from the polled cluster state (the cluster
+//! controller's own `last_heartbeat_at`), so passes that reuse the same polled state do not
+//! advance anything.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::num::NonZeroU32;
 use std::time::Duration;
 
-use ahash::HashMap;
 use tracing::{info, warn};
 
 use restate_types::cluster::cluster_state::{
@@ -30,20 +34,15 @@ use restate_types::cluster::cluster_state::{
 use restate_types::config::{AdminOptions, LeaderHandoverPolicy};
 use restate_types::identifiers::PartitionId;
 use restate_types::logs::{Lsn, SequenceNumber};
-use restate_types::replication::NodeSet;
 use restate_types::time::MillisSinceEpoch;
-use restate_types::{GenerationalNodeId, PlainNodeId, Version};
-
-/// Weight of the newest sample in the smoothed replay rate.
-const RATE_SMOOTHING: f64 = 0.5;
+use restate_types::{PlainNodeId, Version};
 
 /// The leader handover options of one scheduling pass.
 #[derive(Debug, Clone, Copy)]
 pub struct HandoverOptions {
     pub policy: LeaderHandoverPolicy,
     pub max_catch_up_time: Duration,
-    pub probe_interval: Duration,
-    pub max_attempts: NonZeroU32,
+    pub max_wait: Duration,
 }
 
 impl From<&AdminOptions> for HandoverOptions {
@@ -51,159 +50,118 @@ impl From<&AdminOptions> for HandoverOptions {
         Self {
             policy: options.leader_handover_policy,
             max_catch_up_time: options.leader_handover_max_catch_up_time.to_std(),
-            probe_interval: options.leader_handover_probe_interval.to_std(),
-            max_attempts: options.leader_handover_max_attempts,
+            max_wait: options.leader_handover_max_wait.to_std(),
         }
     }
 }
 
-/// The status of the partition's processor on `node`, together with the generation of the node
-/// that reported it. `None` if the node is not alive in the polled state or doesn't run the
+/// The status of the partition's processor on `node`, together with the time the cluster
+/// controller received it. `None` if the node is not alive in the polled state or doesn't run the
 /// processor.
-pub fn replica_status(
+fn replica_status(
     legacy_cluster_state: &LegacyClusterState,
     node: PlainNodeId,
     partition_id: PartitionId,
-) -> Option<(GenerationalNodeId, &PartitionProcessorStatus)> {
+) -> Option<(MillisSinceEpoch, &PartitionProcessorStatus)> {
     match legacy_cluster_state.nodes.get(&node)? {
         NodeState::Alive(alive) => Some((
-            alive.generational_node_id,
+            alive.last_heartbeat_at,
             alive.partitions.get(&partition_id)?,
         )),
         NodeState::Dead(_) => None,
     }
 }
 
-/// Replay rate of a replica in records per second.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ReplayRate {
-    /// Rate between the last two samples.
-    pub sample: f64,
-    /// Exponential moving average of the samples.
-    pub smoothed: f64,
+/// How far a replica is behind the log tail in time: the age of the oldest record it has not
+/// applied yet. The tail is observed once per status poll, so it is only known as a bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeLag {
+    /// The oldest record the replica has not applied was appended at most this long ago. Zero if
+    /// the replica applied every record of the newest observed tail.
+    AtMost(Duration),
+    /// The replica has not applied every record of the oldest tail in the history, observed this
+    /// long ago.
+    MoreThan(Duration),
 }
 
-#[derive(Debug, Clone)]
-struct RateTracker {
-    generation: GenerationalNodeId,
-    applied: Lsn,
-    updated_at: MillisSinceEpoch,
-    rate: Option<ReplayRate>,
-}
-
-impl RateTracker {
-    fn new(generation: GenerationalNodeId, applied: Lsn, updated_at: MillisSinceEpoch) -> Self {
-        Self {
-            generation,
-            applied,
-            updated_at,
-            rate: None,
+impl fmt::Display for TimeLag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TimeLag::AtMost(duration) => write!(f, "<={}", Secs(*duration)),
+            TimeLag::MoreThan(duration) => write!(f, ">{}", Secs(*duration)),
         }
     }
-
-    fn observe(
-        &mut self,
-        generation: GenerationalNodeId,
-        applied: Lsn,
-        updated_at: MillisSinceEpoch,
-        probe_interval: Duration,
-    ) {
-        if generation != self.generation || applied < self.applied || updated_at < self.updated_at {
-            *self = Self::new(generation, applied, updated_at);
-            return;
-        }
-        let elapsed = updated_at.duration_since(self.updated_at);
-        if elapsed < probe_interval || elapsed.is_zero() {
-            return;
-        }
-        let sample = (applied.as_u64() - self.applied.as_u64()) as f64 / elapsed.as_secs_f64();
-        let smoothed = self.rate.map_or(sample, |rate| {
-            RATE_SMOOTHING * sample + (1.0 - RATE_SMOOTHING) * rate.smoothed
-        });
-        self.rate = Some(ReplayRate { sample, smoothed });
-        self.applied = applied;
-        self.updated_at = updated_at;
-    }
 }
 
-/// Replay rates of the members of one partition.
+/// The log tails of one partition with the time the cluster controller last observed each of
+/// them, by its own clock, oldest first.
 #[derive(Debug, Clone, Default)]
-pub struct ReplayRates(HashMap<PlainNodeId, RateTracker>);
+pub struct TailHistory(VecDeque<(MillisSinceEpoch, Lsn)>);
 
-impl ReplayRates {
-    /// Takes a new sample of every member that reports an applied LSN, and forgets replicas that
-    /// left the partition's membership.
-    pub fn sample(
-        &mut self,
-        partition_id: PartitionId,
-        current: &NodeSet,
-        next: Option<&NodeSet>,
-        legacy_cluster_state: &LegacyClusterState,
-        probe_interval: Duration,
-    ) {
-        let is_member =
-            |node: &PlainNodeId| current.contains(*node) || next.is_some_and(|n| n.contains(*node));
-        self.0.retain(|node, _| is_member(node));
-
-        for node in current
-            .iter()
-            .chain(next.into_iter().flat_map(NodeSet::iter))
+impl TailHistory {
+    /// Records that the tail was `tail` at `at`. Observations at or before the newest one are
+    /// ignored, and a tail that did not grow only moves the newest observation's time. Drops the
+    /// observations that are older than `window` except for the newest of them: older ones can
+    /// only show that a replica is further behind than `window`, which the newest of them shows
+    /// as well.
+    pub fn record(&mut self, at: MillisSinceEpoch, tail: Lsn, window: Duration) {
+        match self.0.back_mut() {
+            Some((last_at, _)) if at <= *last_at => return,
+            Some((last_at, last_tail)) if tail <= *last_tail => *last_at = at,
+            _ => self.0.push_back((at, tail)),
+        }
+        while self
+            .0
+            .get(1)
+            .is_some_and(|(second_at, _)| at.duration_since(*second_at) >= window)
         {
-            let Some((generation, status)) =
-                replica_status(legacy_cluster_state, *node, partition_id)
-            else {
-                continue;
-            };
-            let Some(applied) = status.last_applied_log_lsn else {
-                continue;
-            };
-            self.0
-                .entry(*node)
-                .and_modify(|tracker| {
-                    tracker.observe(generation, applied, status.updated_at, probe_interval)
-                })
-                .or_insert_with(|| RateTracker::new(generation, applied, status.updated_at));
+            self.0.pop_front();
         }
     }
 
-    fn get(&self, node: PlainNodeId, generation: GenerationalNodeId) -> Option<ReplayRate> {
-        self.0
-            .get(&node)
-            .filter(|tracker| tracker.generation == generation)
-            .and_then(|tracker| tracker.rate)
+    /// The time lag of a replica that has applied up to `applied`, observed at `at`. `None`
+    /// without any observed tail.
+    pub fn time_lag(&self, applied: Lsn, at: MillisSinceEpoch) -> Option<TimeLag> {
+        let (oldest_at, _) = self.0.front()?;
+        let (_, newest_tail) = self.0.back()?;
+        if applied.next() >= *newest_tail {
+            return Some(TimeLag::AtMost(Duration::ZERO));
+        }
+        // The latest time at which the replica had applied every record of the tail: the oldest
+        // record it misses was appended after that.
+        Some(
+            match self
+                .0
+                .iter()
+                .rev()
+                .find(|(_, tail)| *tail <= applied.next())
+            {
+                Some((caught_up_at, _)) => TimeLag::AtMost(at.duration_since(*caught_up_at)),
+                None => TimeLag::MoreThan(at.duration_since(*oldest_at)),
+            },
+        )
     }
 }
 
 /// What the scheduler knows about a replica's progress in one pass.
 #[derive(Debug, Clone, Copy)]
 pub struct ReplicaProgress {
-    pub generation: GenerationalNodeId,
-    pub updated_at: MillisSinceEpoch,
-    pub applied: Option<Lsn>,
+    /// When the cluster controller received the replica's status.
+    pub observed_at: MillisSinceEpoch,
     /// Records between the replica's applied LSN and the log tail.
     pub lag: Option<u64>,
-    pub rate: Option<ReplayRate>,
+    pub time_lag: Option<TimeLag>,
 }
 
 impl ReplicaProgress {
-    /// Lag divided by the smoothed replay rate. Zero if there is no lag, `None` if the lag is
-    /// unknown or no positive rate is known.
-    pub fn catch_up_time(&self) -> Option<Duration> {
-        match (self.lag?, self.rate) {
-            (0, _) => Some(Duration::ZERO),
-            (lag, Some(rate)) if rate.smoothed > 0.0 => {
-                Duration::try_from_secs_f64(lag as f64 / rate.smoothed).ok()
-            }
-            _ => None,
-        }
-    }
-
-    /// The gap check: the replica is close enough to the log tail to take over leadership.
+    /// The replica is close enough to the log tail to take over leadership: it has no lag, or its
+    /// time lag is known to be below `max_catch_up_time`.
     pub fn is_close_enough(&self, max_catch_up_time: Duration) -> bool {
         self.lag == Some(0)
-            || self
-                .catch_up_time()
-                .is_some_and(|catch_up_time| catch_up_time < max_catch_up_time)
+            || matches!(
+                self.time_lag,
+                Some(TimeLag::AtMost(time_lag)) if time_lag < max_catch_up_time
+            )
     }
 }
 
@@ -211,7 +169,7 @@ impl ReplicaProgress {
 pub struct Progress<'a> {
     partition_id: PartitionId,
     legacy_cluster_state: &'a LegacyClusterState,
-    rates: &'a ReplayRates,
+    tail_history: &'a TailHistory,
     tail: Option<Lsn>,
 }
 
@@ -220,7 +178,7 @@ impl<'a> Progress<'a> {
     pub fn new(
         partition_id: PartitionId,
         legacy_cluster_state: &'a LegacyClusterState,
-        rates: &'a ReplayRates,
+        tail_history: &'a TailHistory,
         alive_members: impl Iterator<Item = PlainNodeId>,
     ) -> Self {
         let tail = alive_members
@@ -233,25 +191,19 @@ impl<'a> Progress<'a> {
         Self {
             partition_id,
             legacy_cluster_state,
-            rates,
+            tail_history,
             tail,
         }
     }
 
-    pub fn tail(&self) -> Option<Lsn> {
-        self.tail
-    }
-
     pub fn of(&self, node: PlainNodeId) -> Option<ReplicaProgress> {
-        let (generation, status) =
+        let (observed_at, status) =
             replica_status(self.legacy_cluster_state, node, self.partition_id)?;
         let applied = status.last_applied_log_lsn;
         Some(ReplicaProgress {
-            generation,
-            updated_at: status.updated_at,
-            applied,
+            observed_at,
             lag: lag(self.tail, applied),
-            rate: self.rates.get(node, generation),
+            time_lag: applied.and_then(|applied| self.tail_history.time_lag(applied, observed_at)),
         })
     }
 
@@ -307,11 +259,34 @@ fn lag(tail: Option<Lsn>, applied: Option<Lsn>) -> Option<u64> {
 /// becomes the cluster controller leader.
 #[derive(Debug, Clone, Default)]
 pub struct PartitionHandover {
-    pub rates: ReplayRates,
+    pub tail_history: TailHistory,
     /// Deferred switch of the target leader to the preferred replica.
     pub leader_switch: Option<Deferral>,
     /// Deferred completion of a reconfiguration that removes the current leader.
     pub reconfiguration: Option<Deferral>,
+}
+
+impl PartitionHandover {
+    /// Records the highest tail that a member reports, at the newest time the cluster controller
+    /// received one of these reports.
+    pub fn observe_tail(
+        &mut self,
+        partition_id: PartitionId,
+        members: impl Iterator<Item = PlainNodeId>,
+        legacy_cluster_state: &LegacyClusterState,
+        options: &HandoverOptions,
+    ) {
+        let observed = members
+            .filter_map(|node| {
+                let (at, status) = replica_status(legacy_cluster_state, node, partition_id)?;
+                Some((at, status.target_tail_lsn?))
+            })
+            .reduce(|(at, tail), (other_at, other_tail)| (at.max(other_at), tail.max(other_tail)));
+        if let Some((at, tail)) = observed {
+            self.tail_history
+                .record(at, tail, options.max_catch_up_time);
+        }
+    }
 }
 
 /// What is deferred.
@@ -330,13 +305,13 @@ impl fmt::Display for HandoverKind {
     }
 }
 
-/// Why a deferral proceeded.
+/// Why a handover proceeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProceedReason {
     CloseEnoughAtFirstCheck,
     CloseEnough,
-    AttemptsUsedUp,
     LagUnknown,
+    MaxWaitReached,
 }
 
 impl fmt::Display for ProceedReason {
@@ -344,8 +319,8 @@ impl fmt::Display for ProceedReason {
         f.write_str(match self {
             ProceedReason::CloseEnoughAtFirstCheck => "close enough at the first check",
             ProceedReason::CloseEnough => "close enough",
-            ProceedReason::AttemptsUsedUp => "attempts used up",
             ProceedReason::LagUnknown => "lag unknown",
+            ProceedReason::MaxWaitReached => "maximum wait reached",
         })
     }
 }
@@ -361,9 +336,7 @@ pub enum DropReason {
     LeaderIsPreferred,
     LeaderInNewReplicaSet,
     CandidateNotPreferred,
-    CandidateRestarted,
     ConfigurationChanged,
-    LagUnknown,
     ReconfigurationNotReady,
     ReconfigurationUngated,
 }
@@ -381,9 +354,7 @@ impl fmt::Display for DropReason {
                 "current leader is a member of the new replica set"
             }
             DropReason::CandidateNotPreferred => "candidate is no longer the preferred replica",
-            DropReason::CandidateRestarted => "candidate restarted",
             DropReason::ConfigurationChanged => "replica set or pending reconfiguration changed",
-            DropReason::LagUnknown => "candidate lag unknown",
             DropReason::ReconfigurationNotReady => "reconfiguration no longer ready to complete",
             DropReason::ReconfigurationUngated => {
                 "new replica set empty or all current workers disabled"
@@ -392,103 +363,30 @@ impl fmt::Display for DropReason {
     }
 }
 
-/// Outcome of one pass of the deferral state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    /// Switch the target leader or complete the reconfiguration now.
-    Proceed(ProceedReason),
-    /// Keep the current leader and keep waiting for the candidate.
-    Defer,
-    /// The candidate applied nothing since the last probe; keep the current leader.
-    Hold,
-}
-
-impl Decision {
-    pub fn is_proceed(self) -> bool {
-        matches!(self, Decision::Proceed(_))
-    }
-}
-
-impl fmt::Display for Decision {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Decision::Proceed(reason) => write!(f, "proceed ({reason})"),
-            Decision::Defer => f.write_str("keep deferring"),
-            Decision::Hold => f.write_str("hold"),
-        }
-    }
-}
-
 /// Versions of the current and the pending partition configuration.
 pub type ConfigurationVersions = (Version, Option<Version>);
 
-/// The inputs of one pass of the deferral state machine.
+/// The inputs of one pass of a handover decision.
 pub struct Context {
     pub partition_id: PartitionId,
     pub kind: HandoverKind,
     pub leader: PlainNodeId,
     pub candidate: PlainNodeId,
     pub versions: ConfigurationVersions,
-    pub tail: Option<Lsn>,
 }
 
-/// A deferred handover: the candidate catches up in rounds, each ending once it applied the log
-/// up to the tail at the round's start.
+/// A deferred handover.
 #[derive(Debug, Clone)]
 pub struct Deferral {
     candidate: PlainNodeId,
-    candidate_generation: GenerationalNodeId,
     versions: ConfigurationVersions,
-    round: u32,
-    round_target: Lsn,
-    round_start_lag: u64,
-    last_probe_at: MillisSinceEpoch,
-    last_probe_applied: Lsn,
-    last_advanced_at: MillisSinceEpoch,
+    since: MillisSinceEpoch,
+    warned: bool,
 }
 
 impl Deferral {
     pub fn candidate(&self) -> PlainNodeId {
         self.candidate
-    }
-
-    /// Whether the last probe found that the candidate applied nothing.
-    pub fn is_stalled(&self) -> bool {
-        self.last_advanced_at < self.last_probe_at
-    }
-
-    fn start_round(round: u32, ctx: &Context, m: &Measured) -> Self {
-        Self {
-            candidate: ctx.candidate,
-            candidate_generation: m.progress.generation,
-            versions: ctx.versions,
-            round,
-            round_target: m.tail,
-            round_start_lag: m.lag,
-            last_probe_at: m.progress.updated_at,
-            last_probe_applied: m.applied,
-            last_advanced_at: m.progress.updated_at,
-        }
-    }
-}
-
-/// The candidate's progress with every value the state machine needs known.
-struct Measured<'a> {
-    progress: &'a ReplicaProgress,
-    tail: Lsn,
-    applied: Lsn,
-    lag: u64,
-}
-
-impl<'a> Measured<'a> {
-    fn new(progress: Option<&'a ReplicaProgress>, tail: Option<Lsn>) -> Option<Self> {
-        let progress = progress?;
-        Some(Self {
-            progress,
-            tail: tail?,
-            applied: progress.applied?,
-            lag: progress.lag?,
-        })
     }
 }
 
@@ -505,201 +403,113 @@ pub fn drop_deferral(
             %partition_id,
             leader = %OrUnknown(leader),
             candidate = %dropped.candidate,
-            round = dropped.round,
             %reason,
             "Dropped deferred {kind}"
         );
     }
 }
 
-/// Runs one pass of the deferral state machine for `ctx.candidate`, whose progress is
-/// `progress`. Starts a deferral at the first check if the candidate is not close enough, and
-/// clears it when it proceeds.
-///
-/// A different candidate than the deferral's (a reconfiguration whose candidate dropped out or
-/// was overtaken by a member that is close enough) ends the current round.
+/// Decides whether the handover to `ctx.candidate`, whose progress is `progress`, proceeds in
+/// this pass: returns why, or `None` to keep the current leader. Starts a deferral when the
+/// candidate is not close enough, and clears it when the handover proceeds. The candidate of a
+/// reconfiguration may change while it is deferred; the wait continues.
 pub fn evaluate(
     deferral: &mut Option<Deferral>,
     ctx: &Context,
     progress: Option<&ReplicaProgress>,
     options: &HandoverOptions,
-) -> Decision {
-    let measured = Measured::new(progress, ctx.tail);
-
-    if let Some(d) = deferral.as_ref() {
-        let reason = if d.versions != ctx.versions {
-            Some(DropReason::ConfigurationChanged)
-        } else if d.candidate == ctx.candidate
-            && progress.is_some_and(|p| p.generation != d.candidate_generation)
-        {
-            Some(DropReason::CandidateRestarted)
-        } else if measured.is_none() {
-            Some(DropReason::LagUnknown)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            drop_deferral(
-                deferral,
-                ctx.partition_id,
-                ctx.kind,
-                Some(ctx.leader),
-                reason,
-            );
-        }
+) -> Option<ProceedReason> {
+    if deferral
+        .as_ref()
+        .is_some_and(|d| d.versions != ctx.versions)
+    {
+        drop_deferral(
+            deferral,
+            ctx.partition_id,
+            ctx.kind,
+            Some(ctx.leader),
+            DropReason::ConfigurationChanged,
+        );
     }
 
-    let decision = match (deferral.as_mut(), measured) {
-        (_, None) => Decision::Proceed(ProceedReason::LagUnknown),
-        (None, Some(m)) => {
-            if m.progress.is_close_enough(options.max_catch_up_time) {
-                Decision::Proceed(ProceedReason::CloseEnoughAtFirstCheck)
-            } else {
-                let d = Deferral::start_round(1, ctx, &m);
-                info!(
-                    partition_id = %ctx.partition_id,
-                    leader = %ctx.leader,
-                    candidate = %ctx.candidate,
-                    lag = m.lag,
-                    rate = %Rate(m.progress.rate.map(|r| r.smoothed)),
-                    catch_up_time = %Secs(m.progress.catch_up_time()),
-                    threshold = %Secs(Some(options.max_catch_up_time)),
-                    round = d.round,
-                    max_rounds = options.max_attempts.get(),
-                    round_target_lsn = %d.round_target,
-                    "Deferring {}: candidate is not close enough to the log tail",
-                    ctx.kind
-                );
-                *deferral = Some(d);
-                Decision::Defer
-            }
-        }
-        (Some(d), Some(m)) => advance(d, ctx, &m, options),
+    let reason = match progress.filter(|p| p.lag.is_some()) {
+        None => Some(ProceedReason::LagUnknown),
+        Some(p) if p.is_close_enough(options.max_catch_up_time) => Some(if deferral.is_some() {
+            ProceedReason::CloseEnough
+        } else {
+            ProceedReason::CloseEnoughAtFirstCheck
+        }),
+        Some(p) => defer(deferral, ctx, p, options),
     };
 
-    if let Decision::Proceed(reason) = decision {
-        *deferral = None;
+    if let Some(reason) = reason {
+        let deferred = deferral.take();
         info!(
             partition_id = %ctx.partition_id,
             leader = %ctx.leader,
             candidate = %ctx.candidate,
             %reason,
             lag = %OrUnknown(progress.and_then(|p| p.lag)),
-            catch_up_time = %Secs(progress.and_then(|p| p.catch_up_time())),
+            time_lag = %OrUnknown(progress.and_then(|p| p.time_lag)),
+            deferred_for = deferred
+                .zip(progress)
+                .map(|(d, p)| display(Secs(p.observed_at.duration_since(d.since)))),
             "Proceeding with {}",
             ctx.kind
         );
     }
-    decision
+    reason
 }
 
-/// One pass of an existing deferral whose candidate's progress is known.
-fn advance(
-    d: &mut Deferral,
+/// Starts or continues the deferral of a candidate that is not close enough. A reconfiguration
+/// proceeds once it waited for the maximum wait; a leader switch keeps waiting and warns once.
+fn defer(
+    deferral: &mut Option<Deferral>,
     ctx: &Context,
-    m: &Measured<'_>,
+    progress: &ReplicaProgress,
     options: &HandoverOptions,
-) -> Decision {
-    let max_rounds = options.max_attempts.get();
-    let close_enough = m.progress.is_close_enough(options.max_catch_up_time);
-    let candidate_changed = d.candidate != ctx.candidate;
-
-    // A round ends when the candidate applied the log up to the round's target, or when a
-    // reconfiguration switched to a different candidate. A candidate that fell further behind
-    // during the round still gets all rounds.
-    if candidate_changed || m.applied.next() >= d.round_target {
-        let decision = if close_enough {
-            Decision::Proceed(ProceedReason::CloseEnough)
-        } else if d.round >= max_rounds {
-            Decision::Proceed(ProceedReason::AttemptsUsedUp)
-        } else {
-            Decision::Defer
-        };
+) -> Option<ProceedReason> {
+    let d = deferral.get_or_insert_with(|| {
         info!(
             partition_id = %ctx.partition_id,
             leader = %ctx.leader,
             candidate = %ctx.candidate,
-            round = d.round,
-            max_rounds,
-            lag = m.lag,
-            round_start_lag = d.round_start_lag,
-            catch_up_time = %Secs(m.progress.catch_up_time()),
-            outcome = %decision,
-            "Catch-up round of deferred {} ended{}",
-            ctx.kind,
-            fmt::from_fn(|f| if candidate_changed {
-                write!(f, ": candidate changed from {}", d.candidate)
-            } else {
-                Ok(())
-            })
+            lag = %OrUnknown(progress.lag),
+            time_lag = %OrUnknown(progress.time_lag),
+            "Deferring {}: candidate is not close enough to the log tail",
+            ctx.kind
         );
-        if decision == Decision::Defer {
-            *d = Deferral::start_round(d.round + 1, ctx, m);
-            info!(
-                partition_id = %ctx.partition_id,
-                leader = %ctx.leader,
-                candidate = %ctx.candidate,
-                lag = m.lag,
-                rate = %Rate(m.progress.rate.map(|r| r.smoothed)),
-                catch_up_time = %Secs(m.progress.catch_up_time()),
-                threshold = %Secs(Some(options.max_catch_up_time)),
-                round = d.round,
-                max_rounds,
-                round_target_lsn = %d.round_target,
-                "Starting next catch-up round of deferred {}",
-                ctx.kind
-            );
+        Deferral {
+            candidate: ctx.candidate,
+            versions: ctx.versions,
+            since: progress.observed_at,
+            warned: false,
         }
-        return decision;
-    }
+    });
+    d.candidate = ctx.candidate;
 
-    if m.progress.updated_at < d.last_probe_at + options.probe_interval {
-        return Decision::Defer;
+    let deferred_for = progress.observed_at.duration_since(d.since);
+    if deferred_for < options.max_wait {
+        return None;
     }
-
-    // Probe
-    let applied_nothing = m.applied <= d.last_probe_applied && m.lag > 0;
-    let decision = if close_enough {
-        Decision::Proceed(ProceedReason::CloseEnough)
-    } else if applied_nothing {
-        Decision::Hold
-    } else {
-        Decision::Defer
-    };
-
-    if decision == Decision::Hold {
-        warn!(
-            partition_id = %ctx.partition_id,
-            leader = %ctx.leader,
-            candidate = %ctx.candidate,
-            lag = m.lag,
-            since_last_advanced = %Secs(Some(m.progress.updated_at.duration_since(d.last_advanced_at))),
-            "Holding deferred {}: candidate applied nothing since the last probe; the current leader keeps leading",
-            ctx.kind
-        );
-    } else {
-        info!(
-            partition_id = %ctx.partition_id,
-            leader = %ctx.leader,
-            candidate = %ctx.candidate,
-            round = d.round,
-            lag = m.lag,
-            round_start_lag = d.round_start_lag,
-            rate_sample = %Rate(m.progress.rate.map(|r| r.sample)),
-            rate = %Rate(m.progress.rate.map(|r| r.smoothed)),
-            catch_up_time = %Secs(m.progress.catch_up_time()),
-            outcome = %decision,
-            "Probed candidate of deferred {}",
-            ctx.kind
-        );
+    match ctx.kind {
+        HandoverKind::Reconfiguration => Some(ProceedReason::MaxWaitReached),
+        HandoverKind::LeaderSwitch => {
+            if !d.warned {
+                d.warned = true;
+                warn!(
+                    partition_id = %ctx.partition_id,
+                    leader = %ctx.leader,
+                    candidate = %ctx.candidate,
+                    lag = %OrUnknown(progress.lag),
+                    time_lag = %OrUnknown(progress.time_lag),
+                    deferred_for = %Secs(deferred_for),
+                    "Leader switch is still deferred: the preferred replica does not catch up with the log, the current leader keeps leading"
+                );
+            }
+            None
+        }
     }
-
-    if m.applied > d.last_probe_applied {
-        d.last_advanced_at = m.progress.updated_at;
-    }
-    d.last_probe_at = m.progress.updated_at;
-    d.last_probe_applied = m.applied;
-    decision
 }
 
 /// Displays an optional value, `unknown` if it is missing.
@@ -714,45 +524,27 @@ impl<T: fmt::Display> fmt::Display for OrUnknown<T> {
     }
 }
 
-/// Displays an optional duration in seconds.
-struct Secs(Option<Duration>);
+/// Displays a duration in seconds.
+struct Secs(Duration);
 
 impl fmt::Display for Secs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Some(duration) => write!(f, "{:.1}s", duration.as_secs_f64()),
-            None => f.write_str("unknown"),
-        }
-    }
-}
-
-/// Displays an optional rate in records per second.
-struct Rate(Option<f64>);
-
-impl fmt::Display for Rate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Some(rate) => write!(f, "{rate:.0}/s"),
-            None => f.write_str("unknown"),
-        }
+        write!(f, "{:.1}s", self.0.as_secs_f64())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use restate_types::cluster::cluster_state::AliveNode;
-
     use super::*;
 
     const N1: PlainNodeId = PlainNodeId::new(1);
     const N2: PlainNodeId = PlainNodeId::new(2);
 
-    fn options(max_attempts: u32) -> HandoverOptions {
+    fn options() -> HandoverOptions {
         HandoverOptions {
             policy: LeaderHandoverPolicy::CatchUpTime,
             max_catch_up_time: Duration::from_secs(3),
-            probe_interval: Duration::from_secs(10),
-            max_attempts: NonZeroU32::new(max_attempts).unwrap(),
+            max_wait: Duration::from_secs(60),
         }
     }
 
@@ -760,232 +552,169 @@ mod tests {
         MillisSinceEpoch::new(1_000_000 + secs * 1000)
     }
 
-    /// Drives the state machine for candidate N2 of a leader switch away from N1.
-    struct Driver {
-        deferral: Option<Deferral>,
-        options: HandoverOptions,
-    }
-
-    impl Driver {
-        fn new(max_attempts: u32) -> Self {
-            Self {
-                deferral: None,
-                options: options(max_attempts),
-            }
-        }
-
-        /// One pass at `at` seconds in which the candidate applied up to `applied` and the log
-        /// tail is `tail` (the next free LSN). Every pass is evaluated twice, like the scheduler
-        /// does, and the second evaluation must not change anything.
-        fn pass(&mut self, at: u64, applied: u64, tail: u64, rate: Option<f64>) -> Decision {
-            let ctx = Context {
-                partition_id: PartitionId::MIN,
-                kind: HandoverKind::LeaderSwitch,
-                leader: N1,
-                candidate: N2,
-                versions: (Version::MIN, None),
-                tail: Some(Lsn::new(tail)),
-            };
-            let progress = ReplicaProgress {
-                generation: N2.with_generation(1),
-                updated_at: secs(at),
-                applied: Some(Lsn::new(applied)),
-                lag: lag(Some(Lsn::new(tail)), Some(Lsn::new(applied))),
-                rate: rate.map(|rate| ReplayRate {
-                    sample: rate,
-                    smoothed: rate,
-                }),
-            };
-            let decision = evaluate(&mut self.deferral, &ctx, Some(&progress), &self.options);
-            if !decision.is_proceed() {
-                let round = self.round();
-                assert_eq!(
-                    evaluate(&mut self.deferral, &ctx, Some(&progress), &self.options),
-                    Decision::Defer
-                );
-                assert_eq!(self.round(), round);
-            }
-            decision
-        }
-
-        fn round(&self) -> Option<u32> {
-            self.deferral.as_ref().map(|d| d.round)
-        }
-    }
-
-    #[test]
-    fn replay_rate_sampling() {
-        let partition_id = PartitionId::MIN;
-        let members: NodeSet = [N1].into_iter().collect();
-        let probe_interval = Duration::from_secs(10);
-        let mut rates = ReplayRates::default();
-        let mut sample = |generation: u32, at: u64, applied: u64| {
-            let mut legacy = LegacyClusterState::empty();
-            let status = PartitionProcessorStatus {
-                updated_at: secs(at),
-                last_applied_log_lsn: Some(Lsn::new(applied)),
-                ..Default::default()
-            };
-            legacy.nodes.insert(
-                N1,
-                NodeState::Alive(AliveNode {
-                    last_heartbeat_at: secs(at),
-                    generational_node_id: N1.with_generation(generation),
-                    partitions: [(partition_id, status)].into_iter().collect(),
-                    uptime: Duration::ZERO,
-                }),
-            );
-            rates.sample(partition_id, &members, None, &legacy, probe_interval);
-            rates.get(N1, N1.with_generation(generation))
-        };
-
-        // the first sample and samples less than a probe interval later give no rate
-        assert_eq!(sample(1, 0, 1_000), None);
-        assert_eq!(sample(1, 5, 2_000), None);
-        // the rate uses the status timestamps, so repeating a status changes nothing
-        let first = Some(ReplayRate {
-            sample: 1_000.0,
-            smoothed: 1_000.0,
-        });
-        assert_eq!(sample(1, 10, 11_000), first);
-        assert_eq!(sample(1, 10, 11_000), first);
-        // smoothing weighs the newest sample with 0.5
-        assert_eq!(
-            sample(1, 20, 41_000),
-            Some(ReplayRate {
-                sample: 3_000.0,
-                smoothed: 2_000.0,
-            })
-        );
-        // a new generation or an applied LSN that went backwards start over
-        assert_eq!(sample(2, 30, 51_000), None);
-        assert_eq!(sample(2, 40, 61_000).map(|r| r.smoothed), Some(1_000.0));
-        assert_eq!(sample(2, 50, 10_000), None);
-        // replicas that left the membership are forgotten
-        rates.sample(
-            partition_id,
-            &NodeSet::default(),
-            None,
-            &LegacyClusterState::empty(),
-            probe_interval,
-        );
-        assert!(rates.0.is_empty());
-    }
-
-    #[test]
-    fn first_check() {
-        // idle partition: no lag and no rate
-        let mut driver = Driver::new(5);
-        assert_eq!(
-            driver.pass(0, 100, 101, Some(0.0)),
-            Decision::Proceed(ProceedReason::CloseEnoughAtFirstCheck)
-        );
-        // 2_000 records behind at 1_000 records/s is below the 3 s threshold
-        assert_eq!(
-            driver.pass(0, 100, 2_101, Some(1_000.0)),
-            Decision::Proceed(ProceedReason::CloseEnoughAtFirstCheck)
-        );
-        // without a rate, a replica that is behind is not close enough
-        assert_eq!(driver.pass(0, 100, 2_101, None), Decision::Defer);
-        assert_eq!(driver.round(), Some(1));
-
-        // an unknown lag does not defer, and drops a running deferral
+    /// One pass for candidate N2 of a handover away from N1, observed at `at` seconds with the
+    /// given lag and time lag. Every pass is evaluated twice, like the scheduler does, and the
+    /// second evaluation must not change anything.
+    fn pass(
+        deferral: &mut Option<Deferral>,
+        kind: HandoverKind,
+        at: u64,
+        lag: Option<u64>,
+        time_lag: Option<TimeLag>,
+    ) -> Option<ProceedReason> {
         let ctx = Context {
             partition_id: PartitionId::MIN,
-            kind: HandoverKind::LeaderSwitch,
+            kind,
             leader: N1,
             candidate: N2,
             versions: (Version::MIN, None),
-            tail: None,
+        };
+        let progress = ReplicaProgress {
+            observed_at: secs(at),
+            lag,
+            time_lag,
+        };
+        let reason = evaluate(deferral, &ctx, Some(&progress), &options());
+        if reason.is_none() {
+            let since = deferral.as_ref().map(|d| d.since);
+            assert_eq!(evaluate(deferral, &ctx, Some(&progress), &options()), None);
+            assert_eq!(deferral.as_ref().map(|d| d.since), since);
+        }
+        reason
+    }
+
+    #[test]
+    fn tail_history_bounds_the_time_lag() {
+        let window = Duration::from_secs(3);
+        let mut history = TailHistory::default();
+        let at_most = |secs| Some(TimeLag::AtMost(Duration::from_secs(secs)));
+        let more_than = |secs| Some(TimeLag::MoreThan(Duration::from_secs(secs)));
+        assert_eq!(history.time_lag(Lsn::new(100), secs(0)), None);
+
+        history.record(secs(0), Lsn::new(101), window);
+        // applied the newest tail, or behind the only tail
+        assert_eq!(history.time_lag(Lsn::new(100), secs(0)), at_most(0));
+        assert_eq!(history.time_lag(Lsn::new(50), secs(1)), more_than(1));
+
+        // an observation that is not newer is ignored, a tail that did not grow moves its time
+        history.record(secs(0), Lsn::new(501), window);
+        history.record(secs(1), Lsn::new(101), window);
+        assert_eq!(history.0.len(), 1);
+        history.record(secs(2), Lsn::new(201), window);
+        history.record(secs(3), Lsn::new(301), window);
+        // the replica applied tail 201, which was the tail until 2 s, and tail 101 until 1 s
+        assert_eq!(history.time_lag(Lsn::new(250), secs(3)), at_most(1));
+        assert_eq!(history.time_lag(Lsn::new(100), secs(3)), at_most(2));
+
+        // observations older than the window are dropped except for the newest of them
+        history.record(secs(6), Lsn::new(401), window);
+        assert_eq!(history.0.len(), 2);
+        assert_eq!(history.time_lag(Lsn::new(250), secs(6)), more_than(3));
+        assert_eq!(history.time_lag(Lsn::new(300), secs(6)), at_most(3));
+    }
+
+    #[test]
+    fn close_enough() {
+        let progress = |lag, time_lag| ReplicaProgress {
+            observed_at: secs(0),
+            lag: Some(lag),
+            time_lag,
+        };
+        let millis = Duration::from_millis;
+        let max = Duration::from_secs(3);
+        // no lag is close enough even without a time lag
+        assert!(progress(0, None).is_close_enough(max));
+        assert!(!progress(1_000, None).is_close_enough(max));
+        assert!(progress(1_000, Some(TimeLag::AtMost(millis(2_999)))).is_close_enough(max));
+        assert!(!progress(1_000, Some(TimeLag::AtMost(millis(3_000)))).is_close_enough(max));
+        // a replica behind the whole history is not close enough, even while the history is
+        // shorter than the maximum catch-up time
+        assert!(!progress(1_000, Some(TimeLag::MoreThan(millis(1_000)))).is_close_enough(max));
+    }
+
+    #[test]
+    fn leader_switch_waits_until_close_enough() {
+        use HandoverKind::LeaderSwitch;
+        let far = Some(TimeLag::MoreThan(Duration::from_secs(3)));
+        let close = Some(TimeLag::AtMost(Duration::from_secs(1)));
+
+        let mut deferral = None;
+        assert_eq!(
+            pass(&mut deferral, LeaderSwitch, 0, Some(0), None),
+            Some(ProceedReason::CloseEnoughAtFirstCheck)
+        );
+        assert_eq!(
+            pass(&mut deferral, LeaderSwitch, 0, None, None),
+            Some(ProceedReason::LagUnknown)
+        );
+
+        // far behind: deferred beyond the maximum wait, warning once
+        assert_eq!(pass(&mut deferral, LeaderSwitch, 0, Some(9_000), far), None);
+        assert_eq!(
+            pass(&mut deferral, LeaderSwitch, 59, Some(9_000), far),
+            None
+        );
+        assert!(!deferral.as_ref().unwrap().warned);
+        assert_eq!(
+            pass(&mut deferral, LeaderSwitch, 60, Some(9_000), far),
+            None
+        );
+        assert!(deferral.as_ref().unwrap().warned);
+        assert_eq!(
+            pass(&mut deferral, LeaderSwitch, 600, Some(9_000), far),
+            None
+        );
+        assert_eq!(
+            pass(&mut deferral, LeaderSwitch, 601, Some(100), close),
+            Some(ProceedReason::CloseEnough)
+        );
+        assert!(deferral.is_none());
+    }
+
+    #[test]
+    fn reconfiguration_proceeds_after_the_maximum_wait() {
+        use HandoverKind::Reconfiguration;
+        let far = Some(TimeLag::MoreThan(Duration::from_secs(3)));
+
+        let mut deferral = None;
+        assert_eq!(
+            pass(&mut deferral, Reconfiguration, 10, Some(9_000), far),
+            None
+        );
+        assert_eq!(
+            pass(&mut deferral, Reconfiguration, 69, Some(9_000), far),
+            None
+        );
+        // a changed configuration starts the wait over
+        let restarted = Context {
+            partition_id: PartitionId::MIN,
+            kind: Reconfiguration,
+            leader: N1,
+            candidate: N2,
+            versions: (Version::MIN.next(), None),
+        };
+        let progress = ReplicaProgress {
+            observed_at: secs(69),
+            lag: Some(9_000),
+            time_lag: far,
         };
         assert_eq!(
-            evaluate(&mut driver.deferral, &ctx, None, &driver.options),
-            Decision::Proceed(ProceedReason::LagUnknown)
+            evaluate(&mut deferral, &restarted, Some(&progress), &options()),
+            None
         );
-        assert!(driver.deferral.is_none());
-    }
-
-    #[test]
-    fn rounds_until_close_enough_or_attempts_used_up() {
-        // 100_000 records behind, replaying 1_000 records/s faster than the log grows
-        let mut driver = Driver::new(5);
-        assert_eq!(driver.pass(0, 0, 100_001, Some(2_000.0)), Decision::Defer);
+        assert_eq!(deferral.as_ref().unwrap().since, secs(69));
         assert_eq!(
-            driver.pass(5, 10_000, 105_001, Some(2_000.0)),
-            Decision::Defer
+            evaluate(
+                &mut deferral,
+                &restarted,
+                Some(&ReplicaProgress {
+                    observed_at: secs(129),
+                    ..progress
+                }),
+                &options()
+            ),
+            Some(ProceedReason::MaxWaitReached)
         );
-        // probe: lag shrank from 100_000 to 90_000
-        assert_eq!(
-            driver.pass(10, 20_000, 110_001, Some(2_000.0)),
-            Decision::Defer
-        );
-        assert_eq!(driver.round(), Some(1));
-        // round 1 ends once the candidate reached the tail of the round's start
-        assert_eq!(
-            driver.pass(100, 100_000, 150_001, Some(2_000.0)),
-            Decision::Defer
-        );
-        assert_eq!(driver.round(), Some(2));
-        // the round end reset the probe, so no probe 1 s later
-        assert_eq!(
-            driver.pass(101, 100_100, 151_001, Some(2_000.0)),
-            Decision::Defer
-        );
-        // a probe can proceed in the middle of a round
-        assert_eq!(
-            driver.pass(110, 147_000, 152_001, Some(2_000.0)),
-            Decision::Proceed(ProceedReason::CloseEnough)
-        );
-        assert!(driver.deferral.is_none());
-
-        // with two attempts, the switch is forced at the end of round 2
-        let mut driver = Driver::new(2);
-        assert_eq!(driver.pass(0, 0, 100_001, None), Decision::Defer);
-        assert_eq!(driver.pass(9, 100_000, 150_001, None), Decision::Defer);
-        assert_eq!(driver.round(), Some(2));
-        assert_eq!(
-            driver.pass(18, 150_000, 160_001, None),
-            Decision::Proceed(ProceedReason::AttemptsUsedUp)
-        );
-    }
-
-    #[test]
-    fn growing_lag_and_hold() {
-        // a candidate that falls further behind keeps deferring at probes and round ends, until
-        // the attempts are used up
-        let mut driver = Driver::new(2);
-        assert_eq!(driver.pass(0, 0, 100_001, None), Decision::Defer);
-        // probe: 110k records behind, more than the 100k at the round's start
-        assert_eq!(
-            driver.pass(10, 50_000, 160_001, Some(5_000.0)),
-            Decision::Defer
-        );
-        // round 1 ends 120k records behind
-        assert_eq!(
-            driver.pass(20, 100_000, 220_001, Some(5_000.0)),
-            Decision::Defer
-        );
-        assert_eq!(driver.round(), Some(2));
-        assert_eq!(
-            driver.pass(30, 160_000, 280_001, Some(6_000.0)),
-            Decision::Defer
-        );
-        assert_eq!(
-            driver.pass(44, 220_000, 340_001, Some(6_000.0)),
-            Decision::Proceed(ProceedReason::AttemptsUsedUp)
-        );
-
-        // a candidate that applies nothing holds the handover
-        let mut driver = Driver::new(5);
-        assert_eq!(driver.pass(0, 0, 100_001, None), Decision::Defer);
-        assert_eq!(driver.pass(10, 0, 110_001, Some(0.0)), Decision::Hold);
-        assert_eq!(driver.pass(20, 0, 120_001, Some(0.0)), Decision::Hold);
-        assert_eq!(driver.round(), Some(1));
-        // once it applies again, it keeps deferring although it fell behind
-        assert_eq!(
-            driver.pass(30, 30_000, 140_001, Some(1_000.0)),
-            Decision::Defer
-        );
-        assert_eq!(driver.round(), Some(1));
+        assert!(deferral.is_none());
     }
 }
