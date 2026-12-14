@@ -49,8 +49,8 @@ use restate_types::replication::{NodeSet, ReplicationProperty};
 use restate_types::{GenerationalNodeId, NodeId, PlainNodeId, Version, Versioned};
 
 use super::leader_handover::{
-    self, Context, Deferral, DropReason, HandoverKind, HandoverOptions, OrUnknown,
-    PartitionHandover, Progress,
+    self, Context, DropReason, HandoverKind, HandoverOptions, OrUnknown, PartitionHandover,
+    Progress,
 };
 use crate::cluster_controller::safety_checker::PartitionPlacement;
 
@@ -77,7 +77,7 @@ struct PartitionState {
     placement_policy: PlacementPolicy,
     current: PartitionConfiguration,
     next: Option<PartitionConfiguration>,
-    /// Replay rates and deferred handovers, see [`leader_handover`].
+    /// Observed log tails and deferred handovers, see [`leader_handover`].
     handover: PartitionHandover,
 }
 
@@ -468,7 +468,7 @@ impl<T: TransportConnect> Scheduler<T> {
         self.dead_nodes.update(nodes_config, &self.cluster_state);
 
         let handover_options = HandoverOptions::from(&Configuration::pinned().admin);
-        self.sample_replay_rates(legacy_cluster_state, &handover_options);
+        self.sample_handover_progress(legacy_cluster_state, &handover_options);
 
         // prioritise leadership changes over partition reconfiguration
         // when a pp leader shuts down, the time until we instruct a new leader is partition unavailability.
@@ -552,23 +552,26 @@ impl<T: TransportConnect> Scheduler<T> {
         Ok(())
     }
 
-    /// Samples the replay rate of every replica of every partition, so that a rate already exists
-    /// when a handover is first checked.
-    fn sample_replay_rates(
+    /// Records the log tail of every partition, so that a tail history already exists when a
+    /// handover is first checked.
+    fn sample_handover_progress(
         &mut self,
         legacy_cluster_state: &LegacyClusterState,
         options: &HandoverOptions,
     ) {
         for (partition_id, partition) in &mut self.partitions {
-            partition.handover.rates.sample(
-                *partition_id,
-                partition.current.replica_set(),
+            let members = partition.current.replica_set().iter().chain(
                 partition
                     .next
                     .as_ref()
-                    .map(PartitionConfiguration::replica_set),
+                    .into_iter()
+                    .flat_map(|next| next.replica_set().iter()),
+            );
+            partition.handover.observe_tail(
+                *partition_id,
+                members.copied(),
                 legacy_cluster_state,
-                options.probe_interval,
+                options,
             );
         }
     }
@@ -893,7 +896,7 @@ impl<T: TransportConnect> Scheduler<T> {
         let progress = Progress::new(
             partition_id,
             legacy_cluster_state,
-            &partition.handover.rates,
+            &partition.handover.tail_history,
             partition.alive_members(cluster_state),
         );
         // The target leader may still be campaigning while the previous leader keeps serving, so
@@ -937,32 +940,13 @@ impl<T: TransportConnect> Scheduler<T> {
             }
         };
 
-        // Keep the deferral's candidate while it advances and is an alive member of the new
-        // replica set with a known lag, so that members overtaking each other don't use up
-        // catch-up rounds. Switch to the least lagging member once that one is close enough.
-        let least_lagging = progress.least_lagging(
+        // the alive member of the new replica set that is furthest along takes over
+        let Some(candidate) = progress.least_lagging(
             next.replica_set()
                 .iter()
                 .copied()
                 .filter(|node_id| is_alive(*node_id)),
-        );
-        let least_lagging_close_enough = least_lagging
-            .and_then(|node_id| progress.of(node_id))
-            .is_some_and(|p| p.is_close_enough(options.max_catch_up_time));
-        let Some(candidate) = partition
-            .handover
-            .reconfiguration
-            .as_ref()
-            .filter(|deferral| !deferral.is_stalled())
-            .map(Deferral::candidate)
-            .filter(|node_id| {
-                !least_lagging_close_enough
-                    && next.replica_set().contains(*node_id)
-                    && is_alive(*node_id)
-                    && progress.lag(*node_id).is_some()
-            })
-            .or(least_lagging)
-        else {
+        ) else {
             return true;
         };
         let ctx = Context {
@@ -971,7 +955,6 @@ impl<T: TransportConnect> Scheduler<T> {
             leader,
             candidate,
             versions: partition.versions(),
-            tail: progress.tail(),
         };
         let candidate_progress = progress.of(candidate);
         leader_handover::evaluate(
@@ -980,7 +963,7 @@ impl<T: TransportConnect> Scheduler<T> {
             candidate_progress.as_ref(),
             options,
         )
-        .is_proceed()
+        .is_some()
     }
 
     async fn load_partition_configuration(
@@ -1411,7 +1394,7 @@ impl<T: TransportConnect> Scheduler<T> {
         let progress = Progress::new(
             partition_id,
             legacy_cluster_state,
-            &partition.handover.rates,
+            &partition.handover.tail_history,
             partition.alive_members(cluster_state),
         );
 
@@ -1501,7 +1484,6 @@ impl<T: TransportConnect> Scheduler<T> {
             leader,
             candidate: preferred,
             versions,
-            tail: progress.tail(),
         };
         let candidate_progress = progress.of(preferred);
         if leader_handover::evaluate(
@@ -1510,7 +1492,7 @@ impl<T: TransportConnect> Scheduler<T> {
             candidate_progress.as_ref(),
             options,
         )
-        .is_proceed()
+        .is_some()
         {
             partition.target_leader = Some(preferred);
         }
@@ -2258,7 +2240,8 @@ mod tests {
                 );
             }
 
-            self.scheduler.sample_replay_rates(&legacy, &self.options);
+            self.scheduler
+                .sample_handover_progress(&legacy, &self.options);
             self.select_leader(&legacy);
             let partition = self.scheduler.partitions.get_mut(&PID).unwrap();
             let completion = Scheduler::<FailingConnector>::should_complete_reconfiguration(
@@ -2303,10 +2286,9 @@ mod tests {
         };
         assert_eq!(f.pass(&at(0, 500_000)), Some(n(2)));
         assert!(f.state().handover.leader_switch.is_some());
+        // N1 is behind every observed tail; passes with the same statuses change nothing
         assert_eq!(f.pass(&at(5, 650_000)), Some(n(2)));
-        // probe: 300k records behind at 30k records/s; passes with the same statuses change nothing
-        assert_eq!(f.pass(&at(10, 800_000)), Some(n(2)));
-        assert_eq!(f.pass(&at(10, 800_000)), Some(n(2)));
+        assert_eq!(f.pass(&at(5, 650_000)), Some(n(2)));
         let deferred = f.state().clone();
 
         // the current leader dies during the deferral: failover in the same pass
@@ -2321,11 +2303,18 @@ mod tests {
         assert_eq!(f.pass(&[(1, n1.catching_up()), n2]), Some(n(2)));
         assert!(f.state().handover.leader_switch.is_none());
 
-        // round 1 ends 100k records behind (3.3 s); N1 takes over once it is close enough
-        f.restore(deferred);
+        // N1 takes over once it applied the tail observed less than 3 s ago: at 20 s it applied
+        // the tail observed at 5 s, at 22 s the one observed at 20 s
+        f.restore(deferred.clone());
         assert_eq!(f.pass(&at(20, 1_100_000)), Some(n(2)));
-        assert_eq!(f.pass(&at(24, 1_220_000)), Some(n(1)));
+        assert_eq!(f.pass(&at(22, 1_205_000)), Some(n(1)));
         assert!(f.state().handover.leader_switch.is_none());
+
+        // a leader switch is never forced, however long N1 stays behind
+        f.restore(deferred);
+        assert_eq!(f.pass(&at(61, 1_000_000)), Some(n(2)));
+        assert_eq!(f.pass(&at(600, 1_000_000)), Some(n(2)));
+        assert!(f.state().handover.leader_switch.is_some());
 
         // with the immediate policy, N1 takes over at once
         let mut f = Fixture::new(&[1, 2], None, LeaderHandoverPolicy::Immediate);
@@ -2450,7 +2439,7 @@ mod tests {
         f.set_target_leader(Some(1));
         assert_eq!(f.pass(&both(0, 500_000)), Some(n(1)));
         assert!(!f.completed());
-        assert_eq!(f.pass(&both(1, 1_000_000)), Some(n(1)));
+        assert_eq!(f.pass(&both(1, 900_000)), Some(n(1)));
         assert!(!f.completed());
         assert_eq!(f.pass(&both(2, 1_000_200)), Some(n(3)));
         assert!(f.completed());
@@ -2470,7 +2459,7 @@ mod tests {
             Some(n(1))
         );
         assert!(!f.completed());
-        // N3 and N4 overtaking each other don't use up the catch-up rounds
+        // the completion keeps waiting while N3 and N4 overtake each other
         for t in 1..=10 {
             let tail = 1_000_001 + t * 10_000;
             let (behind, ahead) = (500_000 + t * 20_000, 501_000 + t * 20_000);
@@ -2490,7 +2479,7 @@ mod tests {
             );
             assert!(!f.completed());
         }
-        // N4 takes over from the deferral's candidate N3 once it is close enough
+        // N4 takes over once it is close enough
         let tail = 1_110_001;
         assert_eq!(
             f.pass(&[
@@ -2503,8 +2492,9 @@ mod tests {
         );
         assert!(f.completed());
 
-        // the deferral's candidate N3 stalls: it is replaced by N4, which keeps replaying
-        let stalled = |t: u64, n4_applied: u64| {
+        // no member catches up: completed after the maximum wait, and the member that is furthest
+        // along takes over
+        let behind = |t: u64, n4_applied: u64| {
             let tail = 1_000_001 + t * 10_000;
             [
                 (1, replica(t, tail - 1, tail).leading()),
@@ -2513,23 +2503,13 @@ mod tests {
                 (4, replica(t, n4_applied, tail)),
             ]
         };
-        let candidate = |f: &Fixture| {
-            f.state()
-                .handover
-                .reconfiguration
-                .as_ref()
-                .map(Deferral::candidate)
-        };
         let mut f = Fixture::new(&[1, 2], Some(&[3, 4]), CatchUpTime);
         f.set_target_leader(Some(1));
-        assert_eq!(f.pass(&stalled(0, 500_000)), Some(n(1)));
-        assert_eq!(candidate(&f), Some(n(3)));
-        // the probe finds that N3 applied nothing, although N4 overtook it
-        assert_eq!(f.pass(&stalled(10, 700_000)), Some(n(1)));
-        assert_eq!(candidate(&f), Some(n(3)));
-        assert_eq!(f.pass(&stalled(11, 720_000)), Some(n(1)));
+        assert_eq!(f.pass(&behind(0, 500_000)), Some(n(1)));
+        assert_eq!(f.pass(&behind(59, 700_000)), Some(n(1)));
         assert!(!f.completed());
-        assert_eq!(candidate(&f), Some(n(4)));
+        assert_eq!(f.pass(&behind(60, 720_000)), Some(n(4)));
+        assert!(f.completed());
 
         // with the immediate policy, the reconfiguration completes at once
         let mut f = Fixture::new(&[1, 2], Some(&[2, 3]), Immediate);

@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use http::HeaderName;
@@ -87,10 +87,12 @@ pub struct AdminOptions {
     /// where it took over, so moving leadership to a replica that is far behind makes the
     /// partition unavailable for that long.
     ///
-    /// * `catch-up-time`: move leadership only once the new leader is estimated to catch up with
-    ///   the log within `leader-handover-max-catch-up-time`. The same applies to replica set
-    ///   changes that remove the current leader.
+    /// * `catch-up-time`: move leadership only once the new leader is less than
+    ///   `leader-handover-max-catch-up-time` behind the log. Until then, the current leader keeps
+    ///   leading. Replica set changes that remove the current leader wait for a new member to
+    ///   catch up as well, for at most `leader-handover-max-wait`.
     /// * `immediate`: move leadership as soon as the new leader has finished its initial replay.
+    ///   This turns off waiting for the new leader to catch up.
     ///
     /// Leadership always fails over immediately when the current leader is down.
     ///
@@ -102,36 +104,26 @@ pub struct AdminOptions {
     /// # Leader handover maximum catch-up time
     ///
     /// With the `catch-up-time` leader handover policy, a replica only takes over leadership from
-    /// a healthy leader if it is estimated to replay the rest of the log within this time. The
-    /// estimate is the number of records the replica is behind divided by its replay rate.
+    /// a healthy leader once the oldest record it has not replayed yet was appended less than this
+    /// time ago.
     ///
     /// Default: 3 seconds
     ///
     /// Since v1.8.2
     pub leader_handover_max_catch_up_time: NonZeroFriendlyDuration,
 
-    /// # Leader handover probe interval
+    /// # Leader handover maximum wait
     ///
-    /// With the `catch-up-time` leader handover policy, how often the cluster controller measures
-    /// the replay rate of replicas and checks the progress of a replica that is catching up to take
-    /// over leadership.
+    /// With the `catch-up-time` leader handover policy, how long a replica set change that removes
+    /// the current leader waits for a member of the new replica set to catch up with the log.
+    /// After that, it completes and the member that is furthest along takes over. Moving
+    /// leadership to a replica that came back is never forced: the current leader keeps leading,
+    /// and a warning is logged once the move has waited this long.
     ///
-    /// Default: 10 seconds
-    ///
-    /// Since v1.8.2
-    pub leader_handover_probe_interval: NonZeroFriendlyDuration,
-
-    /// # Leader handover maximum attempts
-    ///
-    /// With the `catch-up-time` leader handover policy, how many rounds a replica gets to catch up
-    /// with the log before leadership is moved to it anyway. A round ends when the replica has
-    /// replayed the log up to where it was when the round started. A replica that falls further
-    /// behind while it catches up gets all rounds as well.
-    ///
-    /// Default: 5
+    /// Default: 1 minute
     ///
     /// Since v1.8.2
-    pub leader_handover_max_attempts: NonZeroU32,
+    pub leader_handover_max_wait: NonZeroFriendlyDuration,
 
     /// Disable serving the Restate Web UI on the admin port. Default is `false`.
     pub disable_web_ui: bool,
@@ -200,8 +192,7 @@ impl Default for AdminOptions {
             reconfiguration_grace_period: FriendlyDuration::from_secs(5 * 60),
             leader_handover_policy: LeaderHandoverPolicy::default(),
             leader_handover_max_catch_up_time: NonZeroFriendlyDuration::from_secs_unchecked(3),
-            leader_handover_probe_interval: NonZeroFriendlyDuration::from_secs_unchecked(10),
-            leader_handover_max_attempts: NonZeroU32::new(5).expect("is non-zero"),
+            leader_handover_max_wait: NonZeroFriendlyDuration::from_secs_unchecked(60),
             #[cfg(any(test, feature = "test-util"))]
             disable_cluster_controller: false,
             disable_web_ui: false,
@@ -220,8 +211,8 @@ impl Default for AdminOptions {
 pub enum LeaderHandoverPolicy {
     /// # Catch-up time
     ///
-    /// Move leadership only to a replica that is estimated to catch up with the log within
-    /// `leader-handover-max-catch-up-time`.
+    /// Move leadership only to a replica that is less than `leader-handover-max-catch-up-time`
+    /// behind the log.
     #[default]
     CatchUpTime,
     /// # Immediate
