@@ -22,7 +22,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use ahash::HashMap;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use restate_types::cluster::cluster_state::{
     LegacyClusterState, NodeState, PartitionProcessorStatus,
@@ -439,6 +439,7 @@ pub struct Deferral {
     candidate: PlainNodeId,
     candidate_generation: GenerationalNodeId,
     versions: ConfigurationVersions,
+    deferred_since: MillisSinceEpoch,
     round: u32,
     round_target: Lsn,
     round_start_lag: u64,
@@ -457,11 +458,17 @@ impl Deferral {
         self.last_advanced_at < self.last_probe_at
     }
 
-    fn start_round(round: u32, ctx: &Context, m: &Measured) -> Self {
+    fn start_round(
+        round: u32,
+        deferred_since: MillisSinceEpoch,
+        ctx: &Context,
+        m: &Measured,
+    ) -> Self {
         Self {
             candidate: ctx.candidate,
             candidate_generation: m.progress.generation,
             versions: ctx.versions,
+            deferred_since,
             round,
             round_target: m.tail,
             round_start_lag: m.lag,
@@ -555,22 +562,16 @@ pub fn evaluate(
             if m.progress.is_close_enough(options.max_catch_up_time) {
                 Decision::Proceed(ProceedReason::CloseEnoughAtFirstCheck)
             } else {
-                let d = Deferral::start_round(1, ctx, &m);
                 info!(
                     partition_id = %ctx.partition_id,
                     leader = %ctx.leader,
                     candidate = %ctx.candidate,
                     lag = m.lag,
-                    rate = %Rate(m.progress.rate.map(|r| r.smoothed)),
                     catch_up_time = %Secs(m.progress.catch_up_time()),
-                    threshold = %Secs(Some(options.max_catch_up_time)),
-                    round = d.round,
-                    max_rounds = options.max_attempts.get(),
-                    round_target_lsn = %d.round_target,
                     "Deferring {}: candidate is not close enough to the log tail",
                     ctx.kind
                 );
-                *deferral = Some(d);
+                *deferral = Some(Deferral::start_round(1, m.progress.updated_at, ctx, &m));
                 Decision::Defer
             }
         }
@@ -578,7 +579,7 @@ pub fn evaluate(
     };
 
     if let Decision::Proceed(reason) = decision {
-        *deferral = None;
+        let deferred = deferral.take();
         info!(
             partition_id = %ctx.partition_id,
             leader = %ctx.leader,
@@ -586,6 +587,11 @@ pub fn evaluate(
             %reason,
             lag = %OrUnknown(progress.and_then(|p| p.lag)),
             catch_up_time = %Secs(progress.and_then(|p| p.catch_up_time())),
+            rounds = deferred.as_ref().map(|d| d.round),
+            deferred_for = deferred
+                .as_ref()
+                .zip(progress)
+                .map(|(d, p)| display(Secs(Some(p.updated_at.duration_since(d.deferred_since))))),
             "Proceeding with {}",
             ctx.kind
         );
@@ -615,41 +621,26 @@ fn advance(
         } else {
             Decision::Defer
         };
-        info!(
+        let ended = d.clone();
+        if decision == Decision::Defer {
+            *d = Deferral::start_round(d.round + 1, d.deferred_since, ctx, m);
+        }
+        debug!(
             partition_id = %ctx.partition_id,
             leader = %ctx.leader,
             candidate = %ctx.candidate,
-            round = d.round,
+            previous_candidate = candidate_changed.then_some(display(ended.candidate)),
+            round = ended.round,
             max_rounds,
             lag = m.lag,
-            round_start_lag = d.round_start_lag,
+            round_start_lag = ended.round_start_lag,
+            rate = %Rate(m.progress.rate.map(|r| r.smoothed)),
             catch_up_time = %Secs(m.progress.catch_up_time()),
             outcome = %decision,
-            "Catch-up round of deferred {} ended{}",
-            ctx.kind,
-            fmt::from_fn(|f| if candidate_changed {
-                write!(f, ": candidate changed from {}", d.candidate)
-            } else {
-                Ok(())
-            })
+            next_round_target_lsn = (decision == Decision::Defer).then_some(display(d.round_target)),
+            "Catch-up round of deferred {} ended",
+            ctx.kind
         );
-        if decision == Decision::Defer {
-            *d = Deferral::start_round(d.round + 1, ctx, m);
-            info!(
-                partition_id = %ctx.partition_id,
-                leader = %ctx.leader,
-                candidate = %ctx.candidate,
-                lag = m.lag,
-                rate = %Rate(m.progress.rate.map(|r| r.smoothed)),
-                catch_up_time = %Secs(m.progress.catch_up_time()),
-                threshold = %Secs(Some(options.max_catch_up_time)),
-                round = d.round,
-                max_rounds,
-                round_target_lsn = %d.round_target,
-                "Starting next catch-up round of deferred {}",
-                ctx.kind
-            );
-        }
         return decision;
     }
 
@@ -678,7 +669,7 @@ fn advance(
             ctx.kind
         );
     } else {
-        info!(
+        debug!(
             partition_id = %ctx.partition_id,
             leader = %ctx.leader,
             candidate = %ctx.candidate,
