@@ -2529,6 +2529,78 @@ async fn a_subquerys_invocation_reads_only_its_journal() {
     }
 }
 
+/// At query parallelism 1, DataFusion builds a hash join on its left input
+/// unless it can compare its inputs' sizes, and `sys_vqueue_meta` has no row
+/// estimate. A subquery of one row still builds the join, as at higher
+/// parallelism: the join holds one queue ID, and the owners read that queue's
+/// metadata by key. `IN` and an explicit join return the `=` form's row. With
+/// dynamic filters off, the join builds on the same input and the metadata,
+/// eight rows in all, streams past it.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_subqueries_build_their_joins_at_parallelism_one() {
+    let (fixture, _captures) = cross_schema_fixture().await;
+    let env = environment(1, 128).with_distributed_execution(fixture.network.clone());
+    env.register_tables(UserTables::new(
+        fixture.partitions.clone(),
+        fixture.scanners.clone(),
+    ))
+    .await
+    .unwrap();
+    let engine = DataFusionQueryEngine::from_env(env, None);
+    let session = engine.create_session(SessionOptions::default()).unwrap();
+    const ONE: &str = "SELECT vqueue_id FROM sys_vqueue_entry_status ORDER BY vqueue_id LIMIT 1";
+    let joins = [
+        format!("SELECT id FROM sys_vqueue_meta WHERE id IN ({ONE})"),
+        format!("SELECT m.id FROM sys_vqueue_meta m JOIN ({ONE}) q ON m.id = q.vqueue_id"),
+    ];
+    // A join's rows, the rows its build side held, and the metadata rows read.
+    let run = async |sql: &str| {
+        let rows = rows_of_execution(session.as_ref(), sql).await.0;
+        let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .0
+            .join("\n");
+        let built = analyzed
+            .lines()
+            .find(|line| line.contains("HashJoinExec"))
+            .and_then(|line| super::analyze::metric(line, "build_input_rows"));
+        let read: u64 = analyzed
+            .lines()
+            .filter(|line| line.contains("table=sys_vqueue_meta"))
+            .filter_map(|line| super::analyze::metric(line, "read_rows"))
+            .map(|rows| rows.parse::<u64>().unwrap())
+            .sum();
+        (rows, built, read)
+    };
+    let expected = rows_of_execution(
+        session.as_ref(),
+        &format!("SELECT id FROM sys_vqueue_meta WHERE id = ({ONE})"),
+    )
+    .await
+    .0;
+    assert_eq!(expected.len(), 1);
+    for sql in &joins {
+        assert_eq!(
+            run(sql).await,
+            (expected.clone(), Some("1".into()), 1),
+            "{sql}"
+        );
+    }
+
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    for sql in &joins {
+        assert_eq!(
+            run(sql).await,
+            (expected.clone(), Some("1".into()), 8),
+            "{sql}"
+        );
+    }
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config);
+}
+
 /// A journal entry whose content went to a blob names its blob, whose ID holds
 /// the invocation's partition key: the entry joins its blob within its
 /// partition, on the partition's owner, and the owner reads the blob by key.
