@@ -176,6 +176,15 @@ impl DeploymentResolver for MockSchemas {
         self.1.get_deployment(deployment_id)
     }
 
+    fn get_deployment_if_has_service(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+    ) -> Option<Deployment> {
+        self.1
+            .get_deployment_if_has_service(deployment_id, service_name)
+    }
+
     fn get_deployment_and_services(
         &self,
         deployment_id: &DeploymentId,

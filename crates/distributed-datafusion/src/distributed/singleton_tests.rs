@@ -91,6 +91,14 @@ impl DeploymentResolver for ServiceCatalog {
         ().get_deployment(id)
     }
 
+    fn get_deployment_if_has_service(
+        &self,
+        id: &DeploymentId,
+        service_name: impl AsRef<str>,
+    ) -> Option<Deployment> {
+        ().get_deployment_if_has_service(id, service_name)
+    }
+
     fn get_deployment_and_services(
         &self,
         id: &DeploymentId,

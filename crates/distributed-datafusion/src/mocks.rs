@@ -222,6 +222,14 @@ impl DeploymentResolver for MockSchemas {
         unimplemented!("query tables only list deployments")
     }
 
+    fn get_deployment_if_has_service(
+        &self,
+        _: &DeploymentId,
+        _: impl AsRef<str>,
+    ) -> Option<Deployment> {
+        unimplemented!("query tables only list deployments")
+    }
+
     fn get_deployment_and_services(
         &self,
         _: &DeploymentId,

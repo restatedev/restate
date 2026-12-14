@@ -2046,6 +2046,14 @@ mod tests {
             None
         }
 
+        fn get_deployment_if_has_service(
+            &self,
+            _: &DeploymentId,
+            _: impl AsRef<str>,
+        ) -> Option<Deployment> {
+            None
+        }
+
         fn get_deployment_and_services(
             &self,
             _: &DeploymentId,
