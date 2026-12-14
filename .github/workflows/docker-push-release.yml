@@ -53,11 +53,42 @@ jobs:
           # the name is docker-build-release, but the extracted file will be 'restate.tar'
           name: docker-build-release
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v2.6.6
+
       - name: Push restate image
+        shell: bash
         run: |
-          for image in $(docker load --input restate.tar | awk '{print $3}')
-            do docker push $image
+          images="$(docker load --input restate.tar | awk '/^Loaded image: /{print $3}')"
+          if [[ -z "$images" ]]; then
+            echo "::error::restate.tar holds no tagged image"
+            exit 1
+          fi
+          declare -A digests
+          for image in $images; do
+            docker push "$image"
+            repository="${image%:*}"
+            digest="$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r .digest)"
+            if [[ -n "${digests[$repository]:-}" && "${digests[$repository]}" != "$digest" ]]; then
+              echo "::error::$image is $digest, but another tag of $repository is ${digests[$repository]}"
+              exit 1
+            fi
+            digests[$repository]="$digest"
           done
+          for repository in "${!digests[@]}"; do
+            echo "$repository@${digests[$repository]}"
+          done > "$RUNNER_TEMP/images-to-sign"
+
+      # Keyless, so the signing identity is this workflow at the release tag. The tag-based `.sig`
+      # format is the one that mirroring tools such as `imgpkg copy --cosign-signatures` copy.
+      - name: Sign restate image
+        shell: bash
+        run: |
+          while read -r reference; do
+            cosign sign --yes --new-bundle-format=false --use-signing-config=false "$reference"
+          done < "$RUNNER_TEMP/images-to-sign"
 
   build-push-cli-docker-image:
     name: Push CLI Docker image

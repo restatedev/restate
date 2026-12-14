@@ -36,6 +36,7 @@ jobs:
     if: github.repository_owner == 'restatedev'
     permissions:
       contents: read
+      id-token: write
       packages: write
     name: Refresh ${{ matrix.image.name }} (minor version offset ${{ matrix.minor-offset }})
     runs-on: ubuntu-latest
@@ -116,6 +117,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }}
 
       - name: Build and push refreshed Docker image
+        id: build
         uses: docker/build-push-action@v6.19.2
         with:
           context: .
@@ -128,3 +130,20 @@ jobs:
             BASE_IMAGE=${{ matrix.image.base }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Install cosign
+        if: matrix.image.name == 'restate'
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v2.6.6
+
+      # The refresh moves the release's version tags to a new digest, so it signs that digest the same
+      # way docker-push-release.yml signs a release.
+      - name: Sign refreshed restate image
+        if: matrix.image.name == 'restate'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for repository in "$GHCR_REGISTRY/$REPOSITORY_OWNER/restate" "docker.io/$REPOSITORY_OWNER/restate"; do
+            cosign sign --yes --new-bundle-format=false --use-signing-config=false "$repository@$DIGEST"
+          done
