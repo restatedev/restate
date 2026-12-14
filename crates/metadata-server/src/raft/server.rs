@@ -188,17 +188,47 @@ impl RaftMetadataServer {
         let result = tokio::select! {
             _ = &mut shutdown => {
                 debug!("Shutting down RaftMetadataServer");
-                self.shutdown().await?;
-                Ok(())
+                self.shutdown().await
             },
             result = self.run_inner(&health_status, metadata_writer) => {
                 result.map(|_| ())
             },
         };
 
+        self.drain_request_channels().await;
         health_status.update(MetadataServerStatus::Unknown);
 
         result
+    }
+
+    /// Answers every request that reached the server's channels with "shut down", on every way
+    /// out of [`Self::run`].
+    async fn drain_request_channels(&mut self) {
+        // None if a state transition failed. Its channels are dropped already.
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+
+        let mut provision_rx = None;
+        let mut components = match inner {
+            RaftMetadataServerState::Uninitialized(mut uninitialized) => {
+                provision_rx = uninitialized.take_provision_rx();
+                uninitialized.into_inner()
+            }
+            RaftMetadataServerState::Member(member) => member.into_inner(),
+            RaftMetadataServerState::Standby(standby) => standby.into_inner(),
+        };
+
+        tokio::join!(
+            close_and_drain(&mut components.request_rx),
+            close_and_drain(&mut components.command_rx),
+            close_and_drain(&mut components.join_cluster_rx),
+            async {
+                if let Some(provision_rx) = provision_rx.as_mut() {
+                    close_and_drain(provision_rx).await;
+                }
+            },
+        );
     }
 
     async fn run_inner(
@@ -307,6 +337,18 @@ impl RaftMetadataServer {
     }
 }
 
+/// Closes the channel and drops every request in it, which drops the request's response sender
+/// and tells its caller that the metadata server is shut down.
+///
+/// Dropping the receiver is not enough: it drops only the requests queued at that moment. A
+/// sender that reserved a slot before then still enqueues its request afterwards, and the request
+/// stays in the channel, unanswered, for as long as any sender is alive. `recv` returns `None`
+/// only after those reserved slots are used or released.
+async fn close_and_drain<T>(rx: &mut mpsc::Receiver<T>) {
+    rx.close();
+    while rx.recv().await.is_some() {}
+}
+
 #[allow(clippy::large_enum_variant)]
 enum RaftMetadataServerState {
     Uninitialized(Uninitialized),
@@ -343,5 +385,49 @@ impl From<raft::Error> for RequestError {
             err @ raft::Error::ProposalDropped => RequestError::Unavailable(err.into(), None),
             err => RequestError::Internal(err.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::close_and_drain;
+
+    #[restate_core::test]
+    async fn drained_channel_answers_requests_sent_on_reserved_slots() {
+        let (request_tx, mut request_rx) = mpsc::channel::<oneshot::Sender<()>>(2);
+        let (queued_tx, queued_rx) = oneshot::channel();
+        request_tx.send(queued_tx).await.unwrap();
+        // A handler that took a slot but has not enqueued its request yet.
+        let reserved = request_tx.reserve().await.unwrap();
+
+        let drain = tokio::spawn(async move { close_and_drain(&mut request_rx).await });
+        // Requests sent after the close are rejected.
+        while !request_tx.is_closed() {
+            tokio::task::yield_now().await;
+        }
+        let (late_tx, _late_rx) = oneshot::channel();
+        assert!(request_tx.send(late_tx).await.is_err());
+
+        // The drain waits for the reserved slot and drops the request sent on it.
+        let (reserved_tx, reserved_rx) = oneshot::channel();
+        reserved.send(reserved_tx);
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("the drain finishes once the reserved slot is used")
+            .unwrap();
+
+        assert!(queued_rx.await.is_err());
+        let reserved = tokio::time::timeout(Duration::from_secs(10), reserved_rx).await;
+        assert!(
+            reserved
+                .expect("the request sent on the reserved slot is answered")
+                .is_err()
+        );
+        // The handler still holds its sender, as the gRPC handler does while the server runs.
+        drop(request_tx);
     }
 }
