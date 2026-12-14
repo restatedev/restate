@@ -14,12 +14,12 @@ use crate::errors::InvocationError;
 use std::ops::RangeInclusive;
 
 pub const MIN_INFLIGHT_SERVICE_PROTOCOL_VERSION: ServiceProtocolVersion =
-    ServiceProtocolVersion::V1;
+    ServiceProtocolVersion::V5;
 pub const MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION: ServiceProtocolVersion =
     ServiceProtocolVersion::V8;
 
 pub const MIN_DISCOVERABLE_SERVICE_PROTOCOL_VERSION: ServiceProtocolVersion =
-    ServiceProtocolVersion::V5;
+    MIN_INFLIGHT_SERVICE_PROTOCOL_VERSION;
 pub const MAX_DISCOVERABLE_SERVICE_PROTOCOL_VERSION: ServiceProtocolVersion =
     MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION;
 

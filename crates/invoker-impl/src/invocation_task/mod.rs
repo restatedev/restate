@@ -569,14 +569,6 @@ where
         self.preemptable = invocation_attempt_options.preemptable;
         self.deployment_affinity = invocation_attempt_options.deployment_affinity;
 
-        if chosen_service_protocol_version < ServiceProtocolVersion::V4 {
-            // We don't support migrating from journal v2 to journal v1!
-            shortcircuit!(Err(InvokerError::DeploymentDeprecated(
-                self.invocation_target.service_name().to_string(),
-                deployment.id
-            )));
-        }
-
         // The eager state size limit (a memory safety cap) always applies and comes solely from
         // the server config; the per-handler/service config only carries the eager/lazy *policy*.
         let state_preload_policy = invocation_attempt_options.state_preload_policy;
