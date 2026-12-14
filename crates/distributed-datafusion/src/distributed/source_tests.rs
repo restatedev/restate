@@ -139,7 +139,8 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         assert_eq!(*work.reads[0].keys, keys);
         assert!(
             SourceCodec {
-                manager: Some(manager.clone())
+                manager: Some(manager.clone()),
+                ..Default::default()
             }
             .try_decode(&encoded, &[], &context, &converter)
             .unwrap_err()
@@ -246,7 +247,8 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
     scanning.register_partition_scanner::<StateTable>(Arc::new(ScanOnlyReader));
     assert!(
         SourceCodec {
-            manager: Some(scanning)
+            manager: Some(scanning),
+            ..Default::default()
         }
         .try_decode(&encoded, &[], &context, &converter)
         .is_ok(),
@@ -388,7 +390,8 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         .encode_to_vec();
         assert!(
             SourceCodec {
-                manager: Some(manager.clone())
+                manager: Some(manager.clone()),
+                ..Default::default()
             }
             .try_decode(&encoded, &[], &context, &converter)
             .is_err(),
@@ -427,7 +430,8 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
     ] {
         assert!(
             SourceCodec {
-                manager: Some(manager.clone())
+                manager: Some(manager.clone()),
+                ..Default::default()
             }
             .try_decode(&meta_read(keys), &[], &context, &converter)
             .is_err(),
@@ -437,6 +441,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
     let far = VQueueId::custom(100, "far");
     let decoded = SourceCodec {
         manager: Some(manager.clone()),
+        ..Default::default()
     }
     .try_decode(&meta_read(meta_keys(1, &[&far])), &[], &context, &converter)
     .unwrap();
@@ -466,6 +471,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
     .encode_to_vec();
     let decoded = SourceCodec {
         manager: Some(manager),
+        ..Default::default()
     }
     .try_decode(&encoded, &[], &context, &converter)
     .unwrap();
@@ -1578,4 +1584,29 @@ async fn a_query_takes_its_dynamic_filter_decision_once() {
             .is_err()
     );
     assert!(dynamic_filters_enabled(&options));
+}
+
+/// A worker that predates scalar subquery placeholders reads one as a source
+/// without an owner, which fails the task's install.
+#[test]
+fn an_older_worker_reads_a_scalar_subquery_placeholder_as_an_ownerless_source() {
+    use super::super::scalars::ScalarSlotExec;
+
+    let mut placeholder = Vec::new();
+    SourceCodec::default()
+        .try_encode(
+            Arc::new(ScalarSlotExec::new(None)),
+            &mut placeholder,
+            &DefaultPhysicalProtoConverter {},
+        )
+        .unwrap();
+    assert_eq!(
+        PartitionReadsProto::decode(placeholder.as_slice())
+            .unwrap()
+            .parallelism,
+        None
+    );
+    let source = SourceProto::decode(placeholder.as_slice()).unwrap();
+    let descriptor = SourceDescriptor::decode(source.descriptor.as_slice()).unwrap();
+    assert!(descriptor.owner.is_none());
 }

@@ -61,6 +61,7 @@ use crate::source_registry::SourceRegistry;
 use super::analyze::{AnalyzeCollector, Shape, build_report, shape};
 use super::ipc;
 use super::report::digest;
+use super::scalars::TaskScalars;
 use super::source::SourceCodec;
 use super::worker_url;
 
@@ -84,6 +85,11 @@ pub struct DistributedQueryServer {
     pub(super) tamper: Arc<Mutex<Tamper>>,
 }
 
+/// Sees, and may change, an Execute's scalar subquery values.
+#[cfg(test)]
+pub(super) type ScalarsTamper =
+    Arc<dyn Fn(&mut restate_types::net::distributed_query::QueryTaskBatch) + Send + Sync>;
+
 /// How a test worker misbehaves, and what it tells the test.
 #[cfg(test)]
 #[derive(Default)]
@@ -102,6 +108,9 @@ pub(super) struct Tamper {
     pub execute_hold: Option<Hold>,
     /// Fails each Execute with this message, as a protocol failure.
     pub execute_error: Option<String>,
+    /// Sees, and may change, each Execute's scalar subquery values before its
+    /// task binds them.
+    pub execute_scalars: Option<ScalarsTamper>,
     /// Holds each Execute inside the task's cancellable work, before the
     /// runtime executes it.
     pub execute_inside_hold: Option<Hold>,
@@ -360,6 +369,15 @@ impl DistributedQueryServer {
                             }
                         }
                         QueryTaskRequest::Execute(request) => {
+                            #[cfg(test)]
+                            let request = {
+                                let mut request = request;
+                                let tamper = self.tamper.lock().execute_scalars.clone();
+                                if let Some(tamper) = tamper {
+                                    tamper(&mut request.scalars);
+                                }
+                                request
+                            };
                             let task = tasks.get(&(peer, request.id.clone())).cloned();
                             // Mark the request in flight here, in the loop that also
                             // reaps, so that a task can't be reaped between dispatch
@@ -369,8 +387,13 @@ impl DistributedQueryServer {
                             // Its filters too are applied here, in the order requests
                             // arrive, as Filters requests' are: a later version of a
                             // filter is never replaced by this one.
+                            // Its scalar subquery values are bound here too, before any
+                            // of its output partitions starts: a later Execute of the
+                            // task compares its values with those the first bound.
                             let applied = match &task {
-                                Some(task) => super::relay::apply_filters(&task.plan, &request.filters, &task.context),
+                                Some(task) => task.scalars.bind(&request.scalars).and_then(|()| {
+                                    super::relay::apply_filters(&task.plan, &request.filters, &task.context)
+                                }),
                                 None => Ok(()),
                             };
                             #[cfg(test)]
@@ -570,7 +593,7 @@ pub(super) fn set_task_options(
 }
 
 /// A request that doesn't fit the task's state, as a `PROTOCOL` task failure.
-fn protocol_error(message: impl Into<restate_util_string::ReString>) -> DataFusionError {
+pub(super) fn protocol_error(message: impl Into<restate_util_string::ReString>) -> DataFusionError {
     DataFusionError::External(Box::new(QueryTaskError::new(
         QueryFailureKind::PROTOCOL,
         message,
@@ -712,6 +735,8 @@ struct InstalledTask {
     installed: Instant,
     context: Arc<TaskContext>,
     plan: Arc<dyn ExecutionPlan>,
+    /// The scalar subquery values the plan reads, which its Executes carry.
+    scalars: Arc<TaskScalars>,
     /// How the task's batches are compressed, as configured when it was installed.
     compression: Option<CompressionType>,
     /// Of the plan's bytes as installed, for the report.
@@ -821,12 +846,14 @@ impl InstalledTask {
                     .with_session_id(id.session_id.to_string())
                     .with_distributed_user_codec(SourceCodec {
                         manager: Some(scanners),
+                        ..Default::default()
                     })
                     .with_distributed_worker_plan_rewrite_handler(
                         move |ev: WorkerPlanRewriteEvent<'_>| {
-                            plan.set(Arc::clone(&ev.plan))
+                            let (installed, scalars) = TaskScalars::unwrap(ev.plan)?;
+                            plan.set((Arc::clone(&installed), Arc::new(scalars)))
                                 .map_err(|_| protocol_error("task plan was installed twice"))?;
-                            Ok(WorkerPlanRewriteEventResponse::new(ev.plan))
+                            Ok(WorkerPlanRewriteEventResponse::new(installed))
                         },
                     );
                 // Before the state is built: building it gives functions that read an
@@ -876,7 +903,7 @@ impl InstalledTask {
             .map_err(Arc::new)
             .boxed()
             .shared();
-        let plan = plan
+        let (plan, scalars) = plan
             .get()
             .cloned()
             .ok_or_else(|| exec_datafusion_err!("worker did not install a plan"))?;
@@ -888,6 +915,7 @@ impl InstalledTask {
             context: channel.task_ctx,
             shape: collector.as_ref().and_then(|_| shape(&plan)),
             plan,
+            scalars,
             compression,
             plan_digest,
             started: Default::default(),

@@ -2696,3 +2696,181 @@ async fn journal_entries_join_their_blobs_within_each_owner() {
         "{page}"
     );
 }
+
+/// With DataFusion's physical scalar subqueries, as `SET` turns them on, the
+/// coordinator runs each uncorrelated subquery once, and the owner tasks whose
+/// filters and projections read its value get it with their Execute: only the
+/// slots they read, under the numbers of their own scope, a subquery without
+/// rows as a typed NULL. The rows are those of the join the planner makes of
+/// them otherwise. A subquery of more rows fails before any journal read, and
+/// so does an Execute whose values aren't those its task reads.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scalar_subqueries_bind_on_the_owners_that_read_them() {
+    use arrow::ipc::reader::StreamReader;
+    use datafusion::common::ScalarValue;
+    use restate_types::net::distributed_query::QueryTaskBatch;
+
+    let (fixture, _captures) = cross_schema_fixture().await;
+    put_journals(&fixture).await;
+    const TOP: &str = "SELECT id FROM sys_invocation_status ORDER BY journal_size DESC, id LIMIT 1";
+    const COUNT: &str = "SELECT count(*) FROM sys_invocation_status";
+    let next =
+        format!("SELECT id FROM sys_invocation_status WHERE id <> ({TOP}) ORDER BY id LIMIT 1");
+    let filter = format!(
+        "SELECT index, entry_type, name FROM sys_journal WHERE id = ({TOP}) ORDER BY index"
+    );
+    // Each Execute's values, as `slot=value`s.
+    let seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let observe = |change: fn(&mut QueryTaskBatch)| {
+        let seen = Arc::clone(&seen);
+        fixture.tamper.lock().execute_scalars = Some(Arc::new(move |values| {
+            if values.is_empty() {
+                return;
+            }
+            let bytes = values.clone().into_buffer();
+            let batch = StreamReader::try_new(bytes.as_slice(), None)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            seen.lock().push(
+                batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(batch.columns())
+                    .map(|(field, column)| {
+                        let value = ScalarValue::try_from_array(column, 0).unwrap();
+                        format!("{}={value:?}", field.name())
+                    })
+                    .collect(),
+            );
+            change(values);
+        }));
+    };
+    let journal_reads = || fixture.reads.lock().rows;
+    for parallelism in [1, 4] {
+        let env = environment(parallelism, 128).with_distributed_execution(fixture.network.clone());
+        env.register_tables(UserTables::new(
+            fixture.partitions.clone(),
+            fixture.scanners.clone(),
+        ))
+        .await
+        .unwrap();
+        let engine = DataFusionQueryEngine::from_env(env, None);
+        let session = async |physical: bool| {
+            let session = engine
+                .create_session(SessionOptions {
+                    allow_statements: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let set = "SET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery";
+            rows_of_execution(session.as_ref(), &format!("{set} = {physical}")).await;
+            session
+        };
+        let (joins, scalars) = (session(false).await, session(true).await);
+        let value = async |sql: &str| rows_of_execution(joins.as_ref(), sql).await.0.remove(0);
+        let top = value(TOP).await;
+        let chosen = format!("{:?}", ScalarValue::from(top.as_str()));
+        // As compared with an entry's name.
+        let chosen_name = format!("{:?}", ScalarValue::LargeUtf8(Some(top)));
+        let other = format!("{:?}", ScalarValue::from(value(&next).await.as_str()));
+        let count: i64 = value(COUNT).await.parse().unwrap();
+        let count = format!("{:?}", ScalarValue::Int64(Some(count)));
+        assert_ne!(chosen, other);
+        let tasks = |n: usize, values: &[(usize, &str)]| {
+            let values = values.iter().map(|(slot, value)| format!("{slot}={value}"));
+            vec![values.collect::<Vec<_>>(); n]
+        };
+        // (query, each Execute's values): every owner's journal task reads the
+        // chosen ID; one reads it beside the count of statuses, one only reads
+        // it while the coordinator adds the count; a nested subquery's tasks
+        // read its scope's slot 0, unlike the journal's. The nested subquery's
+        // Top-K and the maximum hold dynamic filters, so the coordinator
+        // rebuilds their tasks' plans from protobuf before sending them.
+        let cases = [
+            (filter.clone(), tasks(3, &[(0, &chosen)])),
+            (
+                format!(
+                    "SELECT index, name = ({TOP}) AS chosen, index + ({COUNT}) AS shifted \
+                     FROM sys_journal ORDER BY index, chosen, shifted"
+                ),
+                tasks(3, &[(0, &chosen_name), (1, &count)]),
+            ),
+            (
+                format!("SELECT count(*) + ({COUNT}) FROM sys_journal WHERE id = ({TOP})"),
+                tasks(3, &[(1, &chosen)]),
+            ),
+            (
+                format!("SELECT index FROM sys_journal WHERE id = ({next}) ORDER BY index"),
+                [tasks(3, &[(0, &chosen)]), tasks(3, &[(0, &other)])].concat(),
+            ),
+            (
+                format!("SELECT max(index) FROM sys_journal WHERE id = ({TOP})"),
+                tasks(3, &[(0, &chosen)]),
+            ),
+            (
+                "SELECT index FROM sys_journal WHERE id = \
+                 (SELECT id FROM sys_invocation_status WHERE journal_size > 1000000)"
+                    .to_owned(),
+                tasks(3, &[(0, &format!("{:?}", ScalarValue::Utf8(None)))]),
+            ),
+        ];
+        observe(|_| {});
+        for (sql, mut expected_values) in cases {
+            let expected = rows_of_execution(joins.as_ref(), &sql).await.0;
+            seen.lock().clear();
+            assert_eq!(
+                rows_of_execution(scalars.as_ref(), &sql).await.0,
+                expected,
+                "parallelism {parallelism}: {sql}"
+            );
+            let mut seen = std::mem::take(&mut *seen.lock());
+            seen.sort();
+            expected_values.sort();
+            assert_eq!(seen, expected_values, "parallelism {parallelism}: {sql}");
+        }
+
+        let failures = [
+            (
+                "SELECT index FROM sys_journal WHERE id = (SELECT id FROM sys_invocation_status)",
+                (|_| {}) as fn(&mut QueryTaskBatch),
+                "Scalar subquery returned more than one row",
+            ),
+            (
+                filter.as_str(),
+                |values| *values = QueryTaskBatch::default(),
+                "doesn't carry the scalar subquery values its task reads",
+            ),
+            (
+                filter.as_str(),
+                |values| {
+                    let batch = RecordBatch::try_from_iter_with_nullable([(
+                        "0",
+                        ScalarValue::Int64(Some(1)).to_array().unwrap(),
+                        true,
+                    )])
+                    .unwrap();
+                    let mut encoder =
+                        crate::distributed::ipc::Encoder::new(batch.schema(), None).unwrap();
+                    *values = encoder.encode(&batch).unwrap();
+                },
+                "unreadable scalar subquery values",
+            ),
+        ];
+        for (sql, change, error) in failures {
+            observe(change);
+            let before = journal_reads();
+            let result = scalars.execute(sql, QueryOptions {}).await.unwrap();
+            let failure = result.stream.try_collect::<Vec<_>>().await.unwrap_err();
+            assert!(failure.to_string().contains(error), "{error}: {failure}");
+            assert_eq!(
+                journal_reads(),
+                before,
+                "parallelism {parallelism}: {error}"
+            );
+        }
+        fixture.tamper.lock().execute_scalars = None;
+    }
+}
