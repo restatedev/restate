@@ -765,8 +765,9 @@ async fn ipc_delivers_zero_body_batches_before_failure_and_discards_failed_lanes
 /// datafusion-distributed sets some DataFusion options on the sessions it plans
 /// (`with_distributed_planner`), which its distribution relies on. Ours plan
 /// without it, so `library_options` must set the same: this fails when an
-/// upgrade of the library adds one. One of them plans uncorrelated scalar
-/// subqueries as joins, which the scalar subquery case of the corpus below
+/// upgrade of the library adds one. But for uncorrelated scalar subqueries,
+/// which the library plans as joins and ours run as DataFusion does, sending
+/// their values to the owners; the scalar subquery case of the corpus below
 /// runs through a remote owner.
 #[test]
 fn distributed_sessions_set_the_options_the_library_sets() {
@@ -794,7 +795,9 @@ fn distributed_sessions_set_the_options_the_library_sets() {
     let mut ours = SessionConfig::new();
     super::library_options(&mut ours);
     let ours = options(&ours);
-    for (key, value) in changed {
+    let scalars = "datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery";
+    assert_eq!(ours.get(scalars), Some(&Some("true".to_owned())));
+    for (key, value) in changed.into_iter().filter(|(key, _)| key != scalars) {
         assert_eq!(
             ours.get(&key),
             Some(&value),

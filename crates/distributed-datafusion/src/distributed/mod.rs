@@ -21,6 +21,8 @@ pub(crate) mod report;
 mod requirements;
 pub(crate) use requirements::TemplateRequirements;
 mod relay;
+mod scalar_lookups;
+pub(crate) use scalar_lookups::ScalarLookups;
 mod scalars;
 pub(crate) mod source;
 mod transport;
@@ -107,19 +109,18 @@ pub(crate) fn configure(config: &mut SessionConfig, network: impl NetworkSender)
 /// (`SessionStateBuilderExt::with_distributed_planner`), which ours don't use:
 /// they plan with our own planner and place their own stage boundaries.
 ///
-/// An uncorrelated scalar subquery, such as
-/// `vqueue_id = (SELECT id FROM sys_vqueue_meta ...)`, is planned as a join
-/// rather than as DataFusion's `ScalarSubqueryExec`, unless a session sets
-/// `enable_physical_uncorrelated_scalar_subquery` again: the coordinator then
-/// runs the subquery, and the owner tasks that read its value get it with
-/// their Execute (`scalars`). A join's subquery side is an ordinary input.
-/// Unlike the physical form, a subquery of more than one row then repeats the
-/// outer rows instead of failing.
+/// But one: the library plans an uncorrelated scalar subquery, such as
+/// `id = (SELECT id FROM sys_invocation_status ...)`, as a join, and ours as
+/// DataFusion's `ScalarSubqueryExec`, as V1 does. The coordinator runs the
+/// subquery once, the owner tasks that read its value get it with their
+/// Execute (`scalars`), and a filter on a column's equality with it reads only
+/// the rows it selects (`scalar_lookups`). A subquery of more than one row
+/// fails the query, where a join would repeat the outer rows.
 fn library_options(config: &mut SessionConfig) {
     config
         .options_mut()
         .optimizer
-        .enable_physical_uncorrelated_scalar_subquery = false;
+        .enable_physical_uncorrelated_scalar_subquery = true;
 }
 
 fn runtime_config() -> DistributedConfig {

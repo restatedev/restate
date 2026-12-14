@@ -1586,26 +1586,52 @@ async fn a_query_takes_its_dynamic_filter_decision_once() {
     assert!(dynamic_filters_enabled(&options));
 }
 
-/// A worker that predates scalar subquery placeholders reads one as a source
-/// without an owner, which fails the task's install.
+/// A worker that predates scalar subquery placeholders and lookups fails the
+/// install: it reads a placeholder, even with its coordinator's scope, as a
+/// source without an owner, and refuses a lookup's input, as a source's.
 #[test]
-fn an_older_worker_reads_a_scalar_subquery_placeholder_as_an_ownerless_source() {
-    use super::super::scalars::ScalarSlotExec;
+fn an_older_worker_fails_to_install_scalar_subquery_nodes() {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::physical_planning_context::{
+        ScalarSubqueryResults, SubqueryIndex,
+    };
+    use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col, lit};
+    use datafusion::physical_plan::empty::EmptyExec;
 
-    let mut placeholder = Vec::new();
-    SourceCodec::default()
-        .try_encode(
-            Arc::new(ScalarSlotExec::new(None)),
-            &mut placeholder,
-            &DefaultPhysicalProtoConverter {},
-        )
-        .unwrap();
-    assert_eq!(
-        PartitionReadsProto::decode(placeholder.as_slice())
-            .unwrap()
-            .parallelism,
-        None
-    );
+    use super::super::scalar_lookups::{ScalarLookup, ScalarLookupExec};
+    use super::super::scalars::{ScalarScope, ScalarSlotExec};
+
+    let encode = |plan| {
+        let mut encoded = Vec::new();
+        SourceCodec::default()
+            .try_encode(plan, &mut encoded, &DefaultPhysicalProtoConverter {})
+            .unwrap();
+        encoded
+    };
+    let scope = Arc::new(ScalarScope::new(ScalarSubqueryResults::new(1)));
+    let placeholder = encode(Arc::new(ScalarSlotExec::new(Some(scope))));
+    let input = Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![Field::new(
+        "id",
+        DataType::Utf8,
+        true,
+    )]))));
+    let id = col("id", &input.schema()).unwrap();
+    let lookup = encode(Arc::new(ScalarLookupExec::decoded(
+        input,
+        ScalarLookup {
+            column: Arc::clone(&id),
+            filter: Arc::new(DynamicFilterPhysicalExpr::new(vec![id], lit(true))),
+            slot: SubqueryIndex::new(0),
+        },
+    )));
+    for encoded in [&placeholder, &lookup] {
+        assert_eq!(
+            PartitionReadsProto::decode(encoded.as_slice())
+                .unwrap()
+                .parallelism,
+            None
+        );
+    }
     let source = SourceProto::decode(placeholder.as_slice()).unwrap();
     let descriptor = SourceDescriptor::decode(source.descriptor.as_slice()).unwrap();
     assert!(descriptor.owner.is_none());

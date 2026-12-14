@@ -2408,8 +2408,9 @@ async fn join_filters_narrow_journal_reads_to_their_invocations() {
 
 /// A subquery that names one invocation reads only that invocation's journal
 /// entries, both as `id = (...)` and as `id IN (...)`, at any parallelism
-/// (#6264). The journal is the larger input, so the join builds on the
-/// subquery's row and relays its key to the owners, which read by it. Entries
+/// (#6264). The owners read by the subquery's value, which `=` sends them, and
+/// by the key of the join that `IN` is planned as: the journal is the larger
+/// input, so the join builds on the subquery's row and relays its key. Entries
 /// with 8 KiB names, more than the 64 MiB pool holds once a join builds on the
 /// journal, lie beside the chosen invocation, under its partition key. The
 /// query plans over the chosen invocation's owner alone, one stage, and over
@@ -2445,8 +2446,7 @@ async fn a_subquerys_invocation_reads_only_its_journal() {
     };
     // A query's rows, in order, and how many journal entries the owners read
     // for it: the fixture observes the journal's reads, and no other table's
-    // these queries read. `EXPLAIN ANALYZE` can't show them: its journal stages,
-    // which check the join's dynamic filter, report `metrics_shape_mismatch`.
+    // these queries read.
     let journal_reads = async |session: &dyn QuerySession, sql: &str| -> (Vec<String>, usize) {
         let before = fixture.reads.lock().rows;
         let rows = rows_of_execution(session, sql).await.0;
@@ -2697,8 +2697,8 @@ async fn journal_entries_join_their_blobs_within_each_owner() {
     );
 }
 
-/// With DataFusion's physical scalar subqueries, as `SET` turns them on, the
-/// coordinator runs each uncorrelated subquery once, and the owner tasks whose
+/// With DataFusion's physical scalar subqueries, as V2 plans them unless a
+/// session `SET`s them off, the coordinator runs each uncorrelated subquery once, and the owner tasks whose
 /// filters and projections read its value get it with their Execute: only the
 /// slots they read, under the numbers of their own scope, a subquery without
 /// rows as a typed NULL. The rows are those of the join the planner makes of
@@ -2714,6 +2714,12 @@ async fn scalar_subqueries_bind_on_the_owners_that_read_them() {
     put_journals(&fixture).await;
     const TOP: &str = "SELECT id FROM sys_invocation_status ORDER BY journal_size DESC, id LIMIT 1";
     const COUNT: &str = "SELECT count(*) FROM sys_invocation_status";
+    const MANY: &str =
+        "SELECT index FROM sys_journal WHERE id = (SELECT id FROM sys_invocation_status)";
+    const META: &str = "SELECT id FROM sys_vqueue_meta WHERE id = \
+        (SELECT vqueue_id FROM sys_vqueue_entry_status ORDER BY vqueue_id LIMIT 1)";
+    const REST: &str = "SELECT id FROM sys_vqueue_meta WHERE id <> \
+        (SELECT id FROM sys_vqueue_meta ORDER BY id LIMIT 1) ORDER BY id";
     let next =
         format!("SELECT id FROM sys_invocation_status WHERE id <> ({TOP}) ORDER BY id LIMIT 1");
     let filter = format!(
@@ -2779,68 +2785,233 @@ async fn scalar_subqueries_bind_on_the_owners_that_read_them() {
         let count: i64 = value(COUNT).await.parse().unwrap();
         let count = format!("{:?}", ScalarValue::Int64(Some(count)));
         assert_ne!(chosen, other);
+        let entries = async |id: &str| {
+            let sql = format!("SELECT count(*) FROM sys_journal WHERE id = ({id})");
+            Some(value(&sql).await.parse::<usize>().unwrap())
+        };
+        let (all, top_entries, next_entries) = (
+            value("SELECT count(*) FROM sys_journal")
+                .await
+                .parse()
+                .unwrap(),
+            entries(TOP).await,
+            entries(&next).await,
+        );
         let tasks = |n: usize, values: &[(usize, &str)]| {
             let values = values.iter().map(|(slot, value)| format!("{slot}={value}"));
             vec![values.collect::<Vec<_>>(); n]
         };
-        // (query, each Execute's values): every owner's journal task reads the
+        // (query, each Execute's values, journal entries read when narrowed, if
+        // not all of them): every owner's journal task reads the
         // chosen ID; one reads it beside the count of statuses, one only reads
         // it while the coordinator adds the count; a nested subquery's tasks
         // read its scope's slot 0, unlike the journal's. The nested subquery's
         // Top-K and the maximum hold dynamic filters, so the coordinator
         // rebuilds their tasks' plans from protobuf before sending them.
         let cases = [
-            (filter.clone(), tasks(3, &[(0, &chosen)])),
+            (filter.clone(), tasks(3, &[(0, &chosen)]), top_entries),
             (
                 format!(
                     "SELECT index, name = ({TOP}) AS chosen, index + ({COUNT}) AS shifted \
                      FROM sys_journal ORDER BY index, chosen, shifted"
                 ),
                 tasks(3, &[(0, &chosen_name), (1, &count)]),
+                None,
             ),
             (
                 format!("SELECT count(*) + ({COUNT}) FROM sys_journal WHERE id = ({TOP})"),
                 tasks(3, &[(1, &chosen)]),
+                top_entries,
             ),
             (
                 format!("SELECT index FROM sys_journal WHERE id = ({next}) ORDER BY index"),
                 [tasks(3, &[(0, &chosen)]), tasks(3, &[(0, &other)])].concat(),
+                next_entries,
             ),
             (
                 format!("SELECT max(index) FROM sys_journal WHERE id = ({TOP})"),
                 tasks(3, &[(0, &chosen)]),
+                top_entries,
+            ),
+            // Each partition's copy of a shard-local join's template.
+            (
+                format!(
+                    "SELECT j.index FROM sys_journal j JOIN sys_invocation_status s \
+                     ON j.id = s.id WHERE j.id = ({TOP}) ORDER BY j.index"
+                ),
+                tasks(3, &[(0, &chosen)]),
+                top_entries,
             ),
             (
                 "SELECT index FROM sys_journal WHERE id = \
                  (SELECT id FROM sys_invocation_status WHERE journal_size > 1000000)"
                     .to_owned(),
                 tasks(3, &[(0, &format!("{:?}", ScalarValue::Utf8(None)))]),
+                Some(0),
             ),
         ];
-        observe(|_| {});
-        for (sql, mut expected_values) in cases {
-            let expected = rows_of_execution(joins.as_ref(), &sql).await.0;
-            seen.lock().clear();
-            assert_eq!(
-                rows_of_execution(scalars.as_ref(), &sql).await.0,
-                expected,
-                "parallelism {parallelism}: {sql}"
-            );
-            let mut seen = std::mem::take(&mut *seen.lock());
-            seen.sort();
-            expected_values.sort();
-            assert_eq!(seen, expected_values, "parallelism {parallelism}: {sql}");
+        // The rows of the join form, for both settings below.
+        let mut expected = Vec::new();
+        for (sql, _, _) in &cases {
+            expected.push(rows_of_execution(joins.as_ref(), sql).await.0);
         }
+        let first = rows_of_execution(joins.as_ref(), META).await.0;
+        assert_eq!(first.len(), 1, "parallelism {parallelism}");
+        let ids = rows_of_execution(joins.as_ref(), "SELECT id FROM sys_vqueue_meta ORDER BY id")
+            .await
+            .0;
+        observe(|_| {});
+        // `disable-dynamic-filters` turns off reading by the values, never
+        // binding them.
+        for narrowing in [false, true] {
+            let mut config = Configuration::pinned().as_ref().clone();
+            config.admin.query_engine.disable_dynamic_filters = !narrowing;
+            Configuration::set(config);
+            for ((sql, expected_values, narrowed), expected) in cases.iter().zip(&expected) {
+                let context = format!("parallelism {parallelism}, narrowing {narrowing}: {sql}");
+                seen.lock().clear();
+                let before = journal_reads();
+                assert_eq!(
+                    &rows_of_execution(scalars.as_ref(), sql).await.0,
+                    expected,
+                    "{context}"
+                );
+                let reads = journal_reads() - before;
+                let expected_reads = narrowed.filter(|_| narrowing).unwrap_or(all);
+                assert_eq!(reads, expected_reads, "{context}");
+                let mut seen = std::mem::take(&mut *seen.lock());
+                seen.sort();
+                let mut expected_values = expected_values.clone();
+                expected_values.sort();
+                assert_eq!(seen, expected_values, "{context}");
+            }
+            // Another table, which reads by complete key, finds the chosen
+            // queue; `<>`, which no key reads, scans for the rest.
+            let context = format!("parallelism {parallelism}, narrowing {narrowing}");
+            assert_eq!(
+                rows_of_execution(scalars.as_ref(), META).await.0,
+                first,
+                "{context}"
+            );
+            assert_eq!(
+                rows_of_execution(scalars.as_ref(), REST).await.0,
+                ids[1..],
+                "{context}"
+            );
+        }
+        // Both stages show their owners' numbers: the subquery's, and the
+        // journal's, which reads only the chosen invocation's entries. The
+        // queue's metadata reads one row, by key, across all owners.
+        let analyze = async |sql: &str| {
+            let analyzed = rows_of_execution(scalars.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+                .await
+                .0
+                .join("\n");
+            assert!(!analyzed.contains("metrics_shape_mismatch"), "{analyzed}");
+            analyzed
+        };
+        let (analyzed, meta) = (analyze(&filter).await, analyze(META).await);
+        let read_rows = |analyzed: &str, table: &str| {
+            analyzed
+                .lines()
+                .filter(|line| line.contains(&format!("TableScanExec: table={table}")))
+                .map(|line| {
+                    super::analyze::metric(line, "read_rows")?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .sum::<Option<usize>>()
+        };
+        assert_eq!(
+            read_rows(&analyzed, "sys_journal"),
+            top_entries,
+            "{analyzed}"
+        );
+        assert!(
+            read_rows(&analyzed, "sys_invocation_status").is_some_and(|rows| rows > 0),
+            "{analyzed}"
+        );
+        assert_eq!(read_rows(&meta, "sys_vqueue_meta"), Some(1), "{meta}");
+
+        // Once the next invocation's journal is the longest, the same query, in
+        // the same session, reads by its ID.
+        let next_id: InvocationId = value(&next).await.parse().unwrap();
+        let mut promoted = InFlightInvocationMetadata::mock();
+        promoted.journal_metadata.length = 100 + parallelism as u32;
+        let mut store = fixture
+            .stores
+            .iter()
+            .find(|store| {
+                let range = store.partition_key_range();
+                (range.start()..=range.end()).contains(&next_id.partition_key())
+            })
+            .unwrap()
+            .clone();
+        let mut tx = store.transaction();
+        tx.put_invocation_status(&next_id, &InvocationStatus::Invoked(promoted))
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(value(TOP).await, next_id.to_string());
+        let expected = rows_of_execution(joins.as_ref(), &filter).await.0;
+        let before = journal_reads();
+        assert_eq!(
+            rows_of_execution(scalars.as_ref(), &filter).await.0,
+            expected,
+            "parallelism {parallelism}: after the change"
+        );
+        assert_eq!(
+            Some(journal_reads() - before),
+            next_entries,
+            "parallelism {parallelism}: after the change"
+        );
+
+        // A subquery of more than one row fails the query once the owners have
+        // installed their journal tasks, before any of them executes: each is
+        // closed without an Execute arriving, and reads nothing. An Execute's
+        // arrival is recorded as the owner dispatches it, before the close that
+        // follows it.
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        fixture.tamper.lock().events = Some(events);
+        fixture.tasks.lock().clear();
+        let before = journal_reads();
+        let result = scalars.execute(MANY, QueryOptions {}).await.unwrap();
+        let failure = result.stream.try_collect::<Vec<_>>().await.unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("Scalar subquery returned more than one row"),
+            "{failure}"
+        );
+        assert_eq!(journal_reads(), before, "parallelism {parallelism}");
+        let journal_tasks: Vec<_> = fixture
+            .tasks
+            .lock()
+            .iter()
+            .filter(|task| task.plan.contains("sys_journal"))
+            .map(|task| task.id.clone())
+            .collect();
+        assert_eq!(journal_tasks.len(), 3, "parallelism {parallelism}");
+        let mut closed = Vec::new();
+        while closed.len() < journal_tasks.len() {
+            // Only guards a hang.
+            let event = tokio::time::timeout(Duration::from_secs(30), received.recv())
+                .await
+                .expect("every journal task is closed")
+                .unwrap();
+            if !journal_tasks.contains(&event.id) {
+                continue;
+            }
+            assert_ne!(event.kind, "execute-received", "parallelism {parallelism}");
+            if matches!(event.kind, "close" | "cancelled") && !closed.contains(&event.id) {
+                closed.push(event.id);
+            }
+        }
+        fixture.tamper.lock().events = None;
 
         let failures = [
             (
-                "SELECT index FROM sys_journal WHERE id = (SELECT id FROM sys_invocation_status)",
-                (|_| {}) as fn(&mut QueryTaskBatch),
-                "Scalar subquery returned more than one row",
-            ),
-            (
                 filter.as_str(),
-                |values| *values = QueryTaskBatch::default(),
+                (|values| *values = QueryTaskBatch::default()) as fn(&mut QueryTaskBatch),
                 "doesn't carry the scalar subquery values its task reads",
             ),
             (
