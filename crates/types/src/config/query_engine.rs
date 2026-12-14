@@ -76,6 +76,23 @@ pub struct QueryEngineOptions {
     #[serde(default, skip_serializing_if = "is_default_batch_compression")]
     pub batch_compression: QueryBatchCompression,
 
+    /// # Task request timeout
+    ///
+    /// How long the experimental query engine V2 waits for each reply from a node that
+    /// runs part of a query: to installing that part, to starting it, to each request for
+    /// its next batch of rows, and to closing it. A reply that takes longer fails the
+    /// query. A part that sends its first rows only after reading its whole input, such
+    /// as a sort or an aggregate over a large table, needs this to cover that read.
+    ///
+    /// A node applies its own setting to the requests it sends. Takes effect for the next
+    /// request, also in running queries.
+    ///
+    /// Default: 10 minutes
+    ///
+    /// Since v1.8.2
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub task_request_timeout: NonZeroFriendlyDuration,
+
     /// # Index catalog refresh interval
     ///
     /// How often an admin node checks the state of the indexes and statistics, from
@@ -238,6 +255,7 @@ impl Default for QueryEngineOptions {
             datafusion_options: HashMap::new(),
             rate_limiting: None,
             batch_compression: QueryBatchCompression::default(),
+            task_request_timeout: NonZeroFriendlyDuration::from_secs_unchecked(600),
             index_catalog_refresh_interval: NonZeroFriendlyDuration::from_secs_unchecked(60),
             disable_index_reads: false,
             disable_dynamic_filters: false,

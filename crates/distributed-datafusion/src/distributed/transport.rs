@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -35,6 +34,7 @@ use restate_core::network::{Connection, NetworkSender, Swimlane};
 use restate_core::{TaskCenter, TaskCenterFutureExt, TaskKind, task_center};
 use restate_platform::sync::Mutex;
 use restate_types::GenerationalNodeId;
+use restate_types::config::Configuration;
 use restate_types::net::ProtocolVersion;
 use restate_types::net::distributed_query::{
     QueryTaskAnalyze, QueryTaskBatch, QueryTaskClose, QueryTaskClosed, QueryTaskExecute,
@@ -194,8 +194,11 @@ pub(super) async fn rpc(
     request: QueryTaskRequest,
 ) -> Result<QueryTaskReplyBody> {
     let peer = connection.peer();
-    // todo: make this configurable
-    tokio::time::timeout(Duration::from_secs(600), async {
+    let timeout = Configuration::pinned()
+        .admin
+        .query_engine
+        .task_request_timeout;
+    tokio::time::timeout(timeout.to_std(), async {
         let permit = connection
             .reserve()
             .await
@@ -214,7 +217,12 @@ pub(super) async fn rpc(
         })
     })
     .await
-    .map_err(|_| exec_datafusion_err!("query task request to {peer} timed out"))?
+    .map_err(|_| {
+        exec_datafusion_err!(
+            "query task request to {peer} timed out after {timeout} \
+             (admin.query-engine.task-request-timeout)"
+        )
+    })?
 }
 
 #[async_trait]
