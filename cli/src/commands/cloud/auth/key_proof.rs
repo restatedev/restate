@@ -185,6 +185,7 @@ mod tests {
         let derived = derive_proof_key_pair(&key.secret_bytes).unwrap();
         assert_eq!(derived.public_key_base64url(), expected_public_key);
 
+        // Matches test/fixtures/sts/key-proof/basic.json (uses the pre-tunnel `sts.dev` fixture htu).
         let proof = build_key_proof(&KeyProofInput {
             key_id: &key.key_id,
             secret_bytes: &key.secret_bytes,

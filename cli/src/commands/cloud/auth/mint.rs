@@ -30,6 +30,7 @@ const STS_WORKOS_ACCESS_TOKEN_TYPE: &str = "urn:restate:token-type:workos-access
 const STS_ENVIRONMENT_API_AUDIENCE: &str = "urn:restate:environment-api";
 const DEFAULT_LOGIN_ENVIRONMENT_SCOPE: &str = "environment:read environment:invoke";
 const PROD_STS_EXCHANGE_URL: &str = "https://sts.restate.cloud/oauth/token";
+// Dev's Cloudflare Tunnel exchange hostname (sts.dev.* was the retired API Gateway name).
 const DEV_STS_EXCHANGE_URL: &str = "https://sts-dev.restate.cloud/oauth/token";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -358,6 +359,14 @@ async fn post_exchange(
     invalid_grant_hint: &str,
 ) -> Result<Value> {
     let client = reqwest::Client::builder()
+        .user_agent(format!(
+            "{}/{} {}-{}",
+            env!("CARGO_PKG_NAME"),
+            crate::build_info::RESTATE_CLI_VERSION,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ))
+        .connect_timeout(CliContext::get().connect_timeout())
         .timeout(HTTP_TIMEOUT)
         .build()
         .context("Failed to build HTTP client for STS exchange")?;
