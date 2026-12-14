@@ -71,6 +71,11 @@ impl Uninitialized {
         }
     }
 
+    /// Present until [`Self::initialize`] hands it to the provision responder.
+    pub fn take_provision_rx(&mut self) -> Option<ProvisionReceiver> {
+        self.provision_rx.take()
+    }
+
     pub fn into_inner(self) -> RaftServerComponents {
         RaftServerComponents {
             storage: self.storage,

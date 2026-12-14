@@ -111,16 +111,20 @@ where
         outgoing_tx: mpsc::Sender<grpc_svc::NetworkMessage>,
         incoming_rx: tonic::Streaming<grpc_svc::NetworkMessage>,
     ) -> Result<(), ConnectionError> {
-        let mut guard = self.inner.connections.lock().unwrap();
+        {
+            let mut guard = self.inner.connections.lock().unwrap();
 
-        if guard.contains_key(&remote_peer) {
-            // we already have a connection established to remote peer
-            return Ok(());
+            if guard.contains_key(&remote_peer) {
+                // we already have a connection established to remote peer
+                return Ok(());
+            }
+
+            let connection = Connection::new(remote_peer, outgoing_tx);
+            guard.insert(remote_peer, connection);
         }
 
-        let connection = Connection::new(remote_peer, outgoing_tx);
-        guard.insert(remote_peer, connection);
-
+        // The lock must be released before spawning: if the spawn fails, e.g. during shutdown,
+        // it drops the reactor, whose Drop takes the lock to remove the connection again.
         let reactor = ConnectionReactor {
             remote_peer,
             connection_manager: Arc::clone(&self.inner),
@@ -263,5 +267,58 @@ impl Connection {
             .increment(size as u64);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tonic::codec::{Codec, Streaming};
+    use tonic_prost::ProstCodec;
+
+    use restate_core::{TaskCenter, TaskKind, cancellation_watcher};
+    use restate_types::PlainNodeId;
+
+    use super::{ConnectionError, ConnectionManager};
+    use crate::raft::network::grpc_svc;
+
+    // Multi-threaded so that the timeout fires even if the spawned task blocks its worker thread.
+    #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_connection_fails_without_deadlock_once_cancelled() {
+        let (router_tx, _router_rx) = tokio::sync::mpsc::channel::<raft::prelude::Message>(1);
+        let connection_manager =
+            ConnectionManager::new(PlainNodeId::new(1), router_tx, "test-cluster".to_owned());
+        let remote_peer = PlainNodeId::new(2);
+
+        let task_id = TaskCenter::spawn(TaskKind::Disposable, "accept-connection", {
+            let connection_manager = connection_manager.clone();
+            async move {
+                cancellation_watcher().await;
+                let (outgoing_tx, _outgoing_rx) = tokio::sync::mpsc::channel(1);
+                let incoming_rx = Streaming::<grpc_svc::NetworkMessage>::new_request(
+                    ProstCodec::<grpc_svc::NetworkMessage, grpc_svc::NetworkMessage>::default()
+                        .decoder(),
+                    tonic::body::Body::empty(),
+                    None,
+                    None,
+                );
+                let result =
+                    connection_manager.run_connection(remote_peer, outgoing_tx, incoming_rx);
+                assert!(matches!(result, Err(ConnectionError::Shutdown(_))));
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        let task = TaskCenter::cancel_task(task_id).expect("task is running");
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("run_connection returns instead of deadlocking")
+            .expect("task succeeds");
+        assert!(
+            connection_manager.get_connection(remote_peer).is_none(),
+            "the failed connection is removed again"
+        );
     }
 }
