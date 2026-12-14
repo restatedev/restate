@@ -1444,8 +1444,11 @@ impl<T: TransportConnect> Scheduler<T> {
                 Some(leader),
                 DropReason::LeaderDied,
             );
-            debug!(
-                "Selecting node {preferred} as partition processor leader for partition {partition_id}: current leader {leader} is dead"
+            info!(
+                %partition_id,
+                leader = %preferred,
+                dead_leader = %leader,
+                "Failing over partition processor leader: current leader is dead"
             );
             partition.target_leader = Some(preferred);
             return;
@@ -1546,7 +1549,7 @@ impl<T: TransportConnect> Scheduler<T> {
                 .filter(|node_id| is_alive(*node_id))
         };
         if let Some(leading) = progress.leading(alive()) {
-            info!(
+            debug!(
                 %partition_id,
                 leader = %leading,
                 "Selecting partition processor leader without a current leader: keeping the replica that reports leader mode"
