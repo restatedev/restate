@@ -13,8 +13,10 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::Schema;
-use datafusion::logical_expr::Expr;
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::{Expr, Operator};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, in_list, lit};
 use datafusion::physical_plan::PhysicalExpr;
 
 use restate_partition_store::index::PartitionKeyFilter;
@@ -63,6 +65,44 @@ pub(crate) fn key_range(domain: &Domain<u64>) -> Option<KeyRange> {
         .map(|first| KeyRange::new(first.start(), ranges.last().unwrap_or(first).end()))
 }
 
+/// `predicate` and the condition that rows have a partition key in `keys`,
+/// ascending inclusive ranges, for compiling what a read selects: the keys a
+/// JOIN admits from it. The condition names `partition_key`, which the read's
+/// projection may lack, so rows are never checked against the result. A
+/// selection holds one condition a column, so the ranges become a list if they
+/// are single keys and their hull if not. Without `keys`, it's `predicate`.
+pub(crate) fn with_partition_keys(
+    predicate: Option<&Arc<dyn PhysicalExpr>>,
+    keys: &[KeyRange],
+) -> datafusion::common::Result<Option<Arc<dyn PhysicalExpr>>> {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+        return Ok(predicate.cloned());
+    };
+    let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("partition_key", 0));
+    let key = |key: u64| -> Arc<dyn PhysicalExpr> { lit(ScalarValue::UInt64(Some(key))) };
+    let condition = if keys.iter().all(|range| range.start() == range.end()) {
+        let schema = Schema::new(vec![Field::new("partition_key", DataType::UInt64, false)]);
+        let list = keys.iter().map(|range| key(range.start())).collect();
+        in_list(column, list, &false, &schema)?
+    } else {
+        let at_least = binary(Arc::clone(&column), Operator::GtEq, key(first.start()));
+        let at_most = binary(column, Operator::LtEq, key(last.end()));
+        binary(at_least, Operator::And, at_most)
+    };
+    Ok(Some(match predicate {
+        Some(predicate) => binary(Arc::clone(predicate), Operator::And, condition),
+        None => condition,
+    }))
+}
+
+fn binary(
+    left: Arc<dyn PhysicalExpr>,
+    op: Operator,
+    right: Arc<dyn PhysicalExpr>,
+) -> Arc<dyn PhysicalExpr> {
+    Arc::new(BinaryExpr::new(left, op, right))
+}
+
 pub(crate) fn physical_filters(
     filters: &[Expr],
     schema: &Schema,
@@ -78,8 +118,6 @@ pub(crate) fn physical_filters(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::logical_expr::Operator;
-
     use super::*;
 
     #[test]

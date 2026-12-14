@@ -27,6 +27,7 @@ use restate_partition_store::lookup::{KeysOf, LookupBinding, LookupKeys};
 use restate_storage_query_api::scan::CursorScan;
 use restate_storage_query_api::selection::{self, Selection, SelectionPrecision};
 use restate_storage_query_api::{LogicalSchema, PreparedRead, RecordsOf, SchemaBinding};
+use restate_types::sharding::KeyRange;
 
 use crate::access::PrimaryRead;
 use crate::batches::{BatchSink, Batches, read_binding_into, read_lookup_into};
@@ -54,13 +55,17 @@ impl<B: SchemaBinding> SchemaScanner<B> {
         }
     }
 
+    /// The read of `predicate`'s rows, of the partition keys in `keys` if any:
+    /// those a JOIN admits ([`ScanPartition::prepare_read_within`]).
     fn prepare(
         &self,
         projection: SchemaRef,
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
+        keys: &[KeyRange],
     ) -> anyhow::Result<BoundSchemaRead<B>> {
-        let prepared = B::prepare(&compile_selection::<B::Schema>(predicate.as_ref())?)?;
+        let selecting = crate::selection::with_partition_keys(predicate.as_ref(), keys)?;
+        let prepared = B::prepare(&compile_selection::<B::Schema>(selecting.as_ref())?)?;
         // An exact request reads only records that meet every compiled condition,
         // none of which a prefilter would reject.
         let prefilter = match prepared.precision() {
@@ -139,11 +144,22 @@ where
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        self.prepare_read_within(access, projection, predicate, limit, &[])
+    }
+
+    fn prepare_read_within(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
         anyhow::ensure!(
             matches!(access, PrimaryRead::Scan),
             "schema source requires a scan"
         );
-        Ok(Arc::new(self.prepare(projection, predicate, limit)?))
+        Ok(Arc::new(self.prepare(projection, predicate, limit, keys)?))
     }
 }
 
@@ -239,8 +255,19 @@ where
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        self.prepare_read_within(access, projection, predicate, limit, &[])
+    }
+
+    fn prepare_read_within(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
         Ok(match access {
-            PrimaryRead::Scan => Arc::new(self.0.prepare(projection, predicate, limit)?),
+            PrimaryRead::Scan => Arc::new(self.0.prepare(projection, predicate, limit, keys)?),
             // The predicate stays with the plan, which applies it to the rows.
             PrimaryRead::MultiGet(keys) => {
                 keys.validate()?;

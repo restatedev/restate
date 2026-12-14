@@ -430,6 +430,11 @@ impl<T: Ord + Clone> Domain<T> {
         self.normalize()
     }
 
+    /// Unions any number of domains, normalizing once.
+    pub fn union_all(domains: impl IntoIterator<Item = Self>) -> Self {
+        Self(domains.into_iter().flat_map(|domain| domain.0).collect()).normalize()
+    }
+
     fn normalize(mut self) -> Self {
         self.0
             .sort_unstable_by(|a, b| lower_cmp(&a.lower, &b.lower));
