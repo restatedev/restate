@@ -111,9 +111,14 @@ impl NetworkServerBuilder {
                 .on_failure(DefaultOnFailure::new().level(Level::DEBUG)),
         );
 
-        // Merge HTTP and gRPC routers
+        // Merge HTTP and gRPC routers. A 5xx is an expected answer of some HTTP routes, e.g.
+        // `/health/ready` returns 503 while the node starts or stops, so don't log it as an error.
         let combined_router = axum_router
-            .layer(TraceLayer::new_for_http().make_span_with(http_span_factory))
+            .layer(
+                TraceLayer::new_for_http()
+                    .make_span_with(http_span_factory)
+                    .on_failure(DefaultOnFailure::new().level(Level::DEBUG)),
+            )
             .merge(grpc_router)
             .fallback(handler_404);
 
