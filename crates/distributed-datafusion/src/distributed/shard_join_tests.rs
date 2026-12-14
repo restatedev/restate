@@ -2446,8 +2446,7 @@ async fn a_subquerys_invocation_reads_only_its_journal() {
     };
     // A query's rows, in order, and how many journal entries the owners read
     // for it: the fixture observes the journal's reads, and no other table's
-    // these queries read. `EXPLAIN ANALYZE` can't show them: its journal stages,
-    // which check the join's dynamic filter, report `metrics_shape_mismatch`.
+    // these queries read.
     let journal_reads = async |session: &dyn QuerySession, sql: &str| -> (Vec<String>, usize) {
         let before = fixture.reads.lock().rows;
         let rows = rows_of_execution(session, sql).await.0;

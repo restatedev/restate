@@ -88,10 +88,11 @@ impl SysJournalTable {
         partitions: impl SelectPartitions,
         sources: &SourceRegistry,
     ) -> Arc<dyn TableProvider> {
-        // Larger than a subquery that names a few invocations, so that a hash
-        // join builds on the subquery and the journal, probed, reads only the
-        // entries the join's keys name. An invocation ID alone is no journal
-        // key: no column statistics.
+        // Larger than a subquery that names a few invocations, so that the
+        // hash join of `id IN (SELECT ...)` builds on the subquery and the
+        // journal, probed, reads only the entries the join's keys name; at
+        // query parallelism 1 it would build on the whole journal. An
+        // invocation ID alone is no journal key: no column statistics.
         let statistics = TableStatisticsBuilder::<Journal>::new()
             .with_num_rows_estimate(RowEstimate::Large)
             .build();
