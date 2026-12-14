@@ -14,7 +14,6 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::Schema;
-use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::PhysicalExpr;
 
@@ -64,18 +63,12 @@ pub(crate) fn key_range(domain: &Domain<u64>) -> Option<KeyRange> {
         .map(|first| KeyRange::new(first.start(), ranges.last().unwrap_or(first).end()))
 }
 
-/// Lowers the filters a scan is offered to the scan's columns. A standalone
-/// literal `TRUE`, which DataFusion leaves on the scan after turning
-/// `id = (SELECT ...)` into a join, admits every row and is dropped: a scan
-/// with a predicate keeps its own read rather than reading by the keys a
-/// join's dynamic filter names.
 pub(crate) fn physical_filters(
     filters: &[Expr],
     schema: &Schema,
 ) -> datafusion::common::Result<Vec<Arc<dyn PhysicalExpr>>> {
     filters
         .iter()
-        .filter(|filter| !matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _)))
         .map(|filter| {
             let filter = datafusion::physical_expr::planner::logical2physical(filter, schema);
             datafusion::physical_expr::utils::reassign_expr_columns(filter, schema)
@@ -128,25 +121,5 @@ mod tests {
         ] {
             assert_eq!(key_ranges(&domain, within).collect::<Vec<_>>(), expected);
         }
-    }
-
-    #[test]
-    fn only_a_standalone_true_filter_is_dropped() {
-        use datafusion::arrow::datatypes::{DataType, Field};
-        use datafusion::logical_expr::{col, lit};
-
-        let schema = Schema::new(vec![Field::new("a", DataType::Boolean, true)]);
-        let filters = [
-            lit(true),
-            lit(false),
-            lit(ScalarValue::Boolean(None)),
-            col("a").and(lit(true)),
-            col("a"),
-        ];
-        let lowered = physical_filters(&filters, &schema).unwrap();
-        assert_eq!(
-            lowered.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["false", "NULL", "a@0 AND true", "a@0"]
-        );
     }
 }
