@@ -40,6 +40,7 @@ use restate_storage_query_api::schema::sharding::{Sharding, Unsharded};
 use restate_storage_query_api::{LogicalSchema, ShardingScheme};
 use restate_types::identifiers::PartitionId;
 use restate_types::partition_table::Partition;
+use restate_types::sharding::KeyRange;
 use restate_util_string::ReString;
 
 use crate::QuerySource;
@@ -80,6 +81,22 @@ pub trait ScanPartition: Send + Sync + Debug + 'static {
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>>;
+
+    /// [`Self::prepare_read`] of a read whose rows only count with a partition
+    /// key in `keys`, inclusive ranges a JOIN proved: rows of other keys can't
+    /// match its other input. The read may skip them, but must keep `predicate`
+    /// alone for whatever it checks on rows, since `keys` names no projected
+    /// column. By default it reads every key, which is always correct.
+    fn prepare_read_within(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        _keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        self.prepare_read(access, projection, predicate, limit)
+    }
 }
 
 /// Worker-local prepared source, shared by executions of an installed plan.
@@ -504,6 +521,10 @@ where
                 datafusion::physical_expr::conjunction_opt(filters.clone()),
                 limit,
                 local,
+                match &candidates {
+                    PartitionCandidates::Keys(keys) => Some(keys.clone()),
+                    PartitionCandidates::Ids(_) => None,
+                },
             )?);
         }
         if plans.is_empty() {

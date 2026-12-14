@@ -164,8 +164,24 @@ impl ScanPartition for CheckedScanner {
         predicate: Option<Arc<dyn PhysicalExpr>>,
         limit: Option<usize>,
     ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
-        let prepared =
-            Arc::clone(&self.inner).prepare_read(access.clone(), projection, predicate, limit)?;
+        self.prepare_read_within(access, projection, predicate, limit, &[])
+    }
+
+    fn prepare_read_within(
+        self: Arc<Self>,
+        access: PrimaryRead,
+        projection: SchemaRef,
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        limit: Option<usize>,
+        keys: &[KeyRange],
+    ) -> anyhow::Result<Arc<dyn PreparedPartitionRead>> {
+        let prepared = Arc::clone(&self.inner).prepare_read_within(
+            access.clone(),
+            projection,
+            predicate,
+            limit,
+            keys,
+        )?;
         Ok(Arc::new(CheckedRead {
             scanner: self,
             prepared,

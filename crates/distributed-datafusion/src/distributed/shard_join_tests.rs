@@ -322,50 +322,63 @@ async fn cross_schema_fixture_with(
         .unwrap();
         // One entry, the first invocation's, in the first of the partition's two
         // scheduled vqueues.
-        let qid = VQueueId::custom(start, "join");
-        tx.create_vqueue(
-            &qid,
-            &VQueueMeta::new(
-                at,
-                None,
-                LimitKey::None,
-                VQueueLink::Service(ServiceName::new("join")),
-            ),
-        );
-        let first = InvocationId::from_parts(start, InvocationUuid::from_u128(0));
-        let key = EntryKey::new(false, now, 1, EntryId::from(&first));
-        // Its stage key, as the scheduler writes it, for index access.
-        tx.put_vqueue_inbox(
-            &qid,
-            Stage::Inbox,
-            &key,
-            &EntryValue {
-                status: Status::New,
-                metadata: EntryMetadata::default(),
-                stats: EntryStatistics::new(at, key.run_at()),
-            },
-        );
-        tx.create_vqueue_entry_status(
-            &EntryContext {
-                qid: &qid,
-                target: &EntryTargetRef::Service {
-                    scope: None,
-                    service: "join",
-                    handler: "run",
-                },
-                origin: Default::default(),
-            },
-            EntryStateRef {
-                stage: Stage::Inbox,
-                status: Status::New,
-                entry_key: &key,
-                metadata: &EntryMetadata::default(),
-                stats: &EntryStatistics::new(at, key.run_at()),
-            },
+        put_inboxed_queue(
+            &mut tx,
+            &VQueueId::custom(start, "join"),
+            &InvocationId::from_parts(start, InvocationUuid::from_u128(0)),
+            at,
         );
         tx.commit().await.unwrap();
     }
     (fixture, captures)
+}
+
+/// A vqueue of the `join` service, with `invocation`'s entry inboxed, its stage
+/// key written as the scheduler writes it, for index access.
+fn put_inboxed_queue(
+    tx: &mut impl WriteVQueueTable,
+    qid: &VQueueId,
+    invocation: &InvocationId,
+    at: UniqueTimestamp,
+) {
+    tx.create_vqueue(
+        qid,
+        &VQueueMeta::new(
+            at,
+            None,
+            LimitKey::None,
+            VQueueLink::Service(ServiceName::new("join")),
+        ),
+    );
+    let key = EntryKey::new(false, at.to_unix_millis(), 1, EntryId::from(invocation));
+    tx.put_vqueue_inbox(
+        qid,
+        Stage::Inbox,
+        &key,
+        &EntryValue {
+            status: Status::New,
+            metadata: EntryMetadata::default(),
+            stats: EntryStatistics::new(at, key.run_at()),
+        },
+    );
+    tx.create_vqueue_entry_status(
+        &EntryContext {
+            qid,
+            target: &EntryTargetRef::Service {
+                scope: None,
+                service: "join",
+                handler: "run",
+            },
+            origin: Default::default(),
+        },
+        EntryStateRef {
+            stage: Stage::Inbox,
+            status: Status::New,
+            entry_key: &key,
+            metadata: &EntryMetadata::default(),
+            stats: &EntryStatistics::new(at, key.run_at()),
+        },
+    );
 }
 
 /// Both captures a colocated invocation JOIN needs.
@@ -2535,7 +2548,8 @@ async fn a_subquerys_invocation_reads_only_its_journal() {
 /// parallelism: the join holds one queue ID, and the owners read that queue's
 /// metadata by key. `IN` and an explicit join return the `=` form's row. With
 /// dynamic filters off, the join builds on the same input and the metadata,
-/// eight rows in all, streams past it.
+/// eight rows in all, streams past it. A subquery pinned to one partition key
+/// also narrows the other input's reads to that key, within its partition.
 #[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bounded_subqueries_build_their_joins_at_parallelism_one() {
     let (fixture, _captures) = cross_schema_fixture().await;
@@ -2596,6 +2610,105 @@ async fn bounded_subqueries_build_their_joins_at_parallelism_one() {
             (expected.clone(), Some("1".into()), 8),
             "{sql}"
         );
+    }
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config.clone());
+
+    // A subquery pinned to one partition key passes that key to the other
+    // input's reads, on their owners. Beside the queue of the first partition's
+    // first key, a queue of its next key, with an inboxed entry of its own,
+    // shares the partition, so reading the partition alone reads both. The
+    // pinned queue's metadata is still read by key with dynamic filters on;
+    // with them off, the partition's read skips the other key's queue. The
+    // object page's shape, the inboxed entries of a limited metadata subquery,
+    // reads only the pinned key's entry.
+    let mut store = fixture.stores[0].clone();
+    let pinned = store.partition_key_range().start();
+    let mut tx = store.transaction();
+    put_inboxed_queue(
+        &mut tx,
+        &VQueueId::custom(pinned + 1, "beside"),
+        &InvocationId::from_parts(pinned + 1, InvocationUuid::from_u128(1)),
+        UniqueTimestamp::try_from_unix_millis(MillisSinceEpoch::new(1_744_010_000_000)).unwrap(),
+    );
+    tx.commit().await.unwrap();
+    let pinned_one = format!(
+        "SELECT vqueue_id FROM sys_vqueue_entry_status WHERE partition_key = {pinned} \
+         ORDER BY vqueue_id LIMIT 1"
+    );
+    let page = format!(
+        "SELECT v.entry_id FROM sys_vqueue_entry_status v WHERE v.vqueue_id IN \
+         (SELECT id FROM sys_vqueue_meta WHERE partition_key = {pinned} LIMIT 250) \
+         AND v.stage = 'inbox' ORDER BY v.next_at ASC NULLS LAST LIMIT 26"
+    );
+    // (query, its rows, the narrowed table)
+    let cases = [
+        (
+            format!("SELECT id FROM sys_vqueue_meta WHERE id IN ({pinned_one})"),
+            format!("SELECT id FROM sys_vqueue_meta WHERE id = ({pinned_one})"),
+            "sys_vqueue_meta",
+        ),
+        (
+            format!(
+                "SELECT m.id FROM sys_vqueue_meta m JOIN ({pinned_one}) q ON m.id = q.vqueue_id"
+            ),
+            format!("SELECT id FROM sys_vqueue_meta WHERE id = ({pinned_one})"),
+            "sys_vqueue_meta",
+        ),
+        (
+            page,
+            format!(
+                "SELECT entry_id FROM sys_vqueue_entry_status \
+                 WHERE partition_key = {pinned} AND stage = 'inbox'"
+            ),
+            "sys_vqueue_entry_status",
+        ),
+    ];
+    // A metric of the reads of `table`, summed over its owners.
+    let total = |analyzed: &str, table: &str, name: &str| -> Option<u64> {
+        analyzed
+            .lines()
+            .filter(|line| line.contains(&format!("table={table}")))
+            .filter_map(|line| super::analyze::metric(line, name))
+            .map(|value| value.parse::<u64>().unwrap())
+            .reduce(|a, b| a + b)
+    };
+    for disabled in [false, true] {
+        config.admin.query_engine.disable_dynamic_filters = disabled;
+        Configuration::set(config.clone());
+        for (sql, reference, table) in &cases {
+            let expected = rows_of_execution(session.as_ref(), reference).await.0;
+            assert_eq!(expected.len(), 1, "{reference}");
+            assert_eq!(
+                rows_of_execution(session.as_ref(), sql).await.0,
+                expected,
+                "{sql}"
+            );
+            let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+                .await
+                .0
+                .join("\n");
+            let narrowed = analyzed.lines().any(|line| {
+                line.contains(&format!("table={table}"))
+                    && line.contains(&format!("join_keys=[{pinned}]"))
+            });
+            // The metadata by key, its one queue, with filters on; the stage
+            // index's one key of the pinned partition key otherwise.
+            let (requested, stage_keys) = match *table {
+                "sys_vqueue_meta" => (Some(u64::from(!disabled)), None),
+                _ => (Some(0), Some(1)),
+            };
+            assert_eq!(
+                (
+                    narrowed,
+                    total(&analyzed, table, "read_rows"),
+                    total(&analyzed, table, "requested_keys"),
+                    total(&analyzed, table, "stage_keys_visited"),
+                ),
+                (true, Some(1), requested, stage_keys),
+                "dynamic filters disabled: {disabled}, {sql}\n{analyzed}"
+            );
+        }
     }
     config.admin.query_engine.disable_dynamic_filters = false;
     Configuration::set(config);

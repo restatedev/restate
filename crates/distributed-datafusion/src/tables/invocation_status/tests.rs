@@ -203,7 +203,8 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
     );
 
     // SQL routes literal IDs to multi-get; the scan path navigates the same
-    // restriction by key. Missing IDs and limits hold on that path too.
+    // restriction by key. Missing IDs and limits hold on that path too, and a
+    // JOIN's partition keys, single or a range, leave out the other IDs.
     let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
     let context = PartitionReadContext::from_capture(CapturedPartitionRead {
         partition: PartitionId::MIN,
@@ -225,13 +226,19 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
     let predicate = SessionContext::new()
         .create_physical_expr(filter, &df_schema)
         .unwrap();
-    for (limit, expected) in [(None, vec![ids[3], ids[5]]), (Some(1), vec![ids[3]])] {
+    for (limit, keys, expected) in [
+        (None, vec![], vec![ids[3], ids[5]]),
+        (Some(1), vec![], vec![ids[3]]),
+        (None, vec![KeyRange::new(5, 5)], vec![ids[5]]),
+        (None, vec![KeyRange::new(4, 9)], vec![ids[5]]),
+    ] {
         let batches = Arc::new(StatusScanner)
-            .prepare_read(
+            .prepare_read_within(
                 PrimaryRead::Scan,
                 schema.clone(),
                 Some(Arc::clone(&predicate)),
                 limit,
+                &keys,
             )
             .unwrap()
             .execute(context.clone(), 8, Default::default())
@@ -247,7 +254,10 @@ async fn persisted_invocations_match_v1_for_scans_lookups_and_projections() {
             })
             .collect();
         let expected: Vec<_> = expected.iter().map(ToString::to_string).collect();
-        assert_eq!(found, expected, "scan_path_ids_with_limit_{limit:?}");
+        assert_eq!(
+            found, expected,
+            "scan_path_ids_with_limit_{limit:?}_keys_{keys:?}"
+        );
     }
 }
 

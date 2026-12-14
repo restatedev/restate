@@ -107,6 +107,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         ordering: vec![],
         limit: None,
         orders: Vec::new(),
+        restriction: Vec::new(),
         work: SourceWork::MultiGet(PartitionWork::from_reads(
             Default::default(),
             vec![PrimaryLookup {
@@ -155,6 +156,7 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
         ordering: vec!["partition_key".into()],
         limit: Some(7),
         orders: Vec::new(),
+        restriction: Vec::new(),
         // Two candidates, in the planner's preference order.
         work: SourceWork::IndexScan(IndexWork {
             work: PartitionWork::from_reads(
@@ -516,6 +518,8 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
         .to_vec();
     let codec = SourceCodec::default();
     let converter = DefaultPhysicalProtoConverter {};
+    // The keys a JOIN admits, of both partitions.
+    let restriction = [KeyRange::new(1, 9), KeyRange::new(105, 105)];
     for access in [
         Access::Scan,
         Access::Index {
@@ -544,6 +548,7 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
             access,
             false,
             2,
+            &restriction,
         )
         .unwrap();
         let group = plan.downcast_ref::<PartitionReadExec>().unwrap();
@@ -556,6 +561,7 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
             assert_eq!(leaf.is::<IndexScanExec>(), index);
             assert_eq!(leaf.properties().partitioning.partition_count(), 1);
             let source = source_plan(leaf.as_ref()).unwrap();
+            assert_eq!(source.descriptor.restriction, restriction);
             assert_eq!(source.descriptor.owner, Some(manager.node_id()));
             match &source.descriptor.work {
                 SourceWork::TableScan(work) | SourceWork::IndexScan(IndexWork { work, .. }) => {
@@ -680,6 +686,7 @@ fn partition_reads_keep_template_order_in_every_lane() {
             ordering: Vec::new(),
             limit: None,
             orders,
+            restriction: Vec::new(),
             work,
         };
         SourcePlan::new(descriptor, Arc::clone(&schema), None, None, None)
@@ -802,6 +809,7 @@ fn demands_follow_one_consumer_through_filters_and_projections() {
             ordering: Vec::new(),
             limit: None,
             orders: Vec::new(),
+            restriction: Vec::new(),
             work: SourceWork::TableScan(PartitionWork::from_reads(
                 Default::default(),
                 vec![PartitionScan {
@@ -1073,6 +1081,7 @@ async fn partition_reads_filter_before_emitting_only_without_a_fetch() {
             limit,
             work,
             orders: Vec::new(),
+            restriction: Vec::new(),
         };
         SourcePlan::new(
             descriptor,
@@ -1329,6 +1338,7 @@ fn copies_get_their_own_filters() {
                 ordering: Vec::new(),
                 limit: None,
                 orders: Vec::new(),
+                restriction: Vec::new(),
                 work: SourceWork::TableScan(PartitionWork::from_reads(
                     Default::default(),
                     vec![PartitionScan {
@@ -1438,6 +1448,7 @@ async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
                 ordering: vec![],
                 limit,
                 orders: Vec::new(),
+                restriction: Vec::new(),
                 work: SourceWork::TableScan(PartitionWork::from_reads(
                     Default::default(),
                     vec![PartitionScan {
@@ -1475,6 +1486,7 @@ fn partition_reads_pass_filters_down_only_without_a_fetch() {
             ordering: Vec::new(),
             limit: None,
             orders: Vec::new(),
+            restriction: Vec::new(),
             work: SourceWork::TableScan(PartitionWork::from_reads(
                 Default::default(),
                 vec![PartitionScan {
@@ -1532,6 +1544,7 @@ async fn sources_skip_dynamic_filters_they_cannot_decode() {
         ordering: vec![],
         limit: None,
         orders: Vec::new(),
+        restriction: Vec::new(),
         work: SourceWork::TableScan(PartitionWork::from_reads(
             Default::default(),
             vec![PartitionScan {

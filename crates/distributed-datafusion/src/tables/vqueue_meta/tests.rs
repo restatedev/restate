@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use std::ops::RangeBounds;
+use std::sync::Arc;
 
 use restate_clock::UniqueTimestamp;
 use restate_limiter::LimitKey;
@@ -23,6 +24,8 @@ use restate_storage_api::vqueue_table::{
     EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef, EntryValue, Stage,
     Status, WriteVQueueTable,
 };
+use restate_storage_query_api::QuerySession;
+use restate_types::config::Configuration;
 use restate_types::identifiers::partitioner::HashPartitioner;
 use restate_types::identifiers::{PartitionId, PartitionKey};
 use restate_types::partition_table::Partition;
@@ -31,7 +34,7 @@ use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{EntryTargetRef, HandlerRef, VQueueId};
 use restate_types::{LockName, Scope};
 
-use crate::mocks::{differential_sessions, read_rows, rows, v2_session};
+use crate::mocks::{differential_sessions, read_metric, read_rows, rows, v2_session};
 
 #[restate_core::test]
 async fn vqueue_metadata_matches_v1() {
@@ -383,9 +386,38 @@ async fn lock_names_find_their_partition() {
             "{sql}\n{analyzed}"
         );
     }
+    // The inboxed entries of the queues whose partition key `keys` admits,
+    // one per exclusive queue.
+    let inboxed = |keys: &dyn Fn(PartitionKey) -> bool| {
+        queues
+            .iter()
+            .filter(|(scope, object, exclusive)| *exclusive && keys(hash(scope.unwrap_or(object))))
+            .count() as u64
+    };
+    let same_partition = |key: PartitionKey| {
+        let (_, partition) = split
+            .iter()
+            .find(|(_, partition)| partition.key_range.contains(&key))
+            .unwrap();
+        move |other: PartitionKey| partition.key_range.contains(&other)
+    };
+    // Whether the plan of `sql` narrows `table`'s read to `key` (`join_keys`),
+    // and whether it narrows any read.
+    let narrowed = async |session: &Arc<dyn QuerySession>, sql: &str, table: &str, key| {
+        let plan = rows(session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        let keys = format!("join_keys=[{key}]");
+        let narrowed = plan
+            .lines()
+            .any(|line| line.contains(&format!("table={table}")) && line.contains(&keys));
+        (narrowed, plan.contains("join_keys=["))
+    };
     // The semi-join of the oldest inboxed entry reads entries only where its
-    // queues are: in their partition, that partition's inboxed entries, one per
-    // object's queue, rather than every partition's.
+    // queues are: in their partition, the inboxed entries of their partition
+    // key, one per object's queue, rather than every partition's, or every
+    // inboxed entry of the partition.
     for (sql, key) in oldest {
         let plan = rows(split_session.as_ref(), &format!("EXPLAIN {sql}"))
             .await
@@ -396,27 +428,97 @@ async fn lock_names_find_their_partition() {
             .find(|line| line.contains("table=sys_vqueue_entry_status"))
             .unwrap_or_else(|| panic!("{plan}"));
         assert!(
-            entries.contains(&format!("partitions={},", partitions(&[key]))),
+            entries.contains(&format!("partitions={},", partitions(&[key])))
+                && entries.contains(&format!("join_keys=[{key}]")),
             "{sql}\n{plan}"
         );
-        let (_, partition) = split
-            .iter()
-            .find(|(_, partition)| partition.key_range.contains(&key))
-            .unwrap();
-        let inboxed = queues
-            .iter()
-            .filter(|(scope, object, exclusive)| {
-                *exclusive && partition.key_range.contains(&hash(scope.unwrap_or(object)))
-            })
-            .count() as u64;
+        let read = inboxed(&|other| other == key);
+        assert!(read < inboxed(&same_partition(key)), "{sql}");
         let analyzed = rows(split_session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
             .await
             .concat()
             .join("\n");
-        assert_eq!(
-            read_rows(&analyzed, "sys_vqueue_entry_status"),
-            Some(inboxed),
-            "{sql}\n{analyzed}"
-        );
+        for metric in ["read_rows", "stage_keys_visited"] {
+            assert_eq!(
+                read_metric(&analyzed, "sys_vqueue_entry_status", metric),
+                Some(read),
+                "{sql}\n{analyzed}"
+            );
+        }
+    }
+
+    // A JOIN's input reads only the partition keys its other input's scans
+    // allow, with dynamic filters off or on, over one partition or four, at
+    // parallelism 1 or 2: the object page's entries, of its queues' metadata
+    // under their own LIMIT, read only the scope's key, fewer than its
+    // partition's. A scan whose predicate allows every key narrows nothing,
+    // nor is an input beneath a limit narrowed: which rows the limit keeps
+    // would change. Dynamic filters only ever read fewer rows: how many
+    // depends on when the JOIN publishes them.
+    let tenant = hash("tenant-a");
+    let page = |condition: &str| {
+        format!(
+            "SELECT v.vqueue_id, v.entry_id, v.next_at FROM sys_vqueue_entry_status v \
+             WHERE v.vqueue_id IN (SELECT vm.id FROM sys_vqueue_meta vm \
+             WHERE {condition} vm.num_inbox > 0 LIMIT 250) AND v.stage = 'inbox' \
+             ORDER BY v.next_at ASC NULLS LAST LIMIT 26"
+        )
+    };
+    let bound = "SELECT m.id FROM sys_vqueue_meta m WHERE m.scope = 'tenant-a' AND m.id IN \
+        (SELECT v.vqueue_id FROM sys_vqueue_entry_status v WHERE v.stage = 'inbox' \
+        ORDER BY v.partition_key, v.vqueue_id LIMIT 1)";
+    let lookup = "SELECT m.id FROM sys_vqueue_meta m WHERE m.id IN (SELECT vqueue_id \
+        FROM sys_vqueue_entry_status WHERE scope = 'tenant-a' AND stage = 'inbox' \
+        ORDER BY vqueue_id LIMIT 1)";
+    let scoped = inboxed(&|key| key == tenant);
+    assert!(scoped < inboxed(&same_partition(tenant)));
+    // (query, rows, the narrowed table and its reads without dynamic filters:
+    // rows, and stage keys of an index read)
+    let cases = [
+        (
+            page("vm.scope = 'tenant-a' AND"),
+            scoped,
+            Some(("sys_vqueue_entry_status", scoped, Some(scoped))),
+        ),
+        (page(""), inboxed(&|_| true), None),
+        (bound.to_owned(), 0, None),
+        (lookup.to_owned(), 1, Some(("sys_vqueue_meta", 2, None))),
+    ];
+    let serial = v2_session(&manager, split.clone(), 1).await;
+    let mut config = Configuration::pinned().as_ref().clone();
+    for disabled in [true, false] {
+        config.admin.query_engine.disable_dynamic_filters = disabled;
+        Configuration::set(config.clone());
+        for (sql, count, expected_reads) in &cases {
+            let expected = rows(old.as_ref(), sql).await;
+            assert_eq!(expected.len() as u64, *count, "{sql}: {expected:?}");
+            for session in [&new, &split_session, &serial] {
+                assert_eq!(rows(session.as_ref(), sql).await, expected, "{sql}");
+                let Some((table, read, stage_keys)) = expected_reads else {
+                    assert!(!narrowed(session, sql, "", tenant).await.1, "{sql}");
+                    continue;
+                };
+                assert_eq!(
+                    narrowed(session, sql, table, tenant).await,
+                    (true, true),
+                    "{sql}"
+                );
+                let analyzed = rows(session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+                    .await
+                    .concat()
+                    .join("\n");
+                for (metric, expected) in [
+                    ("read_rows", Some(*read)),
+                    ("stage_keys_visited", *stage_keys),
+                ] {
+                    let actual = read_metric(&analyzed, table, metric);
+                    assert!(
+                        actual == expected
+                            || !disabled && actual.zip(expected).is_some_and(|(a, e)| a < e),
+                        "{sql}: {metric}\n{analyzed}"
+                    );
+                }
+            }
+        }
     }
 }

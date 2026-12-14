@@ -181,14 +181,16 @@ use strum::VariantArray;
 
 use restate_storage_query_api::ordering::OrderFunction;
 use restate_storage_query_api::schema::sharding::{ShardKeyKind, ShardingColumn};
-use restate_types::identifiers::PartitionId;
+use restate_types::identifiers::{PartitionId, PartitionKey};
 use restate_types::partition_table::Partition;
+use restate_types::sharding::KeyRange;
 use restate_types::{GenerationalNodeId, PlainNodeId};
 
 use crate::access::{Access, RuleBased, select_access_with};
 use crate::distributed::demand::Demands;
 use crate::node_fan_out::{NodeFanOutExecutionPlan, TargetNode};
 use crate::order_key::order_key;
+use crate::selection::Domain;
 
 use super::{PartitionReadExec, SourceWork, TableScanExec, external, plan_partition_access};
 
@@ -547,6 +549,192 @@ fn with_leaf(
         .data)
 }
 
+/// The most key ranges a JOIN passes from one input's reads to the other's. A
+/// longer list isn't cut short: the other input then reads every key.
+const MAX_JOIN_KEY_RANGES: usize = 64;
+
+/// Narrows the reads of an inner or semi JOIN's input to the partition keys the
+/// other input's scans allow, where an equality colocates the two. Matching rows
+/// share their shard key, so a row of another key can't match.
+///
+/// ```text
+/// entries v  WHERE v.stage = 'inbox'                   any key of the partition
+/// JOIN meta m ON v.vqueue_id = m.id
+///            WHERE m.scope = 'tenant-1'                 the key hash('tenant-1')
+/// => v reads only hash('tenant-1')'s keys: in the stage index, the queues of
+///    the scope, instead of the whole stage
+/// ```
+///
+/// Each input offers the keys its scans' predicates allow
+/// ([`ScanPlanning::candidates`](super::ScanPlanning)), beneath the operators
+/// that keep a subset of its rows, a limit or a sort included: whichever rows
+/// they keep, they have those keys. An input takes the other's keys only where
+/// nothing between it and its scans selects rows by count: narrowing beneath a
+/// limit would change which rows it keeps. The keys travel apart from the
+/// predicate (`SourceDescriptor::restriction`), which alone still chooses the
+/// access and allows lookups, and the JOIN and its filters stay as they are.
+pub(super) fn restrict_join_keys(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    if join.null_aware
+        || !matches!(
+            join.join_type(),
+            JoinType::Inner | JoinType::LeftSemi | JoinType::RightSemi
+        )
+    {
+        return Ok(Transformed::no(plan));
+    }
+    let nulls = join.null_equality();
+    if !join.on().iter().any(|(left, right)| {
+        sharding_column(join.left(), left)
+            .zip(sharding_column(join.right(), right))
+            .is_some_and(|(left, right)| colocates(left, right, nulls))
+    }) {
+        return Ok(Transformed::no(plan));
+    }
+    let (left, right) = (offered_keys(join.left()), offered_keys(join.right()));
+    let restrict = |input: &Arc<dyn ExecutionPlan>, keys: Option<Domain<PartitionKey>>| {
+        keys.map_or(Ok(None), |keys| restricted(input, &keys))
+    };
+    let (left, right) = (restrict(join.left(), right)?, restrict(join.right(), left)?);
+    if left.is_none() && right.is_none() {
+        return Ok(Transformed::no(plan));
+    }
+    let children = vec![
+        left.unwrap_or_else(|| Arc::clone(join.left())),
+        right.unwrap_or_else(|| Arc::clone(join.right())),
+    ];
+    Ok(Transformed::yes(with_children(&plan, children)?))
+}
+
+/// The partition keys every row of `plan` has, from the scans beneath it, if
+/// `plan` only filters, projects, sorts, limits or unites their rows; `None` if
+/// they allow every key.
+fn offered_keys(plan: &Arc<dyn ExecutionPlan>) -> Option<Domain<PartitionKey>> {
+    if let Some(scan) = plan.downcast_ref::<TableScanExec>() {
+        let keys = scan.0.planning.as_ref()?.candidates.clone()?;
+        let keys = match scan.0.descriptor.restriction.as_slice() {
+            [] => keys,
+            ranges => keys.intersect(ranges_domain(ranges)),
+        };
+        return (!keys.is_all()).then_some(keys);
+    }
+    if let Some(union) = plan.downcast_ref::<UnionExec>() {
+        let inputs: Option<Vec<_>> = union.inputs().iter().map(offered_keys).collect();
+        return Some(Domain::union_all(inputs?));
+    }
+    // Each keeps some of its input's rows, which have its input's keys.
+    let only = plan.is::<ProjectionExec>()
+        || plan.is::<FilterExec>()
+        || plan.is::<GlobalLimitExec>()
+        || plan.is::<LocalLimitExec>()
+        || plan.is::<SortExec>();
+    match plan.children().as_slice() {
+        [input] if only => offered_keys(input),
+        _ => None,
+    }
+}
+
+/// `plan` with its scans narrowed to `keys`, if every row it emits comes from
+/// them without a selection by count, and that narrows any of them.
+fn restricted(
+    plan: &Arc<dyn ExecutionPlan>,
+    keys: &Domain<PartitionKey>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if plan.fetch().is_some() {
+        return Ok(None);
+    }
+    if let Some(scan) = plan.downcast_ref::<TableScanExec>() {
+        return Ok(restricted_scan(scan, keys));
+    }
+    let passes = plan.is::<ProjectionExec>()
+        || plan.is::<FilterExec>()
+        || plan.is::<UnionExec>()
+        || plan.is::<SortExec>();
+    if !passes {
+        return Ok(None);
+    }
+    let mut narrowed = false;
+    let mut children = Vec::new();
+    for child in plan.children() {
+        children.push(match restricted(child, keys)? {
+            Some(child) => {
+                narrowed = true;
+                child
+            }
+            None => Arc::clone(child),
+        });
+    }
+    if !narrowed {
+        return Ok(None);
+    }
+    with_children(plan, children).map(Some)
+}
+
+fn with_children(
+    plan: &Arc<dyn ExecutionPlan>,
+    children: Vec<Arc<dyn ExecutionPlan>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    Arc::clone(plan).replace_children(
+        children,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
+}
+
+fn ranges_domain(ranges: &[KeyRange]) -> Domain<PartitionKey> {
+    Domain::union_all(ranges.iter().map(|range| {
+        Domain::comparison(Operator::GtEq, range.start())
+            .intersect(Domain::comparison(Operator::LtEq, range.end()))
+    }))
+}
+
+/// `scan`, without a limit, reading only `keys`, if it's sharded by partition
+/// key and `keys` leaves out some of the keys it reads now. Without a key or a
+/// partition left, it's empty.
+fn restricted_scan(
+    scan: &TableScanExec,
+    keys: &Domain<PartitionKey>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let own = scan.0.planning.as_ref()?.candidates.clone()?;
+    let mut domain = keys.clone().intersect(own);
+    if !scan.0.descriptor.restriction.is_empty() {
+        domain = domain.intersect(ranges_domain(&scan.0.descriptor.restriction));
+    }
+    if domain.is_all() {
+        return None;
+    }
+    // Never cut short: a domain beyond the cap leaves the read as it is, and
+    // one more range than the cap shows it is beyond.
+    let ranges: Vec<_> = crate::selection::key_ranges(&domain, KeyRange::FULL)
+        .take(MAX_JOIN_KEY_RANGES + 1)
+        .collect();
+    if ranges.len() > MAX_JOIN_KEY_RANGES || ranges == scan.0.descriptor.restriction {
+        // Empty ranges: no key at all, not every key.
+        return ranges
+            .is_empty()
+            .then(|| Arc::new(EmptyExec::new(Arc::clone(&scan.0.schema))) as _);
+    }
+    let mut plan = scan.0.clone();
+    let planning = plan.planning.as_mut()?;
+    planning.partitions.retain(|(_, partition)| {
+        ranges
+            .iter()
+            .any(|range| range.intersect(&partition.key_range).is_some())
+    });
+    if planning.partitions.is_empty() {
+        return Some(Arc::new(EmptyExec::new(Arc::clone(&plan.schema))));
+    }
+    let kept: BTreeSet<_> = planning.partitions.iter().map(|(id, _)| *id).collect();
+    if let SourceWork::TableScan(work) = &mut plan.descriptor.work {
+        work.reads.retain(|read| kept.contains(&read.partition));
+    }
+    plan.descriptor.restriction = ranges;
+    Some(Arc::new(TableScanExec(plan)))
+}
+
 pub(super) fn group_join(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
@@ -831,6 +1019,7 @@ fn group_partitions(
                     access,
                     planning.local,
                     parallelism,
+                    &scan.0.descriptor.restriction,
                 )?;
                 let lowered = if let Some(group) = lowered.downcast_ref::<PartitionReadExec>() {
                     Arc::clone(group.input())
