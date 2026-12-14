@@ -10,6 +10,7 @@
 
 use anyhow::bail;
 use cling::prelude::*;
+use serde::Serialize;
 use tonic::{Code, Status};
 
 use restate_cli_util::ui::console::confirm_or_exit;
@@ -25,6 +26,7 @@ use restate_types::protobuf::cluster::{BrokenReason, node_state};
 
 use super::epoch_metadata::read_epoch_metadata;
 use crate::connection::{ConnectionInfo, NodeOperationError, SimpleStatusWrapper};
+use crate::render::print_json;
 
 #[derive(Run, Parser, Collect, Clone, Debug)]
 #[cling(run = "drop_partition_store")]
@@ -58,6 +60,18 @@ pub struct DropStoreOpts {
     /// Only report what would be dropped. The node makes the same checks, but deletes nothing.
     #[arg(long)]
     dry_run: bool,
+}
+
+/// The outcome printed with `--json`.
+#[derive(Serialize)]
+struct DropStoreReport {
+    partition_id: PartitionId,
+    node: PlainNodeId,
+    dry_run: bool,
+    /// Whether the node dropped its copy, or would drop it in a dry run
+    dropped: bool,
+    /// The disk space the copy used, if the node reported it
+    deleted_bytes: Option<u64>,
 }
 
 async fn drop_partition_store(
@@ -140,16 +154,11 @@ async fn drop_partition_store(
     };
 
     let (node, partition_id) = (opts.node, opts.partition_id);
-    confirm_or_exit(&if opts.dry_run {
-        format!(
-            "[DRY RUN] Check whether node {node} would drop its local copy of partition \
-            {partition_id}?"
-        )
-    } else {
-        format!(
+    if !opts.dry_run {
+        confirm_or_exit(&format!(
             "This cannot be undone. Delete node {node}'s local copy of partition {partition_id}?"
-        )
-    })?;
+        ))?;
+    }
 
     let request = DropPartitionStoreRequest {
         partition_id: u32::from(u16::from(opts.partition_id)),
@@ -182,6 +191,15 @@ async fn drop_partition_store(
             "The server doesn't support dry runs and ignored --dry-run. Node {node} had no local \
             copy of partition {partition_id}, so nothing was dropped."
         );
+    }
+    if CliContext::get().json_output() {
+        return print_json(&DropStoreReport {
+            partition_id,
+            node,
+            dry_run: response.dry_run,
+            dropped: response.dropped,
+            deleted_bytes: response.deleted_bytes,
+        });
     }
     match (response.dropped, response.dry_run) {
         (true, false) => {
