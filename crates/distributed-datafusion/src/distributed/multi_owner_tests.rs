@@ -82,6 +82,7 @@ use crate::tables::vqueue_entry_status::schema::SysVqueueEntryStatusTable;
 
 use super::DistributedQueryServer;
 use super::tests::environment;
+use super::worker::Tamper;
 use super::worker::TaskObservation;
 
 #[path = "analyze_tests.rs"]
@@ -382,6 +383,7 @@ struct MultiFixture<N> {
     stores: Vec<PartitionStore>,
     store_manager: Arc<PartitionStoreManager>,
     tasks: Arc<Mutex<Vec<TaskObservation>>>,
+    tamper: Arc<Mutex<Tamper>>,
     /// The sources of the remote workers, whose servers start on first connection.
     _workers: Arc<OnceLock<HashMap<GenerationalNodeId, SourceRegistry>>>,
     reads: Arc<Mutex<Reads>>,
@@ -416,6 +418,7 @@ async fn setup_with_scanners(
     }
     let workers = Arc::new(OnceLock::<HashMap<GenerationalNodeId, SourceRegistry>>::new());
     let tasks = Arc::new(Mutex::new(vec![]));
+    let tamper = Arc::new(Mutex::new(Tamper::default()));
     // Queries keep the connector through their network, possibly past teardown
     // (see `keep_network_past_teardown`), so it must not own storage: it only
     // borrows the workers' sources and observations. The fixture owns them, and
@@ -423,6 +426,7 @@ async fn setup_with_scanners(
     let (connector, _) = MockConnector::new({
         let workers = Arc::downgrade(&workers);
         let tasks = Arc::downgrade(&tasks);
+        let tamper = Arc::clone(&tamper);
         move |node, router: &mut restate_core::network::MessageRouterBuilder| {
             // A node first reached once the test has returned serves nothing.
             let (Some(workers), Some(tasks)) = (workers.upgrade(), tasks.upgrade()) else {
@@ -434,6 +438,7 @@ async fn setup_with_scanners(
                 router,
             );
             server.observations = tasks;
+            server.tamper = Arc::clone(&tamper);
             crate::mocks::spawn_query_server("multi-owner-query", server);
         }
     });
@@ -509,6 +514,7 @@ async fn setup_with_scanners(
         &mut coordinator.router_builder,
     );
     server.observations = Arc::clone(&tasks);
+    server.tamper = Arc::clone(&tamper);
     crate::mocks::spawn_query_server("local-query-worker", server);
     let coordinator = coordinator.build().await;
     crate::mocks::keep_network_past_teardown(coordinator.networking.clone());
@@ -534,6 +540,7 @@ async fn setup_with_scanners(
         stores,
         store_manager: manager,
         tasks,
+        tamper,
         _workers: workers,
         reads,
         node_reads,

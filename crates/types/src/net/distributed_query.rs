@@ -145,6 +145,14 @@ pub struct QueryTaskExecute {
     /// before it starts.
     #[bilrost(4)]
     pub filters: Vec<QueryTaskFilter>,
+    /// The values of the coordinator's scalar subqueries that the task's plan
+    /// reads, a subquery without rows as a typed NULL: an Arrow IPC stream of
+    /// one batch of one row, with a nullable column per slot the plan reads,
+    /// named by its number, in slot order. Empty if the plan reads none.
+    /// Unlike `filters`, they are required: a task that reads a slot doesn't
+    /// start without its value, and every Execute of a task carries the same.
+    #[bilrost(5)]
+    pub scalars: QueryTaskBatch,
 }
 
 /// A version of a dynamic filter, complete or not, for the sources that read
@@ -332,6 +340,24 @@ mod tests {
             panic!("expected Installed reply")
         };
         assert_eq!(decoded.schema, Bytes::from_static(b"schema"));
+
+        // An Execute carries the batch of the values its task reads.
+        let execute = QueryTaskRequest::Execute(QueryTaskExecute {
+            id: id.clone(),
+            partition_start: 0,
+            partition_end: 2,
+            filters: vec![],
+            scalars: QueryTaskBatch::from(Bytes::from_static(b"values")),
+        });
+        let QueryTaskRequest::Execute(decoded) = QueryTaskRequest::try_decode(
+            execute.encode_to_bytes(ProtocolVersion::V7).unwrap(),
+            ProtocolVersion::V7,
+        )
+        .unwrap() else {
+            panic!("expected Execute request")
+        };
+        assert_eq!(decoded.id, id);
+        assert_eq!(decoded.scalars.into_buffer().as_slice(), b"values");
     }
 
     /// A batch of several buffers is one byte string on the wire, whichever
