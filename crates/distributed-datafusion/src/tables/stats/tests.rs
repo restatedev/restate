@@ -262,15 +262,17 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
     )
     .await;
     // The unscoped entry of 5337 doesn't count.
-    assert_rows(session, "SELECT scope, COALESCE(l1, '-'), COALESCE(l2, '-'), kind, stage, num_entries FROM sys_scope_stats WHERE service_name = 'counter'", &[
-        &["tenant", "-", "-", "invocation", "running", "1"],
-        &["tenant", "-", "-", "state-mutation", "inbox", "1"],
-        &["tenant", "acme", "eu", "invocation", "running", "1"],
+    assert_rows(session, "SELECT scope, COALESCE(l1, '-'), COALESCE(l2, '-'), COALESCE(handler, '-'), kind, stage, num_entries FROM sys_scope_stats WHERE service_name = 'counter'", &[
+        &["tenant", "-", "-", "increment", "invocation", "running", "1"],
+        &["tenant", "-", "-", "-", "state-mutation", "inbox", "1"],
+        &["tenant", "acme", "eu", "increment", "invocation", "running", "1"],
     ]).await;
     for (predicate, total) in [
         ("scope LIKE 'ten%'", "3"),
         ("scope = 'tenant' AND l1 = 'acme' AND l2 = 'eu'", "1"),
         ("scope = 'tenant' AND l1 IS NULL", "2"),
+        ("scope = 'tenant' AND handler LIKE 'inc%'", "2"),
+        ("scope = 'tenant' AND handler IS NULL", "1"),
     ] {
         assert_rows(
             session,

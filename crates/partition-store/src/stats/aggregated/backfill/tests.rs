@@ -244,7 +244,7 @@ fn ids(store: &PartitionStore) -> Vec<(u32, IndexStatus)> {
         "service_stats/1",
         "deployment_stats/1",
         "virtual_object_stats/1",
-        "scope_stats/1",
+        "scope_stats/2",
     ]
     .map(|name| {
         let index = registry.maintained(name).unwrap();

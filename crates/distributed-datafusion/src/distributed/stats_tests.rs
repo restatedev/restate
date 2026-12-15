@@ -182,6 +182,7 @@ fn full_keys(
             None::<&str>,
             None::<&str>,
             service,
+            Some("run"),
             EntryKind::Invocation,
         ),
         &mut keys[3],

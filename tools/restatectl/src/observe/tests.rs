@@ -1113,7 +1113,7 @@ pub(crate) fn migrations_of(view: &ClusterView) -> migrations::MigrationsView {
             for (i, (name, kind)) in [
                 ("entry_by_created/1", "secondary"),
                 ("service_stats/1", "aggregate"),
-                ("scope_stats/1", "aggregate"),
+                ("scope_stats/2", "aggregate"),
                 ("jc_orphan_cleanup/1", "migration"),
             ]
             .into_iter()

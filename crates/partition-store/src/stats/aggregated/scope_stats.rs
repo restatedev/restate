@@ -28,16 +28,17 @@ use super::binding::{self, GaugeRow};
 
 define_aggregated_stat!(
     /// Key for current counts of scoped entries grouped by scope, limit key,
-    /// service, and entry kind.
+    /// service, handler, and entry kind.
     ///
-    /// The payload orders `scope -> l1 -> l2 -> service_name -> kind` within each
-    /// physical partition, so a scope or a limit-key prefix is a prefix scan.
-    /// `l1` and `l2` are the levels of the entry's limit key, NULL without one;
-    /// for example, limit key `tenant-a/eu` is `l1 = tenant-a`, `l2 = eu`.
-    /// Unscoped entries do not contribute; callers combine physical partitions
-    /// for scope-wide totals.
+    /// The payload orders `scope -> l1 -> l2 -> service_name -> handler -> kind`
+    /// within each physical partition, so a scope or a limit-key prefix is a
+    /// prefix scan. `l1` and `l2` are the levels of the entry's limit key, NULL
+    /// without one; for example, limit key `tenant-a/eu` is `l1 = tenant-a`,
+    /// `l2 = eu`. A NULL handler identifies an external state mutation, not a
+    /// handler rollup. Unscoped entries do not contribute; callers combine
+    /// physical partitions for scope-wide totals.
     table: ScopeStats,
-    definition: "scope_stats/1",
+    definition: "scope_stats/2",
     introduced: (1, 8, 2),
     schema: ScopeStatsSchema,
     value: StageStatusGauge,
@@ -46,6 +47,7 @@ define_aggregated_stat!(
         l1: Option<StringCodec> => str,
         l2: Option<StringCodec> => str,
         service_name: ServiceNameCodec => str,
+        handler: Option<StringCodec> => str,
         kind: EntryKindCodec,
     ),
     orders: &[&[
@@ -53,6 +55,7 @@ define_aggregated_stat!(
         restate_storage_query_api::ordering::OrderTerm::Column("l1"),
         restate_storage_query_api::ordering::OrderTerm::Column("l2"),
         restate_storage_query_api::ordering::OrderTerm::Column("service_name"),
+        restate_storage_query_api::ordering::OrderTerm::Column("handler"),
     ]],
 );
 
@@ -65,6 +68,7 @@ impl ScopeStatsBinding {
             l1: key.l1,
             l2: key.l2,
             service_name: key.service_name.into(),
+            handler: key.handler,
             kind: key.kind,
             stage: Stage::Unknown,
             status: EffectiveStatus::new(Stage::Unknown, Status::Unknown),
@@ -157,33 +161,39 @@ mod tests {
     #[test]
     fn scope_stat_keys_sort_by_scope_then_limit_key_and_prefix_at_field_boundaries() {
         let keys = [
-            ("tenant-b", None, None, "svc"),
-            ("tenant-a", Some("eu"), Some("x"), "svc"),
-            ("tenant-a", Some("eu"), None, "svc"),
-            ("tenant-a", None, None, "zeta"),
-            ("tenant-a", Some("eu"), None, "alpha"),
-            ("tenant-a", None, None, "alpha"),
+            ("tenant-b", None, None, "svc", Some("run")),
+            ("tenant-a", Some("eu"), Some("x"), "svc", Some("run")),
+            ("tenant-a", Some("eu"), None, "svc", Some("run")),
+            ("tenant-a", None, None, "zeta", Some("run")),
+            ("tenant-a", Some("eu"), None, "alpha", Some("run")),
+            ("tenant-a", None, None, "alpha", Some("run")),
+            ("tenant-a", None, None, "alpha", Some("inc")),
+            ("tenant-a", None, None, "alpha", None),
         ];
-        let mut encoded = keys.map(|(scope, l1, l2, service)| {
+        let mut encoded = keys.map(|(scope, l1, l2, service, handler)| {
             let key = encode(ScopeStatsKey::borrowed(
                 scope,
                 l1,
                 l2,
                 service,
+                handler,
                 EntryKind::Invocation,
             ));
-            (key, (scope, l1, l2, service))
+            (key, (scope, l1, l2, service, handler))
         });
         encoded.sort_by(|(left, _), (right, _)| left.cmp(right));
         assert_eq!(
             encoded.map(|(_, fields)| fields),
             [
-                ("tenant-a", None, None, "alpha"),
-                ("tenant-a", None, None, "zeta"),
-                ("tenant-a", Some("eu"), None, "alpha"),
-                ("tenant-a", Some("eu"), None, "svc"),
-                ("tenant-a", Some("eu"), Some("x"), "svc"),
-                ("tenant-b", None, None, "svc"),
+                // A state mutation's NULL handler sorts first.
+                ("tenant-a", None, None, "alpha", None),
+                ("tenant-a", None, None, "alpha", Some("inc")),
+                ("tenant-a", None, None, "alpha", Some("run")),
+                ("tenant-a", None, None, "zeta", Some("run")),
+                ("tenant-a", Some("eu"), None, "alpha", Some("run")),
+                ("tenant-a", Some("eu"), None, "svc", Some("run")),
+                ("tenant-a", Some("eu"), Some("x"), "svc", Some("run")),
+                ("tenant-b", None, None, "svc", Some("run")),
             ]
         );
 
@@ -192,7 +202,8 @@ mod tests {
             Some("eu"),
             Some("x"),
             "svc",
-            EntryKind::StateMutation,
+            Some("run"),
+            EntryKind::Invocation,
         ));
         let decoded = crate::keys::KeyDecoder::<ScopeStatsKey>::from_payload(
             crate::stats::AggregateKeyPrefix::decode(&full).unwrap().2,
@@ -205,6 +216,7 @@ mod tests {
                 decoded.l1.as_deref(),
                 decoded.l2.as_deref(),
                 decoded.service_name.as_str(),
+                decoded.handler.as_deref(),
                 decoded.kind,
             ),
             (
@@ -212,12 +224,13 @@ mod tests {
                 Some("eu"),
                 Some("x"),
                 "svc",
-                EntryKind::StateMutation
+                Some("run"),
+                EntryKind::Invocation
             )
         );
 
         let mut prefix = Vec::new();
-        for fields in 0..=5 {
+        for fields in 0..=6 {
             prefix.clear();
             let builder = ScopeStatsKey::prefix(SCOPE, &mut prefix);
             match fields {
@@ -238,23 +251,41 @@ mod tests {
                         .l2(Some("x"))
                         .service_name("svc");
                 }
+                5 => {
+                    builder
+                        .scope("tenant-a")
+                        .l1(Some("eu"))
+                        .l2(Some("x"))
+                        .service_name("svc")
+                        .handler(Some("run"));
+                }
                 _ => {
                     builder
                         .scope("tenant-a")
                         .l1(Some("eu"))
                         .l2(Some("x"))
                         .service_name("svc")
-                        .kind(EntryKind::StateMutation);
+                        .handler(Some("run"))
+                        .kind(EntryKind::Invocation);
                 }
             }
             assert!(full.starts_with(&prefix));
         }
         assert_eq!(prefix, full);
-        // `tenant-a` with no limit key is not a prefix of a key with one.
+        // `tenant-a` with no limit key is not a prefix of a key with one, and a
+        // NULL handler is not a prefix of a named one.
         let mut no_limit_key = Vec::new();
         ScopeStatsKey::prefix(SCOPE, &mut no_limit_key)
             .scope("tenant-a")
             .l1(None::<&str>);
         assert!(!full.starts_with(&no_limit_key));
+        let mut no_handler = Vec::new();
+        ScopeStatsKey::prefix(SCOPE, &mut no_handler)
+            .scope("tenant-a")
+            .l1(Some("eu"))
+            .l2(Some("x"))
+            .service_name("svc")
+            .handler(None::<&str>);
+        assert!(!full.starts_with(&no_handler));
     }
 }
