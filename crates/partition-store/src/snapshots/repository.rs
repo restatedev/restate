@@ -3780,9 +3780,10 @@ mod tests {
             .map(|s| s.path.to_string())
             .collect();
 
-        // wait for cleanup
+        // Wait for the spawned cleanup tasks, which also run the orphan sweep; a loaded CI runner
+        // can take well over a second.
         let mut repository_snapshot_paths: HashSet<_> = HashSet::default();
-        for _ in 0..10 {
+        for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let repository_listing: Vec<_> = repository
                 .object_store
