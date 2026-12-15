@@ -322,10 +322,12 @@ async fn lock_names_find_their_partition() {
         (unscoped_oldest.clone(), hash("k")),
         (scoped_oldest.clone(), hash("tenant-a")),
     ];
-    // (query, meta partitions planned over four, meta rows read from one, rows)
+    // (query, meta partitions planned over four, meta rows read from one, rows).
+    // The oldest inboxed entry's semi-join builds on the inboxed entries' queues
+    // and narrows the meta scan to them: the unscoped object's one of its two.
     let cases = [
         (unscoped_stats, k.clone(), 2, 1),
-        (unscoped_oldest, k, 2, 1),
+        (unscoped_oldest, k, 1, 1),
         (scoped_stats, tenant.clone(), 2, 1),
         (scoped_oldest, tenant, 2, 1),
         (ids("lock_name = 'Counter/k'"), all.clone(), 15, 2),

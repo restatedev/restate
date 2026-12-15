@@ -1430,17 +1430,19 @@ fn copies_get_their_own_filters() {
 
 /// A table scan reads the keys of a complete join filter by key only without a
 /// limit: its limit takes the first rows of the scan, where a read by key would
-/// take the first of the rows that match.
+/// take the first of the rows that match. A scan with conditions of its own
+/// narrows to the filter instead, and only to a list of at most
+/// [`MAX_NARROWING_VALUES`] values, counting duplicates.
 #[restate_core::test]
 async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
-    use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_expr::expressions::{IsNotNullExpr, in_list, lit};
 
     let core = TestCoreEnv::create_with_single_node(1, 1).await;
     let manager = SourceRegistry::local_only(core.metadata.clone());
     manager.register_declared_scanner::<SysVqueueMetaTable>(Arc::new(
         SysVqueueMetaTable::create_local_scanner(),
     ));
-    let scan = |limit| {
+    let scan = |limit, predicate| {
         let mut source = SourcePlan::new(
             SourceDescriptor {
                 table: SysVqueueMetaTable::identity(),
@@ -1457,7 +1459,7 @@ async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
                 )),
             },
             VqueueMeta::arrow_schema(),
-            None,
+            predicate,
             None,
             None,
         )
@@ -1465,8 +1467,47 @@ async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
         source.dynamic = vec![Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)))];
         source
     };
-    assert!(scan(None).dynamic_lookup(&manager).is_some());
-    assert!(scan(Some(3)).dynamic_lookup(&manager).is_none());
+    assert!(scan(None, None).dynamic_lookup(&manager).is_some());
+    assert!(scan(Some(3), None).dynamic_lookup(&manager).is_none());
+
+    // A complete filter listing `n` queue IDs, `distinct` of them, as a join
+    // publishes its build side's keys.
+    let schema = VqueueMeta::arrow_schema();
+    let id = col("id", &schema).unwrap();
+    let listing = |n: usize, distinct: usize| -> Arc<dyn PhysicalExpr> {
+        let ids = (0..n)
+            .map(|i| lit(VQueueId::custom((i % distinct) as u64, "q").to_string()))
+            .collect();
+        let filter = DynamicFilterPhysicalExpr::new(vec![Arc::clone(&id)], lit(true));
+        filter
+            .update(in_list(Arc::clone(&id), ids, &false, &schema).unwrap())
+            .unwrap();
+        filter.mark_complete();
+        Arc::new(filter)
+    };
+    let read = |predicate, filter| {
+        let mut source = scan(None, predicate);
+        source.dynamic = vec![filter];
+        let lookup = source.dynamic_lookup(&manager).unwrap();
+        lookup.keyed(KeyRange::FULL).unwrap()
+    };
+    let filtered =
+        || -> Option<Arc<dyn PhysicalExpr>> { Some(Arc::new(IsNotNullExpr::new(Arc::clone(&id)))) };
+    // The cutoff, 2,000 values, is spelled out: changing it is a decision.
+    assert!(matches!(
+        read(filtered(), listing(2_000, 2_000)),
+        Keyed::Narrowed(_)
+    ));
+    assert!(matches!(
+        read(filtered(), listing(2_001, 2_001)),
+        Keyed::Scan
+    ));
+    assert!(matches!(read(filtered(), listing(2_001, 1)), Keyed::Scan));
+    // Without conditions of its own, a scan reads any list's keys by key.
+    assert!(matches!(
+        read(None, listing(2_001, 2_001)),
+        Keyed::Keys(_, 2_001)
+    ));
 }
 
 /// A partition read passes the filters above it, a join's or a Top-K's, into
