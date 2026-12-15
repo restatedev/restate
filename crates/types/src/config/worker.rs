@@ -1237,8 +1237,6 @@ pub struct StorageOptions {
     /// instead of inline in the partition's SST files. Requires `worker.use-multi-db-layout`,
     /// because a partition with blob files can only be snapshotted and restored as a whole
     /// database.
-    ///
-    /// Since v1.8.2
     #[cfg_attr(feature = "schemars", schemars(skip))]
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub experimental_rocksdb_enable_blob_files: bool,
@@ -1251,8 +1249,6 @@ pub struct StorageOptions {
     /// Only takes effect when `experimental-rocksdb-enable-blob-files` is true.
     ///
     /// [default] is 512 KiB
-    ///
-    /// Since v1.8.2
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(skip))]
     pub experimental_rocksdb_blob_min_size: Option<NonZeroByteCount>,
