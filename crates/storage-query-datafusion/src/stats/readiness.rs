@@ -27,7 +27,7 @@ use restate_types::partitions::state::{MembershipState, PartitionReplicaSetState
 use restate_types::{GenerationalNodeId, PlainNodeId};
 
 /// The status gauges the statistics tables read, one per table, except
-/// `sys_scope_stats`: `stats_tables` doesn't wait for `scope_stats/1`, which the
+/// `sys_scope_stats`: `stats_tables` doesn't wait for `scope_stats/2`, which the
 /// Web UI doesn't read. A query of it fails before any row while it's incomplete.
 const GAUGES: [&str; 3] = [
     ServiceStats::DEFINITION,

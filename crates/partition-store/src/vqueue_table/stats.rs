@@ -60,7 +60,7 @@ pub(crate) static VIRTUAL_OBJECT_STATS: IndexDefinition = IndexDefinition {
     can_fill: true,
 };
 
-/// Counts of scoped entries by scope, limit key, service and entry kind.
+/// Counts of scoped entries by scope, limit key, service, handler and entry kind.
 pub(crate) static SCOPE_STATS: IndexDefinition = IndexDefinition {
     name: ScopeStats::DEFINITION,
     introduced: ScopeStats::INTRODUCED,
@@ -158,6 +158,7 @@ fn apply_scope_stats(
             limit_key.level1().map(|l1| l1.as_str()),
             limit_key.level2().map(|l2| l2.as_str()),
             target.service(),
+            target.handler(),
             kind,
         ),
         before.map(bucket),
@@ -335,6 +336,7 @@ mod tests {
             Some("acme"),
             Some("eu"),
             "counter",
+            Some("increment"),
             EntryKind::Invocation,
         );
         let deployment_a = DeploymentStatsKey::borrowed("dp_a", "counter");

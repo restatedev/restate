@@ -705,7 +705,7 @@ mod tests {
         late.failures = 1;
         // created with the first, cancelled since: the table names no walk for it any more
         let mut cancelled = job("N1", 0, 10, "cancelled", None);
-        cancelled.name = "scope_stats/1".to_owned();
+        cancelled.name = "scope_stats/2".to_owned();
         cancelled.rows_examined = 40;
         cancelled.failures = 1;
         let rows = vec![first, late, cancelled];

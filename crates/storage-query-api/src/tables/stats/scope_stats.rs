@@ -17,8 +17,8 @@ use restate_util_string::ReString;
 use crate::{ShardingScheme, define_schema};
 
 define_schema! {
-    /// Current VQueue entry counts of scoped entries by scope, limit key, service, and entry kind.
-    /// Unscoped entries are not counted. The scope and limit key columns match `sys_user_limits`.
+    /// Current VQueue entry counts of scoped entries by scope, limit key, service, handler, and
+    /// entry kind. Unscoped entries are not counted. The scope and limit key columns match `sys_user_limits`.
     scope_stats {
         name: "sys_scope_stats",
         sharding: ShardingScheme::ByPartitionId { is_leader_required: false },
@@ -37,6 +37,9 @@ define_schema! {
             /// The service name.
             #[starts_with]
             service_name: ReString => DataType::LargeUtf8,
+            /// The handler name, or NULL for an external state mutation (not a rollup).
+            #[starts_with]
+            handler: Option<ReString> => DataType::LargeUtf8,
             /// The kind of the entry or operation.
             #[values([EntryKind::Invocation, EntryKind::StateMutation])]
             kind: EntryKind => DataType::Utf8,
