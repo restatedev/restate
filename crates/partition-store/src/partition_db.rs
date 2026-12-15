@@ -1051,7 +1051,10 @@ impl PartitionCell {
         let archived_lsn = self.archived_lsn.clone();
         let faults = self.faults.clone();
         let (completion, result) = watch::channel(None);
-        **guard = State::Opening { result };
+        **guard = State::Opening {
+            result,
+            unverified_import: matches!(kind, StorageTaskKind::ImportColumnFamily),
+        };
         let worker_completion = completion.clone();
         let PartitionStoreDb {
             rocksdb,
@@ -1334,6 +1337,8 @@ pub(crate) enum State {
     /// without running, the cell stays here and later operations give up.
     Opening {
         result: watch::Receiver<Option<Result<PartitionDb, RocksError>>>,
+        /// An import, whose column family must pass verification before the partition uses it.
+        unverified_import: bool,
     },
     Open {
         db: PartitionDb,
@@ -1436,7 +1441,7 @@ impl State {
     ///   again. Only the caller that started the work returns this error; any other
     ///   caller uses [`Self::finish_abandoned_open`], which drops it.
     async fn finish_open(&mut self) -> Result<Result<(), RocksError>, ShutdownError> {
-        if let State::Opening { result } = self {
+        if let State::Opening { result, .. } = self {
             let result = result
                 .wait_for(Option::is_some)
                 .await
@@ -1462,8 +1467,27 @@ impl State {
     /// went away. If it failed, the cell becomes `CfMissing` and the error is dropped:
     /// it belonged to that caller, and the work already logged it. This way the next
     /// operation on the cell goes ahead instead of failing with someone else's error.
+    ///
+    /// An import whose caller went away was never verified, so it isn't adopted. The cell goes
+    /// back to `Unknown`, and the next open finds the import marker, drops the column family and
+    /// restores again.
     async fn finish_abandoned_open(&mut self) -> Result<(), ShutdownError> {
+        let unverified_import = matches!(
+            self,
+            State::Opening {
+                unverified_import: true,
+                ..
+            }
+        );
         let _ = self.finish_open().await?;
+        if unverified_import && let State::Open { db } = self {
+            warn!(
+                partition_id = %db.partition().partition_id,
+                "Snapshot import abandoned before verification; discarding its column family"
+            );
+            db.unregister_durable_lsn();
+            *self = State::Unknown;
+        }
         Ok(())
     }
 
