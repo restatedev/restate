@@ -471,11 +471,11 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
         ]).await;
     // Unscoped entries don't count; the empty scope is a scope.
     assert_rows(session.as_ref(),
-        "SELECT * FROM sys_scope_stats ORDER BY scope, l1 NULLS FIRST, l2 NULLS FIRST, service_name, kind, stage, status",
+        "SELECT * FROM sys_scope_stats ORDER BY scope, l1 NULLS FIRST, l2 NULLS FIRST, service_name, handler NULLS FIRST, kind, stage, status",
         &[
-            &[s(""), None, None, s("counter"), s("state-mutation"), s("inbox"), s("new"), s("1")],
-            &[s("tenant"), s("acme"), s("eu"), s("counter"), s("invocation"), s("finished"), s("succeeded"), s("1")],
-            &[s("tenant"), s("acme"), s("eu"), s("counter"), s("invocation"), s("running"), s("running"), s("5")],
+            &[s(""), None, None, s("counter"), None, s("state-mutation"), s("inbox"), s("new"), s("1")],
+            &[s("tenant"), s("acme"), s("eu"), s("counter"), s("inc"), s("invocation"), s("finished"), s("succeeded"), s("1")],
+            &[s("tenant"), s("acme"), s("eu"), s("counter"), s("inc"), s("invocation"), s("running"), s("running"), s("5")],
         ]).await;
     for table in [
         "sys_service_stats",
