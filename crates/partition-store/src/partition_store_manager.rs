@@ -748,7 +748,7 @@ mod tests {
     use super::PartitionStoreManager;
     use crate::faults::FaultPoint;
     use crate::keys::KeyKind;
-    use crate::partition_db::{PartitionCell, State};
+    use crate::partition_db::{PartitionCell, State, import_marker_path};
     use crate::snapshots::{CaptureGuard, CommitFenceRequest};
     use crate::{
         DroppedPartitionStore, PartitionStore, PartitionStoreTransaction, SnapshotErrorKind,
@@ -1195,7 +1195,7 @@ mod tests {
             drop(opening);
             let cell = manager.state.get(partition.partition_id).unwrap();
             let mut result = match &*cell.inner.read().await {
-                State::Opening { result } => result.clone(),
+                State::Opening { result, .. } => result.clone(),
                 _ => panic!("accepted provision must remain reachable"),
             };
             let mut closing = Box::pin(manager.close(partition.partition_id));
@@ -1298,7 +1298,7 @@ mod tests {
                 );
                 let cell = manager.state.get(partition.partition_id).unwrap();
                 let mut result = match &*cell.inner.read().await {
-                    State::Opening { result } => result.clone(),
+                    State::Opening { result, .. } => result.clone(),
                     _ => panic!("accepted import must remain reachable"),
                 };
                 let mut reopening = Box::pin(manager.open(&partition, None));
@@ -1327,17 +1327,20 @@ mod tests {
                 }
                 drop(result);
                 // A failed import belonged to the cancelled caller, so the next open
-                // creates a fresh store instead of failing with that import's error.
+                // creates a fresh store instead of failing with that import's error. A
+                // successful one was never verified, so it is discarded the same way.
                 let mut adopted = timeout(DEADLINE, manager.open(&partition, None)).await??;
-                assert_eq!(
-                    adopted.get_applied_lsn().await?,
-                    (!invalid).then_some(Lsn::new(50))
+                assert_eq!(adopted.get_applied_lsn().await?, None);
+                assert_eq!(*adopted.get_durable_lsn().await?.borrow(), Lsn::INVALID);
+                assert!(
+                    !import_marker_path(&database.rocksdb, &partition.cf_name()).exists(),
+                    "the fresh store is not mistaken for an unverified import"
                 );
-                let expected = if invalid { Lsn::INVALID } else { Lsn::new(50) };
-                assert_eq!(*adopted.get_durable_lsn().await?.borrow(), expected);
                 if !invalid {
-                    // Simulate a failed durable-LSN read during the import by resetting
-                    // the LSN to unknown. get_durable_lsn() must then load it from disk
+                    write_applied_lsn(&mut adopted, 50).await?;
+                    adopted.partition_db().flush_memtables(true).await?;
+                    // Simulate a failed durable-LSN read by resetting the LSN to unknown.
+                    // get_durable_lsn() must then load it from disk
                     // (50), not from newer unflushed writes (60), and update the existing
                     // watch instead of creating a new one.
                     let watch = adopted.get_durable_lsn().await?;
