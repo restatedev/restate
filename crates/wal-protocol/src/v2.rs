@@ -775,7 +775,7 @@ mod test {
                 action: ErAction::Group {
                     actions: vec![
                         ErAction::SetState {
-                            scope: ErStateScope::Invocation,
+                            scope: ErStateScope::SystemObject,
                             key: "k".into(),
                             value: Bytes::from_static(b"v"),
                             name: String::new(),
@@ -821,7 +821,7 @@ mod test {
                     actions.as_slice(),
                     [
                         ErAction::SetState {
-                            scope: ErStateScope::Invocation,
+                            scope: ErStateScope::SystemObject,
                             key,
                             value,
                             parent_span_id,

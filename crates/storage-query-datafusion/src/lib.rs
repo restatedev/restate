@@ -39,6 +39,7 @@ pub mod loglet_worker;
 mod most_active_targets;
 pub mod node;
 pub mod node_fan_out;
+mod object_state;
 pub mod partition;
 pub mod partition_replica_set;
 mod partition_state;

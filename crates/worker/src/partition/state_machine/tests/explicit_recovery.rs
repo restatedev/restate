@@ -20,7 +20,7 @@ use googletest::prelude::*;
 
 use restate_clock::RoughTimestamp;
 use restate_storage_api::blob_table::{RawParts, ReadBlobTable};
-use restate_storage_api::explicit_recovery_table::ReadExplicitRecoveryTable;
+use restate_storage_api::explicit_recovery_table::{ErStateOwner, ReadExplicitRecoveryTable};
 use restate_storage_api::invocation_status_table::{
     CompletedInvocation, CompletedResult, ExplicitRecoveryAttemptStatus, ExplicitRecoveryStatus,
     InvocationStatus, ReadInvocationStatusTable, ResponseResultRef,
@@ -333,7 +333,7 @@ async fn actions_are_applied_acked_and_recorded() {
         .effect(
             inv.id,
             action(set_state(
-                ErStateScope::Invocation,
+                ErStateScope::UserInvocation,
                 "single",
                 "value",
                 Some(RecordLevel::Full),
@@ -351,13 +351,18 @@ async fn actions_are_applied_acked_and_recorded() {
     let actions = env
         .effect(
             inv.id,
-            action(set_state(ErStateScope::Invocation, "quiet", "value", None)),
+            action(set_state(
+                ErStateScope::UserInvocation,
+                "quiet",
+                "value",
+                None,
+            )),
         )
         .await;
     assert_that!(actions, contains(pat!(Action::ErAckApplied { .. })));
 
-    // An atomic group across both state scopes, with a recorded call that wants its result, a
-    // call that is not recorded, and a recorded attach.
+    // An atomic group across the four state scopes, with a recorded call that wants its result,
+    // a call that is not recorded, and a recorded attach.
     let callee_target = InvocationTarget::mock_service();
     let callee_id = InvocationId::mock_generate(&callee_target);
     let attached_id = InvocationId::mock_random();
@@ -377,12 +382,19 @@ async fn actions_are_applied_acked_and_recorded() {
     let group = ErAction::Group {
         actions: vec![
             set_state(
-                ErStateScope::Object,
+                ErStateScope::UserObject,
                 "k",
                 "object",
                 Some(RecordLevel::Summary),
             ),
-            set_state(ErStateScope::Invocation, "k", "invocation", None),
+            set_state(ErStateScope::SystemObject, "k", "system object", None),
+            set_state(ErStateScope::UserInvocation, "k", "invocation", None),
+            set_state(
+                ErStateScope::SystemInvocation,
+                "k",
+                "system invocation",
+                None,
+            ),
             call(7, Some(RecordLevel::Full)),
             call(9, None),
             ErAction::Attach {
@@ -423,14 +435,24 @@ async fn actions_are_applied_acked_and_recorded() {
             .unwrap(),
         Some(Bytes::from_static(b"object"))
     );
-    assert_eq!(
-        env.inner
-            .storage()
-            .get_invocation_state(&inv.id, &key)
-            .await
-            .unwrap(),
-        Some(Bytes::from_static(b"invocation"))
-    );
+    // The same key in four scopes: four values.
+    for (owner, value) in [
+        (
+            ErStateOwner::SystemObject(service_id.clone()),
+            "system object",
+        ),
+        (ErStateOwner::UserInvocation(inv.id), "invocation"),
+        (ErStateOwner::SystemInvocation(inv.id), "system invocation"),
+    ] {
+        assert_eq!(
+            env.inner
+                .storage()
+                .get_er_state(&owner, &key)
+                .await
+                .unwrap(),
+            Some(Bytes::from(value))
+        );
+    }
     let explicit_recovery_status = env.er_status(inv.id).await;
     assert_eq!(explicit_recovery_status.next_result_id.get(), 10 + 1);
     assert_eq!(
@@ -513,7 +535,7 @@ async fn actions_are_applied_acked_and_recorded() {
             Event::ActionRecorded(ActionRecordedEvent {
                 attempt: 1,
                 action: RecordedAction::SetState {
-                    scope: RecordedScope::Invocation,
+                    scope: RecordedScope::UserInvocation,
                     key: "single".to_owned(),
                     value: full(b"value"),
                     name: String::new(),
@@ -525,7 +547,7 @@ async fn actions_are_applied_acked_and_recorded() {
                 action: RecordedAction::AtomicGroup {
                     members: vec![
                         RecordedAction::SetState {
-                            scope: RecordedScope::Object,
+                            scope: RecordedScope::UserObject,
                             key: "k".to_owned(),
                             value: summary(6),
                             name: String::new(),
@@ -659,7 +681,7 @@ async fn failed_restarted_and_suspended_attempts_are_recorded() {
     env.run(inv.id, 4).await;
     env.effect(
         inv.id,
-        action(set_state(ErStateScope::Invocation, "k", "v", None)),
+        action(set_state(ErStateScope::UserInvocation, "k", "v", None)),
     )
     .await;
     env.effect(inv.id, restart()).await;
@@ -1045,7 +1067,12 @@ async fn kill_and_purge() {
     env.run(inv.id, 1).await;
     env.effect(
         inv.id,
-        action(set_state(ErStateScope::Invocation, "k", "v", None)),
+        action(set_state(ErStateScope::UserInvocation, "k", "v", None)),
+    )
+    .await;
+    env.effect(
+        inv.id,
+        action(set_state(ErStateScope::SystemInvocation, "k", "sys", None)),
     )
     .await;
     let lsn = env.lsn;
@@ -1089,20 +1116,28 @@ async fn kill_and_purge() {
     let actions = env
         .effect(
             inv.id,
-            action(set_state(ErStateScope::Invocation, "k", "late", None)),
+            action(set_state(ErStateScope::UserInvocation, "k", "late", None)),
         )
         .await;
     assert_that!(actions, not(contains(pat!(Action::ErAckApplied { .. }))));
 
     // The journal is retained, and so is the invocation state, until the purge.
     let key = Bytes::from_static(b"k");
+    let (user, system) = (
+        ErStateOwner::UserInvocation(inv.id),
+        ErStateOwner::SystemInvocation(inv.id),
+    );
+    assert_eq!(
+        env.inner.storage().get_er_state(&user, &key).await.unwrap(),
+        Some(Bytes::from_static(b"v"))
+    );
     assert_eq!(
         env.inner
             .storage()
-            .get_invocation_state(&inv.id, &key)
+            .get_er_state(&system, &key)
             .await
             .unwrap(),
-        Some(Bytes::from_static(b"v"))
+        Some(Bytes::from_static(b"sys"))
     );
     env.apply(commands::PurgeInvocationCommand::test_envelope(
         PurgeInvocationRequest {
@@ -1112,14 +1147,16 @@ async fn kill_and_purge() {
     ))
     .await;
     assert_that!(env.status(inv.id).await, pat!(InvocationStatus::Free));
-    assert!(
-        env.inner
-            .storage()
-            .get_all_invocation_state(&inv.id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    for owner in [&user, &system] {
+        assert!(
+            env.inner
+                .storage()
+                .get_all_er_state(owner)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     // A suspended invocation is killed without an attempt to end.
     let inv = env.invoke(Duration::from_secs(3600)).await;

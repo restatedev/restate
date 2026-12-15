@@ -473,6 +473,7 @@ fn key_kind_abbrev(kind: restate_partition_store::keys::KeyKind) -> &'static str
         KeyKind::SecondaryIndex => "Index",
         KeyKind::Registry => "Registry",
         KeyKind::ExplicitRecovery => "ErSt",
+        KeyKind::ExplicitRecoveryObject => "ErObj",
     }
 }
 

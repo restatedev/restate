@@ -69,18 +69,18 @@ impl InvocationReader for EmptyStorageReader {
         Ok((vec![], budget.empty_lease()))
     }
 
-    async fn read_er_invocation_state_entry_budgeted(
+    async fn read_er_state_entry_budgeted(
         &mut self,
-        _invocation_id: &InvocationId,
+        _owner: &restate_worker_api::invoker::ErStateOwner,
         _key: &bytestring::ByteString,
         _budget: &mut LocalMemoryPool,
     ) -> Result<Option<(Bytes, LocalMemoryLease)>, Infallible> {
         Ok(None)
     }
 
-    async fn read_er_invocation_state_keys_budgeted(
+    async fn read_er_state_keys_budgeted(
         &mut self,
-        _invocation_id: &InvocationId,
+        _owner: &restate_worker_api::invoker::ErStateOwner,
         budget: &mut LocalMemoryPool,
     ) -> Result<(Vec<Bytes>, LocalMemoryLease), Infallible> {
         Ok((vec![], budget.empty_lease()))
@@ -165,9 +165,9 @@ impl InvocationReaderTransaction for EmptyStorageReaderTransaction {
         Ok(None)
     }
 
-    fn read_er_invocation_state_budgeted<'a>(
+    fn read_er_state_budgeted<'a>(
         &'a mut self,
-        _invocation_id: &InvocationId,
+        _owner: &restate_worker_api::invoker::ErStateOwner,
         _eager_state_config: &StatePreloadPolicy,
         _budget: ClaimedMemoryPool<'a>,
     ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error> {

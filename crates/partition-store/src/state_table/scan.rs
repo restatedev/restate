@@ -16,67 +16,68 @@
 //! scope). Their codec order is not string order, so ranges and prefixes remain
 //! residual.
 
-use restate_storage_query_api::Table;
-use restate_storage_query_api::ordering::{NativeOrder, OrderTerm};
-
-use crate::Result;
 use crate::keys::codecs::{DelimitedBytesCodec, OptionalScopeCodec};
-use crate::keys::header::{KeySchema, PartitionKeyHeader};
-use crate::keys::selection::{KeySelection, OrderedKeyField, OrderedKeySchema};
-use crate::keys::{DecodeTableKey, EncodeTableKeyPrefix, KeyDecode, KeyDecoder, KeyKind};
-use crate::table::PhysicalTable;
 
 use super::{ScopedStateKey, StateKey};
 
 /// Declares a state table over one of the existing key types: the physical
 /// table, its `kind | partition key` header and the legacy suffix fields as
-/// ordered codecs, with the column tag each field binds to.
+/// ordered codecs, with the column tag each field binds to. The explicit recovery
+/// table uses it for the system state of objects, which is keyed like scoped state.
 macro_rules! state_table {
-    ($table:ident, $key:ty, $active:expr, fields [$($tag:literal: $codec:ty),+ $(,)?]) => {
-        /// Physical state records using the existing key and value encodings.
+    (
+        $(#[$meta:meta])*
+        $table:ident, $key:ty, $active:expr, fields [$($tag:literal: $codec:ty),+ $(,)?]
+    ) => {
+        $(#[$meta])*
         pub enum $table {}
 
-        impl Table for $table {
-            type Record<'a> = (KeyDecoder<'a, $key>, &'a [u8]);
-            type Scan = KeySelection<$key>;
+        impl ::restate_storage_query_api::Table for $table {
+            type Record<'a> = ($crate::keys::KeyDecoder<'a, $key>, &'a [u8]);
+            type Scan = $crate::keys::selection::KeySelection<$key>;
             /// Their keys start with the partition key; their other fields are
             /// length-prefixed and don't sort like the columns showing them.
-            const NATIVE_ORDERS: &'static [NativeOrder] = &[&[OrderTerm::Column("partition_key")]];
+            const NATIVE_ORDERS: &'static [::restate_storage_query_api::ordering::NativeOrder] =
+                &[&[::restate_storage_query_api::ordering::OrderTerm::Column("partition_key")]];
         }
 
-        impl PhysicalTable for $table {
+        impl $crate::table::PhysicalTable for $table {
             type Key = $key;
 
-            fn is_active(metadata: &crate::table::ReadMetadata<'_>) -> bool {
+            fn is_active(metadata: &$crate::table::ReadMetadata<'_>) -> bool {
                 ($active)(metadata)
             }
         }
 
-        impl KeySchema for $key {
-            type Header = PartitionKeyHeader<Self>;
+        impl $crate::keys::header::KeySchema for $key {
+            type Header = $crate::keys::header::PartitionKeyHeader<Self>;
 
-            fn decoder(key: &[u8]) -> Result<KeyDecoder<'_, Self>> {
+            fn decoder(key: &[u8]) -> $crate::Result<$crate::keys::KeyDecoder<'_, Self>> {
                 // Existing owned state keys include the partition key and their
                 // decoder validates the key kind. Retain the borrowed full key.
-                Ok(KeyDecoder::from_payload(key))
+                Ok($crate::keys::KeyDecoder::from_payload(key))
             }
         }
 
-        impl KeyDecode for $key {
-            fn decode(source: &mut &[u8]) -> Result<Self> {
-                Self::deserialize_from(source)
+        impl $crate::keys::KeyDecode for $key {
+            fn decode(source: &mut &[u8]) -> $crate::Result<Self> {
+                <Self as $crate::keys::DecodeTableKey>::deserialize_from(source)
             }
         }
 
-        impl OrderedKeySchema for $key {
-            const KEY_KIND: KeyKind = <$key as EncodeTableKeyPrefix>::KEY_KIND;
-            const FIELDS: &'static [OrderedKeyField] =
-                &[$(OrderedKeyField::new::<$codec>($tag)),+];
+        impl $crate::keys::selection::OrderedKeySchema for $key {
+            const KEY_KIND: $crate::keys::KeyKind =
+                <$key as $crate::keys::EncodeTableKeyPrefix>::KEY_KIND;
+            const FIELDS: &'static [$crate::keys::selection::OrderedKeyField] =
+                &[$($crate::keys::selection::OrderedKeyField::new::<$codec>($tag)),+];
         }
     };
 }
 
+pub(crate) use state_table;
+
 state_table!(
+    /// Physical state records using the existing key and value encodings.
     StateTable,
     StateKey,
     |metadata: &crate::table::ReadMetadata<'_>| !metadata
@@ -89,6 +90,7 @@ state_table!(
     ]
 );
 state_table!(
+    /// Physical state records using the existing key and value encodings.
     ScopedStateTable,
     ScopedStateKey,
     |_: &crate::table::ReadMetadata<'_>| true,
@@ -118,6 +120,7 @@ mod tests {
     use restate_types::sharding::{KeyRange, PartitionId};
     use restate_util_string::ReString;
 
+    use crate::keys::selection::KeySelection;
     use crate::keys::selection::codec::prepare_members;
     use crate::keys::{EncodeTableKey, KeyKind};
     use crate::{PartitionStoreManager, ReadSnapshot};

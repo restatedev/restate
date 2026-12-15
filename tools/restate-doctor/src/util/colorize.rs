@@ -210,7 +210,8 @@ fn build_segments(key: &[u8]) -> Vec<Segment> {
             }
         }
         KeyKind::ExplicitRecovery => {
-            // InvocationUuid (16 bytes) + kind (1 byte), then the state key or signal name
+            // InvocationUuid (16 bytes) + kind (1 byte), then the state key or signal name.
+            // Kind 0 is user state, 1 a signal, 2 system state.
             if remaining >= 16 {
                 segments.push(Segment {
                     kind: KeySegment::FixedField,
@@ -390,7 +391,8 @@ fn build_segments(key: &[u8]) -> Vec<Segment> {
                 &["service_name", "service_key", "state_key"],
             );
         }
-        KeyKind::ScopedState => {
+        // System object state of explicit recovery has the layout of scoped state.
+        KeyKind::ScopedState | KeyKind::ExplicitRecoveryObject => {
             // scope (var) + service_name (var) + service_key (var) + state_key (var)
             parse_variable_fields(
                 &key[10..],

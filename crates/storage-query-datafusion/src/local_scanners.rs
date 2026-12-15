@@ -23,6 +23,7 @@ use crate::journal_events::schema::SysJournalEventsTable;
 use crate::locks::schema::SysLocksTable;
 use crate::migration_records::{MigrationJobsTable, RegistryTable, create_local_scanners};
 use crate::most_active_targets::schema::SysMostActiveTargetsTable;
+use crate::object_state::schema::SysObjectStateTable;
 use crate::promise::schema::SysPromiseTable;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::scheduler_status::schema::SysSchedulerTable;
@@ -80,6 +81,12 @@ pub fn register_partition_scanners(
     );
     remote_scanner_manager.register_partition_scanner::<StateTable>(Arc::new(
         StateTable::create_local_scanner(Arc::clone(&partition_store_manager), io_executor.clone()),
+    ));
+    remote_scanner_manager.register_partition_scanner::<SysObjectStateTable>(Arc::new(
+        SysObjectStateTable::create_local_scanner(
+            Arc::clone(&partition_store_manager),
+            io_executor.clone(),
+        ),
     ));
     remote_scanner_manager.register_partition_scanner::<SysInvocationStatusTable>(Arc::new(
         SysInvocationStatusTable::create_local_scanner(

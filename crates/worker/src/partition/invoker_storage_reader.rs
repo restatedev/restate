@@ -22,6 +22,7 @@ use restate_memory::{
 use restate_partition_store::{PartitionStore, PartitionStoreSnapshot};
 use restate_rocksdb::SinglePoolExecutor;
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
+use restate_storage_api::explicit_recovery_table::ErStateOwner;
 use restate_storage_api::invocation_status_table::InvocationStatus;
 use restate_storage_api::{BudgetedReadError, StorageError, journal_table as journal_table_v1};
 use restate_types::identifiers::{InvocationId, ServiceId};
@@ -157,21 +158,21 @@ impl InvocationReader for InvokerStorageReader {
             .await?)
     }
 
-    async fn read_er_invocation_state_entry_budgeted(
+    async fn read_er_state_entry_budgeted(
         &mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         key: &ByteString,
         budget: &mut LocalMemoryPool,
     ) -> Result<Option<(Bytes, LocalMemoryLease)>, InvokerStorageReaderError> {
         Ok(self
             .storage
-            .get_invocation_state_budgeted(invocation_id, key, budget, &self.executor)
+            .get_er_state_budgeted(owner, key, budget, &self.executor)
             .await?)
     }
 
-    async fn read_er_invocation_state_keys_budgeted(
+    async fn read_er_state_keys_budgeted(
         &mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         budget: &mut LocalMemoryPool,
     ) -> Result<(Vec<Bytes>, LocalMemoryLease), InvokerStorageReaderError> {
         // A snapshot: the keys are sized, then copied.
@@ -179,9 +180,7 @@ impl InvocationReader for InvokerStorageReader {
             .storage
             .snapshot()
             .map_err(|_| InvokerStorageReaderError::Storage(StorageError::OperationalError))?;
-        Ok(snapshot
-            .get_invocation_state_keys_budgeted(invocation_id, budget)
-            .await?)
+        Ok(snapshot.get_er_state_keys_budgeted(owner, budget).await?)
     }
 
     async fn read_er_signal_budgeted(
@@ -386,19 +385,17 @@ impl InvocationReaderTransaction for InvokerStorageReaderTransaction<'_> {
         Ok(Some((input.headers, input.payload, lease)))
     }
 
-    fn read_er_invocation_state_budgeted<'a>(
+    fn read_er_state_budgeted<'a>(
         &'a mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         eager_state_config: &StatePreloadPolicy,
         budget: ClaimedMemoryPool<'a>,
     ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error> {
         Ok(match eager_state_config {
             StatePreloadPolicy::All => {
-                let stream = self.snapshot.get_all_invocation_state_budgeted(
-                    invocation_id,
-                    budget,
-                    self.executor,
-                )?;
+                let stream =
+                    self.snapshot
+                        .get_all_er_state_budgeted(owner, budget, self.executor)?;
                 EagerState::new_complete(Box::pin(PinnableMapErr::new(
                     stream,
                     InvokerStorageReaderError::from,
@@ -406,8 +403,8 @@ impl InvocationReaderTransaction for InvokerStorageReaderTransaction<'_> {
             }
             // Only the whitelisted keys, via point reads: the result is partial.
             StatePreloadPolicy::Partial(eager_keys) => {
-                let stream = self.snapshot.get_invocation_states_budgeted(
-                    invocation_id,
+                let stream = self.snapshot.get_er_states_budgeted(
+                    owner,
                     eager_keys.as_ref(),
                     budget,
                     self.executor,
@@ -433,7 +430,7 @@ mod tests {
     use restate_rocksdb::RocksDbManager;
     use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
     use restate_storage_api::Transaction;
-    use restate_storage_api::explicit_recovery_table::WriteExplicitRecoveryTable;
+    use restate_storage_api::explicit_recovery_table::{ErStateOwner, WriteExplicitRecoveryTable};
     use restate_storage_api::invocation_status_table::{
         ExplicitRecoveryStatus, InFlightInvocationMetadata, InvocationStatus,
         WriteInvocationStatusTable,
@@ -500,9 +497,13 @@ mod tests {
         .unwrap();
         txn.put_user_state(&service_id, &a, Bytes::from_static(b"object"))
             .unwrap();
-        txn.put_invocation_state(&invocation_id, &a, &Bytes::from_static(b"1"))
+        let user = ErStateOwner::UserInvocation(invocation_id);
+        let system_object = ErStateOwner::SystemObject(service_id.clone());
+        txn.put_er_state(&user, &a, &Bytes::from_static(b"1"))
             .unwrap();
-        txn.put_invocation_state(&invocation_id, &b, &Bytes::from_static(b"2"))
+        txn.put_er_state(&user, &b, &Bytes::from_static(b"2"))
+            .unwrap();
+        txn.put_er_state(&system_object, &b, &Bytes::from_static(b"db"))
             .unwrap();
         txn.put_signal(&invocation_id, "approval", 0, &SignalResult::Void)
             .unwrap();
@@ -544,11 +545,7 @@ mod tests {
 
             // The whole invocation state: complete, with a lease for each entry.
             let state = txn
-                .read_er_invocation_state_budgeted(
-                    &invocation_id,
-                    &StatePreloadPolicy::All,
-                    budget.claim().await,
-                )
+                .read_er_state_budgeted(&user, &StatePreloadPolicy::All, budget.claim().await)
                 .unwrap();
             assert!(!state.is_partial());
             let entries: Vec<_> = state.into_inner().try_collect().await.unwrap();
@@ -570,7 +567,7 @@ mod tests {
                 ByteString::from_static("zzz"),
             ]);
             let state = txn
-                .read_er_invocation_state_budgeted(&invocation_id, &whitelist, budget.claim().await)
+                .read_er_state_budgeted(&user, &whitelist, budget.claim().await)
                 .unwrap();
             assert!(state.is_partial());
             let entries: Vec<_> = state.into_inner().try_collect().await.unwrap();
@@ -580,6 +577,25 @@ mod tests {
                     .map(|(k, v, _)| (k.clone(), v.clone()))
                     .collect::<Vec<_>>(),
                 vec![(b.clone(), Bytes::from_static(b"2"))]
+            );
+            drop(entries);
+
+            // The object's system state is apart from its user state and from the invocation's.
+            let state = txn
+                .read_er_state_budgeted(
+                    &system_object,
+                    &StatePreloadPolicy::All,
+                    budget.claim().await,
+                )
+                .unwrap();
+            assert!(!state.is_partial());
+            let entries: Vec<_> = state.into_inner().try_collect().await.unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|(k, v, _)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>(),
+                vec![(b.clone(), Bytes::from_static(b"db"))]
             );
         }
 
@@ -592,33 +608,35 @@ mod tests {
         assert_eq!(keys, vec![a.clone()]);
         assert!(lease.size() > 0);
         let (keys, lease) = reader
-            .read_er_invocation_state_keys_budgeted(&invocation_id, &mut budget)
+            .read_er_state_keys_budgeted(&user, &mut budget)
             .await
             .unwrap();
-        assert_eq!(keys, vec![a, b]);
+        assert_eq!(keys, vec![a, b.clone()]);
         assert!(lease.size() > 0);
+        let (keys, _lease) = reader
+            .read_er_state_keys_budgeted(&system_object, &mut budget)
+            .await
+            .unwrap();
+        assert_eq!(keys, vec![b]);
         let (value, lease) = reader
-            .read_er_invocation_state_entry_budgeted(
-                &invocation_id,
-                &ByteString::from_static("b"),
-                &mut budget,
-            )
+            .read_er_state_entry_budgeted(&user, &ByteString::from_static("b"), &mut budget)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(value, Bytes::from_static(b"2"));
         assert_eq!(lease.size(), 2);
-        assert!(
-            reader
-                .read_er_invocation_state_entry_budgeted(
-                    &invocation_id,
-                    &ByteString::from_static("zzz"),
-                    &mut budget,
-                )
-                .await
-                .unwrap()
-                .is_none()
-        );
+        for (owner, key) in [
+            (&user, "zzz"),
+            (&ErStateOwner::SystemInvocation(invocation_id), "b"),
+        ] {
+            assert!(
+                reader
+                    .read_er_state_entry_budgeted(owner, &ByteString::from_static(key), &mut budget)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let (signal, _lease) = reader
             .read_er_signal_budgeted(&invocation_id, "approval", 0, &mut budget)
             .await

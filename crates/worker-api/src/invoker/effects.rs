@@ -15,15 +15,16 @@ use bytes::Bytes;
 use bytestring::ByteString;
 
 use restate_clock::RoughTimestamp;
+use restate_storage_api::explicit_recovery_table::ErStateOwner;
 use restate_storage_api::vqueue_table::scheduler::YieldReason;
 use restate_types::deployment::PinnedDeployment;
 use restate_types::errors::InvocationError;
-use restate_types::identifiers::{DeploymentId, InvocationId};
+use restate_types::identifiers::{DeploymentId, InvocationId, ServiceId};
 use restate_types::invocation::{FencingToken, ResponseResult};
 use restate_types::journal::EntryIndex;
 use restate_types::journal::enriched::EnrichedRawEntry;
-use restate_types::journal_events::RecordLevel;
 use restate_types::journal_events::raw::RawEvent;
+use restate_types::journal_events::{RecordLevel, RecordedScope};
 use restate_types::journal_v2::CommandIndex;
 use restate_types::journal_v2::raw::RawEntry;
 use restate_types::journal_v2::{self, CallRequest, SignalResult, UnresolvedFuture};
@@ -201,11 +202,68 @@ impl EffectKind {
 
 // -- What the effects of the explicit recovery protocol family carry.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The scope of a state key: whose state it is (the object's or the invocation's), and who it is
+/// for (user code, or the SDK itself). The same key in two scopes names two values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ErStateScope {
-    Object,
-    Invocation,
+    /// The object's state for user code: the user state of the object, the one the durable
+    /// execution protocol, the admin API and the `state` table see.
+    UserObject,
+    /// The object's state for the SDK: its embedded database, or anything else it keeps.
+    SystemObject,
+    /// The invocation's state for user code.
+    UserInvocation,
+    /// The invocation's state for the SDK.
+    SystemInvocation,
+}
+
+impl ErStateScope {
+    /// Whether the scope is the object's state: it exists only when the target has a key, and
+    /// only exclusive handlers write it.
+    pub fn is_object(self) -> bool {
+        matches!(self, Self::UserObject | Self::SystemObject)
+    }
+
+    /// Where the state of this scope is kept for `invocation_id`. `object` gives the object of
+    /// its target, if the target has a key: only the object scopes ask for it. `None` for the
+    /// object's state of a target without a key.
+    pub fn location(
+        self,
+        invocation_id: InvocationId,
+        object: impl FnOnce() -> Option<ServiceId>,
+    ) -> Option<ErStateLocation> {
+        Some(match self {
+            Self::UserObject => ErStateLocation::UserObject(object()?),
+            Self::SystemObject => ErStateLocation::Er(ErStateOwner::SystemObject(object()?)),
+            Self::UserInvocation => {
+                ErStateLocation::Er(ErStateOwner::UserInvocation(invocation_id))
+            }
+            Self::SystemInvocation => {
+                ErStateLocation::Er(ErStateOwner::SystemInvocation(invocation_id))
+            }
+        })
+    }
+}
+
+/// Where the state of a scope is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErStateLocation {
+    /// The object's user state: the object's state, in the state table.
+    UserObject(ServiceId),
+    /// Every other scope, in the explicit recovery table.
+    Er(ErStateOwner),
+}
+
+impl From<ErStateScope> for RecordedScope {
+    fn from(scope: ErStateScope) -> Self {
+        match scope {
+            ErStateScope::UserObject => RecordedScope::UserObject,
+            ErStateScope::SystemObject => RecordedScope::SystemObject,
+            ErStateScope::UserInvocation => RecordedScope::UserInvocation,
+            ErStateScope::SystemInvocation => RecordedScope::SystemInvocation,
+        }
+    }
 }
 
 /// An action of an attempt: what the partition processor applies, and what the journal of the

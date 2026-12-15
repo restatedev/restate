@@ -651,16 +651,20 @@ mod pb {
     impl From<event::RecordedScope> for RecordedScope {
         fn from(s: event::RecordedScope) -> Self {
             match s {
-                event::RecordedScope::Object => RecordedScope::Object,
-                event::RecordedScope::Invocation => RecordedScope::Invocation,
+                event::RecordedScope::UserObject => RecordedScope::UserObject,
+                event::RecordedScope::SystemObject => RecordedScope::SystemObject,
+                event::RecordedScope::UserInvocation => RecordedScope::UserInvocation,
+                event::RecordedScope::SystemInvocation => RecordedScope::SystemInvocation,
             }
         }
     }
 
     fn scope(s: i32) -> anyhow::Result<event::RecordedScope> {
         match RecordedScope::try_from(s).context("unrecognized state scope")? {
-            RecordedScope::Object => Ok(event::RecordedScope::Object),
-            RecordedScope::Invocation => Ok(event::RecordedScope::Invocation),
+            RecordedScope::UserObject => Ok(event::RecordedScope::UserObject),
+            RecordedScope::SystemObject => Ok(event::RecordedScope::SystemObject),
+            RecordedScope::UserInvocation => Ok(event::RecordedScope::UserInvocation),
+            RecordedScope::SystemInvocation => Ok(event::RecordedScope::SystemInvocation),
             RecordedScope::Unspecified => anyhow::bail!("unspecified state scope"),
         }
     }
@@ -1170,14 +1174,14 @@ mod tests {
         let group = RecordedAction::AtomicGroup {
             members: vec![
                 RecordedAction::SetState {
-                    scope: RecordedScope::Object,
+                    scope: RecordedScope::UserObject,
                     key: "k".to_owned(),
                     value: Payload::new(RecordLevel::Full, Bytes::from_static(b"{\"a\":1}")),
                     name: String::new(),
                     parent_span_id: Some(3),
                 },
                 RecordedAction::SetState {
-                    scope: RecordedScope::Invocation,
+                    scope: RecordedScope::SystemObject,
                     key: "page".to_owned(),
                     value: Payload::new(RecordLevel::Full, Bytes::from_static(&[0xff, 0x00])),
                     name: String::new(),
@@ -1216,12 +1220,12 @@ mod tests {
                 "ty": "ActionRecorded", "attempt": 1, "kind": "AtomicGroup", "name": "commit",
                 "members": [
                     {
-                        "kind": "SetState", "scope": "object", "key": "k", "name": "",
+                        "kind": "SetState", "scope": "user_object", "key": "k", "name": "",
                         "parent_span_id": 3,
                         "value": {"level": "full", "payload": {"text": "{\"a\":1}"}}
                     },
                     {
-                        "kind": "SetState", "scope": "invocation", "key": "page", "name": "",
+                        "kind": "SetState", "scope": "system_object", "key": "page", "name": "",
                         "value": {"level": "full", "payload": {"base64": "/wA="}}
                     },
                     {
@@ -1243,13 +1247,13 @@ mod tests {
         );
         for action in [
             RecordedAction::ClearState {
-                scope: RecordedScope::Object,
+                scope: RecordedScope::UserObject,
                 key: "k".to_owned(),
                 name: String::new(),
                 parent_span_id: None,
             },
             RecordedAction::ClearAllState {
-                scope: RecordedScope::Invocation,
+                scope: RecordedScope::SystemInvocation,
                 name: String::new(),
                 parent_span_id: None,
             },
@@ -1265,14 +1269,14 @@ mod tests {
                 parent_span_id: None,
             },
             RecordedAction::GetState {
-                scope: RecordedScope::Object,
+                scope: RecordedScope::UserObject,
                 key: "k".to_owned(),
                 result_id: 5,
                 name: String::new(),
                 parent_span_id: None,
             },
             RecordedAction::GetStateKeys {
-                scope: RecordedScope::Object,
+                scope: RecordedScope::UserObject,
                 result_id: 6,
                 name: String::new(),
                 parent_span_id: None,

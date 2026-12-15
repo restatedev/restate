@@ -18,6 +18,7 @@ use futures::Stream;
 use restate_memory::{
     ClaimedMemoryPool, LocalMemoryLease, LocalMemoryPool, OutOfMemory, PinnableMemoryStream,
 };
+use restate_storage_api::explicit_recovery_table::ErStateOwner;
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{DeploymentId, EntryIndex, InvocationId, ServiceId};
 use restate_types::invocation::{Header, ServiceInvocationSpanContext};
@@ -153,27 +154,28 @@ pub trait InvocationReader {
 
     // -- Explicit recovery protocol family: reads of the latest committed state, made while an
     // attempt runs. Budget-gated like the reads above: a [`LocalMemoryLease`] is acquired from
-    // `budget` for the size of what is read *before* it is copied, and returned with it. A point
-    // read of object state is [`Self::read_state_entry_budgeted`].
+    // `budget` for the size of what is read *before* it is copied, and returned with it. The
+    // object's user state is the object's state: a point read of it is
+    // [`Self::read_state_entry_budgeted`]. The other scopes are read by their [`ErStateOwner`].
 
-    /// One lease for all the keys.
+    /// The keys of the object's user state. One lease for all the keys.
     fn read_er_object_state_keys_budgeted(
         &mut self,
         service_id: &ServiceId,
         budget: &mut LocalMemoryPool,
     ) -> impl Future<Output = Result<(Vec<Bytes>, LocalMemoryLease), Self::Error>> + Send;
 
-    fn read_er_invocation_state_entry_budgeted(
+    fn read_er_state_entry_budgeted(
         &mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         key: &ByteString,
         budget: &mut LocalMemoryPool,
     ) -> impl Future<Output = Result<Option<(Bytes, LocalMemoryLease)>, Self::Error>> + Send;
 
     /// One lease for all the keys.
-    fn read_er_invocation_state_keys_budgeted(
+    fn read_er_state_keys_budgeted(
         &mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         budget: &mut LocalMemoryPool,
     ) -> impl Future<Output = Result<(Vec<Bytes>, LocalMemoryLease), Self::Error>> + Send;
 
@@ -242,8 +244,8 @@ pub trait InvocationReaderTransaction {
         budget: ClaimedMemoryPool<'a>,
     ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error>;
 
-    // -- Explicit recovery protocol family: the snapshot an attempt starts from. The object state
-    // to preload is read with [`Self::read_state_budgeted`].
+    // -- Explicit recovery protocol family: the snapshot an attempt starts from. The object's user
+    // state to preload is read with [`Self::read_state_budgeted`].
 
     /// `None` unless the invocation is `Invoked` and on the explicit recovery family.
     fn read_er_metadata(
@@ -259,11 +261,11 @@ pub trait InvocationReaderTransaction {
         budget: &mut LocalMemoryPool,
     ) -> impl Future<Output = Result<Option<ErInput>, Self::Error>> + Send;
 
-    /// Budget-gated loading stream of the invocation state to preload. Like
-    /// [`Self::read_state_budgeted`], for the state of the invocation's own scope.
-    fn read_er_invocation_state_budgeted<'a>(
+    /// Budget-gated loading stream of the owner's state to preload. Like
+    /// [`Self::read_state_budgeted`], for the scopes other than the object's user state.
+    fn read_er_state_budgeted<'a>(
         &'a mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         eager_state_config: &StatePreloadPolicy,
         budget: ClaimedMemoryPool<'a>,
     ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error>;

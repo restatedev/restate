@@ -185,8 +185,10 @@ pub enum RecordLevel {
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum RecordedScope {
-    Object,
-    Invocation,
+    UserObject,
+    SystemObject,
+    UserInvocation,
+    SystemInvocation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

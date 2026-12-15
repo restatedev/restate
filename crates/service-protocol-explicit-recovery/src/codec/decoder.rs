@@ -117,11 +117,12 @@ mod tests {
                 next_result_id: 17,
                 cancelled: true,
                 state_map: vec![proto::start_message::StateEntry {
-                    scope: proto::StateScope::Invocation.into(),
+                    scope: proto::StateScope::SystemInvocation.into(),
                     key: Bytes::from_static(b"k"),
                     value: Some(value("v")),
                 }],
-                is_object_scope_partial_state: true,
+                is_user_object_scope_partial_state: true,
+                is_system_object_scope_partial_state: true,
                 ..Default::default()
             }
             .into(),
@@ -140,7 +141,7 @@ mod tests {
                     action: Some(
                         proto::atomic_group_action_message::action::Action::SetState(
                             proto::SetStateActionMessage {
-                                scope: proto::StateScope::Object.into(),
+                                scope: proto::StateScope::UserObject.into(),
                                 key: Bytes::from_static(b"k"),
                                 value: Some(value("v")),
                                 result_id: 5,
@@ -213,7 +214,7 @@ mod tests {
     #[test]
     fn message_split_across_chunks() {
         let msg: Message = proto::SetStateActionMessage {
-            scope: proto::StateScope::Object.into(),
+            scope: proto::StateScope::UserObject.into(),
             key: Bytes::from_static(b"key"),
             value: Some(proto::Value {
                 content: Bytes::from_static(b"some value"),

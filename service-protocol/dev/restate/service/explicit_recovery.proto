@@ -107,12 +107,12 @@ message StartMessage {
   // State keys of any scope.
   // protolint:disable:next REPEATED_FIELD_NAMES_PLURALIZED
   repeated StateEntry state_map = 24;
-  // False: state_map holds every key of the object scope that has a value.
-  // True: other keys of that scope may exist.
-  bool is_object_scope_partial_state = 25;
-  // False: state_map holds every key of the invocation scope that has a
-  // value. True: other keys of that scope may exist.
-  bool is_invocation_scope_partial_state = 26;
+  // One flag per scope. False: state_map holds every key of that scope that
+  // has a value. True: other keys of that scope may exist.
+  bool is_user_object_scope_partial_state = 25;
+  bool is_system_object_scope_partial_state = 26;
+  bool is_user_invocation_scope_partial_state = 27;
+  bool is_system_invocation_scope_partial_state = 28;
 
   // -- The runtime serving this attempt.
 
@@ -246,17 +246,25 @@ enum RecordLevel {
 // in two scopes names two values. In a message that holds a state key, the
 // scope is field 1 and the key is field 2. A state action without a key is
 // about one whole scope. The key is valid UTF-8.
+//
+// A scope says whose state it is, the object's or the invocation's, and who
+// it is for: user code, or the SDK itself. User state is what user code reads
+// and writes through the SDK's state API. System state belongs to the SDK:
+// an embedded database, or anything else it keeps for itself. The runtime
+// treats the two alike, and keeps them apart.
 
-// The scope of a state key: whose state it is.
+// The scope of a state key.
 enum StateScope {
   // Not a scope: an action that carries it violates the protocol.
   STATE_SCOPE_UNSPECIFIED = 0;
   // The state of the object the invocation targets. Every invocation of that
   // object sees it, and it outlives them. Only when the target has a key.
-  OBJECT = 1;
+  USER_OBJECT = 1;
+  SYSTEM_OBJECT = 2;
   // The state of the invocation. Only this invocation sees it, in every one
   // of its attempts, and it ends with the invocation.
-  INVOCATION = 2;
+  USER_INVOCATION = 3;
+  SYSTEM_INVOCATION = 4;
 }
 
 // Type: 0x0410
@@ -330,7 +338,7 @@ message ClearStateActionMessage {
 }
 
 // Type: 0x0414
-// Clears every key of a state scope. The other scope is not touched.
+// Clears every key of a state scope. The other scopes are not touched.
 message ClearAllStateActionMessage {
   StateScope scope = 1;
 

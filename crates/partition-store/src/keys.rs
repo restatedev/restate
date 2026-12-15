@@ -304,6 +304,8 @@ pub enum KeyKind {
 
     /// Invocation state and signals of invocations on the explicit recovery protocol family.
     ExplicitRecovery,
+    /// The system state of objects on the explicit recovery protocol family.
+    ExplicitRecoveryObject,
 }
 
 impl KeyKind {
@@ -381,6 +383,8 @@ impl KeyKind {
 
             // Invocation state and signals of the explicit recovery protocol family.
             KeyKind::ExplicitRecovery => b"eR",
+            // The system state of objects of the explicit recovery protocol family.
+            KeyKind::ExplicitRecoveryObject => b"eO",
         }
     }
 
@@ -430,6 +434,7 @@ impl KeyKind {
             b"zS" => Some(KeyKind::LegacyStats),
             b"rg" => Some(KeyKind::Registry),
             b"eR" => Some(KeyKind::ExplicitRecovery),
+            b"eO" => Some(KeyKind::ExplicitRecoveryObject),
             _ => None,
         }
     }

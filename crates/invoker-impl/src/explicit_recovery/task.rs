@@ -35,7 +35,9 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, instrument, trace};
 
-use restate_memory::{LendableMemoryPool, LocalMemoryLease, LocalMemoryPool, NonZeroByteCount};
+use restate_memory::{
+    LendableMemoryPool, LocalMemoryLease, LocalMemoryPool, NonZeroByteCount, PinnableMemoryStream,
+};
 use restate_service_client::{Endpoint, Method, Parts, Request, ServiceClient};
 use restate_service_protocol_explicit_recovery::codec::{Decoder, Message, encode};
 use restate_service_protocol_explicit_recovery::proto::{
@@ -55,10 +57,11 @@ use restate_types::schema::invocation_target::{
 };
 use restate_types::service_protocol::ProtocolFamily;
 use restate_util_string::ReString;
-use restate_worker_api::invoker::ErStateScope;
 use restate_worker_api::invoker::invocation_reader::{
-    ErAttemptMetadata, InvocationReader, InvocationReaderTransaction,
+    EagerState, ErAttemptMetadata, InvocationReader, InvocationReaderError,
+    InvocationReaderTransaction,
 };
+use restate_worker_api::invoker::{ErStateLocation, ErStateOwner, ErStateScope};
 
 use super::actions::{
     ActionContext, Classified, Read, from_response_result, from_signal_result, recorded_signal,
@@ -399,8 +402,8 @@ where
     where
         Txn: InvocationReaderTransaction,
     {
-        // The input and the preloaded state: invocation scope first, then object scope, in one
-        // size limit. Each read takes its memory from the budget before it copies anything.
+        // The input, then the preloaded state. Each read takes its memory from the budget before
+        // it copies anything.
         let (headers, input, mut start_lease) = match &self.query {
             Some(input) => (
                 Vec::new(),
@@ -413,58 +416,60 @@ where
                 .map_err(InvokerError::from_journal_reader)?
                 .ok_or(InvokerError::ErMissingInput)?,
         };
-        let limit = self.eager_state_size_limit.min(self.message_size_limit);
-        let entry = |scope: StateScope| {
-            move |(key, value): (Bytes, Bytes)| start_message::StateEntry {
-                scope: scope.into(),
-                key,
-                value: Some(proto::Value { content: value }),
-            }
-        };
-        let invocation_state = if self.query.is_none()
-            && limit > 0
-            && options.invocation_state_preload_policy.preload_any_state()
-        {
-            Some(
-                txn.read_er_invocation_state_budgeted(
-                    &self.invocation_id,
-                    &options.invocation_state_preload_policy,
-                    budget.claim().await,
-                )
-                .map_err(InvokerError::from_state_reader)?,
-            )
-        } else {
-            None
-        };
-        let (invocation_partial, mut state_map, lease) =
-            collect_eager_state(invocation_state, limit, entry(StateScope::Invocation)).await?;
-        merge(&mut start_lease, lease);
-        let used: usize = state_map
-            .iter()
-            .map(|e| e.key.len() + e.value.as_ref().map_or(0, |v| v.content.len()))
-            .sum();
+        // The state to preload, in one size limit: the invocation's scopes first, then the
+        // object's, the system scope before the user one in each. A query runs with an
+        // invocation id of its own: it has no invocation state. D59: no key, no object state.
+        let mut preload = Preload::new(self.eager_state_size_limit.min(self.message_size_limit));
+        let invocation_policy = &options.invocation_state_preload_policy;
+        let object_policy = &options.state_preload_policy;
         let service_id = self.invocation_target.as_keyed_service_id();
-        let object_limit = limit.saturating_sub(used);
-        // D59: no key, no object state.
-        let object_state = if let Some(service_id) = &service_id
-            && object_limit > 0
-            && options.state_preload_policy.preload_any_state()
+        let mut er_scopes = Vec::with_capacity(3);
+        if self.query.is_none() {
+            er_scopes.extend([
+                (
+                    StateScope::SystemInvocation,
+                    ErStateOwner::SystemInvocation(self.invocation_id),
+                    invocation_policy,
+                ),
+                (
+                    StateScope::UserInvocation,
+                    ErStateOwner::UserInvocation(self.invocation_id),
+                    invocation_policy,
+                ),
+            ]);
+        }
+        if let Some(service_id) = &service_id {
+            er_scopes.push((
+                StateScope::SystemObject,
+                ErStateOwner::SystemObject(service_id.clone()),
+                object_policy,
+            ));
+        }
+        for (scope, owner, policy) in er_scopes {
+            let state = if preload.remaining > 0 && policy.preload_any_state() {
+                Some(
+                    txn.read_er_state_budgeted(&owner, policy, budget.claim().await)
+                        .map_err(InvokerError::from_state_reader)?,
+                )
+            } else {
+                None
+            };
+            preload.add(scope, state, &mut start_lease).await?;
+        }
+        let state = if let Some(service_id) = &service_id
+            && preload.remaining > 0
+            && object_policy.preload_any_state()
         {
             Some(
-                txn.read_state_budgeted(
-                    service_id,
-                    &options.state_preload_policy,
-                    budget.claim().await,
-                )
-                .map_err(InvokerError::from_state_reader)?,
+                txn.read_state_budgeted(service_id, object_policy, budget.claim().await)
+                    .map_err(InvokerError::from_state_reader)?,
             )
         } else {
             None
         };
-        let (object_partial, object_entries, lease) =
-            collect_eager_state(object_state, object_limit, entry(StateScope::Object)).await?;
-        merge(&mut start_lease, lease);
-        state_map.extend(object_entries);
+        preload
+            .add(StateScope::UserObject, state, &mut start_lease)
+            .await?;
         drop(txn);
 
         // Nothing lends the budget after the start. Give back what the start took in excess.
@@ -493,9 +498,12 @@ where
             attempt: self.attempt,
             next_result_id: metadata.next_result_id.get(),
             cancelled: metadata.cancelled,
-            state_map,
-            is_object_scope_partial_state: object_partial,
-            is_invocation_scope_partial_state: invocation_partial,
+            is_user_object_scope_partial_state: preload.is_partial(StateScope::UserObject),
+            is_system_object_scope_partial_state: preload.is_partial(StateScope::SystemObject),
+            is_user_invocation_scope_partial_state: preload.is_partial(StateScope::UserInvocation),
+            is_system_invocation_scope_partial_state: preload
+                .is_partial(StateScope::SystemInvocation),
+            state_map: preload.state_map,
             features: vec![],
         };
 
@@ -967,6 +975,61 @@ fn merge(into: &mut LocalMemoryLease, lease: Option<LocalMemoryLease>) {
     }
 }
 
+/// The state the start message preloads, scope by scope, in one size limit.
+struct Preload {
+    state_map: Vec<start_message::StateEntry>,
+    /// What is left of the size limit.
+    remaining: usize,
+    /// By scope number: whether the scope is partial. A scope that was not read is.
+    partial: [bool; 5],
+}
+
+impl Preload {
+    fn new(limit: usize) -> Self {
+        Self {
+            state_map: Vec::new(),
+            remaining: limit,
+            partial: [true; 5],
+        }
+    }
+
+    /// Adds what `state` holds of `scope`, as far as the rest of the limit lets it, with the
+    /// memory it takes in `lease`.
+    async fn add<S, E>(
+        &mut self,
+        scope: StateScope,
+        state: Option<EagerState<S>>,
+        lease: &mut LocalMemoryLease,
+    ) -> Result<(), InvokerError>
+    where
+        S: PinnableMemoryStream<Item = Result<(Bytes, Bytes, LocalMemoryLease), E>> + Send,
+        E: InvocationReaderError,
+    {
+        let (partial, entries, entries_lease) =
+            collect_eager_state(state, self.remaining, |(key, value)| {
+                start_message::StateEntry {
+                    scope: scope.into(),
+                    key,
+                    value: Some(proto::Value { content: value }),
+                }
+            })
+            .await?;
+        merge(lease, entries_lease);
+        let used: usize = entries
+            .iter()
+            .map(|e| e.key.len() + e.value.as_ref().map_or(0, |v| v.content.len()))
+            .sum();
+        self.remaining = self.remaining.saturating_sub(used);
+        self.state_map.extend(entries);
+        self.partial[scope as usize] = partial;
+        Ok(())
+    }
+
+    fn is_partial(&self, scope: StateScope) -> bool {
+        self.partial[scope as usize]
+    }
+}
+
 /// Reads of the latest committed state, through the partition's storage. Each takes its memory
 /// from the attempt's budget.
 struct StoreReads<R> {
@@ -982,24 +1045,18 @@ impl<R: InvocationReader> ErReads for StoreReads<R> {
         scope: ErStateScope,
         key: &ByteString,
     ) -> Result<Option<(Bytes, LocalMemoryLease)>, InvokerError> {
-        match scope {
-            ErStateScope::Object => match &self.service_id {
-                Some(service_id) => {
-                    self.reader
-                        .read_state_entry_budgeted(service_id, key, &mut self.budget)
-                        .await
-                }
-                None => return Ok(None),
-            },
-            ErStateScope::Invocation => {
+        match scope.location(self.invocation_id, || self.service_id.clone()) {
+            Some(ErStateLocation::UserObject(service_id)) => {
                 self.reader
-                    .read_er_invocation_state_entry_budgeted(
-                        &self.invocation_id,
-                        key,
-                        &mut self.budget,
-                    )
+                    .read_state_entry_budgeted(&service_id, key, &mut self.budget)
                     .await
             }
+            Some(ErStateLocation::Er(owner)) => {
+                self.reader
+                    .read_er_state_entry_budgeted(&owner, key, &mut self.budget)
+                    .await
+            }
+            None => return Ok(None),
         }
         .map_err(InvokerError::from_state_reader)
     }
@@ -1008,20 +1065,18 @@ impl<R: InvocationReader> ErReads for StoreReads<R> {
         &mut self,
         scope: ErStateScope,
     ) -> Result<(Vec<Bytes>, LocalMemoryLease), InvokerError> {
-        match scope {
-            ErStateScope::Object => match &self.service_id {
-                Some(service_id) => {
-                    self.reader
-                        .read_er_object_state_keys_budgeted(service_id, &mut self.budget)
-                        .await
-                }
-                None => return Ok((vec![], self.budget.empty_lease())),
-            },
-            ErStateScope::Invocation => {
+        match scope.location(self.invocation_id, || self.service_id.clone()) {
+            Some(ErStateLocation::UserObject(service_id)) => {
                 self.reader
-                    .read_er_invocation_state_keys_budgeted(&self.invocation_id, &mut self.budget)
+                    .read_er_object_state_keys_budgeted(&service_id, &mut self.budget)
                     .await
             }
+            Some(ErStateLocation::Er(owner)) => {
+                self.reader
+                    .read_er_state_keys_budgeted(&owner, &mut self.budget)
+                    .await
+            }
+            None => return Ok((vec![], self.budget.empty_lease())),
         }
         .map_err(InvokerError::from_state_reader)
     }
@@ -1137,6 +1192,83 @@ mod tests {
     use crate::fair_channel;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn preload_shares_one_limit_and_flags_each_scope() {
+        let pool = LocalMemoryPool::unlimited();
+        // A complete scope with these entries, or `None` for a scope that is not read.
+        let state = |entries: Option<&[(&'static str, &'static str)]>| {
+            entries.map(|entries| {
+                let rows: Vec<Result<_, Infallible>> = entries
+                    .iter()
+                    .map(|(k, v)| {
+                        Ok((
+                            Bytes::from_static(k.as_bytes()),
+                            Bytes::from_static(v.as_bytes()),
+                            pool.empty_lease(),
+                        ))
+                    })
+                    .collect();
+                EagerState::new_complete(restate_memory::IgnorePinnableMemoryStream::new(
+                    futures::stream::iter(rows),
+                ))
+            })
+        };
+        let mut lease = pool.empty_lease();
+        let mut preload = Preload::new(10);
+
+        // 6 bytes fit, and the scope is complete.
+        preload
+            .add(
+                StateScope::SystemInvocation,
+                state(Some(&[("abc", "def")])),
+                &mut lease,
+            )
+            .await
+            .unwrap();
+        // Not read: partial.
+        preload
+            .add(StateScope::UserInvocation, state(None), &mut lease)
+            .await
+            .unwrap();
+        // 6 more bytes do not fit in the 4 left: cut, so partial.
+        preload
+            .add(
+                StateScope::SystemObject,
+                state(Some(&[("ghi", "jkl")])),
+                &mut lease,
+            )
+            .await
+            .unwrap();
+        // Empty and complete.
+        preload
+            .add(StateScope::UserObject, state(Some(&[])), &mut lease)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            [
+                StateScope::UserObject,
+                StateScope::SystemObject,
+                StateScope::UserInvocation,
+                StateScope::SystemInvocation
+            ]
+            .map(|scope| preload.is_partial(scope)),
+            [false, true, true, false]
+        );
+        assert_eq!(preload.remaining, 4);
+        assert_eq!(
+            preload
+                .state_map
+                .iter()
+                .map(|e| (e.scope, e.key.clone()))
+                .collect::<Vec<_>>(),
+            vec![(
+                StateScope::SystemInvocation as i32,
+                Bytes::from_static(b"abc")
+            )]
+        );
+    }
 
     /// The signals in storage, shared with the test.
     type Signals = Rc<RefCell<HashMap<(String, u32), SignalResult>>>;
@@ -1329,7 +1461,7 @@ mod tests {
 
     fn set_state(result_id: u32) -> proto::SetStateActionMessage {
         proto::SetStateActionMessage {
-            scope: proto::StateScope::Invocation.into(),
+            scope: proto::StateScope::UserInvocation.into(),
             key: Bytes::from_static(b"k"),
             value: Some(proto::Value {
                 content: Bytes::from_static(b"v"),
@@ -1459,7 +1591,7 @@ mod tests {
             h.send(set_state(2));
             assert!(matches!(h.effect().await, ErTaskEffect::Action(_)));
             h.send(proto::GetStateActionMessage {
-                scope: proto::StateScope::Invocation.into(),
+                scope: proto::StateScope::UserInvocation.into(),
                 key: Bytes::from_static(b"k"),
                 result_id: 3,
                 ..Default::default()

@@ -17,5 +17,6 @@ pub mod status_handle;
 pub use effects::*;
 pub use handle::*;
 pub use invocation_reader::{InvocationReaderError, JournalKind, JournalMetadata};
+pub use restate_storage_api::explicit_recovery_table::ErStateOwner;
 pub use restate_storage_api::vqueue_table::scheduler::YieldReason;
 pub use status_handle::{InvocationErrorReport, InvocationStatusReport};

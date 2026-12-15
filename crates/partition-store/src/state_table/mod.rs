@@ -19,6 +19,7 @@ mod binding;
 mod scan;
 
 pub use binding::{ScopedStateBinding, StateBinding};
+pub(crate) use scan::state_table;
 pub use scan::{ScopedStateTable, StateTable};
 
 use bytes::{Bytes, BytesMut};

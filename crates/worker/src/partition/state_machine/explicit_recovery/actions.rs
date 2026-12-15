@@ -35,7 +35,7 @@ use restate_types::journal_events::{
 };
 use restate_types::journal_v2::{BuiltInSignal, CallRequest, Signal, SignalId, SignalResult};
 use restate_wal_protocol::v2::commands;
-use restate_worker_api::invoker::{ErAction, ErStateScope};
+use restate_worker_api::invoker::{ErAction, ErStateLocation, ErStateScope};
 
 use crate::partition::processor::ProcessorContext;
 use crate::partition::state_machine::{Action, Error, StateMachineApplyContext};
@@ -120,7 +120,7 @@ fn recorded_action(action: &ErAction, awaited: &mut Awaited) -> Option<RecordedA
             parent_span_id,
             record,
         } => RecordedAction::SetState {
-            scope: recorded_scope(*scope),
+            scope: RecordedScope::from(*scope),
             key: key.to_string(),
             value: Payload::new((*record)?, value.clone()),
             name: name.clone(),
@@ -135,7 +135,7 @@ fn recorded_action(action: &ErAction, awaited: &mut Awaited) -> Option<RecordedA
         } => {
             (*record)?;
             RecordedAction::ClearState {
-                scope: recorded_scope(*scope),
+                scope: RecordedScope::from(*scope),
                 key: key.to_string(),
                 name: name.clone(),
                 parent_span_id: parent_span_id.map(NonZeroU32::get),
@@ -149,7 +149,7 @@ fn recorded_action(action: &ErAction, awaited: &mut Awaited) -> Option<RecordedA
         } => {
             (*record)?;
             RecordedAction::ClearAllState {
-                scope: recorded_scope(*scope),
+                scope: RecordedScope::from(*scope),
                 name: name.clone(),
                 parent_span_id: parent_span_id.map(NonZeroU32::get),
             }
@@ -251,13 +251,6 @@ fn recorded_action(action: &ErAction, awaited: &mut Awaited) -> Option<RecordedA
     })
 }
 
-fn recorded_scope(scope: ErStateScope) -> RecordedScope {
-    match scope {
-        ErStateScope::Object => RecordedScope::Object,
-        ErStateScope::Invocation => RecordedScope::Invocation,
-    }
-}
-
 /// What the journal of the attempt keeps, at `level`, of the result of a call or an attach.
 pub(super) fn recorded_result(level: RecordLevel, result: &ResponseResult) -> RecordedResult {
     match result {
@@ -276,47 +269,47 @@ where
     S: WriteExplicitRecoveryTable + WriteFsmTable + WriteOutboxTable + WriteStateTable,
     P: ProcessorContext,
 {
+    // Where a state action writes. `None`: object state of a target without a key, which the
+    // invoker refuses before it gets here.
+    let location = |scope: ErStateScope| {
+        let location = scope.location(*invocation_id, || {
+            metadata.invocation_target.as_keyed_service_id()
+        });
+        if location.is_none() {
+            warn!("Ignoring an object state write of a target without a key");
+        }
+        location
+    };
     match action {
         ErAction::SetState {
             scope, key, value, ..
-        } => match scope {
-            ErStateScope::Object => {
-                let Some(service_id) = metadata.invocation_target.as_keyed_service_id() else {
-                    warn!("Ignoring an object state write of a target without a key");
-                    return Ok(());
-                };
+        } => match location(scope) {
+            Some(ErStateLocation::UserObject(service_id)) => {
                 ctx.storage
                     .put_user_state(&service_id, key.as_bytes(), &value)?;
             }
-            ErStateScope::Invocation => {
-                ctx.storage
-                    .put_invocation_state(invocation_id, key.as_bytes(), &value)?;
+            Some(ErStateLocation::Er(owner)) => {
+                ctx.storage.put_er_state(&owner, key.as_bytes(), &value)?;
             }
+            None => {}
         },
-        ErAction::ClearState { scope, key, .. } => match scope {
-            ErStateScope::Object => {
-                let Some(service_id) = metadata.invocation_target.as_keyed_service_id() else {
-                    warn!("Ignoring an object state write of a target without a key");
-                    return Ok(());
-                };
+        ErAction::ClearState { scope, key, .. } => match location(scope) {
+            Some(ErStateLocation::UserObject(service_id)) => {
                 ctx.storage.delete_user_state(&service_id, key.as_bytes())?;
             }
-            ErStateScope::Invocation => {
-                ctx.storage
-                    .delete_invocation_state(invocation_id, key.as_bytes())?;
+            Some(ErStateLocation::Er(owner)) => {
+                ctx.storage.delete_er_state(&owner, key.as_bytes())?;
             }
+            None => {}
         },
-        ErAction::ClearAllState { scope, .. } => match scope {
-            ErStateScope::Object => {
-                let Some(service_id) = metadata.invocation_target.as_keyed_service_id() else {
-                    warn!("Ignoring an object state write of a target without a key");
-                    return Ok(());
-                };
+        ErAction::ClearAllState { scope, .. } => match location(scope) {
+            Some(ErStateLocation::UserObject(service_id)) => {
                 ctx.storage.delete_all_user_state(&service_id)?;
             }
-            ErStateScope::Invocation => {
-                ctx.storage.delete_all_invocation_state(invocation_id)?;
+            Some(ErStateLocation::Er(owner)) => {
+                ctx.storage.delete_all_er_state(&owner)?;
             }
+            None => {}
         },
         ErAction::Call {
             request,

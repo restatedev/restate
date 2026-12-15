@@ -136,13 +136,6 @@ macro_rules! display {
     };
 }
 
-fn recorded_scope(scope: ErStateScope) -> RecordedScope {
-    match scope {
-        ErStateScope::Object => RecordedScope::Object,
-        ErStateScope::Invocation => RecordedScope::Invocation,
-    }
-}
-
 /// What the journal of the attempt keeps of a signal, at `level`.
 pub(crate) fn recorded_signal(result: &SignalResult, level: RecordLevel) -> RecordedResult {
     match result {
@@ -240,8 +233,10 @@ fn content(value: Option<Value>) -> Bytes {
 
 fn scope_of(scope: i32) -> Result<ErStateScope, Violation> {
     match proto::StateScope::try_from(scope) {
-        Ok(proto::StateScope::Object) => Ok(ErStateScope::Object),
-        Ok(proto::StateScope::Invocation) => Ok(ErStateScope::Invocation),
+        Ok(proto::StateScope::UserObject) => Ok(ErStateScope::UserObject),
+        Ok(proto::StateScope::SystemObject) => Ok(ErStateScope::SystemObject),
+        Ok(proto::StateScope::UserInvocation) => Ok(ErStateScope::UserInvocation),
+        Ok(proto::StateScope::SystemInvocation) => Ok(ErStateScope::SystemInvocation),
         _ => Err(Violation::new(format!(
             "state scope {scope} is not a scope"
         ))),
@@ -275,7 +270,7 @@ struct Uninvokable {
 
 impl ActionContext<'_> {
     fn check_object_scope(&self, scope: ErStateScope, write: bool) -> Result<(), Violation> {
-        if scope != ErStateScope::Object {
+        if !scope.is_object() {
             return Ok(());
         }
         let ty = self.invocation_target.invocation_target_ty();
@@ -315,7 +310,7 @@ impl ActionContext<'_> {
                 let display = display!(m);
                 let event = display.level(false).map(|_| {
                     self.recorded(RecordedAction::GetState {
-                        scope: recorded_scope(scope),
+                        scope: RecordedScope::from(scope),
                         key: key.to_string(),
                         result_id,
                         parent_span_id: display.event_parent_span_id(),
@@ -340,7 +335,7 @@ impl ActionContext<'_> {
                 let display = display!(m);
                 let event = display.level(false).map(|_| {
                     self.recorded(RecordedAction::GetStateKeys {
-                        scope: recorded_scope(scope),
+                        scope: RecordedScope::from(scope),
                         result_id,
                         parent_span_id: display.event_parent_span_id(),
                         name: display.name,
@@ -931,6 +926,53 @@ mod tests {
     }
 
     #[test]
+    fn object_scopes_need_a_key_and_writes_an_exclusive_handler() {
+        let span_context = ServiceInvocationSpanContext::empty();
+        let resolver = MockInvocationTargetResolver::default();
+        let get_state = |scope: proto::StateScope| {
+            Message::GetStateAction(proto::GetStateActionMessage {
+                scope: scope.into(),
+                key: Bytes::from_static(b"k"),
+                result_id: 1,
+                ..Default::default()
+            })
+        };
+        let set_state = |scope| Message::SetStateAction(set_state(scope, 0));
+        let classify = |target: &InvocationTarget, message| {
+            ActionContext {
+                invocation_id: InvocationId::mock_generate(target),
+                invocation_target: target,
+                span_context: &span_context,
+                attempt: 1,
+            }
+            .classify(message, &mut AttemptState::new(1, false), &resolver)
+            .is_ok()
+        };
+
+        // A target without a key has invocation state, user and system, and no object state.
+        let service = InvocationTarget::mock_service();
+        for scope in [
+            proto::StateScope::UserInvocation,
+            proto::StateScope::SystemInvocation,
+        ] {
+            assert!(classify(&service, get_state(scope)));
+            assert!(classify(&service, set_state(scope)));
+        }
+        // A shared handler reads the object's state, user and system, and does not write it.
+        let shared =
+            InvocationTarget::virtual_object("obj", "key", "h", VirtualObjectHandlerType::Shared);
+        for scope in [
+            proto::StateScope::UserObject,
+            proto::StateScope::SystemObject,
+        ] {
+            assert!(!classify(&service, get_state(scope)));
+            assert!(!classify(&service, set_state(scope)));
+            assert!(classify(&shared, get_state(scope)));
+            assert!(!classify(&shared, set_state(scope)));
+        }
+    }
+
+    #[test]
     fn groups_calls_and_violations() {
         let target = InvocationTarget::mock_virtual_object();
         let span_context = ServiceInvocationSpanContext::empty();
@@ -979,10 +1021,10 @@ mod tests {
             .classify(
                 Message::AtomicGroupAction(group(
                     [
-                        GroupMember::SetState(set_state(proto::StateScope::Object, 5)),
+                        GroupMember::SetState(set_state(proto::StateScope::UserObject, 5)),
                         GroupMember::SetState(proto::SetStateActionMessage {
                             record: proto::RecordLevel::RecordNone.into(),
-                            ..set_state(proto::StateScope::Invocation, 0)
+                            ..set_state(proto::StateScope::SystemInvocation, 0)
                         }),
                         GroupMember::Call(call.clone()),
                     ],
@@ -1003,8 +1045,8 @@ mod tests {
         assert!(matches!(
             actions.as_slice(),
             [
-                ErAction::SetState { scope: ErStateScope::Object, key, record: Some(RecordLevel::Summary), .. },
-                ErAction::SetState { scope: ErStateScope::Invocation, record: None, .. },
+                ErAction::SetState { scope: ErStateScope::UserObject, key, record: Some(RecordLevel::Summary), .. },
+                ErAction::SetState { scope: ErStateScope::SystemInvocation, record: None, .. },
                 ErAction::Call { result_id, invocation_id_result_id, record: Some(RecordLevel::Full), .. },
             ] if key == "k"
                 && *result_id == NonZeroU32::new(7)
@@ -1103,7 +1145,7 @@ mod tests {
                             result_id: 15,
                             ..unknown
                         }),
-                        GroupMember::SetState(set_state(proto::StateScope::Object, 16)),
+                        GroupMember::SetState(set_state(proto::StateScope::UserObject, 16)),
                     ],
                     17,
                 )),
@@ -1122,16 +1164,20 @@ mod tests {
         );
         assert!(external.is_empty());
 
-        // Violations: an id out of order, a required id missing, an empty group, scope 0, a key
-        // that is not UTF-8.
+        // Violations: an id out of order, a required id missing, an empty group, scope 0, a scope
+        // this version does not define, a key that is not UTF-8.
         for message in [
-            Message::SetStateAction(set_state(proto::StateScope::Object, 11)),
+            Message::SetStateAction(set_state(proto::StateScope::UserObject, 11)),
             Message::FlushAction(proto::FlushActionMessage::default()),
             Message::AtomicGroupAction(proto::AtomicGroupActionMessage::default()),
             Message::SetStateAction(set_state(proto::StateScope::Unspecified, 0)),
             Message::SetStateAction(proto::SetStateActionMessage {
+                scope: 5,
+                ..set_state(proto::StateScope::UserObject, 0)
+            }),
+            Message::SetStateAction(proto::SetStateActionMessage {
                 key: Bytes::from_static(&[0xff]),
-                ..set_state(proto::StateScope::Object, 0)
+                ..set_state(proto::StateScope::UserObject, 0)
             }),
         ] {
             assert!(ctx.classify(message, &mut state, &resolver).is_err());
@@ -1178,7 +1224,7 @@ mod tests {
         assert!(matches!(
             ctx.classify(
                 Message::GetStateAction(proto::GetStateActionMessage {
-                    scope: proto::StateScope::Object.into(),
+                    scope: proto::StateScope::UserObject.into(),
                     key: Bytes::from_static(b"k"),
                     result_id: 22,
                     record: proto::RecordLevel::RecordSummary.into(),

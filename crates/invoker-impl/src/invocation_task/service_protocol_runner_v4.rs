@@ -1994,9 +1994,9 @@ mod tests {
             Ok(None)
         }
 
-        fn read_er_invocation_state_budgeted<'a>(
+        fn read_er_state_budgeted<'a>(
             &'a mut self,
-            _invocation_id: &InvocationId,
+            _owner: &restate_worker_api::invoker::ErStateOwner,
             _eager_state_config: &StatePreloadPolicy,
             _budget: ClaimedMemoryPool<'a>,
         ) -> Result<EagerState<Self::LocalMemoryPooledStateStream<'a>>, Self::Error> {

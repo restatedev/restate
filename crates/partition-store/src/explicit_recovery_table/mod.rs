@@ -8,12 +8,14 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! The explicit recovery table: the invocation state and the signals of invocations on the
-//! explicit recovery protocol family.
+//! The explicit recovery table: the state and the signals of invocations on the explicit recovery
+//! protocol family, and the system state of their objects.
 //!
-//! Every key starts with (partition key, invocation uuid), so one prefix holds everything of an
-//! invocation and one prefix scan drops it. A `kind` byte follows: 0 for invocation state, 1 for
-//! signals. The key layout and the `b"eR"` key kind never change.
+//! Every key of an invocation starts with (partition key, invocation uuid), so one prefix holds
+//! everything of an invocation and one prefix scan drops it. A `kind` byte follows: 0 for its user
+//! state, 1 for its signals, 2 for its system state. The system state of an object has a key kind
+//! of its own, `b"eO"`, and is keyed like the object's user state. The key layouts and the key
+//! kinds never change.
 
 use bytes::{Bytes, BytesMut};
 use bytestring::ByteString;
@@ -26,25 +28,33 @@ use restate_memory::{
 };
 use restate_rocksdb::RocksDbReadPerfGuard;
 use restate_storage_api::explicit_recovery_table::{
-    ReadExplicitRecoveryTable, StoredSignal, WriteExplicitRecoveryTable,
+    ErStateOwner, ReadExplicitRecoveryTable, StoredSignal, WriteExplicitRecoveryTable,
 };
 use restate_storage_api::protobuf_types::{PartitionStoreProtobufValue, ProtobufStorageWrapper};
 use restate_storage_api::{BudgetedReadError, Result, StorageError};
-use restate_types::identifiers::{InvocationId, InvocationUuid, PartitionKey, WithPartitionKey};
+use restate_types::Scope;
+use restate_types::identifiers::{
+    InvocationId, InvocationUuid, PartitionKey, ServiceId, WithPartitionKey,
+};
 use restate_types::journal_v2::SignalResult;
 use restate_types::storage::StorageCodec;
 
 use crate::TableKind::ExplicitRecovery;
 use crate::budgeted_reads::{MAX_INLINE_ROWS, budgeted_get, budgeted_keys};
-use crate::keys::{DecodeTableKey, EncodeTableKey, KeyKind, define_table_key};
+use crate::keys::codecs::{DelimitedBytesCodec, OptionalScopeCodec};
+use crate::keys::{
+    DecodeTableKey, EncodeTableKey, EncodeTableKeyPrefix, KeyKind, OptionalScope, define_table_key,
+};
 use crate::offloaded_reads::OffloadedRead;
+use crate::scan::PhysicalScan;
 use crate::{
     PartitionStore, PartitionStoreSnapshot, PartitionStoreTransaction, StorageAccess, StorageRead,
     TableScan, TableScanIterationDecision,
 };
 
-const STATE_KIND: u8 = 0;
+const USER_STATE_KIND: u8 = 0;
 const SIGNAL_KIND: u8 = 1;
+const SYSTEM_STATE_KIND: u8 = 2;
 
 define_table_key!(
     ExplicitRecovery,
@@ -70,26 +80,112 @@ define_table_key!(
     )
 );
 
-fn state_key(invocation_id: &InvocationId, key: &Bytes) -> ErStateKey {
-    ErStateKey {
-        partition_key: invocation_id.partition_key(),
-        invocation_uuid: invocation_id.invocation_uuid(),
-        kind: STATE_KIND,
-        state_key: key.clone(),
-    }
-}
+define_table_key!(
+    ExplicitRecovery,
+    KeyKind::ExplicitRecoveryObject,
+    ErObjectStateKey(
+        partition_key: PartitionKey,
+        scope: Option<Scope> => OptionalScope,
+        service_name: ByteString,
+        service_key: ByteString,
+        state_key: Bytes,
+    )
+);
 
-/// The prefix of the keys of the invocation state.
-fn state_prefix(invocation_id: &InvocationId) -> ErStateKeyBuilder {
+crate::state_table::state_table!(
+    /// The system state of objects, for queries. Keyed like scoped user state.
+    ErObjectStateTable,
+    ErObjectStateKey,
+    |_: &crate::table::ReadMetadata<'_>| true,
+    fields [
+        "scope": OptionalScopeCodec,
+        "service_name": DelimitedBytesCodec,
+        "service_key": DelimitedBytesCodec,
+        "key": DelimitedBytesCodec,
+    ]
+);
+
+fn invocation_state_prefix(invocation_id: &InvocationId, kind: u8) -> ErStateKeyBuilder {
     ErStateKey::builder()
         .partition_key(invocation_id.partition_key())
         .invocation_uuid(invocation_id.invocation_uuid())
-        .kind(STATE_KIND)
+        .kind(kind)
 }
 
-/// The state key of a stored key of the invocation state.
-fn decode_state_key(mut key: &[u8]) -> Result<Bytes> {
+fn object_state_prefix(service_id: &ServiceId) -> ErObjectStateKeyBuilder {
+    ErObjectStateKey::builder()
+        .partition_key(service_id.partition_key())
+        .scope(service_id.scope.clone())
+        .service_name(service_id.service_name.clone())
+        .service_key(service_id.key.clone())
+}
+
+fn decode_invocation_state_key(mut key: &[u8]) -> Result<Bytes> {
     Ok(ErStateKey::deserialize_from(&mut key)?.state_key)
+}
+
+fn decode_object_state_key(mut key: &[u8]) -> Result<Bytes> {
+    Ok(ErObjectStateKey::deserialize_from(&mut key)?.state_key)
+}
+
+/// Runs `$body` with `$key` bound to the stored key of `$state_key` in the owner's state.
+macro_rules! with_state_key {
+    ($owner:expr, $state_key:expr, |$key:ident| $body:expr) => {
+        match $owner {
+            ErStateOwner::UserInvocation(invocation_id) => {
+                let $key = ErStateKey {
+                    partition_key: invocation_id.partition_key(),
+                    invocation_uuid: invocation_id.invocation_uuid(),
+                    kind: USER_STATE_KIND,
+                    state_key: $state_key.clone(),
+                };
+                $body
+            }
+            ErStateOwner::SystemInvocation(invocation_id) => {
+                let $key = ErStateKey {
+                    partition_key: invocation_id.partition_key(),
+                    invocation_uuid: invocation_id.invocation_uuid(),
+                    kind: SYSTEM_STATE_KIND,
+                    state_key: $state_key.clone(),
+                };
+                $body
+            }
+            ErStateOwner::SystemObject(service_id) => {
+                let $key = ErObjectStateKey {
+                    partition_key: service_id.partition_key(),
+                    scope: service_id.scope.clone(),
+                    service_name: service_id.service_name.clone(),
+                    service_key: service_id.key.clone(),
+                    state_key: $state_key.clone(),
+                };
+                $body
+            }
+        }
+    };
+}
+
+/// Runs `$body` with `$prefix` bound to the prefix of the keys of the owner's state, and
+/// `$decode` to the function that gives back the state key of one of them.
+macro_rules! with_state_prefix {
+    ($owner:expr, |$prefix:ident, $decode:ident| $body:expr) => {
+        match $owner {
+            ErStateOwner::UserInvocation(invocation_id) => {
+                let $prefix = invocation_state_prefix(invocation_id, USER_STATE_KIND);
+                let $decode = decode_invocation_state_key;
+                $body
+            }
+            ErStateOwner::SystemInvocation(invocation_id) => {
+                let $prefix = invocation_state_prefix(invocation_id, SYSTEM_STATE_KIND);
+                let $decode = decode_invocation_state_key;
+                $body
+            }
+            ErStateOwner::SystemObject(service_id) => {
+                let $prefix = object_state_prefix(service_id);
+                let $decode = decode_object_state_key;
+                $body
+            }
+        }
+    };
 }
 
 fn signal_key(invocation_id: &InvocationId, name: &str, index: u32) -> ErSignalKey {
@@ -102,35 +198,27 @@ fn signal_key(invocation_id: &InvocationId, name: &str, index: u32) -> ErSignalK
     }
 }
 
-fn get_invocation_state<S: StorageRead>(
+fn get_er_state<S: StorageRead>(
     storage: &mut S,
-    invocation_id: &InvocationId,
-    key: &Bytes,
+    owner: &ErStateOwner,
+    state_key: &Bytes,
 ) -> Result<Option<Bytes>> {
-    let _x = RocksDbReadPerfGuard::new("get-er-invocation-state");
-    storage.get_kv_raw(state_key(invocation_id, key), |_, v| {
-        Ok(v.map(Bytes::copy_from_slice))
-    })
+    let _x = RocksDbReadPerfGuard::new("get-er-state");
+    with_state_key!(owner, state_key, |key| storage
+        .get_kv_raw(key, |_, v| Ok(v.map(Bytes::copy_from_slice))))
 }
 
-fn get_all_invocation_state<S: StorageRead>(
+fn get_all_er_state<S: StorageRead>(
     storage: &mut S,
-    invocation_id: &InvocationId,
+    owner: &ErStateOwner,
 ) -> Result<Vec<(Bytes, Bytes)>> {
-    let _x = RocksDbReadPerfGuard::new("get-all-er-invocation-state");
-    let prefix = ErStateKey::builder()
-        .partition_key(invocation_id.partition_key())
-        .invocation_uuid(invocation_id.invocation_uuid())
-        .kind(STATE_KIND);
-    storage
-        .for_each_key_value_in_place(TableScan::Prefix(prefix), |mut k, v| {
-            TableScanIterationDecision::Emit(
-                ErStateKey::deserialize_from(&mut k)
-                    .map(|key| (key.state_key, Bytes::copy_from_slice(v))),
-            )
+    let _x = RocksDbReadPerfGuard::new("get-all-er-state");
+    with_state_prefix!(owner, |prefix, decode| storage
+        .for_each_key_value_in_place(TableScan::Prefix(prefix), |k, v| {
+            TableScanIterationDecision::Emit(decode(k).map(|key| (key, Bytes::copy_from_slice(v))))
         })?
         .into_iter()
-        .collect()
+        .collect())
 }
 
 fn get_signal<S: StorageRead>(
@@ -166,26 +254,16 @@ fn next_signal_index<S: StorageRead>(
     })
 }
 
-/// Deletes every key under the prefix: of one kind, or of the whole invocation.
-fn delete_prefix<S: StorageAccess>(
+/// Deletes every key under the prefix.
+fn delete_prefix<S: StorageAccess, K: EncodeTableKeyPrefix>(
     storage: &mut S,
-    invocation_id: &InvocationId,
-    kind: Option<u8>,
+    prefix: K,
 ) -> Result<()> {
     let _x = RocksDbReadPerfGuard::new("delete-er-prefix");
-    let prefix = ErStateKey::builder()
-        .partition_key(invocation_id.partition_key())
-        .invocation_uuid(invocation_id.invocation_uuid());
     // No range deletes in a transaction: delete key by key.
-    let keys = match kind {
-        Some(kind) => storage
-            .for_each_key_value_in_place(TableScan::Prefix(prefix.kind(kind)), |k, _| {
-                TableScanIterationDecision::Emit(Ok(Bytes::copy_from_slice(k)))
-            })?,
-        None => storage.for_each_key_value_in_place(TableScan::Prefix(prefix), |k, _| {
-            TableScanIterationDecision::Emit(Ok(Bytes::copy_from_slice(k)))
-        })?,
-    };
+    let keys = storage.for_each_key_value_in_place(TableScan::Prefix(prefix), |k, _| {
+        TableScanIterationDecision::Emit(Ok(Bytes::copy_from_slice(k)))
+    })?;
     for key in keys {
         storage.delete_cf(ExplicitRecovery, key?)?;
     }
@@ -195,21 +273,21 @@ fn delete_prefix<S: StorageAccess>(
 macro_rules! impl_read {
     ($ty:ty) => {
         impl ReadExplicitRecoveryTable for $ty {
-            async fn get_invocation_state(
+            async fn get_er_state(
                 &mut self,
-                invocation_id: &InvocationId,
+                owner: &ErStateOwner,
                 key: &Bytes,
             ) -> Result<Option<Bytes>> {
-                self.assert_partition_key(invocation_id)?;
-                get_invocation_state(self, invocation_id, key)
+                self.assert_partition_key(owner)?;
+                get_er_state(self, owner, key)
             }
 
-            async fn get_all_invocation_state(
+            async fn get_all_er_state(
                 &mut self,
-                invocation_id: &InvocationId,
+                owner: &ErStateOwner,
             ) -> Result<Vec<(Bytes, Bytes)>> {
-                self.assert_partition_key(invocation_id)?;
-                get_all_invocation_state(self, invocation_id)
+                self.assert_partition_key(owner)?;
+                get_all_er_state(self, owner)
             }
 
             async fn get_signal(
@@ -239,24 +317,24 @@ impl_read!(PartitionStoreTransaction<'_>);
 impl_read!(PartitionStoreSnapshot<'_>);
 
 impl WriteExplicitRecoveryTable for PartitionStoreTransaction<'_> {
-    fn put_invocation_state(
+    fn put_er_state(
         &mut self,
-        invocation_id: &InvocationId,
-        key: &Bytes,
+        owner: &ErStateOwner,
+        state_key: &Bytes,
         value: &Bytes,
     ) -> Result<()> {
-        self.assert_partition_key(invocation_id)?;
-        self.put_kv_raw(state_key(invocation_id, key), value)
+        self.assert_partition_key(owner)?;
+        with_state_key!(owner, state_key, |key| self.put_kv_raw(key, value))
     }
 
-    fn delete_invocation_state(&mut self, invocation_id: &InvocationId, key: &Bytes) -> Result<()> {
-        self.assert_partition_key(invocation_id)?;
-        self.delete_key(&state_key(invocation_id, key))
+    fn delete_er_state(&mut self, owner: &ErStateOwner, state_key: &Bytes) -> Result<()> {
+        self.assert_partition_key(owner)?;
+        with_state_key!(owner, state_key, |key| self.delete_key(&key))
     }
 
-    fn delete_all_invocation_state(&mut self, invocation_id: &InvocationId) -> Result<()> {
-        self.assert_partition_key(invocation_id)?;
-        delete_prefix(self, invocation_id, Some(STATE_KIND))
+    fn delete_all_er_state(&mut self, owner: &ErStateOwner) -> Result<()> {
+        self.assert_partition_key(owner)?;
+        with_state_prefix!(owner, |prefix, _decode| delete_prefix(self, prefix))
     }
 
     fn put_signal(
@@ -275,7 +353,12 @@ impl WriteExplicitRecoveryTable for PartitionStoreTransaction<'_> {
 
     fn delete_all_explicit_recovery(&mut self, invocation_id: &InvocationId) -> Result<()> {
         self.assert_partition_key(invocation_id)?;
-        delete_prefix(self, invocation_id, None)
+        delete_prefix(
+            self,
+            ErStateKey::builder()
+                .partition_key(invocation_id.partition_key())
+                .invocation_uuid(invocation_id.invocation_uuid()),
+        )
     }
 }
 
@@ -288,20 +371,43 @@ fn encode<K: EncodeTableKey>(key: &K) -> Bytes {
     buf.freeze()
 }
 
-/// Budget-gated point read of a key of the invocation state: reserves the size of the key and
-/// the value before copying the value out.
-async fn get_invocation_state_budgeted<S: OffloadedRead, B: ReserveMemory>(
+/// The key kind of `key`, and its stored key.
+fn encode_with_kind<K: EncodeTableKey>(key: &K) -> (KeyKind, Bytes) {
+    (K::KEY_KIND, encode(key))
+}
+
+/// The key kind and the stored key of `state_key` in the owner's state.
+fn encoded_state_key(owner: &ErStateOwner, state_key: &Bytes) -> (KeyKind, Bytes) {
+    with_state_key!(owner, state_key, |key| encode_with_kind(&key))
+}
+
+/// Gives back the state key of a stored key.
+type DecodeStateKey = fn(&[u8]) -> Result<Bytes>;
+
+/// The scan of the owner's state, and the function that gives back the state key of one of its
+/// keys.
+fn state_scan(owner: &ErStateOwner) -> (PhysicalScan<Bytes>, DecodeStateKey) {
+    with_state_prefix!(owner, |prefix, decode| (
+        TableScan::Prefix(prefix).into(),
+        decode as DecodeStateKey
+    ))
+}
+
+/// Budget-gated point read of a key of the owner's state: reserves the size of the key and the
+/// value before copying the value out.
+async fn get_er_state_budgeted<S: OffloadedRead, B: ReserveMemory>(
     storage: &S,
-    invocation_id: &InvocationId,
+    owner: &ErStateOwner,
     key: &ByteString,
     budget: &mut B,
     executor: &(impl IoExecutor + Sync),
 ) -> std::result::Result<Option<(Bytes, LocalMemoryLease)>, BudgetedReadError> {
+    let (key_kind, stored_key) = encoded_state_key(owner, key.as_bytes());
     budgeted_get(
         storage,
-        "get-er-invocation-state-budgeted",
-        KeyKind::ExplicitRecovery,
-        &encode(&state_key(invocation_id, key.as_bytes())),
+        "get-er-state-budgeted",
+        key_kind,
+        &stored_key,
         budget,
         executor,
         |value| key.len() + value.len(),
@@ -311,20 +417,20 @@ async fn get_invocation_state_budgeted<S: OffloadedRead, B: ReserveMemory>(
 }
 
 impl PartitionStore {
-    /// Budget-gated point read of a key of the invocation state.
+    /// Budget-gated point read of a key of the owner's state.
     ///
     /// The [`LocalMemoryLease`], for the size of the key and the value, is acquired from
     /// `budget` **before** the value is copied out. Waits for reclaimable memory when the
     /// reservation is feasible, and returns a budget error otherwise.
-    pub async fn get_invocation_state_budgeted(
+    pub async fn get_er_state_budgeted(
         &mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         key: &ByteString,
         budget: &mut LocalMemoryPool,
         executor: &(impl IoExecutor + Sync),
     ) -> std::result::Result<Option<(Bytes, LocalMemoryLease)>, BudgetedReadError> {
-        self.assert_partition_key(invocation_id)?;
-        get_invocation_state_budgeted(self, invocation_id, key, budget, executor).await
+        self.assert_partition_key(owner)?;
+        get_er_state_budgeted(self, owner, key, budget, executor).await
     }
 
     /// Budget-gated point read of the signal `name` number `index`. The [`LocalMemoryLease`],
@@ -364,33 +470,32 @@ impl PartitionStore {
 }
 
 impl PartitionStoreSnapshot<'_> {
-    /// Budget-gated list of the keys of the invocation state, in key order, with one
-    /// [`LocalMemoryLease`] for all of them. It is acquired from `budget` **before** the keys
-    /// are copied out.
-    pub async fn get_invocation_state_keys_budgeted(
+    /// Budget-gated list of the keys of the owner's state, with one [`LocalMemoryLease`] for all
+    /// of them. It is acquired from `budget` **before** the keys are copied out.
+    pub async fn get_er_state_keys_budgeted(
         &self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         budget: &mut LocalMemoryPool,
     ) -> std::result::Result<(Vec<Bytes>, LocalMemoryLease), BudgetedReadError> {
-        self.assert_partition_key(invocation_id)?;
-        budgeted_keys(
-            || self.iterator_from(TableScan::Prefix(state_prefix(invocation_id))),
+        self.assert_partition_key(owner)?;
+        with_state_prefix!(owner, |prefix, decode| budgeted_keys(
+            || self.iterator_from(TableScan::Prefix(prefix.clone())),
             budget,
-            decode_state_key,
+            decode,
         )
-        .await
+        .await)
     }
 
-    /// Budget-gated stream of the invocation state, in key order.
+    /// Budget-gated stream of the owner's state.
     ///
     /// Each entry's raw byte size is peeked **before** it is decoded: a [`LocalMemoryLease`] is
     /// acquired from `budget` for that size, and only then is the entry copied out.
     ///
     /// `budget` may be lent to a worker of `executor` until the stream is done or dropped: the
     /// stream keeps it borrowed, and claiming it again afterwards waits for it to come back.
-    pub fn get_all_invocation_state_budgeted<'a>(
+    pub fn get_all_er_state_budgeted<'a>(
         &'a self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         budget: ClaimedMemoryPool<'a>,
         executor: &(impl IoExecutor + Sync),
     ) -> Result<
@@ -399,15 +504,16 @@ impl PartitionStoreSnapshot<'_> {
         > + Send
         + 'a,
     > {
-        self.assert_partition_key(invocation_id)?;
+        self.assert_partition_key(owner)?;
+        let (scan, decode) = state_scan(owner);
         self.prepare_budgeted_scan(
-            "get-all-er-invocation-state-budgeted",
-            TableScan::Prefix(state_prefix(invocation_id)).into(),
+            "get-all-er-state-budgeted",
+            scan,
             budget,
             |key, value| key.len() + value.len(),
-            |key, value, lease| {
+            move |key, value, lease| {
                 TableScanIterationDecision::Emit(
-                    decode_state_key(key).map(|key| (key, Bytes::copy_from_slice(value), lease)),
+                    decode(key).map(|key| (key, Bytes::copy_from_slice(value), lease)),
                 )
             },
             |_| None,
@@ -415,15 +521,15 @@ impl PartitionStoreSnapshot<'_> {
         .run_cached_then_offload(MAX_INLINE_ROWS, executor)
     }
 
-    /// Budget-gated point reads of `keys` of the invocation state, in order. Keys without a
-    /// value are omitted. Each key is read when the stream is polled for it, and its
+    /// Budget-gated point reads of `keys` of the owner's state, in order. Keys without a value
+    /// are omitted. Each key is read when the stream is polled for it, and its
     /// [`LocalMemoryLease`] is acquired **before** its value is copied out.
     ///
     /// `budget` is lent to the stream until it's dropped. The stream owns its keys. A key that
     /// isn't in memory is read by a worker of `executor`.
-    pub fn get_invocation_states_budgeted<'a>(
+    pub fn get_er_states_budgeted<'a>(
         &'a self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         keys: &[ByteString],
         budget: ClaimedMemoryPool<'a>,
         executor: &'a (impl IoExecutor + Sync),
@@ -433,13 +539,13 @@ impl PartitionStoreSnapshot<'_> {
         > + Send
         + 'a,
     > {
-        self.assert_partition_key(invocation_id)?;
+        self.assert_partition_key(owner)?;
         // Own the keys, so that the stream doesn't borrow the caller's.
         let keys = keys.to_vec();
         let (budget, pins) = budget.lend();
-        let reads = InvocationStateReads {
+        let reads = ErStateReads {
             snapshot: self,
-            invocation_id: *invocation_id,
+            owner: owner.clone(),
             keys: keys.into_iter(),
             budget,
             executor,
@@ -451,24 +557,24 @@ impl PartitionStoreSnapshot<'_> {
     }
 }
 
-/// The point reads behind [`PartitionStoreSnapshot::get_invocation_states_budgeted`].
-struct InvocationStateReads<'a, 'b, E> {
+/// The point reads behind [`PartitionStoreSnapshot::get_er_states_budgeted`].
+struct ErStateReads<'a, 'b, E> {
     snapshot: &'a PartitionStoreSnapshot<'b>,
-    invocation_id: InvocationId,
+    owner: ErStateOwner,
     keys: std::vec::IntoIter<ByteString>,
     budget: LentMemoryPool,
     executor: &'a E,
 }
 
-impl<E: IoExecutor + Sync> InvocationStateReads<'_, '_, E> {
+impl<E: IoExecutor + Sync> ErStateReads<'_, '_, E> {
     /// Reads the next key that has a value.
     async fn next(
         &mut self,
     ) -> std::result::Result<Option<(Bytes, Bytes, LocalMemoryLease)>, BudgetedReadError> {
         for key in self.keys.by_ref() {
-            let row = get_invocation_state_budgeted(
+            let row = get_er_state_budgeted(
                 self.snapshot,
-                &self.invocation_id,
+                &self.owner,
                 &key,
                 &mut self.budget,
                 self.executor,

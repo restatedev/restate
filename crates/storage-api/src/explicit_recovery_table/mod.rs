@@ -8,14 +8,15 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! The state of an invocation on the explicit recovery protocol family that lives beside its
-//! status: its invocation state, and the signals it received.
+//! The state of the explicit recovery protocol family that the state table does not hold: the
+//! state of invocations (user and system), the system state of objects, and the signals
+//! invocations received.
 
 use std::future::Future;
 
 use bytes::Bytes;
 
-use restate_types::identifiers::InvocationId;
+use restate_types::identifiers::{InvocationId, PartitionKey, ServiceId, WithPartitionKey};
 use restate_types::journal_v2::SignalResult;
 
 use crate::Result;
@@ -29,17 +30,40 @@ impl PartitionStoreProtobufValue for StoredSignal {
     type ProtobufType = crate::protobuf_types::v1::ExplicitRecoverySignal;
 }
 
+/// Whose state, of the state this table holds. The user state of an object is not here: it is the
+/// object's state, in the state table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErStateOwner {
+    /// The invocation's state, for user code. It ends with the invocation.
+    UserInvocation(InvocationId),
+    /// The invocation's state, for the SDK. It ends with the invocation.
+    SystemInvocation(InvocationId),
+    /// The object's state, for the SDK. It lives as long as the object.
+    SystemObject(ServiceId),
+}
+
+impl WithPartitionKey for ErStateOwner {
+    fn partition_key(&self) -> PartitionKey {
+        match self {
+            ErStateOwner::UserInvocation(id) | ErStateOwner::SystemInvocation(id) => {
+                id.partition_key()
+            }
+            ErStateOwner::SystemObject(service_id) => service_id.partition_key(),
+        }
+    }
+}
+
 pub trait ReadExplicitRecoveryTable {
-    fn get_invocation_state(
+    fn get_er_state(
         &mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
         key: &Bytes,
     ) -> impl Future<Output = Result<Option<Bytes>>> + Send;
 
-    /// Every key of the invocation state, with its value, in key order.
-    fn get_all_invocation_state(
+    /// Every key of the owner's state, with its value.
+    fn get_all_er_state(
         &mut self,
-        invocation_id: &InvocationId,
+        owner: &ErStateOwner,
     ) -> impl Future<Output = Result<Vec<(Bytes, Bytes)>>> + Send;
 
     /// The signal `name` number `index` (from 0), if the invocation received it.
@@ -59,17 +83,12 @@ pub trait ReadExplicitRecoveryTable {
 }
 
 pub trait WriteExplicitRecoveryTable {
-    fn put_invocation_state(
-        &mut self,
-        invocation_id: &InvocationId,
-        key: &Bytes,
-        value: &Bytes,
-    ) -> Result<()>;
+    fn put_er_state(&mut self, owner: &ErStateOwner, key: &Bytes, value: &Bytes) -> Result<()>;
 
-    fn delete_invocation_state(&mut self, invocation_id: &InvocationId, key: &Bytes) -> Result<()>;
+    fn delete_er_state(&mut self, owner: &ErStateOwner, key: &Bytes) -> Result<()>;
 
-    /// Deletes the invocation state, and leaves the signals.
-    fn delete_all_invocation_state(&mut self, invocation_id: &InvocationId) -> Result<()>;
+    /// Deletes the owner's state, and nothing else: not the other scopes, not the signals.
+    fn delete_all_er_state(&mut self, owner: &ErStateOwner) -> Result<()>;
 
     fn put_signal(
         &mut self,
@@ -79,6 +98,7 @@ pub trait WriteExplicitRecoveryTable {
         result: &SignalResult,
     ) -> Result<()>;
 
-    /// Deletes everything this table holds for the invocation: state and signals.
+    /// Deletes everything this table holds for the invocation: its state, user and system, and its
+    /// signals.
     fn delete_all_explicit_recovery(&mut self, invocation_id: &InvocationId) -> Result<()>;
 }

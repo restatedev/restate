@@ -234,7 +234,7 @@ impl TableKind {
             Self::SecondaryIndex => &[KeyKind::SecondaryIndex],
             Self::Stats => &[KeyKind::Stats],
             Self::Registry => &[KeyKind::Registry],
-            Self::ExplicitRecovery => &[KeyKind::ExplicitRecovery],
+            Self::ExplicitRecovery => &[KeyKind::ExplicitRecovery, KeyKind::ExplicitRecoveryObject],
         }
     }
 

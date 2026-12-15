@@ -25,6 +25,7 @@ use strum::IntoDiscriminant;
 
 use restate_limiter::{Level, LimitKey};
 use restate_storage_api::Transaction;
+use restate_storage_api::explicit_recovery_table::{ErStateOwner, WriteExplicitRecoveryTable};
 use restate_storage_api::invocation_status_table::{
     CompletedInvocation, CompletedResult, CompletionStatus, InFlightInvocationMetadata,
     InvocationStatus, ResponseResultRef, WriteInvocationStatusTable,
@@ -1282,6 +1283,73 @@ async fn query_scoped_state_with_service_key_filter() {
     assert_that!(
         scope_and_key,
         row!(0, { "service_key" => LargeStringArray: eq("i1") })
+    );
+}
+
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_sys_object_state() {
+    // The system state of an object, scoped or not, apart from its user state under the same key.
+    let unscoped = ServiceId::new(None, "session", "s1");
+    let scoped = ServiceId::new(Some(Scope::try_from_static("c").unwrap()), "session", "s1");
+    let key = Bytes::from_static(b"head");
+
+    let mut engine = MockQueryEngine::create().await;
+
+    let mut tx = engine.partition_store().transaction();
+    tx.put_user_state(&unscoped, &key, b"user").unwrap();
+    for (object, value) in [(unscoped, "system"), (scoped, "scoped system")] {
+        tx.put_er_state(
+            &ErStateOwner::SystemObject(object),
+            &key,
+            &Bytes::from(value),
+        )
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let system = engine
+        .execute(
+            "SELECT scope, key, value_utf8 FROM sys_object_state \
+             WHERE service_name = 'session' AND service_key = 's1' \
+             AND (scope = 'c' OR scope IS NULL) \
+             ORDER BY scope NULLS FIRST",
+        )
+        .await
+        .unwrap()
+        .stream
+        .collect::<Vec<datafusion::common::Result<RecordBatch>>>()
+        .await
+        .remove(0)
+        .unwrap();
+    assert_eq!(system.num_rows(), 2);
+    assert_that!(
+        system,
+        all!(
+            row!(0, {
+                "key" => LargeStringArray: eq("head"),
+                "value_utf8" => LargeStringArray: eq("system")
+            }),
+            row!(1, {
+                "scope" => LargeStringArray: eq("c"),
+                "value_utf8" => LargeStringArray: eq("scoped system")
+            })
+        )
+    );
+
+    let user = engine
+        .execute("SELECT value_utf8 FROM state WHERE service_name = 'session'")
+        .await
+        .unwrap()
+        .stream
+        .collect::<Vec<datafusion::common::Result<RecordBatch>>>()
+        .await
+        .remove(0)
+        .unwrap();
+    assert_eq!(user.num_rows(), 1);
+    assert_that!(
+        user,
+        row!(0, { "value_utf8" => LargeStringArray: eq("user") })
     );
 }
 

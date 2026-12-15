@@ -454,8 +454,9 @@ fn decode_key(key: &[u8]) -> (String, Option<String>, Option<KeyKind>) {
         KeyKind::LegacyStats => None,
         KeyKind::SecondaryIndex => decode_secondary_index_key(key),
         KeyKind::Registry => decode_registry_key(key),
-        // Invocation state (kind 0) or signal (kind 1) of an explicit recovery invocation.
-        KeyKind::ExplicitRecovery => None,
+        // Explicit recovery: user state (kind 0), a signal (kind 1) or system state (kind 2) of
+        // an invocation, and system state of an object.
+        KeyKind::ExplicitRecovery | KeyKind::ExplicitRecoveryObject => None,
     };
 
     (kind_name, decoded, Some(key_kind))
