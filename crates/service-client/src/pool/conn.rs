@@ -850,13 +850,16 @@ where
 
                     let request_pump_guard = (!end_stream).then(|| {
                         let response_dropped = CancellationToken::new();
-                        // Fails only if task center is shutting down, i.e. the node is going
-                        // away and so is this connection.
-                        let _ = super::spawn(
-                            "h2:request-pump",
-                            RequestPumpTask::new(send_stream, body)
-                                .run(response_dropped.clone().cancelled_owned()),
-                        );
+                        // Runs on the caller's runtime, unlike the connection: the request
+                        // body comes from the caller, and if that runtime goes away, so does the
+                        // request. Dropping the stream's last handle then resets it.
+                        tokio::task::Builder::new()
+                            .name("h2:request-pump")
+                            .spawn(
+                                RequestPumpTask::new(send_stream, body)
+                                    .run(response_dropped.clone().cancelled_owned()),
+                            )
+                            .unwrap();
                         response_dropped.drop_guard()
                     });
                     this.state = ResponseFutureState::InFlight {
