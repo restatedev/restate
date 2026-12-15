@@ -16,5 +16,6 @@ use cling::prelude::*;
 /// Exchange a Restate Cloud API key or login for short-lived Scoped Access Tokens
 #[derive(Run, Subcommand, Clone)]
 pub enum Auth {
+    #[clap(alias = "mint")]
     CreateToken(create_token::CreateToken),
 }

@@ -629,6 +629,19 @@ mod tests {
                 "restate",
                 "cloud",
                 "auth",
+                "mint",
+                "--environment-id",
+                "env_123",
+                "--scope",
+                "environment:read",
+            ])
+            .is_ok()
+        );
+        assert!(
+            CliApp::try_parse_from([
+                "restate",
+                "cloud",
+                "auth",
                 "create-token",
                 "--from-login",
                 "--api-key-file",
