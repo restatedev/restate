@@ -32,7 +32,7 @@ const DEFAULT_LOGIN_ENVIRONMENT_SCOPE: &str = "environment:read environment:invo
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MintFormat {
+pub enum TokenFormat {
     /// Print only the raw Scoped Access Token
     Raw,
     /// Print the full OAuth token exchange JSON response
@@ -42,24 +42,24 @@ pub enum MintFormat {
 /// Exchange an environment API key or Restate Cloud login for a Scoped Access Token
 ///
 /// Prints only the resulting token (or the full exchange JSON with `--format json` / `--json`) to
-/// stdout so it can be captured cleanly into a variable (`SAT=$(restate cloud auth mint ...)`).
+/// stdout so it can be captured cleanly into a variable (`SAT=$(restate cloud auth create-token ...)`).
 /// When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set `$RESTATE_ADMIN_URL` or
 /// `$RESTATE_INGRESS_URL` (setting `$RESTATE_AUTH_TOKEN` alone selects an ad-hoc variable server
 /// rather than the Cloud profile). By default reads an environment API key from `--api-key-file`
 /// or `$RESTATE_API_KEY`, derives an Ed25519 proof of possession locally so the key secret never
 /// leaves this machine, and exchanges it at Restate Cloud STS.
 #[derive(Run, Parser, Collect, Clone)]
-#[cling(run = "run_mint")]
+#[cling(run = "run_create_token")]
 #[command(after_help = after_help!(
     examples: [
-        "SAT=$(RESTATE_API_KEY=key_... restate cloud auth mint --environment-id env_... --scope environment:read --duration 15m)",
+        "SAT=$(RESTATE_API_KEY=key_... restate cloud auth create-token --environment-id env_... --scope environment:read --duration 15m)",
         "RESTATE_ADMIN_URL=https://201....env.us.restate.cloud:9070 RESTATE_AUTH_TOKEN=\"$SAT\" restate deployments list",
-        "restate cloud auth mint --api-key-file ./restate.key --environment-id env_... --scope environment:read",
-        "restate cloud auth mint --from-login --scope environment:read --format json",
+        "restate cloud auth create-token --api-key-file ./restate.key --environment-id env_... --scope environment:read",
+        "restate cloud auth create-token --from-login --scope environment:read --format json",
     ],
     learn_more: "https://docs.restate.dev/cloud",
 ))]
-pub struct Mint {
+pub struct CreateToken {
     /// Restate Cloud environment id (`env_...`). Defaults to the active Cloud profile's environment
     #[clap(long, alias = "env-id", value_name = "ENV_ID")]
     environment_id: Option<String>,
@@ -82,7 +82,7 @@ pub struct Mint {
 
     /// Output format (`raw` prints the token only; `json` prints the full exchange response)
     #[clap(long, value_enum)]
-    format: Option<MintFormat>,
+    format: Option<TokenFormat>,
 
     /// Override the Restate Cloud STS token exchange URL (HTTPS, or HTTP loopback for local tests)
     #[clap(long, value_name = "URL", hide = true)]
@@ -96,7 +96,7 @@ struct OAuthError {
     message: Option<String>,
 }
 
-pub async fn run_mint(State(env): State<CliEnv>, opts: &Mint) -> Result<()> {
+pub async fn run_create_token(State(env): State<CliEnv>, opts: &CreateToken) -> Result<()> {
     let format = resolve_format(opts.format, CliContext::get().json_output())?;
     let endpoint = resolve_sts_endpoint(&env.config.cloud, opts.endpoint.as_ref())?;
     let environment = resolve_environment_id(&env, opts.environment_id.as_deref())?;
@@ -140,14 +140,14 @@ pub async fn run_mint(State(env): State<CliEnv>, opts: &Mint) -> Result<()> {
     Ok(())
 }
 
-fn resolve_format(explicit: Option<MintFormat>, global_json: bool) -> Result<MintFormat> {
+fn resolve_format(explicit: Option<TokenFormat>, global_json: bool) -> Result<TokenFormat> {
     match (explicit, global_json) {
-        (Some(MintFormat::Raw), true) => {
+        (Some(TokenFormat::Raw), true) => {
             Err(RestateCliError::bad_input("Cannot combine `--format raw` with `--json`").into())
         }
         (Some(format), _) => Ok(format),
-        (None, true) => Ok(MintFormat::Json),
-        (None, false) => Ok(MintFormat::Raw),
+        (None, true) => Ok(TokenFormat::Json),
+        (None, false) => Ok(TokenFormat::Raw),
     }
 }
 
@@ -436,13 +436,13 @@ fn exchange_error(status: u16, body: &str, invalid_grant_hint: &str) -> anyhow::
     RestateCliError::new(kind, message).into()
 }
 
-fn render_response(response: &Value, format: MintFormat) -> Result<String> {
+fn render_response(response: &Value, format: TokenFormat) -> Result<String> {
     match format {
-        MintFormat::Raw => Ok(response["access_token"]
+        TokenFormat::Raw => Ok(response["access_token"]
             .as_str()
             .context("STS exchange response missing `access_token`")?
             .to_owned()),
-        MintFormat::Json => Ok(serde_json::to_string_pretty(response)?),
+        TokenFormat::Json => Ok(serde_json::to_string_pretty(response)?),
     }
 }
 
@@ -616,7 +616,7 @@ mod tests {
                 "restate",
                 "cloud",
                 "auth",
-                "mint",
+                "create-token",
                 "--environment-id",
                 "env_123",
                 "--scope",
@@ -629,7 +629,7 @@ mod tests {
                 "restate",
                 "cloud",
                 "auth",
-                "mint",
+                "create-token",
                 "--from-login",
                 "--api-key-file",
                 "key.txt",
@@ -667,11 +667,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            render_response(&response, MintFormat::Raw).unwrap(),
+            render_response(&response, TokenFormat::Raw).unwrap(),
             "sat_header.payload.sig"
         );
         let json_out: Value =
-            serde_json::from_str(&render_response(&response, MintFormat::Json).unwrap()).unwrap();
+            serde_json::from_str(&render_response(&response, TokenFormat::Json).unwrap()).unwrap();
         assert_eq!(json_out["expires_in"], 900);
         assert_eq!(json_out["extra_claim"], "kept");
 

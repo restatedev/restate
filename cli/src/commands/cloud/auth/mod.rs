@@ -8,13 +8,13 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+mod create_token;
 mod key_proof;
-mod mint;
 
 use cling::prelude::*;
 
 /// Exchange a Restate Cloud API key or login for short-lived Scoped Access Tokens
 #[derive(Run, Subcommand, Clone)]
 pub enum Auth {
-    Mint(mint::Mint),
+    CreateToken(create_token::CreateToken),
 }
