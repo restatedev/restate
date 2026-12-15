@@ -8,7 +8,7 @@ name: Refresh Docker Image
 # 1. Determines the latest patch release of the two most recent minor versions
 #    (e.g. 1.8.1 and 1.7.14) from the published stable GitHub releases
 # 2. Rebuilds the images using Dockerfile.refresh (copies binaries from the existing
-#    image onto a fresh base image)
+#    image onto a fresh base image). The restate image must carry a valid signature
 # 3. Pushes with date-suffixed tags (e.g., 1.6.2-20260205), updates the version and
 #    minor version tags (e.g., 1.6.2 and 1.6), and updates "latest" for the most
 #    recent minor version
@@ -21,6 +21,13 @@ on:
     # Run weekly on Mondays at 00:00 UTC
     - cron: "0 0 * * 1"
   workflow_dispatch:
+    inputs:
+      skip-source-verification:
+        description: >-
+          Refresh from a restate image that has no valid signature. Needed once for releases that predate
+          signing, and to recover when an earlier run moved the tags but failed to sign.
+        type: boolean
+        default: false
 
 # `shell: bash` runs steps with `-eo pipefail`, unlike the default `bash -e`
 defaults:
@@ -33,7 +40,9 @@ env:
 
 jobs:
   refresh:
-    if: github.repository_owner == 'restatedev'
+    # A run on another branch would move the public tags to an image signed with an identity that
+    # verifiers reject.
+    if: github.repository_owner == 'restatedev' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       id-token: write
@@ -116,6 +125,34 @@ jobs:
             type=semver,pattern={{version}},value=${{ steps.release.outputs.version }},suffix=-{{date 'YYYYMMDD'}}
             type=semver,pattern={{major}}.{{minor}},value=${{ steps.release.outputs.version }}
 
+      # Pin the digest, so that the image that gets verified is the one that gets refreshed
+      - name: Resolve source image
+        id: source
+        env:
+          REPOSITORY: ${{ env.GHCR_REGISTRY }}/${{ env.REPOSITORY_OWNER }}/${{ matrix.image.name }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          digest="$(docker buildx imagetools inspect "$REPOSITORY:$VERSION" --format '{{json .Manifest}}' | jq -er .digest)"
+          echo "image=$REPOSITORY@$digest" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        if: matrix.image.name == 'restate'
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v2.6.6
+
+      # The refresh signs binaries that it copies from the source image, so it must not vouch for an
+      # image that neither the release nor an earlier refresh has signed.
+      - name: Verify source restate image
+        if: matrix.image.name == 'restate' && !inputs.skip-source-verification
+        env:
+          SOURCE_IMAGE: ${{ steps.source.outputs.image }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          cosign verify "$SOURCE_IMAGE" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github\.com/restatedev/restate/\.github/workflows/(docker-push-release\.yml@refs/tags/v${VERSION//./\\.}|docker-refresh\.yml@refs/heads/main)$"
+
       - name: Build and push refreshed Docker image
         id: build
         uses: docker/build-push-action@v6.19.2
@@ -126,16 +163,10 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            SOURCE_IMAGE=${{ env.GHCR_REGISTRY }}/${{ env.REPOSITORY_OWNER }}/${{ matrix.image.name }}:${{ steps.release.outputs.version }}
+            SOURCE_IMAGE=${{ steps.source.outputs.image }}
             BASE_IMAGE=${{ matrix.image.base }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Install cosign
-        if: matrix.image.name == 'restate'
-        uses: sigstore/cosign-installer@v4.1.4
-        with:
-          cosign-release: v2.6.6
 
       # The refresh moves the release's version tags to a new digest, so it signs that digest the same
       # way docker-push-release.yml signs a release.
