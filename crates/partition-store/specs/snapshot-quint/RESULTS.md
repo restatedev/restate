@@ -78,7 +78,7 @@ commit-but-error path.
 | PERFECT, no crash, no commit-err → I1–I5 hold | **as expected**: C1 all PASS (2 seeds for I1/I3) |
 | PERFECT + PublishCommitButError → I1 and I4 fail | **as expected before the fix**: C2 I1 & I4 VIOL, I2/I3/I5 PASS. **After the fix the expectation changes**: the re-read lists the snapshot, so nothing is discarded and all of I1-I5 hold (C2 re-run: all PASS; `resolveListed` also runs eviction cleanup, P:968-974) |
 | LAPSING, bounded stall, pairwise skew < MARGIN → I1, I3 hold | **as expected**: C3 I1/I3 PASS (100k, 2 seeds) |
-| LAPSING, unbounded stall **or** MAX_SKEW ≥ MARGIN → I3 and I1 fail | **as expected**: C4 (skew = MARGIN, 1-tick stall) I1+I3 VIOL; C5/C6 I3 VIOL and I1 VIOL (directed; see note) |
+| LAPSING, unbounded stall **or** MAX_SKEW ≥ MARGIN → I3 and I1 fail | **as expected before fencing**: C4 (skew = MARGIN, 1-tick stall) I1+I3 VIOL; C5/C6 I3 VIOL and I1 VIOL (directed; see note) |
 | Same assumption → I2 still holds | **as expected**: I2 PASS in C3–C7 |
 | Lapsed-lease publish race reachable | **as expected**: `W_foreignPublish` witnessed in 17/300 traces (C6), i.e. `PublishOk` landed while the stored lease id was another node's |
 | **After fencing**: LAPSING with LAT < MARGIN and skew <= MARGIN → I1/I3 hold | **as expected**: C3, C5, C6, C7 PASS I1 and I3 (100k) |
