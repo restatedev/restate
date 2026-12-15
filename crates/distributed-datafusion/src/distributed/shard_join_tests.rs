@@ -2404,6 +2404,116 @@ async fn join_filters_narrow_journal_reads_to_their_invocations() {
         config.admin.query_engine.disable_dynamic_filters = false;
         Configuration::set(config);
     }
+    // A journal scan with a partition key of its own narrows too (#6264): to the
+    // key and the filter's invocations both. The first partition's first key
+    // holds 8 entries, 3 of them its status's, uuid 0; its second key holds the
+    // 2 of its status's, uuid 1, which the scan's key excludes; its third key
+    // holds only a status, uuid 2. (statuses' keys, rows, entries read with
+    // dynamic filters on), out of the key's 8 with them off.
+    let key = fixture.stores[0].partition_key_range().start();
+    let id = |key: u64, uuid: u128| InvocationId::from_parts(key, InvocationUuid::from_u128(uuid));
+    let (matched, elsewhere, unmatched) = (id(key, 0), id(key + 1, 1), id(key + 2, 2));
+    let small_lists = engine
+        .create_session(SessionOptions {
+            allow_statements: true,
+            ..Default::default()
+        })
+        .unwrap();
+    rows_of_execution(
+        small_lists.as_ref(),
+        "SET datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values = 1",
+    )
+    .await;
+    for (keys, mut expected, narrowed) in [
+        (format!("= {key}"), vec![format!("{matched}|3")], 3),
+        (
+            format!("IN ({key}, {})", key + 1),
+            vec![format!("{elsewhere}|"), format!("{matched}|3")],
+            3,
+        ),
+        // Disjoint: the filter's only invocation is under another key.
+        (format!("= {}", key + 2), vec![format!("{unmatched}|")], 0),
+    ] {
+        expected.sort();
+        let sql = format!(
+            "WITH inv AS (SELECT id FROM sys_invocation_status WHERE partition_key {keys}), \
+             j AS (SELECT id, count(*) AS entries FROM sys_journal \
+             WHERE partition_key = {key} GROUP BY id) \
+             SELECT inv.id, j.entries FROM inv LEFT JOIN j ON j.id = inv.id"
+        );
+        let analyze = async |session: &dyn QuerySession| {
+            rows_of_execution(session, &format!("EXPLAIN ANALYZE {sql}"))
+                .await
+                .0
+                .join("\n")
+        };
+        assert_eq!(rows_and_warnings(session.as_ref(), &sql).await.0, expected);
+        let analyzed = analyze(session.as_ref()).await;
+        assert!(analyzed.contains("RelayFiltersExec"), "{analyzed}");
+        assert_eq!(
+            metric(&analyzed, "sys_journal.v", "read_rows"),
+            narrowed,
+            "{analyzed}"
+        );
+        assert_eq!(
+            metric(&analyzed, "sys_journal.v", "dynamic_lookups"),
+            2,
+            "{analyzed}"
+        );
+        // A hash table lookup lists no invocations: the scan keeps its read.
+        assert_eq!(
+            rows_and_warnings(small_lists.as_ref(), &sql).await.0,
+            expected
+        );
+        if expected.len() > 1 {
+            let analyzed = analyze(small_lists.as_ref()).await;
+            assert_eq!(metric(&analyzed, "sys_journal.v", "read_rows"), 8);
+            assert_eq!(metric(&analyzed, "sys_journal.v", "dynamic_lookups"), 0);
+        }
+
+        let mut config = Configuration::pinned().as_ref().clone();
+        config.admin.query_engine.disable_dynamic_filters = true;
+        Configuration::set(config.clone());
+        assert_eq!(rows_and_warnings(session.as_ref(), &sql).await.0, expected);
+        assert_eq!(
+            metric(
+                &analyze(session.as_ref()).await,
+                "sys_journal.v",
+                "read_rows"
+            ),
+            8,
+            "{sql}"
+        );
+        config.admin.query_engine.disable_dynamic_filters = false;
+        Configuration::set(config);
+    }
+    // A semi-join also restricts the scan to its statuses' keys, which it reads
+    // within its own.
+    let semi = format!(
+        "SELECT j.id, j.index FROM sys_journal j WHERE j.partition_key = {key} AND j.id IN \
+         (SELECT s.id FROM sys_invocation_status s WHERE s.partition_key IN ({key}, {}) \
+         ORDER BY s.created_at, s.id LIMIT 2)",
+        key + 1
+    );
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {semi}"))
+        .await
+        .0
+        .join("\n");
+    assert!(
+        analyzed.contains("join_keys=") && analyzed.contains("RelayFiltersExec"),
+        "{analyzed}"
+    );
+    assert_eq!(
+        metric(&analyzed, "sys_journal.v", "read_rows"),
+        3,
+        "{analyzed}"
+    );
+    assert_eq!(
+        rows_and_warnings(session.as_ref(), &semi).await.0,
+        (0..3)
+            .map(|index| format!("{matched}|{index}"))
+            .collect::<Vec<_>>()
+    );
     // Journal events have no primary key lookups, and narrow their scan the same
     // way, by invocation. The fixture has none: the reads are what's checked.
     let events = "SELECT e.id FROM sys_journal_events e WHERE e.id IN \
