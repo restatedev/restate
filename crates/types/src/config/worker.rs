@@ -1671,8 +1671,6 @@ pub struct SnapshotsOptions {
     /// periodically creates a whole-database checkpoint without flushing, and uploads it only when
     /// enough of its SST and blob files are not in the repository yet. It requires
     /// `experimental-rocksdb-enable-blob-files` and `worker.use-multi-db-layout`.
-    ///
-    /// Since v1.8.2
     #[serde(default)]
     pub experimental_snapshot_trigger: SnapshotTrigger,
 
@@ -1683,8 +1681,6 @@ pub struct SnapshotsOptions {
     /// this many bytes of its SST and blob files are not in the repository yet.
     ///
     /// Default: 64 MiB
-    ///
-    /// Since v1.8.2
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_min_new_bytes: Option<NonZeroByteCount>,
 
@@ -1695,8 +1691,6 @@ pub struct SnapshotsOptions {
     /// has had applied writes that the partition store hasn't persisted for longer than this.
     ///
     /// Default: `6h`
-    ///
-    /// Since v1.8.2
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_max_unflushed_age: Option<FriendlyDuration>,
 
