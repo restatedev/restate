@@ -30,7 +30,6 @@ use dashmap::DashMap;
 use futures::future::{BoxFuture, poll_fn};
 use http::{Response, Uri};
 use http_body::Body;
-use metrics::histogram;
 use rustls::pki_types::{DnsName, ServerName};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -44,7 +43,7 @@ use restate_types::time::MillisSinceEpoch;
 use crate::pool::{
     authority::AuthorityPool,
     conn::{Connection, PermittedRecvStream},
-    metric_definitions::CONNECTION_POOL_ACQUIRE_STREAM_DURATION,
+    metric_definitions::AcquireStreamWait,
 };
 
 pub use config::PoolBuilder;
@@ -139,9 +138,17 @@ where
         async move {
             let mut request = request;
             loop {
-                let start_time = MillisSinceEpoch::now();
-                poll_fn(|cx| authority_pool.poll_ready(cx)).await?;
-                histogram!(CONNECTION_POOL_ACQUIRE_STREAM_DURATION).record(start_time.elapsed());
+                // Only a request that has to wait reads the clock and updates the metrics.
+                let mut wait = None;
+                poll_fn(|cx| {
+                    let poll = authority_pool.poll_ready(cx);
+                    if poll.is_pending() && wait.is_none() {
+                        wait = Some(AcquireStreamWait::new());
+                    }
+                    poll
+                })
+                .await?;
+                drop(wait);
                 match authority_pool.call(request).await {
                     Ok(result) => return Ok(result),
                     Err(conn::ConnectionError::Error(err)) => return Err(err),
