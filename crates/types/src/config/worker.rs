@@ -1613,8 +1613,6 @@ pub struct SnapshotsOptions {
     /// Changes take effect after a restart.
     ///
     /// Default: `Full`
-    ///
-    /// Since v1.8.2
     #[serde(default)]
     pub experimental_snapshot_type: SnapshotType,
 
@@ -1624,8 +1622,6 @@ pub struct SnapshotsOptions {
     /// kicked off sooner, once preconditions are met. Jitter will be added to configured value.
     ///
     /// Default: `1s`
-    ///
-    /// Since v1.8.2
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_interval: Option<FriendlyDuration>,
 }
