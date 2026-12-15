@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -42,20 +42,30 @@ pub enum TokenFormat {
 /// Exchange an environment API key or Restate Cloud login for a Scoped Access Token
 ///
 /// Prints only the resulting token (or the full exchange JSON with `--format json` / `--json`) to
-/// stdout so it can be captured cleanly into a variable (`SAT=$(restate cloud auth create-token ...)`).
-/// When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set `$RESTATE_ADMIN_URL` or
-/// `$RESTATE_INGRESS_URL` (setting `$RESTATE_AUTH_TOKEN` alone selects an ad-hoc variable server
-/// rather than the Cloud profile). By default reads an environment API key from `--api-key-file`
-/// or `$RESTATE_API_KEY`, derives an Ed25519 proof of possession locally so the key secret never
-/// leaves this machine, and exchanges it at Restate Cloud STS.
+/// stdout so it can be captured cleanly (`SAT=$(restate cloud auth create-token ...)`). Refuses to
+/// print a token to an interactive terminal unless stdout is piped/captured or `--print-token` is
+/// passed.
+///
+/// By default reads an environment API key from `--api-key-file` or `$RESTATE_API_KEY`, derives an
+/// Ed25519 proof of possession locally so the key secret never leaves this machine, and exchanges it
+/// at Restate Cloud STS. When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set
+/// `$RESTATE_ADMIN_URL` or `$RESTATE_INGRESS_URL` (setting `$RESTATE_AUTH_TOKEN` alone selects an
+/// ad-hoc variable server rather than the Cloud profile).
+///
+/// Environment scopes (tokens can only narrow, never widen, the source credential):
+///   environment:read     Read-only Admin API, SQL queries (`restate sql` / `/query`), logs, metrics
+///   environment:invoke   Invoke services and complete awakeables on Ingress
+///   environment:operate  Cancel/kill/pause/resume/purge invocations, modify services/state/subscriptions
+///   environment:deploy   Register, update, and delete deployments
+///   environment:admin    Full environment administration (update/destroy env, keys, tunnels)
 #[derive(Run, Parser, Collect, Clone)]
 #[cling(run = "run_create_token")]
 #[command(after_help = after_help!(
     examples: [
         "SAT=$(RESTATE_API_KEY=key_... restate cloud auth create-token --environment-id env_... --scope environment:read --duration 15m)",
-        "RESTATE_ADMIN_URL=https://201....env.us.restate.cloud:9070 RESTATE_AUTH_TOKEN=\"$SAT\" restate deployments list",
-        "restate cloud auth create-token --api-key-file ./restate.key --environment-id env_... --scope environment:read",
-        "restate cloud auth create-token --from-login --scope environment:read --format json",
+        "RESTATE_ADMIN_URL=https://201....env.us.restate.cloud:9070 RESTATE_AUTH_TOKEN=\"$SAT\" restate sql \"SELECT id, status FROM sys_invocation LIMIT 10\"",
+        "SAT=$(restate cloud auth create-token --api-key-file ./restate.key --environment-id env_... --scope environment:read)",
+        "restate cloud auth create-token --from-login --scope environment:read --format json | jq .",
     ],
     learn_more: "https://docs.restate.dev/cloud",
 ))]
@@ -72,7 +82,7 @@ pub struct CreateToken {
     #[clap(long, conflicts_with = "api_key_file")]
     from_login: bool,
 
-    /// Requested scope(s), repeatable or space-separated (e.g. `environment:read`)
+    /// Requested scope(s), repeatable or space-separated (environment:read, environment:invoke, environment:operate, environment:deploy, environment:admin)
     #[clap(long, value_name = "SCOPE", action = clap::ArgAction::Append)]
     scope: Vec<String>,
 
@@ -83,6 +93,10 @@ pub struct CreateToken {
     /// Output format (`raw` prints the token only; `json` prints the full exchange response)
     #[clap(long, value_enum)]
     format: Option<TokenFormat>,
+
+    /// Allow printing the token to an interactive terminal (by default requires piping or capturing stdout)
+    #[clap(long)]
+    print_token: bool,
 
     /// Override the Restate Cloud STS token exchange URL (HTTPS, or HTTP loopback for local tests)
     #[clap(long, value_name = "URL", hide = true)]
@@ -98,6 +112,7 @@ struct OAuthError {
 
 pub async fn run_create_token(State(env): State<CliEnv>, opts: &CreateToken) -> Result<()> {
     let format = resolve_format(opts.format, CliContext::get().json_output())?;
+    ensure_safe_output_destination(std::io::stdout().is_terminal(), opts.print_token)?;
     let endpoint = resolve_sts_endpoint(&env.config.cloud, opts.endpoint.as_ref())?;
     let environment = resolve_environment_id(&env, opts.environment_id.as_deref())?;
     let scope = normalize_scopes(&opts.scope)?;
@@ -149,6 +164,16 @@ fn resolve_format(explicit: Option<TokenFormat>, global_json: bool) -> Result<To
         (None, true) => Ok(TokenFormat::Json),
         (None, false) => Ok(TokenFormat::Raw),
     }
+}
+
+fn ensure_safe_output_destination(stdout_is_terminal: bool, print_token: bool) -> Result<()> {
+    if stdout_is_terminal && !print_token {
+        return Err(RestateCliError::bad_input(
+            "Refusing to print a token to an interactive terminal; capture or pipe stdout instead (e.g. `SAT=$(restate cloud auth create-token ...)`), or pass `--print-token` to print it anyway",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn is_loopback_host(host: Option<Host<&str>>) -> bool {
@@ -643,12 +668,31 @@ mod tests {
                 "cloud",
                 "auth",
                 "create-token",
+                "--print-token",
+                "--scope",
+                "environment:read",
+            ])
+            .is_ok()
+        );
+        assert!(
+            CliApp::try_parse_from([
+                "restate",
+                "cloud",
+                "auth",
+                "create-token",
                 "--from-login",
                 "--api-key-file",
                 "key.txt",
             ])
             .is_err()
         );
+
+        let tty_err = ensure_safe_output_destination(true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(tty_err.contains("--print-token"), "{tty_err}");
+        assert!(ensure_safe_output_destination(true, true).is_ok());
+        assert!(ensure_safe_output_destination(false, false).is_ok());
     }
 
     #[tokio::test]
