@@ -2774,7 +2774,7 @@ mod tests {
     /// Writes `n` finished entries to `partition` while no index or statistic is
     /// maintained, so a backfill has to walk them, then closes the store.
     async fn seed_finished_entries(
-        stores: &PartitionStoreManager,
+        stores: &Arc<PartitionStoreManager>,
         partition: &restate_types::partitions::Partition,
         n: u64,
         position: Option<FsmPosition>,
@@ -2856,7 +2856,7 @@ mod tests {
     /// entries: a configuration that maintains the status gauges, so opening
     /// registers them and starts their backfill, and the partition's faults.
     async fn seeded_partition(
-        stores: &PartitionStoreManager,
+        stores: &Arc<PartitionStoreManager>,
         entries: u64,
     ) -> (Configuration, Faults) {
         seeded_partition_at(stores, entries, None).await
@@ -2865,7 +2865,7 @@ mod tests {
     /// [`seeded_partition`] with the partition at `position`, so that it tracks
     /// byte offsets.
     async fn seeded_partition_at(
-        stores: &PartitionStoreManager,
+        stores: &Arc<PartitionStoreManager>,
         entries: u64,
         position: Option<FsmPosition>,
     ) -> (Configuration, Faults) {
