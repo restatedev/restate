@@ -29,9 +29,6 @@ const STS_API_KEY_PROOF_TOKEN_TYPE: &str = "urn:restate:token-type:api-key-proof
 const STS_WORKOS_ACCESS_TOKEN_TYPE: &str = "urn:restate:token-type:workos-access-token:v1";
 const STS_ENVIRONMENT_API_AUDIENCE: &str = "urn:restate:environment-api";
 const DEFAULT_LOGIN_ENVIRONMENT_SCOPE: &str = "environment:read environment:invoke";
-const PROD_STS_EXCHANGE_URL: &str = "https://sts.restate.cloud/oauth/token";
-// Dev's Cloudflare Tunnel exchange hostname (sts.dev.* was the retired API Gateway name).
-const DEV_STS_EXCHANGE_URL: &str = "https://sts-dev.restate.cloud/oauth/token";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,16 +183,25 @@ fn resolve_sts_endpoint(
     }
 
     let api_base = cloud.api_base_url();
-    match api_base.host_str() {
-        Some("api.us.restate.cloud" | "api.eu.restate.cloud" | "api.restate.cloud") => {
-            Ok(PROD_STS_EXCHANGE_URL.to_owned())
-        }
-        Some("api.dev.restate.cloud") => Ok(DEV_STS_EXCHANGE_URL.to_owned()),
-        _ => Err(RestateCliError::bad_input(format!(
-            "Cannot infer STS exchange URL from Cloud API URL `{api_base}`; pass `--endpoint <URL>`"
-        ))
-        .into()),
+    let valid_host = api_base
+        .host_str()
+        .and_then(|host| host.strip_prefix("api."))
+        .filter(|rest| {
+            *rest == "restate.cloud" || (rest.ends_with(".restate.cloud") && !rest.starts_with('.'))
+        });
+    if api_base.scheme() == "https"
+        && api_base.port().is_none()
+        && api_base.username().is_empty()
+        && api_base.password().is_none()
+        && let Some(rest) = valid_host
+    {
+        return Ok(format!("https://sts.{rest}/oauth/token"));
     }
+
+    Err(RestateCliError::bad_input(format!(
+        "Cannot infer STS exchange URL from Cloud API URL `{api_base}`; pass `--endpoint <URL>`"
+    ))
+    .into())
 }
 
 fn resolve_environment_id(env: &CliEnv, explicit: Option<&str>) -> Result<String> {
@@ -531,19 +537,43 @@ mod tests {
     fn endpoint_resolution_duration_and_cli_conflicts_work() {
         assert_eq!(
             resolve_sts_endpoint(&cloud_config(None), None).unwrap(),
-            PROD_STS_EXCHANGE_URL
-        );
-        assert_eq!(
-            resolve_sts_endpoint(&cloud_config(Some("https://api.eu.restate.cloud")), None)
-                .unwrap(),
-            PROD_STS_EXCHANGE_URL
+            "https://sts.us.restate.cloud/oauth/token"
         );
         assert_eq!(
             resolve_sts_endpoint(&cloud_config(Some("https://api.dev.restate.cloud")), None)
                 .unwrap(),
-            DEV_STS_EXCHANGE_URL
+            "https://sts.dev.restate.cloud/oauth/token"
+        );
+        assert_eq!(
+            resolve_sts_endpoint(&cloud_config(Some("https://api.restate.cloud")), None).unwrap(),
+            "https://sts.restate.cloud/oauth/token"
+        );
+        assert_eq!(
+            resolve_sts_endpoint(
+                &cloud_config(Some("https://api.staging.restate.cloud")),
+                None
+            )
+            .unwrap(),
+            "https://sts.staging.restate.cloud/oauth/token"
         );
         assert!(resolve_sts_endpoint(&cloud_config(Some("http://127.0.0.1:8080")), None).is_err());
+        assert!(
+            resolve_sts_endpoint(&cloud_config(Some("https://api.example.com")), None).is_err()
+        );
+        assert!(
+            resolve_sts_endpoint(&cloud_config(Some("http://api.dev.restate.cloud")), None)
+                .is_err()
+        );
+        assert!(
+            resolve_sts_endpoint(
+                &cloud_config(Some("https://api.dev.restate.cloud:8443")),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_sts_endpoint(&cloud_config(Some("https://api..restate.cloud")), None).is_err()
+        );
         assert!(
             resolve_sts_endpoint(
                 &cloud_config(None),
