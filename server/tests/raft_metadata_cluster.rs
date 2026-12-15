@@ -31,6 +31,7 @@ use restate_types::metadata::Precondition;
 use restate_types::nodes_config::Role;
 use restate_types::retries::RetryPolicy;
 use restate_types::{PlainNodeId, Versioned};
+use restate_util_time::NonZeroFriendlyDuration;
 use std::convert::Infallible;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -162,6 +163,11 @@ async fn raft_metadata_cluster_chaos_test() -> googletest::Result<()> {
         raft_heartbeat_tick: NonZeroUsize::new(2).expect("2 to be non zero"),
         ..RaftOptions::default()
     });
+    // Stop gap: a node's shutdown can hang until it times out, because task center can forget
+    // about tasks that are spawned while it shuts down. With the default of 60s, the test's
+    // requests to the stopping node would block longer than the chaos phase lasts. Remove this
+    // once task center no longer forgets about tasks during shutdown.
+    base_config.common.shutdown_timeout = NonZeroFriendlyDuration::from_secs_unchecked(5);
 
     let nodes = NodeSpec::new_test_nodes(
         base_config,

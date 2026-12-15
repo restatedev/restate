@@ -25,7 +25,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics, exec_err, plan_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::SubqueryIndex;
-use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col};
+use datafusion::physical_expr::expressions::{
+    Column, DynamicFilterPhysicalExpr, InListExpr, Literal, col,
+};
 use datafusion::physical_expr::utils::reassign_expr_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
@@ -897,13 +899,13 @@ impl SourcePlan {
     /// keys the filter names by key, if its source reads by primary key, or
     /// narrows its scan to the filter's conditions otherwise ([`Keyed`]). A scan
     /// with conditions may already read only a few of the partition's rows, such
-    /// as one virtual object's, fewer than the join's keys: it keeps its read,
-    /// and checks the filter on every row. So does a scan with a limit: the limit
+    /// as one virtual object's, fewer than the join's keys: it never reads by
+    /// key, and narrows only to a short list ([`DynamicLookup::keyed`]). A scan
+    /// with a limit keeps its read, and checks the filter on every row: the limit
     /// takes the first rows of the scan, where a read by key would take the first
     /// of the rows that match.
     fn dynamic_lookup(&self, manager: &SourceRegistry) -> Option<DynamicLookup> {
         if self.dynamic.is_empty()
-            || self.predicate.is_some()
             || self.descriptor.limit.is_some()
             || !matches!(self.descriptor.work, SourceWork::TableScan(_))
         {
@@ -911,7 +913,11 @@ impl SourcePlan {
         }
         Some(DynamicLookup {
             filters: self.dynamic.clone(),
-            select: manager.primary_access(&self.descriptor.table),
+            select: match self.predicate {
+                None => manager.primary_access(&self.descriptor.table),
+                Some(_) => None,
+            },
+            predicate: self.predicate.clone(),
             reader: manager.local_partition_scanner(&self.descriptor.table)?,
             schema: Arc::clone(&self.schema),
             restriction: self.descriptor.restriction.clone(),
@@ -1164,7 +1170,10 @@ impl SourcePlan {
 /// by the join.
 struct DynamicLookup {
     filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// The source's primary access, for a scan without conditions of its own.
     select: Option<crate::access::SelectPrimary>,
+    /// The scan's own conditions, which a narrowed scan keeps.
+    predicate: Option<Arc<dyn PhysicalExpr>>,
     reader: Arc<dyn ScanPartition>,
     schema: SchemaRef,
     /// The partition keys a JOIN admits ([`SourceDescriptor::restriction`]),
@@ -1181,9 +1190,9 @@ enum Keyed {
     /// The keys a filter names in the partition, by primary key, and how many.
     Keys(Arc<dyn PreparedPartitionRead>, usize),
     /// The scan, narrowed to the complete filters' conditions, which name no
-    /// complete keys: journal entries by the invocations a join's build side
-    /// holds, say, which the journal reads by invocation, as it would for the
-    /// same condition in the query.
+    /// complete keys, and to its own: journal entries by the invocations a
+    /// join's build side holds, say, which the journal reads by invocation, as
+    /// it would for the same condition in the query.
     Narrowed(Arc<dyn PreparedPartitionRead>),
 }
 
@@ -1194,6 +1203,14 @@ impl DynamicLookup {
     /// as far as the table can read by them: a hash table lookup for a large
     /// build side, for one, only by its bounds. Every row is still checked
     /// against the filters.
+    ///
+    /// A scan with conditions of its own narrows to them and a filter's
+    /// conditions both, as the table would read the same conditions in a query,
+    /// and only to a filter that lists at most [`MAX_NARROWING_VALUES`] values: a
+    /// small build side's keys, `id IN (…)`. Its conditions may already read
+    /// few rows, such as one partition key's, which reading a long list's
+    /// values one by one would read more slowly. It keeps its read for a filter
+    /// with only bounds, or a large build side's hash table lookup.
     fn keyed(&self, range: KeyRange) -> Result<Keyed> {
         let mut conditions = Vec::new();
         for filter in &self.filters {
@@ -1204,6 +1221,9 @@ impl DynamicLookup {
                 continue;
             }
             let current = dynamic.current()?;
+            if self.predicate.is_some() && !lists_few_values(&current) {
+                continue;
+            }
             let selection = match self.select {
                 Some(select) => select(std::slice::from_ref(&current)).map_err(external)?,
                 None => None,
@@ -1236,13 +1256,45 @@ impl DynamicLookup {
             .prepare_read_within(
                 PrimaryRead::Scan,
                 Arc::clone(&self.schema),
-                Some(datafusion::physical_expr::conjunction(conditions)),
+                Some(datafusion::physical_expr::conjunction(
+                    self.predicate.iter().cloned().chain(conditions),
+                )),
                 None,
                 &self.restriction,
             )
             .map_err(external)?;
         Ok(Keyed::Narrowed(read))
     }
+}
+
+/// The most values a complete dynamic filter may list for a scan with
+/// conditions of its own to narrow to them ([`DynamicLookup::keyed`]). Whether
+/// narrowing wins depends on the share of the scan's rows a list selects, which
+/// a count can't see; this one won on both partition keys measured on mk02. On
+/// a key of about 9,900 invocations, narrowing its journal to 2,000 of them
+/// took 37 ms against 43 ms for the whole key, broke even at about 3,500 and
+/// lost from there on (95 against 67 ms at 9,000). On a key of about 270,000,
+/// it won at 9,000 too (276 against 1,293 ms).
+const MAX_NARROWING_VALUES: usize = 2_000;
+
+/// Whether one of `condition`'s conjuncts is `column IN (…)` of at most
+/// [`MAX_NARROWING_VALUES`] literals, as a hash join's small build side
+/// publishes its keys. Neither bounds nor a hash table lookup list any. The
+/// length is checked first, so a longer list is declined without reading it;
+/// duplicates count, so a list of a few values repeated is declined whole.
+fn lists_few_values(condition: &Arc<dyn PhysicalExpr>) -> bool {
+    datafusion::physical_expr::split_conjunction(condition)
+        .into_iter()
+        .filter_map(|conjunct| conjunct.downcast_ref::<InListExpr>())
+        .any(|list| {
+            list.list().len() <= MAX_NARROWING_VALUES
+                && !list.negated()
+                && list.expr().downcast_ref::<Column>().is_some()
+                && list
+                    .list()
+                    .iter()
+                    .all(|value| value.downcast_ref::<Literal>().is_some())
+        })
 }
 
 /// `rows`, adding every batch's rows to `read_rows` as the read produces them:
