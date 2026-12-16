@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::{Host, Url};
 
-use restate_cli_util::{CliContext, c_println};
+use restate_cli_util::{CliContext, c_eprintln, c_println};
 
 use super::key_proof::{ApiKey, KeyProofInput, build_key_proof};
 use crate::cli_env::{CliEnv, EnvironmentType};
@@ -28,7 +28,7 @@ const STS_TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-e
 const STS_API_KEY_PROOF_TOKEN_TYPE: &str = "urn:restate:token-type:api-key-proof:v1";
 const STS_WORKOS_ACCESS_TOKEN_TYPE: &str = "urn:restate:token-type:workos-access-token:v1";
 const STS_ENVIRONMENT_API_AUDIENCE: &str = "urn:restate:environment-api";
-const DEFAULT_LOGIN_ENVIRONMENT_SCOPE: &str = "environment:read environment:invoke";
+const DEFAULT_LOGIN_ENVIRONMENT_SCOPE: &str = "environment:read";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,18 +39,22 @@ pub enum TokenFormat {
     Json,
 }
 
-/// Exchange an environment API key or Restate Cloud login for a Scoped Access Token
+/// Exchange a Restate Cloud login or environment API key for a Scoped Access Token
 ///
 /// Prints only the resulting token (or the full exchange JSON with `--format json` / `--json`) to
 /// stdout so it can be captured cleanly (`SAT=$(restate cloud auth create-token ...)`). Refuses to
 /// print a token to an interactive terminal unless stdout is piped/captured or `--print-token` is
 /// passed.
 ///
-/// By default reads an environment API key from `--api-key-file` or `$RESTATE_API_KEY`, derives an
-/// Ed25519 proof of possession locally so the key secret never leaves this machine, and exchanges it
-/// at Restate Cloud STS. When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set
-/// `$RESTATE_ADMIN_URL` or `$RESTATE_INGRESS_URL` (setting `$RESTATE_AUTH_TOKEN` alone selects an
-/// ad-hoc variable server rather than the Cloud profile).
+/// Credential precedence: `--api-key-file` > `--from-login` > `$RESTATE_API_KEY` > active
+/// `restate cloud login` session. When exchanging an API key, the CLI derives an Ed25519 proof of
+/// possession locally so the key secret never leaves this machine. In login mode, omitting
+/// `--scope` defaults to read-only `environment:read` (and prints a notice to stderr); API-key
+/// exchange defaults to all scopes permitted by the key.
+///
+/// When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set `$RESTATE_ADMIN_URL` or
+/// `$RESTATE_INGRESS_URL` (setting `$RESTATE_AUTH_TOKEN` alone selects an ad-hoc variable server
+/// rather than the Cloud profile).
 ///
 /// Environment scopes (tokens can only narrow, never widen, the source credential):
 ///   environment:read     Read-only Admin API, SQL queries (`restate sql` / `/query`), logs, metrics
@@ -62,10 +66,10 @@ pub enum TokenFormat {
 #[cling(run = "run_create_token")]
 #[command(after_help = after_help!(
     examples: [
-        "SAT=$(RESTATE_API_KEY=key_... restate cloud auth create-token --environment-id env_... --scope environment:read --duration 15m)",
+        "SAT=$(restate cloud auth create-token --duration 15m)",
         "RESTATE_ADMIN_URL=https://201....env.us.restate.cloud:9070 RESTATE_AUTH_TOKEN=\"$SAT\" restate sql \"SELECT id, status FROM sys_invocation LIMIT 10\"",
-        "SAT=$(restate cloud auth create-token --api-key-file ./restate.key --environment-id env_... --scope environment:read)",
-        "restate cloud auth create-token --from-login --scope environment:read --format json | jq .",
+        "SAT=$(RESTATE_API_KEY=key_... restate cloud auth create-token --environment-id env_... --scope environment:read)",
+        "restate cloud auth create-token --api-key-file ./restate.key --environment-id env_... --format json | jq .",
     ],
     learn_more: "https://docs.restate.dev/cloud",
 ))]
@@ -74,15 +78,15 @@ pub struct CreateToken {
     #[clap(long, alias = "env-id", value_name = "ENV_ID")]
     environment_id: Option<String>,
 
-    /// Path to a file containing the environment API key (`-` for stdin). Defaults to `$RESTATE_API_KEY`
+    /// Path to a file containing an environment API key (`-` for stdin); overrides `$RESTATE_API_KEY` and login
     #[clap(long, value_name = "PATH", conflicts_with = "from_login")]
     api_key_file: Option<String>,
 
-    /// Exchange the active Cloud profile's `restate cloud login` session instead of an API key
+    /// Force using the active `restate cloud login` session (ignores `$RESTATE_API_KEY`)
     #[clap(long, conflicts_with = "api_key_file")]
     from_login: bool,
 
-    /// Requested scope(s), repeatable or space-separated (environment:read, environment:invoke, environment:operate, environment:deploy, environment:admin)
+    /// Requested scope(s), repeatable or space-separated; defaults to `environment:read` for login sessions (environment:read, environment:invoke, environment:operate, environment:deploy, environment:admin)
     #[clap(long, value_name = "SCOPE", action = clap::ArgAction::Append)]
     scope: Vec<String>,
 
@@ -121,38 +125,97 @@ pub async fn run_create_token(State(env): State<CliEnv>, opts: &CreateToken) -> 
         .as_deref()
         .map(parse_duration_seconds)
         .transpose()?;
+    let env_api_key = std::env::var("RESTATE_API_KEY").ok();
+    let source = resolve_auth_source(
+        opts.api_key_file.as_deref(),
+        opts.from_login,
+        env_api_key.as_deref(),
+    );
 
-    let response = if opts.from_login {
-        let workos_token = env.cloud_access_token().await?;
-        let effective_scope = scope
-            .as_deref()
-            .unwrap_or(DEFAULT_LOGIN_ENVIRONMENT_SCOPE)
-            .to_owned();
-        exchange_login(
-            &endpoint,
-            &workos_token,
-            &environment,
-            &effective_scope,
-            duration_seconds,
-        )
-        .await?
-    } else {
-        let raw_key = read_api_key(opts.api_key_file.as_deref())?;
-        let api_key =
-            ApiKey::parse(&raw_key).map_err(|err| RestateCliError::bad_input(format!("{err}")))?;
-        exchange_api_key(
-            &endpoint,
-            &api_key,
-            &environment,
-            scope.as_deref(),
-            duration_seconds,
-            chrono::Utc::now().timestamp(),
-        )
-        .await?
+    let response = match source {
+        AuthSource::Login => {
+            let workos_token = if opts.from_login {
+                env.cloud_access_token().await?
+            } else {
+                env.cloud_access_token().await.map_err(|err| {
+                    anyhow!(
+                        "{err}; run `restate cloud login`, or supply an API key with `--api-key-file` / `$RESTATE_API_KEY`"
+                    )
+                })?
+            };
+            let effective_scope = match scope.as_deref() {
+                Some(explicit) => explicit.to_owned(),
+                None => {
+                    c_eprintln!(
+                        "No `--scope` specified; defaulting login token to read-only `{DEFAULT_LOGIN_ENVIRONMENT_SCOPE}` (pass `--scope` to request other scopes)"
+                    );
+                    DEFAULT_LOGIN_ENVIRONMENT_SCOPE.to_owned()
+                }
+            };
+            exchange_login(
+                &endpoint,
+                &workos_token,
+                &environment,
+                &effective_scope,
+                duration_seconds,
+            )
+            .await?
+        }
+        AuthSource::ApiKeyFile(path) => {
+            let raw_key = read_api_key_file(path)?;
+            let api_key = ApiKey::parse(&raw_key)
+                .map_err(|err| RestateCliError::bad_input(format!("{err}")))?;
+            exchange_api_key(
+                &endpoint,
+                &api_key,
+                &environment,
+                scope.as_deref(),
+                duration_seconds,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?
+        }
+        AuthSource::ApiKeyEnv(raw_key) => {
+            let api_key = ApiKey::parse(&raw_key)
+                .map_err(|err| RestateCliError::bad_input(format!("{err}")))?;
+            exchange_api_key(
+                &endpoint,
+                &api_key,
+                &environment,
+                scope.as_deref(),
+                duration_seconds,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?
+        }
     };
 
     c_println!("{}", render_response(&response, format)?);
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthSource<'a> {
+    ApiKeyFile(&'a str),
+    ApiKeyEnv(String),
+    Login,
+}
+
+fn resolve_auth_source<'a>(
+    api_key_file: Option<&'a str>,
+    from_login: bool,
+    env_api_key: Option<&str>,
+) -> AuthSource<'a> {
+    if let Some(path) = api_key_file {
+        return AuthSource::ApiKeyFile(path);
+    }
+    if from_login {
+        return AuthSource::Login;
+    }
+    if let Some(trimmed) = env_api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return AuthSource::ApiKeyEnv(trimmed.to_owned());
+    }
+    AuthSource::Login
 }
 
 fn resolve_format(explicit: Option<TokenFormat>, global_json: bool) -> Result<TokenFormat> {
@@ -297,22 +360,16 @@ fn parse_duration_seconds(raw: &str) -> Result<u64> {
     Ok(seconds)
 }
 
-fn read_api_key(api_key_file: Option<&str>) -> Result<String> {
-    let raw = match api_key_file {
-        Some("-") => {
-            let mut input = String::new();
-            std::io::stdin()
-                .read_to_string(&mut input)
-                .context("Failed to read API key from stdin")?;
-            input
-        }
-        Some(path) => std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read API key file `{path}`"))?,
-        None => std::env::var("RESTATE_API_KEY").map_err(|_| {
-            RestateCliError::bad_input(
-                "No API key provided: pass `--api-key-file <PATH>` (`-` for stdin), set `$RESTATE_API_KEY`, or pass `--from-login`",
-            )
-        })?,
+fn read_api_key_file(path: &str) -> Result<String> {
+    let raw = if path == "-" {
+        let mut input = String::new();
+        std::io::stdin()
+            .read_to_string(&mut input)
+            .context("Failed to read API key from stdin")?;
+        input
+    } else {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read API key file `{path}`"))?
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -693,6 +750,24 @@ mod tests {
         assert!(tty_err.contains("--print-token"), "{tty_err}");
         assert!(ensure_safe_output_destination(true, true).is_ok());
         assert!(ensure_safe_output_destination(false, false).is_ok());
+
+        assert_eq!(
+            resolve_auth_source(Some("key.txt"), false, Some("key_env")),
+            AuthSource::ApiKeyFile("key.txt")
+        );
+        assert_eq!(
+            resolve_auth_source(None, true, Some("key_env")),
+            AuthSource::Login
+        );
+        assert_eq!(
+            resolve_auth_source(None, false, Some(" key_env ")),
+            AuthSource::ApiKeyEnv("key_env".to_owned())
+        );
+        assert_eq!(
+            resolve_auth_source(None, false, Some("   ")),
+            AuthSource::Login
+        );
+        assert_eq!(resolve_auth_source(None, false, None), AuthSource::Login);
     }
 
     #[tokio::test]
@@ -783,7 +858,7 @@ mod tests {
                 "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
                 "token_type": "Bearer",
                 "expires_in": 300,
-                "scope": "environment:read environment:invoke",
+                "scope": "environment:read",
             }),
         )
         .await;
@@ -793,6 +868,7 @@ mod tests {
         let (_home, env) = cloud_env_with_user(&endpoint, &workos_tok);
         let token = env.cloud_access_token().await.unwrap();
         let environment = resolve_environment_id(&env, None).unwrap();
+        assert_eq!(DEFAULT_LOGIN_ENVIRONMENT_SCOPE, "environment:read");
         let response = exchange_login(
             &endpoint,
             &token,
