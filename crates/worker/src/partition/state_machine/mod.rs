@@ -15,7 +15,7 @@ mod lifecycle;
 mod retire_journal_v1;
 mod utils;
 
-pub use actions::{Action, ActionCollector, RpcReply};
+pub use actions::{Action, ActionCollector, CanaryReply, RpcReply};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -506,6 +506,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             | CommandKind::UpsertRuleBook
             | CommandKind::UpsertSchema
             | CommandKind::TruncateOutbox
+            | CommandKind::Canary
             | CommandKind::VersionBarrier => {
                 panic!(
                     "Partition-wide commands must be processed by the processor's apply_partition_command path"

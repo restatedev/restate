@@ -11,6 +11,7 @@
 mod append_invocation;
 mod append_invocation_response;
 mod append_signal;
+pub(crate) mod canary;
 mod cancel_invocation;
 mod get_invocation_output;
 mod get_invocation_status;
