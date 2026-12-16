@@ -28,6 +28,9 @@ use restate_cli_util::ui::console::Styled;
 use restate_cli_util::ui::stylesheet::Style;
 use restate_cli_util::{c_eprintln, c_error, c_indent_table, c_indentln};
 use restate_types::identifiers::LambdaARN;
+use restate_types::schema::deployment::{
+    DEPLOYMENT_ID_PREFIX, MAX_DEPLOYMENT_VERSION_ID_LEN, is_valid_deployment_version_id,
+};
 use restate_types::schema::service::ServiceMetadata;
 
 use crate::cli_env::CliEnv;
@@ -59,6 +62,7 @@ use crate::ui::service_handlers::{
         "restate deployments register arn:aws:lambda:eu-central-1:123456789012:function:greeter:3 --dry-run",
         "restate deployments register http://localhost:9080 --force --yes   # overwrite, during development",
         "restate deployments register connect://greeter-v1                  # a service connected to Restate Cloud with connect()",
+        "restate deployments register http://greeter-v2:9080 --version-id greeter-v2 --no-latest   # try it before promoting it",
     ],
     learn_more: "https://docs.restate.dev/services/versioning",
 ))]
@@ -75,6 +79,19 @@ pub struct Register {
     /// Meant for development. Without it, re-registering the same endpoint is a no-op.
     #[clap(long)]
     force: bool,
+
+    /// Version id of the deployment, e.g. `greeter-1.2.3`: unique across deployments, it can
+    /// be used instead of the deployment id in other commands, and in the
+    /// `x-restate-deployment-version` header to send requests to this deployment
+    #[clap(long, value_name = "VERSION_ID", value_parser = parse_version_id)]
+    version_id: Option<String>,
+
+    /// Don't make the deployment the latest for its services: new invocations keep going to
+    /// the current latest deployment, unless they're sent with the
+    /// `x-restate-deployment-version` header. Make it the latest later with
+    /// `restate deployments promote`
+    #[clap(long)]
+    no_latest: bool,
 
     #[clap(long, help_heading = "AWS Lambda")]
     /// IAM role that the Restate server assumes to invoke this Lambda function
@@ -303,6 +320,31 @@ fn validate_gcp_federation_support(
     Ok(())
 }
 
+fn parse_version_id(version_id: &str) -> Result<String, String> {
+    if is_valid_deployment_version_id(version_id) {
+        Ok(version_id.to_owned())
+    } else {
+        Err(format!(
+            "must be 1 to {MAX_DEPLOYMENT_VERSION_ID_LEN} letters, digits, '.', '_', '+' or '-', \
+             and must not start with '{DEPLOYMENT_ID_PREFIX}'"
+        ))
+    }
+}
+
+fn validate_deployment_versions_support(
+    version_id_requested: bool,
+    no_latest: bool,
+    admin_api_version: AdminApiVersion,
+) -> Result<()> {
+    if (version_id_requested || no_latest) && admin_api_version < AdminApiVersion::V6 {
+        return Err(RestateCliError::bad_input(
+            "--version-id and --no-latest require a Restate server that supports Admin API v6; upgrade the server before using them",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 // NOTE: Without parsing the proto descriptor, we can't detect the details of the
 // schema changes. We can only mention additions or removals of services or functions
 // and that's probably good enough for now!
@@ -325,6 +367,12 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
         discover_opts.gcp_workload_identity_provider.is_some(),
         client.admin_api_version,
         client.is_experimental_feature_enabled("gcp_workload_identity_federation"),
+    )?;
+
+    validate_deployment_versions_support(
+        discover_opts.version_id.is_some(),
+        discover_opts.no_latest,
+        client.admin_api_version,
     )?;
 
     if client.admin_api_version < AdminApiVersion::V3 {
@@ -407,8 +455,8 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
             force: Some(force),
             dry_run,
             auth: id_token_auth.clone(),
-            version_id: None,
-            latest: None,
+            version_id: discover_opts.version_id.clone(),
+            latest: discover_opts.no_latest.then_some(false),
         },
         DeploymentEndpoint::Lambda(arn) => RegisterDeploymentRequest::Lambda {
             arn: arn.to_string(),
@@ -418,8 +466,8 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
             breaking,
             force: Some(force),
             dry_run,
-            version_id: None,
-            latest: None,
+            version_id: discover_opts.version_id.clone(),
+            latest: discover_opts.no_latest.then_some(false),
         },
         DeploymentEndpoint::Connect(_) => unreachable!("resolved to a URL above"),
     };
@@ -553,6 +601,11 @@ async fn register(
     if dry_run_result.status_code() == StatusCode::CONFLICT {
         progress.finish_and_clear();
         let api_error = dry_run_result.into_api_error().await?;
+        if api_error.body.restate_code.as_deref() == Some(VERSION_ID_CONFLICT_CODE) {
+            return Err(RestateCliError::from(api_error)
+                .with_context(vec!["Deployment version id conflict".to_owned()])
+                .into());
+        }
         return Err(RestateCliError::from(api_error)
             .with_context(vec!["Breaking changes detected".to_owned()])
             .with_next_step(
@@ -629,7 +682,14 @@ async fn register(
             existing_deployment.id()
         ));
     }
-    print_registration_changes(&mut f, &client, dry_run_response, existing_deployment).await?;
+    print_registration_changes(
+        &mut f,
+        &client,
+        dry_run_response,
+        existing_deployment,
+        !discover_opts.no_latest,
+    )
+    .await?;
     f.confirm(
         &discover_opts.dry_run,
         "Are you sure you want to apply those changes?",
@@ -656,17 +716,33 @@ async fn register(
         .await?;
 
     progress.finish_and_clear();
-    print_registration_result(f, registration_result)
+    print_registration_result(f, registration_result, !discover_opts.no_latest)
 }
 
 /// Print the outcome of a successful registration, pointing at read-only follow-ups.
-fn print_registration_result(mut f: Formatter, result: RegisterDeploymentResponse) -> Result<()> {
+fn print_registration_result(
+    mut f: Formatter,
+    result: RegisterDeploymentResponse,
+    latest: bool,
+) -> Result<()> {
     f.detail(
         "deployment",
-        &[(
-            "deployment_id",
-            Field::styled(result.id.to_string(), Style::Info),
-        )],
+        [
+            (
+                "deployment_id",
+                Field::styled(result.id.to_string(), Style::Info),
+            ),
+            (
+                "version_id",
+                result
+                    .version_id
+                    .clone()
+                    .map_or(Field::new(Value::Null), |version_id| {
+                        Field::styled(version_id, Style::Info)
+                    }),
+            ),
+            ("latest", latest_field(latest)),
+        ],
     );
     let rows: Vec<Vec<Field>> = result
         .services
@@ -692,6 +768,19 @@ fn print_registration_result(mut f: Formatter, result: RegisterDeploymentRespons
         "see the registered deployment's details",
         IncludeFormatting::Yes,
     );
+    if !latest {
+        f.next_step(
+            &format!(
+                "restate deployments promote {}",
+                result
+                    .version_id
+                    .as_deref()
+                    .unwrap_or(&result.id.to_string())
+            ),
+            "make it the latest deployment of its services",
+            IncludeFormatting::Yes,
+        );
+    }
     f.next_step(
         "restate services list",
         "see all registered services",
@@ -699,6 +788,22 @@ fn print_registration_result(mut f: Formatter, result: RegisterDeploymentRespons
     );
     f.finish()
 }
+
+/// Whether the deployment is, or becomes, the latest deployment of its services. Human output
+/// only mentions it when it doesn't, as that's the exception.
+fn latest_field(latest: bool) -> Field {
+    if latest {
+        Field::json_only(true)
+    } else {
+        Field::with_display(
+            false,
+            "no, new invocations keep going to the current latest deployment",
+        )
+    }
+}
+
+/// Code of the errors about deployment version ids that conflict with other deployments.
+const VERSION_ID_CONFLICT_CODE: &str = "META0019";
 
 /// Columns of the `changes` plan table (one row per affected service).
 const CHANGE_HEADERS: [&str; 5] = ["service", "change", "revision", "service_type", "handlers"];
@@ -724,6 +829,7 @@ async fn print_registration_changes(
     client: &AdminClient,
     dry_run_result: RegisterDeploymentResponse,
     existing_deployment: Option<DetailedDeploymentResponse>,
+    latest: bool,
 ) -> Result<()> {
     let discovered_service_names = dry_run_result
         .services
@@ -731,19 +837,31 @@ async fn print_registration_changes(
         .map(|service| service.name.clone())
         .collect::<HashSet<_>>();
 
-    if CliContext::get().json_output() {
-        // A new deployment's id is only assigned on apply (the dry-run one is
-        // throwaway), so the plan names a deployment only when it overwrites one.
-        if let Some(existing) = &existing_deployment {
-            f.detail(
-                "deployment",
-                [(
-                    "overwrites_deployment_id",
-                    Field::new(existing.id().to_string()),
-                )],
-            );
-        }
+    let mut deployment_rows = Vec::with_capacity(3);
+    // A new deployment's id is only assigned on apply (the dry-run one is throwaway), so the
+    // plan names a deployment only when it overwrites one.
+    if let Some(existing) = &existing_deployment {
+        deployment_rows.push((
+            "overwrites_deployment_id",
+            Field::json_only(existing.id().to_string()),
+        ));
+    }
+    deployment_rows.push((
+        "version_id",
+        dry_run_result
+            .version_id
+            .clone()
+            .map_or(Field::new(Value::Null), |version_id| {
+                Field::styled(version_id, Style::Info)
+            }),
+    ));
+    deployment_rows.push(("latest", latest_field(latest)));
+    // Human output has nothing to show for a plain registration.
+    if CliContext::get().json_output() || dry_run_result.version_id.is_some() || !latest {
+        f.detail("deployment", &deployment_rows);
+    }
 
+    if CliContext::get().json_output() {
         let mut rows: Vec<Vec<Field>> = dry_run_result
             .services
             .iter()
@@ -1076,6 +1194,42 @@ mod tests {
             .expect("Admin API v5 supports the provider field");
         validate_gcp_federation_support(false, AdminApiVersion::V4, false)
             .expect("existing registration options remain compatible with v4");
+    }
+
+    #[test]
+    fn version_id_and_no_latest_parse() {
+        let parsed = RegisterCommand::try_parse_from([
+            "register",
+            "http://greeter-v2:9080",
+            "--version-id",
+            "greeter-v2",
+            "--no-latest",
+        ])
+        .unwrap();
+        assert_eq!(
+            (
+                parsed.register.version_id.as_deref(),
+                parsed.register.no_latest
+            ),
+            (Some("greeter-v2"), true)
+        );
+    }
+
+    #[test]
+    fn version_id_with_deployment_id_prefix_is_rejected() {
+        let parsed = RegisterCommand::try_parse_from([
+            "register",
+            "http://greeter-v2:9080",
+            "--version-id",
+            "dp_greeter",
+        ]);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn deployment_versions_require_admin_api_v6() {
+        validate_deployment_versions_support(false, true, AdminApiVersion::V5)
+            .expect_err("an older server would make the deployment the latest");
     }
 
     #[test]

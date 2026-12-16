@@ -54,6 +54,7 @@ use crate::ui::fmt::{
     examples: [
         "restate deployments remove dp_14LsPzBd7Uuvbx8wA3wtKoD --dry-run",
         "restate deployments remove dp_14LsPzBd7Uuvbx8wA3wtKoD dp_11pXxBETJoA3YQ1jW8QnSuF",
+        "restate deployments remove greeter-v1   # by deployment version id",
         "restate deployments list --extra --json \\",
         "  | jq -r '.deployments[] | select(.status == \"Drained\") | .deployment_id' \\",
         "  | xargs restate deployments remove --yes",
@@ -65,9 +66,9 @@ pub struct Remove {
     /// fail, and the services whose latest revision they serve become unavailable
     #[clap(long)]
     force: bool,
-    /// Deployment ids (`dp_...`)
-    #[clap(required = true, value_name = "DEPLOYMENT_ID")]
-    deployment_ids: Vec<DeploymentId>,
+    /// Deployment ids (`dp_...`) or deployment version ids
+    #[clap(required = true, value_name = "DEPLOYMENT")]
+    deployments: Vec<String>,
 
     #[clap(flatten)]
     dry_run: DryRun,
@@ -152,8 +153,13 @@ impl Inspected {
         f: &mut impl OutputFormatter,
         latest_services: &HashMap<String, ServiceMetadata>,
     ) -> Result<()> {
-        let mut deployment_fields =
-            vec![("deployment_id".to_owned(), Field::new(self.deployment_id))];
+        let mut deployment_fields = vec![
+            ("deployment_id".to_owned(), Field::new(self.deployment_id)),
+            (
+                "version_id".to_owned(),
+                Field::new(self.deployment.version_id()),
+            ),
+        ];
         deployment_fields.extend(deployment_info_fields(&self.deployment));
         deployment_fields.push(("status".to_owned(), deployment_status_field(self.status)));
         deployment_fields.push((
@@ -177,6 +183,28 @@ impl Inspected {
     }
 }
 
+/// Resolves deployment ids and deployment version ids to deployment ids. Only version ids need
+/// a request to the server.
+async fn resolve_deployment_ids(
+    client: &AdminClient,
+    deployments: &[String],
+) -> Result<Vec<DeploymentId>> {
+    let mut deployment_ids = Vec::with_capacity(deployments.len());
+    for deployment in deployments {
+        let deployment_id = match deployment.parse::<DeploymentId>() {
+            Ok(deployment_id) => deployment_id,
+            Err(_) => client
+                .get_deployment(deployment)
+                .await?
+                .into_body()
+                .await?
+                .id(),
+        };
+        deployment_ids.push(deployment_id);
+    }
+    Ok(deployment_ids)
+}
+
 pub async fn run_remove(State(env): State<CliEnv>, opts: &Remove) -> Result<()> {
     // First get information about these deployments and inspect if they're drained or not.
     let client = AdminClient::new(&env).await?;
@@ -188,7 +216,11 @@ pub async fn run_remove(State(env): State<CliEnv>, opts: &Remove) -> Result<()> 
         latest_services.insert(service.name.clone(), service);
     }
 
-    let deployment_ids: Vec<_> = opts.deployment_ids.iter().copied().unique().collect();
+    let deployment_ids: Vec<_> = resolve_deployment_ids(&client, &opts.deployments)
+        .await?
+        .into_iter()
+        .unique()
+        .collect();
     // One scan of the invocation status table for all deployments, rather than one each.
     let active_inv = count_active_inv_by_deployment(&sql_client, &deployment_ids).await?;
     let inspections = deployment_ids.iter().copied().map(|id| {

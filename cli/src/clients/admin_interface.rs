@@ -60,6 +60,11 @@ pub trait AdminClientInterface {
         id: &str,
         force: bool,
     ) -> impl Future<Output = reqwest::Result<Envelope<()>>> + Send + 'static;
+    /// Makes the deployment, by id or version id, the latest for its services.
+    fn promote_deployment(
+        &self,
+        id_or_version_id: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static;
     fn bulk_remove_deployments(
         &self,
         body: BulkDeleteDeploymentsRequest,
@@ -251,6 +256,15 @@ impl AdminClientInterface for AdminClient {
         url.set_query(Some(&format!("force={force}")));
 
         self.run(reqwest::Method::DELETE, url)
+    }
+
+    fn promote_deployment(
+        &self,
+        id_or_version_id: &str,
+    ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static
+    {
+        let url = self.versioned_url(["deployments", id_or_version_id, "promote"]);
+        self.run(reqwest::Method::POST, url)
     }
 
     fn bulk_remove_deployments(
@@ -586,6 +600,7 @@ pub enum Deployment {
         metadata: HashMap<String, String>,
         sdk_version: Option<String>,
         auth: Option<restate_admin_rest_model::deployments::HttpAuth>,
+        version_id: Option<String>,
     },
     Lambda {
         arn: LambdaARN,
@@ -596,6 +611,7 @@ pub enum Deployment {
         max_protocol_version: i32,
         metadata: HashMap<String, String>,
         sdk_version: Option<String>,
+        version_id: Option<String>,
     },
 }
 
@@ -604,6 +620,14 @@ impl Deployment {
         match self {
             Self::Http { created_at, .. } => *created_at,
             Self::Lambda { created_at, .. } => *created_at,
+        }
+    }
+
+    pub fn version_id(&self) -> Option<&str> {
+        match self {
+            Self::Http { version_id, .. } | Self::Lambda { version_id, .. } => {
+                version_id.as_deref()
+            }
         }
     }
 
@@ -624,6 +648,7 @@ impl Deployment {
                 metadata,
                 sdk_version,
                 auth,
+                version_id,
                 ..
             }) => (
                 id,
@@ -638,6 +663,7 @@ impl Deployment {
                     metadata,
                     sdk_version,
                     auth,
+                    version_id,
                 },
                 services,
             ),
@@ -652,6 +678,7 @@ impl Deployment {
                 services,
                 metadata,
                 sdk_version,
+                version_id,
                 ..
             }) => (
                 id,
@@ -664,6 +691,7 @@ impl Deployment {
                     max_protocol_version,
                     metadata,
                     sdk_version,
+                    version_id,
                 },
                 services,
             ),
@@ -687,6 +715,7 @@ impl Deployment {
                 metadata,
                 sdk_version,
                 auth,
+                version_id,
                 ..
             }) => (
                 id,
@@ -701,6 +730,7 @@ impl Deployment {
                     metadata,
                     sdk_version,
                     auth,
+                    version_id,
                 },
                 services,
             ),
@@ -715,6 +745,7 @@ impl Deployment {
                 services,
                 metadata,
                 sdk_version,
+                version_id,
                 ..
             }) => (
                 id,
@@ -727,6 +758,7 @@ impl Deployment {
                     max_protocol_version,
                     metadata,
                     sdk_version,
+                    version_id,
                 },
                 services,
             ),

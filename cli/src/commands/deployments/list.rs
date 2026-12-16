@@ -159,6 +159,7 @@ struct EnrichedDeployment {
 #[derive(Serialize)]
 struct DeploymentListItem {
     deployment_id: DeploymentId,
+    version_id: Option<String>,
     endpoint: String,
     /// e.g. `HTTP/2.0` or `AWS Lambda`.
     transport: String,
@@ -176,6 +177,10 @@ struct ServiceListEntry {
     revision: ServiceRevision,
     /// Whether this deployment serves the latest revision of the service.
     latest: bool,
+    /// Whether the latest revision is newer than this one. A newer revision can also be not
+    /// the latest: registered with `--no-latest`, or rolled back from.
+    #[serde(skip)]
+    superseded: bool,
 }
 
 impl DeploymentListItem {
@@ -183,17 +188,20 @@ impl DeploymentListItem {
         let mut services: Vec<_> = d
             .services
             .into_iter()
-            .map(|svc| ServiceListEntry {
-                latest: latest_services
-                    .get(&svc.name)
-                    .is_some_and(|latest| latest.deployment_id == d.deployment_id),
-                name: svc.name,
-                revision: svc.revision,
+            .map(|svc| {
+                let latest = latest_services.get(&svc.name);
+                ServiceListEntry {
+                    latest: latest.is_some_and(|latest| latest.deployment_id == d.deployment_id),
+                    superseded: latest.is_some_and(|latest| latest.revision > svc.revision),
+                    name: svc.name,
+                    revision: svc.revision,
+                }
             })
             .collect();
         services.sort_by(|a, b| a.name.cmp(&b.name));
         Self {
             deployment_id: d.deployment_id,
+            version_id: d.deployment.version_id().map(str::to_owned),
             endpoint: render_deployment_url(&d.deployment),
             transport: render_transport_protocol(&d.deployment),
             status: d.status,
@@ -204,10 +212,10 @@ impl DeploymentListItem {
     }
 }
 
-/// `deployments list` item: id and endpoint (with the HTTP version), then the services and
+/// `deployments list` item: id, version id and endpoint (with the HTTP version), then the services and
 /// (with `--extra`, which fetches them) the status and active invocations.
 impl ListItem for DeploymentListItem {
-    const HEADERS: &'static [&'static str] = &["deployment_id", "endpoint"];
+    const HEADERS: &'static [&'static str] = &["deployment_id", "version_id", "endpoint"];
 
     fn columns(&self) -> Vec<Field> {
         let endpoint = match self.transport.strip_prefix("HTTP/") {
@@ -220,6 +228,7 @@ impl ListItem for DeploymentListItem {
         };
         vec![
             Field::new(self.deployment_id.to_string()),
+            Field::new(&self.version_id),
             Field::new(endpoint),
         ]
     }
@@ -231,8 +240,12 @@ impl ListItem for DeploymentListItem {
                 .services
                 .iter()
                 .map(|svc| {
-                    let superseded = if svc.latest { "" } else { " (superseded)" };
-                    format!("{}@{}{superseded}", svc.name, svc.revision)
+                    let label = match (svc.latest, svc.superseded) {
+                        (true, _) => "",
+                        (false, true) => " (superseded)",
+                        (false, false) => " (not latest)",
+                    };
+                    format!("{}@{}{label}", svc.name, svc.revision)
                 })
                 .collect::<Vec<_>>();
             lines.push(format!("services {}", services.join(", ")));
@@ -254,6 +267,7 @@ mod tests {
     fn list_headers_are_json_keys() {
         crate::ui::fmt::assert_headers_are_json_keys(&DeploymentListItem {
             deployment_id: DeploymentId::new(),
+            version_id: None,
             endpoint: "http://localhost:9080/".to_owned(),
             transport: "HTTP/2.0".to_owned(),
             status: None,
