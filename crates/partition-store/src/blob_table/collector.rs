@@ -21,6 +21,7 @@
 //! Above that level, the compaction that moves them down filters them.
 
 use std::ffi::{CStr, CString};
+use std::num::NonZeroU64;
 
 use bilrost::OwnedMessage;
 use rocksdb::table_properties::{
@@ -29,15 +30,11 @@ use rocksdb::table_properties::{
 };
 
 use restate_storage_api::blob_table::Header;
+use restate_types::config::Configuration;
 
 use crate::keys::KeyKind;
 
 use super::{BlobHeader, HeaderUpdate};
-
-/// Fewest releases that make a file worth compacting.
-const MIN_RELEASES: u64 = 64;
-/// Releases among a file's blob rows that make it worth compacting, in percent.
-const MIN_RELEASE_PERCENT: u64 = 50;
 
 /// Blob rows in the file, and the releases among them. Both are written for every file with blob
 /// rows, so that the thresholds can be checked against the files on disk.
@@ -50,7 +47,12 @@ impl TablePropertiesCollectorFactory for BlobReleaseCollectorFactory {
     type Collector = BlobReleaseCollector;
 
     fn create(&self, _context: TablePropertiesCollectorContext) -> Option<BlobReleaseCollector> {
-        Some(BlobReleaseCollector::default())
+        // Called for every new file, so configuration changes apply without reopening the database.
+        let storage = &Configuration::pinned().worker.storage;
+        Some(BlobReleaseCollector::new(
+            storage.rocksdb_compact_on_blob_releases_count,
+            storage.rocksdb_compact_on_blob_releases_percent,
+        ))
     }
 
     fn name(&self) -> &CStr {
@@ -58,14 +60,27 @@ impl TablePropertiesCollectorFactory for BlobReleaseCollectorFactory {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct BlobReleaseCollector {
+    /// Fewest releases that make a file worth compacting.
+    min_releases: NonZeroU64,
+    /// Releases among a file's blob rows that make it worth compacting, in percent.
+    min_release_percent: u8,
     blob_rows: u64,
     releases: u64,
     properties: Vec<(CString, CString)>,
 }
 
 impl BlobReleaseCollector {
+    fn new(min_releases: NonZeroU64, min_release_percent: u8) -> Self {
+        Self {
+            min_releases,
+            min_release_percent,
+            blob_rows: 0,
+            releases: 0,
+            properties: Vec::new(),
+        }
+    }
+
     /// A released blob: a decrement that is yet to meet its blob, or a blob that is only a header
     /// because its ref count reached zero. Malformed rows are left to the merge operator and the
     /// compaction filter to report.
@@ -123,7 +138,8 @@ impl TablePropertiesCollector for BlobReleaseCollector {
     }
 
     fn need_compact(&self) -> bool {
-        self.releases >= MIN_RELEASES && self.releases * 100 >= self.blob_rows * MIN_RELEASE_PERCENT
+        self.releases >= self.min_releases.get()
+            && self.releases * 100 >= self.blob_rows * u64::from(self.min_release_percent)
     }
 }
 
@@ -137,6 +153,7 @@ mod tests {
 
     use restate_types::blob::{BlobId, BlobKind};
     use restate_types::clock::RoughTimestamp;
+    use restate_types::config::StorageOptions;
 
     use crate::blob_table::BlobKey;
     use crate::compaction_filter::PartitionCompactionFactory;
@@ -170,7 +187,9 @@ mod tests {
         let properties = |collector: &mut BlobReleaseCollector| -> Vec<_> {
             collector.finish().unwrap().into_iter().cloned().collect()
         };
-        let mut collector = BlobReleaseCollector::default();
+        let min_releases = NonZeroU64::new(64).unwrap();
+        let new_collector = || BlobReleaseCollector::new(min_releases, 50);
+        let mut collector = new_collector();
         let mut add = |key: &[u8], value: &[u8], entry_type| {
             collector
                 .add_user_key(key, value, entry_type, 0, 0)
@@ -182,7 +201,7 @@ mod tests {
         let released = blob_value(0, b"");
         let live = blob_value(1, b"payload");
 
-        for n in 0..MIN_RELEASES as u32 / 2 {
+        for n in 0..min_releases.get() as u32 / 2 {
             add(&blob_key(n), &decrement, EntryType::EntryMerge);
             add(&blob_key(n), &increment, EntryType::EntryMerge);
             add(&blob_key(n + 1000), &released, EntryType::EntryPut);
@@ -193,12 +212,17 @@ mod tests {
         }
         // 64 of 160 blob rows are releases: enough of them, but not dense enough
         let mut marked = false;
-        for n in 0..MIN_RELEASES as u32 / 2 {
+        for n in 0..min_releases.get() as u32 / 2 {
             assert!(!marked, "marked below half");
             marked = add(&blob_key(n + 4000), &decrement, EntryType::EntryMerge);
         }
         // 96 of 192
         assert!(collector.need_compact());
+        collector.min_release_percent = 51;
+        assert!(!collector.need_compact(), "not dense enough");
+        collector.min_release_percent = 50;
+        collector.min_releases = NonZeroU64::new(97).unwrap();
+        assert!(!collector.need_compact(), "too few releases");
         assert_eq!(
             properties(&mut collector),
             [
@@ -208,7 +232,7 @@ mod tests {
         );
 
         // Files with blob rows record them even without releases, files without don't.
-        let mut collector = BlobReleaseCollector::default();
+        let mut collector = new_collector();
         collector
             .add_user_key(&blob_key(0), &live, EntryType::EntryPut, 0, 0)
             .unwrap();
@@ -219,7 +243,7 @@ mod tests {
                 (RELEASES_PROPERTY.to_owned(), c"0".to_owned())
             ]
         );
-        let mut collector = BlobReleaseCollector::default();
+        let mut collector = new_collector();
         collector
             .add_user_key(b"zz", &live, EntryType::EntryPut, 0, 0)
             .unwrap();
@@ -241,7 +265,8 @@ mod tests {
         let property = |name| db.property_int_value(name).unwrap().unwrap();
 
         // Blobs settle in the bottommost level, as old journals do.
-        let blobs = 4 * MIN_RELEASES as u32;
+        let min_releases = StorageOptions::default().rocksdb_compact_on_blob_releases_count;
+        let blobs = 4 * min_releases.get() as u32;
         let payload = [7; 1024];
         for n in 0..blobs {
             db.put(blob_key(n), blob_value(1, &payload)).unwrap();
