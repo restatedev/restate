@@ -158,6 +158,7 @@ impl PartitionFeatureChange {
     pub fn rides_along(self) -> bool {
         match self {
             Self::EnablePreflightInvocationTerminationRetention
+            | Self::EnablePreflightSignalRecording
             | Self::EnableByteOffsets
             | Self::EnableVqLifecycleRefined => true,
             // These still need their own enablement decision.
@@ -166,7 +167,6 @@ impl PartitionFeatureChange {
             | Self::EnableUniqueRandomSeeds
             | Self::EnableVqueuesSkipCompleted
             | Self::EnableInconsistentStateMutationCleanup
-            | Self::EnablePreflightSignalRecording
             | Self::EnableInvocationStatusOutputBlob
             | Self::RetireJournalV1 => false,
         }

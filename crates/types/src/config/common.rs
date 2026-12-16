@@ -1197,7 +1197,9 @@ experimental! {
     ///
     /// When enabled, signals (e.g. awakeable completions) sent to scheduled or inboxed
     /// invocations are recorded in their journal and delivered once the invocation starts,
-    /// instead of being discarded.
+    /// instead of being discarded. A partition turns this on when it next elects a leader with
+    /// this option enabled. Any leader turns it on regardless of this option once the partition
+    /// requires v1.8.1 or newer anyway, for example for byte offsets or indexes.
     ///
     /// Only enable once all nodes run v1.8.1 or newer. Once a partition has enabled it, it stays
     /// enabled even if this option is removed.

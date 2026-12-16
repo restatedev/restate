@@ -1463,12 +1463,14 @@ mod tests {
         let expected: &[PartitionFeatureChange] = if indexes {
             &[
                 PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
+                PartitionFeatureChange::EnablePreflightSignalRecording,
                 PartitionFeatureChange::EnableByteOffsets,
                 PartitionFeatureChange::EnableVqLifecycleRefined,
             ]
         } else {
             &[
                 PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
+                PartitionFeatureChange::EnablePreflightSignalRecording,
                 PartitionFeatureChange::EnableVqLifecycleRefined,
             ]
         };

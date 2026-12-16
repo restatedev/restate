@@ -276,16 +276,19 @@ mod tests {
                 .riding_along(&[], Some(&RESTATE_VERSION_1_7_5))
                 .is_empty()
         );
-        for version in [
-            &*RESTATE_VERSION_1_7_8,
-            &*RESTATE_VERSION_1_8_0,
-            &*RESTATE_VERSION_1_8_1,
-        ] {
+        for version in [&*RESTATE_VERSION_1_7_8, &*RESTATE_VERSION_1_8_0] {
             assert_eq!(
                 defaults.riding_along(&[], Some(version)),
                 [EnablePreflightInvocationTerminationRetention]
             );
         }
+        assert_eq!(
+            defaults.riding_along(&[], Some(&RESTATE_VERSION_1_8_1)),
+            [
+                EnablePreflightInvocationTerminationRetention,
+                EnablePreflightSignalRecording
+            ]
+        );
         for riding in [
             features(&[EnablePreflightSignalRecording]).riding_along(&[], None),
             defaults.riding_along(&[EnablePreflightSignalRecording], None),
@@ -302,6 +305,7 @@ mod tests {
                 riding,
                 [
                     EnablePreflightInvocationTerminationRetention,
+                    EnablePreflightSignalRecording,
                     EnableVqLifecycleRefined
                 ]
             );
@@ -315,6 +319,7 @@ mod tests {
                 riding,
                 [
                     EnablePreflightInvocationTerminationRetention,
+                    EnablePreflightSignalRecording,
                     EnableByteOffsets,
                     EnableVqLifecycleRefined
                 ]
@@ -326,6 +331,7 @@ mod tests {
                 .riding_along(
                     &[
                         EnablePreflightInvocationTerminationRetention,
+                        EnablePreflightSignalRecording,
                         EnableVqLifecycleRefined
                     ],
                     None
@@ -337,6 +343,7 @@ mod tests {
                 .riding_along(
                     &[
                         EnablePreflightInvocationTerminationRetention,
+                        EnablePreflightSignalRecording,
                         EnableByteOffsets,
                         EnableVqLifecycleRefined
                     ],
@@ -347,6 +354,7 @@ mod tests {
         let enabled = features(&[
             EnableByteOffsets,
             EnablePreflightInvocationTerminationRetention,
+            EnablePreflightSignalRecording,
             EnableVqLifecycleRefined,
         ]);
         assert!(enabled.riding_along(&[], None).is_empty());
