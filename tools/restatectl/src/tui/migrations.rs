@@ -342,10 +342,10 @@ pub fn job_groups_table(
             span("█", theme::fg(BLUE)),
             span(
                 " the others' share of the work · ~: from the walk's position in the key space, \
-                 without a completed copy of the partition to compare rows with · DURATION: from \
-                 the first job's start to the last one's end · ROWS: rows changed in one copy of \
-                 the data · FAILURES: failed attempts on all replicas, of the walk it may share \
-                 with other definitions",
+                 without a completed copy of the partition to compare rows with, or rows walked \
+                 yet · DURATION: from the first job's start to the last one's end · ROWS: rows \
+                 changed in one copy of the data · FAILURES: failed attempts on all replicas, of \
+                 the walk it may share with other definitions",
                 theme::muted(),
             ),
         ])),

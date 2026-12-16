@@ -160,10 +160,11 @@ the work done (green: completed jobs, blue: the others' share; amber when some a
 when some fail), and when the last one should end. With --replicas, a row per job. Both copies of \
 a partition walk about the same rows: once one copy completed a job, another copy's progress is \
 the rows its pass walked out of that copy's, and its ETA the rows left at the rate it walks them \
-(RATE with --replicas: since its pass started, or over the last five minutes with -w). Without a \
-completed copy, or past a job's first pass, both come from how far the pass is through its \
-replica's key range, marked ~: off by hours where rows crowd the keys of a few objects. Either way \
-only the job's status says it completed. A replica keeps a finished job for \
+(RATE with --replicas: since its pass started, or over the last five minutes with -w; a walk \
+held back that long takes its ETA from the rate since its pass started). Without a completed \
+copy, past a job's first pass, or before its pass walked a row, both come from how far the pass \
+is through its replica's key range, marked ~: off by hours where rows crowd the keys of a few \
+objects. Either way only the job's status says it completed. A replica keeps a finished job for \
 worker.storage.finished-migration-jobs-retention; of an index dropped and registered again, only \
 the latest job counts. ROWS counts the rows its jobs changed in one copy of the data (the \
 replica furthest along in each partition), FAILURES the failed attempts on all replicas. The \

@@ -622,8 +622,8 @@ pub enum Basis {
 /// Both copies of a partition walk about the same rows, so once one copy completed a job, the
 /// rows it walked are the other copies' total too: their progress is the rows their pass walked
 /// out of that, capped below 100% until they complete, and their ETA the rows left at the rate
-/// they walk them. Without a completed copy, or past its first pass, a job falls back to what
-/// the server reports from its walk's position in the key space.
+/// they walk them. Without a completed copy, past its first pass, or before its pass walked a
+/// row, a job falls back to what the server reports from its walk's position in the key space.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Estimate {
     pub basis: Basis,
@@ -662,22 +662,25 @@ fn estimate(jobs: &mut [MigrationJobRow], now: DateTime<Utc>, rates: Option<&Rat
             continue;
         }
         let first_pass = job.passes == 0 && job.walked_one_pass();
-        let rows_per_second = rates
-            .and_then(|rates| rates.rate(job))
-            .or_else(|| first_pass.then(|| average_rate(job, now)).flatten());
+        let measured = rates.and_then(|rates| rates.rate(job));
+        let average = first_pass.then(|| average_rate(job, now)).flatten();
+        let rows_per_second = measured.or(average);
+        // a walk held back over the whole window takes the pace of its pass so far
+        let pace = measured
+            .filter(|rate| *rate > 0.0)
+            .or(average)
+            .filter(|rate| *rate > 0.0);
         let total_rows = first_pass
             .then(|| totals.get(&(job.name.clone(), job.partition_id)).copied())
             .flatten();
-        job.estimate = Some(match total_rows {
-            Some(total) => {
+        job.estimate = Some(match total_rows.zip(pace) {
+            Some((total, pace)) => {
                 let rows = job.rows_examined;
                 let left = total.saturating_sub(rows);
                 Estimate {
                     basis: Basis::Rows,
                     percent: Some((rows as f64 * 100.0 / total as f64).min(MAX_UNFINISHED_PERCENT)),
-                    eta: rows_per_second
-                        .filter(|rate| *rate > 0.0)
-                        .and_then(|rate| eta_after(now, left as f64 / rate)),
+                    eta: eta_after(now, left as f64 / pace),
                     total_rows,
                     rows_per_second,
                 }
@@ -1115,6 +1118,22 @@ mod tests {
         assert!((average.rows_per_second.unwrap() - 5_400_000.0 / 4_200.0).abs() < 1e-6);
         assert!(estimate.eta.unwrap() < average.eta.unwrap());
 
+        // held back for longer than the window: no pace over it, so the ETA takes the average
+        let held = at + minutes(6);
+        for minute in 1..=6 {
+            rates.record(&view, at + minutes(minute));
+        }
+        view.estimate(held, Some(&rates));
+        let stalled = view.jobs.as_ref().unwrap()[1].estimate.clone().unwrap();
+        assert_eq!(
+            (stalled.basis, stalled.rows_per_second),
+            (Basis::Rows, Some(0.0))
+        );
+        let pace = rows as f64 / (held - start).num_seconds() as f64;
+        let eta = eta_after(held, (10_000_000 - rows) as f64 / pace).unwrap();
+        assert!((stalled.eta.unwrap() - eta).num_milliseconds().abs() <= 1);
+        let at = held;
+
         // started over: one sample since isn't a rate yet, so the average stands in
         view.jobs.as_mut().unwrap()[1].rows_examined = 1_000;
         rates.record(&view, at + minutes(1));
@@ -1122,6 +1141,13 @@ mod tests {
         let restarted = view.jobs.as_ref().unwrap()[1].estimate.clone().unwrap();
         let elapsed = (at + minutes(1) - start).num_seconds() as f64;
         assert!((restarted.rows_per_second.unwrap() - 1_000.0 / elapsed).abs() < 1e-9);
+
+        // a pass that walked no row yet has no pace: the server's key-based numbers stand
+        view.jobs.as_mut().unwrap()[1].rows_examined = 0;
+        view.estimate(at + minutes(1), None);
+        let fresh = view.jobs.as_ref().unwrap()[1].estimate.clone().unwrap();
+        assert_eq!(fresh.basis, Basis::Keys);
+        assert!(view.jobs.as_ref().unwrap()[1].is_approximate());
 
         // a finished job's samples are forgotten
         view.jobs.as_mut().unwrap()[1].status = "completed".to_owned();
