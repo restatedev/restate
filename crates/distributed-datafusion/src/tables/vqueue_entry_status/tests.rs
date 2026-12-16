@@ -2329,6 +2329,334 @@ async fn the_stage_index_covers_both_tables() {
     );
 }
 
+/// A deployment's page, as the UI asks it: a status index read of the entries
+/// pinned to one deployment opens only the lanes in which the partition's
+/// deployment counts hold some of its entries, with the same rows, in the same
+/// order, as the scan. A repinned entry counts under its new deployment. A
+/// list of several deployments, or one with more counts' keys than a read
+/// checks, opens every lane; so does a value too long to be a deployment ID,
+/// unchecked.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployments_entries_open_only_the_lanes_its_counts_admit() {
+    use restate_limiter::LimitKey;
+    use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
+    use restate_storage_api::vqueue_table::{ReadVQueueTable, StoredEntryRef};
+    use restate_types::LockName;
+    use restate_types::vqueues::HandlerRef;
+
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let mut store = manager
+        .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+        .await
+        .unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    Configuration::set(config);
+
+    const BASE: u64 = 1_744_050_000_000;
+    let qid = VQueueId::custom(7, "Counter");
+    let target = |service| EntryTargetRef::VirtualObject {
+        scope: None,
+        service,
+        key: "k",
+        handler: HandlerRef::UserHandler("add"),
+    };
+    let counter = target("Counter");
+    let context = EntryContext {
+        qid: &qid,
+        target: &counter,
+        origin: Default::default(),
+    };
+    // Each entry's stage, status, deployment and service; the fourth is
+    // pinned later.
+    let mut entries = vec![
+        (Stage::Inbox, Status::New, None, "Counter".to_owned()),
+        (
+            Stage::Inbox,
+            Status::BackingOff,
+            Some("dp_a"),
+            "Counter".to_owned(),
+        ),
+        (Stage::Inbox, Status::New, None, "Counter".to_owned()),
+        (Stage::Running, Status::Started, None, "Counter".to_owned()),
+        (
+            Stage::Suspended,
+            Status::Started,
+            Some("dp_a"),
+            "Counter".to_owned(),
+        ),
+        (
+            Stage::Paused,
+            Status::BackingOff,
+            Some("dp_b"),
+            "Counter".to_owned(),
+        ),
+        (
+            Stage::Finished,
+            Status::Succeeded,
+            Some("dp_a"),
+            "Counter".to_owned(),
+        ),
+        (
+            Stage::Finished,
+            Status::Failed,
+            Some("dp_b"),
+            "Counter".to_owned(),
+        ),
+        (
+            Stage::Running,
+            Status::Started,
+            Some("dp_b"),
+            "Counter".to_owned(),
+        ),
+    ];
+    // A deployment of 70 services, more than the 64 counts' keys a read checks:
+    // only the last, past them, has an unfinished entry.
+    for service in 0..70 {
+        let (stage, status) = if service == 69 {
+            (Stage::Suspended, Status::Started)
+        } else {
+            (Stage::Finished, Status::Succeeded)
+        };
+        entries.push((stage, status, Some("dp_big"), format!("S{service:02}")));
+    }
+    let mut tx = store.transaction();
+    tx.create_vqueue(
+        &qid,
+        &VQueueMeta::new(
+            UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(BASE)),
+            None,
+            LimitKey::None,
+            VQueueLink::Lock(LockName::parse("Counter/k").unwrap()),
+        ),
+    );
+    let mut ids = Vec::new();
+    for (n, (stage, status, deployment, service)) in entries.iter().enumerate() {
+        let (stage, status) = (*stage, *status);
+        let target = target(service);
+        let context = EntryContext {
+            qid: &qid,
+            target: &target,
+            origin: Default::default(),
+        };
+        let n = n as u64;
+        let created = UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::new(BASE + n));
+        let key = EntryKey::new(
+            false,
+            created.to_unix_millis(),
+            n + 1,
+            EntryId::new(EntryKind::Invocation, [n as u8 + 1; 16]),
+        );
+        let stats = EntryStatistics::new(created, key.run_at());
+        let metadata = EntryMetadata {
+            deployment: deployment.map(|deployment| deployment.to_restring()),
+            ..Default::default()
+        };
+        tx.create_vqueue_entry_status(
+            &context,
+            EntryStateRef {
+                stage,
+                status,
+                entry_key: &key,
+                metadata: &metadata,
+                stats: &stats,
+            },
+        );
+        tx.put_vqueue_inbox(
+            &qid,
+            stage,
+            &key,
+            &EntryValue {
+                status,
+                metadata,
+                stats,
+            },
+        );
+        ids.push((
+            key.entry_id().to_base_id(qid.partition_key()),
+            key.entry_id().display(qid.partition_key()).to_string(),
+        ));
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+    // The running entry is pinned as the processor pins one: its status only.
+    let mut tx = store.transaction();
+    let header = tx
+        .get_vqueue_entry_status(&ids[3].0)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.update_vqueue_entry_status(
+        &context,
+        StoredEntryRef::from_header(&header),
+        EntryStateRef {
+            metadata: &EntryMetadata {
+                deployment: Some("dp_new".to_restring()),
+                ..Default::default()
+            },
+            ..EntryStateRef::from_header(&header)
+        },
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let session = crate::mocks::v2_session(
+        &manager,
+        vec![(
+            PartitionId::MIN,
+            Partition::new(PartitionId::MIN, KeyRange::FULL),
+        )],
+        2,
+    )
+    .await;
+    let rows = async |sql: &str| crate::mocks::rows(session.as_ref(), sql).await;
+    let unfinished = "stage IN ('inbox', 'running', 'suspended', 'paused') \
+        AND ((stage = 'inbox' AND status IN ('new', 'scheduled', 'backing-off', 'started', 'ready', 'yielded')) \
+        OR stage = 'running' OR stage = 'suspended' OR stage = 'paused')";
+    // The entries a condition selects, newest first, the same through the
+    // index as by the scan; the index read's plan.
+    let read = async |condition: &str| {
+        let query = |source: &str| {
+            format!(
+                "SELECT entry_id FROM {source} WHERE {condition} \
+                 ORDER BY created_at DESC NULLS LAST LIMIT 250"
+            )
+        };
+        let sql = query("sys_vqueue_entry_status");
+        let found = rows(&sql).await;
+        let scanned = query("(SELECT * FROM sys_vqueue_entry_status LIMIT 1000000)");
+        assert_eq!(found, rows(&scanned).await, "{sql}");
+        let plan = rows(&format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        assert!(
+            plan.contains("index=entry_by_status_created/1"),
+            "{sql}: {plan}"
+        );
+        (found, plan)
+    };
+    let newest_first = |entries: &[usize]| {
+        let mut entries = entries.to_vec();
+        entries.sort_by(|a, b| b.cmp(a));
+        entries
+            .into_iter()
+            .map(|n| vec![ids[n].1.clone()])
+            .collect::<Vec<_>>()
+    };
+    let too_long = format!("dp_{}", "x".repeat(62));
+    // Each query's entries; whether it checked counts and gave up; the
+    // counts' keys it read, one per deployment and service; the lanes with
+    // keys it left closed.
+    for (condition, entries, checks, gave_up, count_keys, ruled_out) in [
+        (
+            format!("{unfinished} AND deployment = 'dp_a'"),
+            &[1, 4][..],
+            1,
+            0,
+            1,
+            3,
+        ),
+        (
+            format!("{unfinished} AND deployment IN ('dp_a')"),
+            &[1, 4],
+            1,
+            0,
+            1,
+            3,
+        ),
+        (
+            format!("{unfinished} AND deployment = 'dp_new'"),
+            &[3],
+            1,
+            0,
+            1,
+            4,
+        ),
+        (
+            format!("{unfinished} AND deployment = 'dp_none'"),
+            &[],
+            1,
+            0,
+            0,
+            5,
+        ),
+        (
+            "stage = 'finished' AND deployment = 'dp_b'".to_owned(),
+            &[7],
+            1,
+            0,
+            1,
+            1,
+        ),
+        // The read stops at the key past 64 and opens every lane.
+        (
+            format!("{unfinished} AND deployment = 'dp_big'"),
+            &[78],
+            1,
+            1,
+            65,
+            0,
+        ),
+        // Several deployments, or unpinned entries too: no check.
+        (
+            format!("{unfinished} AND deployment IN ('dp_a', 'dp_b')"),
+            &[1, 4, 5, 8],
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            format!("{unfinished} AND (deployment IS NULL OR deployment = 'dp_a')"),
+            &[0, 1, 2, 4],
+            0,
+            0,
+            0,
+            0,
+        ),
+        (
+            format!("{unfinished} AND deployment = '{too_long}'"),
+            &[],
+            0,
+            0,
+            0,
+            0,
+        ),
+    ] {
+        let (found, plan) = read(&condition).await;
+        assert_eq!(found, newest_first(entries), "{condition}");
+        for (metric, value) in [
+            ("entry_index_deployment_checks", checks),
+            ("entry_index_deployment_checks_gave_up", gave_up),
+            ("entry_index_count_keys", count_keys),
+            ("entry_index_lanes_ruled_out", ruled_out),
+        ] {
+            assert!(
+                plan.contains(&format!("{metric}={value},")),
+                "{condition}: {metric}: {plan}"
+            );
+        }
+    }
+    // Every pinned entry is found under its deployment, finished or not.
+    let mut found = 0;
+    for deployment in ["dp_a", "dp_b", "dp_new", "dp_big"] {
+        for stages in [unfinished, "stage = 'finished'"] {
+            found += read(&format!("{stages} AND deployment = '{deployment}'"))
+                .await
+                .0
+                .len();
+        }
+    }
+    assert_eq!(found, 77);
+}
+
 /// Each entry shows its target, its service, handler and scope, and how it was
 /// invoked, its service key, caller service and limit key, the same in both
 /// engines whichever way V2 reads it: through each entry index, from its keys

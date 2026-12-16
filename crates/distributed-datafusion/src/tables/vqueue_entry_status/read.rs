@@ -33,18 +33,19 @@ use restate_storage_api::vqueue_table::RawStatusHeaderRef;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_query_api::scan::{CursorScan, CursorStep, ReadCursor, Table};
 use restate_storage_query_api::schema::index::index_restriction;
-use restate_storage_query_api::selection::Selection;
 use restate_storage_query_api::selection::domain::Domain;
+use restate_storage_query_api::selection::{Selection, ValuePredicate};
 use restate_storage_query_api::tables::index::{
     EntryByQueue, EntryStatusByCreated, EntryStatusByStatusCreated, EntryStatusByStatusTransitioned,
 };
 use restate_storage_query_api::tables::vqueue_entry_status::{
-    VqueueEntryStatus, VqueueEntryStatusColumn,
+    VqueueEntryStatus, VqueueEntryStatusClause, VqueueEntryStatusColumn,
 };
 use restate_storage_query_api::{LogicalSchema, RowSink, SelectionSchema};
 use restate_types::identifiers::{BaseEntryId, PartitionKey};
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::{EntryId, EntryKind};
+use restate_util_string::ReString;
 
 use crate::access::{
     PrimaryKeys, PrimaryRead, PrimarySelection, ViewReader, check_reader, covered_columns, covers,
@@ -293,16 +294,18 @@ impl EntryStatusScanner {
         // The partition keys it allows, such as those of the entry or queue IDs
         // the predicate names.
         let partition_keys = VqueueEntryStatus::candidate_shard_keys(selecting.as_slice())?;
-        // The scan of the predicate's keys: a scan's access, and an index read's
-        // fallback, which reads the same rows.
-        let scan = || -> anyhow::Result<_> {
+        // The predicate's static conditions, column by column.
+        let static_selection = || compile_selection::<VqueueEntryStatus>(selecting.as_ref());
+        // The scan of the selection's keys: a scan's access, and an index
+        // read's fallback, which reads the same rows.
+        let scan = |selection: &Selection<VqueueEntryStatus>| -> anyhow::Result<_> {
             Ok(Arc::new(EntryStatusKeys::prepare(
-                &compile_selection::<VqueueEntryStatus>(selecting.as_ref())?,
+                selection,
                 &partition_keys,
             )?))
         };
         let access = match access {
-            PrimaryRead::Scan => EntryStatusAccess::Scan(scan()?),
+            PrimaryRead::Scan => EntryStatusAccess::Scan(scan(&static_selection()?)?),
             PrimaryRead::Index(index) if index.name() == EntryStatusByStatusCreated::NAME => {
                 // The planner's choice is fixed; the restriction is derived again
                 // from the shipped predicate, and the predicate stays residual. A
@@ -312,6 +315,7 @@ impl EntryStatusScanner {
                 let restriction =
                     index_restriction::<EntryStatusByStatusCreated>(selecting.as_slice())?
                         .unwrap_or_else(|| Selection::Empty.into());
+                let selection = static_selection()?;
                 // An index key of another partition key is skipped before its
                 // entry status is fetched.
                 let read = Arc::new(
@@ -319,9 +323,10 @@ impl EntryStatusScanner {
                         &restriction,
                         index.direction::<StatusCreatedIndex>()?,
                     )?
-                    .with_partition_keys(crate::selection::partition_key_filter(&partition_keys)),
+                    .with_partition_keys(crate::selection::partition_key_filter(&partition_keys))
+                    .with_deployment(pinned_deployment(&selection)),
                 );
-                let fallback = scan()?;
+                let fallback = scan(&selection)?;
                 // The coordinator and the worker read the same projection, so
                 // they agree on a keys-only read.
                 if covers::<StatusCreatedIndex>(&projection) {
@@ -335,6 +340,7 @@ impl EntryStatusScanner {
                 let restriction =
                     index_restriction::<EntryStatusByStatusTransitioned>(selecting.as_slice())?
                         .unwrap_or_else(|| Selection::Empty.into());
+                let selection = static_selection()?;
                 // An index key of another partition key is skipped before its
                 // entry status is fetched.
                 let read = Arc::new(
@@ -342,9 +348,10 @@ impl EntryStatusScanner {
                         &restriction,
                         index.direction::<StatusTransitionedIndex>()?,
                     )?
-                    .with_partition_keys(crate::selection::partition_key_filter(&partition_keys)),
+                    .with_partition_keys(crate::selection::partition_key_filter(&partition_keys))
+                    .with_deployment(pinned_deployment(&selection)),
                 );
-                let fallback = scan()?;
+                let fallback = scan(&selection)?;
                 if covers::<StatusTransitionedIndex>(&projection) {
                     EntryStatusAccess::Keys(Keys::StatusTransitioned { read, fallback })
                 } else {
@@ -361,7 +368,7 @@ impl EntryStatusScanner {
                             &partition_keys,
                         )),
                 );
-                let fallback = scan()?;
+                let fallback = scan(&static_selection()?)?;
                 if covers::<CreatedIndex>(&projection) {
                     EntryStatusAccess::Keys(Keys::Created { read, fallback })
                 } else {
@@ -411,6 +418,40 @@ impl EntryStatusScanner {
             limit,
         }))
     }
+}
+
+/// The deployment every row of `selection` is pinned to, where one of its
+/// conditions allows just one, such as `deployment = 'dp_…'` or a one-value
+/// `IN` (also `IN ('dp_…', NULL)`, whose NULL matches nothing), which an
+/// unpinned entry's NULL never matches: a status index read then opens only the
+/// lanes that hold some of its entries. A list of several, or `OR deployment IS
+/// NULL`, isn't checked: each deployment would cost the read its own counts'
+/// keys, and unpinned entries have none.
+fn pinned_deployment(selection: &Selection<VqueueEntryStatus>) -> Option<ReString> {
+    let Selection::Predicates(predicates) = selection else {
+        return None;
+    };
+    predicates
+        .for_column(VqueueEntryStatusColumn::Deployment)
+        .iter()
+        .find_map(|clause| match clause {
+            VqueueEntryStatusClause::Deployment(ValuePredicate::Equal(Some(deployment))) => {
+                Some(deployment.clone())
+            }
+            VqueueEntryStatusClause::Deployment(ValuePredicate::In(deployments)) => {
+                match deployments.as_slice() {
+                    [Some(deployment), others @ ..]
+                        if others
+                            .iter()
+                            .all(|other| other.as_ref() == Some(deployment)) =>
+                    {
+                        Some(deployment.clone())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
 }
 
 #[derive(derive_more::Debug)]
@@ -633,6 +674,10 @@ impl EntryStatusRead {
             let examined = metrics.counter("entry_index_keys_examined");
             let statuses = metrics.counter("entry_index_statuses");
             let skipped = metrics.counter("entry_index_skipped");
+            let checks = metrics.counter("entry_index_deployment_checks");
+            let gave_up = metrics.counter("entry_index_deployment_checks_gave_up");
+            let count_keys = metrics.counter("entry_index_count_keys");
+            let ruled_out = metrics.counter("entry_index_lanes_ruled_out");
             Arc::new(
                 EntryIndexExecution::new(
                     memory,
@@ -666,6 +711,12 @@ impl EntryStatusRead {
                 )
                 .with_skipped(move |references| {
                     skipped.add(usize::try_from(references).unwrap_or(usize::MAX))
+                })
+                .with_deployment_check(move |check| {
+                    checks.add(1);
+                    gave_up.add(usize::from(check.gave_up));
+                    count_keys.add(usize::try_from(check.count_keys).unwrap_or(usize::MAX));
+                    ruled_out.add(check.lanes_ruled_out);
                 }),
             )
         });

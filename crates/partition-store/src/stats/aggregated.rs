@@ -98,6 +98,7 @@ pub use bucketed_gauge::{
     BucketedGauge, StageCounts, StageGauge, StageStatus, StageStatusCounts, StageStatusGauge,
 };
 
+pub(crate) use deployment_stats::PinnedPairs;
 pub use deployment_stats::{DeploymentStats, DeploymentStatsBinding, DeploymentStatsKey};
 pub use gauge::{Gauge, GaugeOp};
 pub use scope_stats::{ScopeStats, ScopeStatsBinding, ScopeStatsKey};

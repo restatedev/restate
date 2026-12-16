@@ -31,6 +31,9 @@
 //! runs, as any bucketed read does. After opening, each step advances at most
 //! one lane, and every lane has its next key before the read hands out the
 //! earliest.
+//!
+//! A read of the entries pinned to one deployment opens only the lanes the
+//! partition's counts of that deployment admit (`ReadSnapshot::pinned_pairs`).
 
 use std::sync::Arc;
 
@@ -118,6 +121,8 @@ pub(crate) struct Lanes<T: PhysicalTable> {
     current: Option<usize>,
     /// Keys the probe and the lanes' discovery examined while the read opened.
     opening: u64,
+    /// Lanes with keys that the read's admitted pairs left closed.
+    ruled_out: usize,
     direction: ReadDirection,
 }
 
@@ -140,9 +145,11 @@ where
     /// `limits`, or `None` past them; then nothing of the lanes is held.
     /// `held` is charged for what the lanes need besides their own merges,
     /// `memory` for those, and `discovered` counts the keys they examine.
+    /// With `admitted`, only those pairs' lanes open.
     pub(crate) fn open(
         snapshot: &ReadSnapshot,
         prepared: &StatusLanes<T::Key>,
+        admitted: Option<&[(Stage, Status)]>,
         direction: ReadDirection,
         limits: OrderedRunsLimits,
         (memory, held): (&SharedMemory, &mut Held),
@@ -164,6 +171,7 @@ where
         held.grow(prefixes.len() * (size_of::<Lane<T>>() + size_of::<usize>()))?;
         let header = <<T::Key as KeySchema>::Header as KeyHeader>::LENGTH;
         let mut open = Vec::with_capacity(prefixes.len());
+        let mut ruled_out = 0;
         // The runs the lanes' first hours may still have.
         let mut available = limits.max_runs;
         let lane_limits = OrderedRunsLimits {
@@ -184,6 +192,11 @@ where
             else {
                 continue;
             };
+            // A pair that holds none of the entries the read admits.
+            if admitted.is_some_and(|admitted| !admitted.contains(&(stage, status))) {
+                ruled_out += 1;
+                continue;
+            }
             let opening = Opening {
                 runs: available,
                 examined: discovered,
@@ -221,6 +234,7 @@ where
             unprimed,
             current: None,
             opening: *discovered,
+            ruled_out,
             direction,
         }))
     }
@@ -285,6 +299,11 @@ where
                 .iter()
                 .map(|lane| lane.runs.examined() - lane.opened)
                 .sum::<u64>()
+    }
+
+    /// Lanes with keys that the read's admitted pairs left closed.
+    pub(crate) fn ruled_out(&self) -> usize {
+        self.ruled_out
     }
 
     /// Runs the lanes merge now.
