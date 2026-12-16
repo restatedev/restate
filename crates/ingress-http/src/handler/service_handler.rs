@@ -25,13 +25,15 @@ use ulid::Ulid;
 use restate_tracing_instrumentation::semconv::attribute::{RPC_METHOD, RPC_SERVICE};
 use restate_types::Scope;
 use restate_types::errors::GenericError;
-use restate_types::identifiers::{InvocationId, WithInvocationId};
+use restate_types::identifiers::{DeploymentId, InvocationId, WithInvocationId};
 use restate_types::invocation::{
-    Header, InvocationRequest, InvocationRequestHeader, InvocationTarget, InvocationTargetType,
-    SpanRelation, WorkflowHandlerType,
+    DeploymentAffinity, DeploymentAffinityPolicy, Header, InvocationRequest,
+    InvocationRequestHeader, InvocationTarget, InvocationTargetType, SpanRelation,
+    WorkflowHandlerType,
 };
 use restate_types::limit_key::LimitKey;
 use restate_types::nodes_config::ClusterFeature;
+use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::invocation_target::{
     DeploymentStatus, InvocationTargetMetadata, InvocationTargetResolver,
 };
@@ -52,6 +54,8 @@ use crate::metric_definitions::{
 
 pub(crate) const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 const LIMIT_KEY_HEADER: HeaderName = HeaderName::from_static("x-restate-limit-key");
+const DEPLOYMENT_VERSION_HEADER: HeaderName =
+    HeaderName::from_static("x-restate-deployment-version");
 const LIMIT_KEY_QUERY_PARAM: &str = "limit-key";
 const DELAY_QUERY_PARAM: &str = "delay";
 const X_RESTATE_INGRESS_PATH: ByteString = ByteString::from_static("x-restate-ingress-path");
@@ -94,7 +98,7 @@ fn request_metric_status(result: &Result<Response<Full<Bytes>>, HandlerError>) -
 
 impl<Schemas, Dispatcher> Handler<Schemas, Dispatcher>
 where
-    Schemas: InvocationTargetResolver + Clone + Send + Sync + 'static,
+    Schemas: InvocationTargetResolver + DeploymentResolver + Clone + Send + Sync + 'static,
     Dispatcher: RequestDispatcher + Clone + Send + Sync + 'static,
 {
     pub(crate) async fn handle_service_request<B: http_body::Body>(
@@ -121,12 +125,15 @@ where
         if let Some(handler) = handler_label {
             // The handler name is only validated by process_service_request. Collapse unresolved
             // names into one value so that callers cannot grow the label cardinality unboundedly.
-            let handler: SharedString =
-                if matches!(result, Err(HandlerError::ServiceHandlerNotFound(..))) {
-                    UNKNOWN_HANDLER.into()
-                } else {
-                    handler.into()
-                };
+            let handler: SharedString = if matches!(
+                result,
+                Err(HandlerError::ServiceHandlerNotFound(..)
+                    | HandlerError::ServiceHandlerNotInDeployment(..))
+            ) {
+                UNKNOWN_HANDLER.into()
+            } else {
+                handler.into()
+            };
             labels.push(Label::new(RPC_METHOD, handler));
         }
 
@@ -157,21 +164,43 @@ where
             scope,
         } = service_request;
 
-        let invocation_target_meta = if let Some(invocation_target) = self
-            .schemas
-            .pinned()
-            .resolve_latest_invocation_target(service_name.as_str(), &handler_name)
-        {
-            if !invocation_target.public {
-                return Err(HandlerError::PrivateService);
+        // With the deployment version header, the request is validated against the revision of
+        // the service served by that deployment, and the invocation runs on it.
+        let (deployment_id, invocation_target_meta) = {
+            let schemas = self.schemas.pinned();
+            match parse_deployment_version(req.headers(), &*schemas)? {
+                Some((deployment_version, deployment_id)) => (
+                    Some(deployment_id),
+                    schemas
+                        .resolve_invocation_target_for_deployment(
+                            &deployment_id,
+                            service_name.as_str(),
+                            &handler_name,
+                        )
+                        .ok_or_else(|| {
+                            HandlerError::ServiceHandlerNotInDeployment(
+                                service_name.to_string(),
+                                handler_name.clone(),
+                                deployment_version,
+                            )
+                        })?,
+                ),
+                None => (
+                    None,
+                    schemas
+                        .resolve_latest_invocation_target(service_name.as_str(), &handler_name)
+                        .ok_or_else(|| {
+                            HandlerError::ServiceHandlerNotFound(
+                                service_name.to_string(),
+                                handler_name.clone(),
+                            )
+                        })?,
+                ),
             }
-            invocation_target
-        } else {
-            return Err(HandlerError::ServiceHandlerNotFound(
-                service_name.to_string(),
-                handler_name.clone(),
-            ));
         };
+        if !invocation_target_meta.public {
+            return Err(HandlerError::PrivateService);
+        }
         if let DeploymentStatus::Deprecated(dp_id) = invocation_target_meta.deployment_status {
             return Err(HandlerError::DeploymentDeprecated(
                 service_name.to_string(),
@@ -303,6 +332,11 @@ where
             }
             invocation_request_header.limit_key = limit_key;
             invocation_request_header.headers = headers;
+            invocation_request_header.deployment_affinity =
+                deployment_id.map(|deployment_id| DeploymentAffinity {
+                    deployment_id,
+                    policy: DeploymentAffinityPolicy::Required,
+                });
 
             match invoke_ty {
                 InvokeType::Call => {
@@ -431,6 +465,24 @@ fn parse_delay(query: Option<&str>) -> Result<Option<Duration>, HandlerError> {
     }
 
     Ok(None)
+}
+
+/// Resolves the deployment version header, a deployment version id or deployment id, to the
+/// deployment it identifies.
+fn parse_deployment_version(
+    headers: &HeaderMap,
+    schemas: &impl DeploymentResolver,
+) -> Result<Option<(String, DeploymentId)>, HandlerError> {
+    let Some(deployment_version) = headers.get(DEPLOYMENT_VERSION_HEADER) else {
+        return Ok(None);
+    };
+    let deployment_version = deployment_version
+        .to_str()
+        .map_err(|e| HandlerError::BadHeader(DEPLOYMENT_VERSION_HEADER, e))?;
+    let deployment_id = schemas
+        .resolve_deployment_id(deployment_version)
+        .ok_or_else(|| HandlerError::DeploymentVersionNotFound(deployment_version.to_owned()))?;
+    Ok(Some((deployment_version.to_owned(), deployment_id)))
 }
 
 fn parse_idempotency(headers: &HeaderMap) -> Result<Option<ByteString>, HandlerError> {

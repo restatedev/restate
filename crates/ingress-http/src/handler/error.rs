@@ -32,6 +32,10 @@ pub(crate) enum HandlerError {
         "the service '{0}' exists, but the handler '{1}' was not found, check that the handler exists in the latest registered service version."
     )]
     ServiceHandlerNotFound(String, String),
+    #[error("deployment '{0}' not found, use a registered deployment version id or deployment id.")]
+    DeploymentVersionNotFound(String),
+    #[error("the handler '{0}/{1}' is not served by the deployment '{2}'.")]
+    ServiceHandlerNotInDeployment(String, String, String),
     #[error(
         "the service {0} is exposed by the deprecated deployment {1}. Upgrade the SDK used by {0}."
     )]
@@ -176,6 +180,8 @@ impl HandlerError {
             HandlerError::NotFound
             | HandlerError::ServiceNotFound(_)
             | HandlerError::ServiceHandlerNotFound(_, _)
+            | HandlerError::DeploymentVersionNotFound(_)
+            | HandlerError::ServiceHandlerNotInDeployment(_, _, _)
             | HandlerError::InvocationNotFound => StatusCode::NOT_FOUND,
             HandlerError::BadServicePath
             | HandlerError::PrivateService

@@ -44,7 +44,7 @@ pub(crate) enum InvokerError {
     #[code(restate_errors::RT0011)]
     UnknownDeployment(DeploymentId),
     #[error(
-        "the caller of this invocation requires it to run on deployment {0}, but that deployment doesn't serve this handler or doesn't support a compatible service protocol version"
+        "this invocation must run on deployment {0}, but that deployment doesn't serve this handler or doesn't support a compatible service protocol version"
     )]
     #[code(restate_errors::RT0011)]
     DeploymentAffinityUnavailable(DeploymentId),
