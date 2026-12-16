@@ -1230,6 +1230,67 @@ async fn finished_entries_read_through_the_transition_index_match_the_scan() {
     assert_eq!(read.len(), 47);
     assert_eq!(read, expected);
 
+    // The finished entries created before or after a time, newest or oldest
+    // finished first, as the UI's page of an outcome since a time asks: the
+    // transition index's values hold the creation time, so its keys alone
+    // answer the page, checked against the condition before the page counts
+    // them, and no status is fetched. Newest finished are newest created
+    // here, so the first keys either way fail the condition; each bound is
+    // strict or not at the millisecond of a matching entry (70). The page
+    // fills, with ties, whether it shows the creation time or only filters on
+    // it, and with dynamic filters off too. A column the keys don't hold still
+    // fetches.
+    let mixed = |order: &str, condition: &str, shown: &str| {
+        format!(
+            "SELECT entry_id, status, transitioned_at{shown} FROM sys_vqueue_entry_status \
+             WHERE stage = 'finished' AND (stage = 'finished' AND status IN ('succeeded', 'failed')) \
+             AND created_at {condition} to_timestamp_millis({}) \
+             ORDER BY transitioned_at {order} NULLS LAST LIMIT 5",
+            BASE + 70
+        )
+    };
+    let mut without_dynamic_filters = config.clone();
+    without_dynamic_filters
+        .admin
+        .query_engine
+        .disable_dynamic_filters = true;
+    for settings in [&config, &without_dynamic_filters] {
+        Configuration::set(settings.clone());
+        for (order, condition) in [("DESC", "<"), ("DESC", "<="), ("ASC", ">"), ("ASC", ">=")] {
+            for shown in ["", ", created_at"] {
+                let sql = mixed(order, condition, shown);
+                let all = scanned(&sql.replace(" LIMIT", " LIMIT 1000000 --")).await;
+                let page = rows(&sql).await;
+                assert_eq!(page.len(), 5, "{sql}");
+                same(&page, &scanned(&sql).await, &all, &sql);
+                let analyzed = plan(&sql, true).await;
+                assert!(
+                    analyzed.contains(&format!("index={INDEX}"))
+                        && analyzed.contains("entry_index_reads=1")
+                        && analyzed.contains("entry_index_statuses=0")
+                        && !analyzed.contains("entry_index_keys_examined=0"),
+                    "{sql}: {analyzed}"
+                );
+            }
+        }
+        let fetched = mixed("DESC", "<", ", num_attempts");
+        let all = scanned(&fetched.replace(" LIMIT", " LIMIT 1000000 --")).await;
+        same(
+            &rows(&fetched).await,
+            &scanned(&fetched).await,
+            &all,
+            &fetched,
+        );
+        let analyzed = plan(&fetched, true).await;
+        assert!(
+            analyzed.contains(&format!("index={INDEX}"))
+                && analyzed.contains("entry_index_reads=1")
+                && !analyzed.contains("entry_index_statuses=0"),
+            "{fetched}: {analyzed}"
+        );
+    }
+    Configuration::set(config.clone());
+
     // More runs than one read merges in its first hour, 260 services in one
     // lane: the partition scans and sorts instead, before returning anything,
     // and says why and what discovery examined.

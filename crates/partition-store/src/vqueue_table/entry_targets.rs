@@ -209,21 +209,20 @@ impl IndexedTarget {
         ))
     }
 
-    /// What `entry_by_status_transitioned/1`'s key's `service` and `value` hold,
-    /// of entry `id`.
+    /// What `entry_by_status_transitioned/1`'s key's `service` and decoded
+    /// `value` hold, of entry `id`.
     pub(super) fn status_transitioned(
         service: ServiceName,
-        value: &[u8],
+        value: EntryByStatusTransitionedValueRef<'_>,
         id: CanonicalEntryId,
         fields: TargetFields,
-    ) -> Result<Self> {
-        let value = EntryByStatusTransitionedValueRef::decode(value)?;
-        Ok(Self::of_status_index(
+    ) -> Self {
+        Self::of_status_index(
             service,
             value.handler,
             value.scope,
             (fields == TargetFields::WithOrigin).then_some((id, value.created_at)),
-        ))
+        )
     }
 
     fn of_status_index(

@@ -75,11 +75,11 @@
 //! | **G0** pinned keys | … never, unless the query restricts its first key field to a list of points (as G4), when the conditions pin a finite set of exact partition keys and the source's primary key starts with the partition key (its `PINNED_KEYS`): the scan then reads only those keys' rows, such as one scope's or one unscoped object's, which are usually fewer than an index walks. But for one key's records since a time (as G7), where nothing above the source keeps some of its rows by their position (a LIMIT, an OFFSET or a fetch, short of a JOIN or an aggregation) or merges on its key order, the read compares the index with the key's rows on each partition, and reads the index only where it walks far fewer keys than the key holds rows ([`IndexUse::Compared`]). `admin.query-engine.disable-key-pinned-scans` turns this off |
 //! | **G1** order wanted | … in its order, forward or backward, when that is the demand's order, if it narrows the lanes (keeps fewer than all) or has none |
 //! | **G2** LIMIT without ORDER BY | … in no order, if it narrows the lanes; without lanes, if the query restricts a column of its key (the hour through the column it buckets) |
-//! | **G3** keys alone | … an index with an order, in no order, when it covers the query, the query restricts its order column to points or from below ("since T"), and it doesn't ask for its first rows in this index's order (an ORDER BY of its order column with a LIMIT, which only G1 serves) |
+//! | **G3** keys alone | … an index with an order, in no order, when it covers the query, the query restricts its order column to points or from below ("since T"), and it doesn't ask for its first rows in an order an entry of the list delivers, this one's or another's (an ORDER BY of an index's order column with a LIMIT, which G1 serves) |
 //! | **G4** index without an order | … in no order when the first key field after the lanes is a list of points, or it narrows the lanes and avoids the bulk lanes; when it covers the query, any narrower lanes |
 //! | **G5** preference | … in list order: the first rule that fits, for each entry in turn, and the order contract above |
 //! | **G6** instead of a scan | … in no order, the first entry that covers the query, when no rule chose any, nothing above the source asks for rows (no ORDER BY or LIMIT the source could serve), the source isn't a JOIN's input, and the entry walks for what the query reads ([`CompleteIndex::WALKS_INSTEAD_OF_SCAN`]): the source would otherwise scan every row |
-//! | **G7** records since a time | … an entry that opts in ([`CompleteIndex::FETCHES_SINCE_A_TIME`]), in no order, fetching each row's record, where G3 would but the index doesn't cover the query; each partition scans instead where the read spans much of the index |
+//! | **G7** records since a time | … an entry that opts in ([`CompleteIndex::FETCHES_SINCE_A_TIME`]), in no order, fetching each row's record, when the index doesn't cover the query, the query restricts its order column from below, and it doesn't ask for its first rows in this index's order; each partition scans instead where the read spans much of the index |
 //!
 //! A table's preferences, each next to its list with its reason, adjust these
 //! rules for one entry ([`CompleteIndex`]): no keys-only read without an
@@ -726,6 +726,11 @@ pub(crate) struct Candidate {
     /// first rows or merges on its key order ([`Surroundings`]): a partition
     /// may compare an index read with that key's rows (rule G0).
     pub(crate) compares_pin: bool,
+    /// Whether an entry of the table's list, this one or another, delivers the
+    /// order the query asks its first rows in, such as `entry_by_created/1` the
+    /// creation order whose time the transition index's values hold too
+    /// (rule G3).
+    pub(crate) index_order: bool,
     /// The table's preferences for this entry.
     pub(crate) prefer: Preferences,
 }
@@ -791,6 +796,7 @@ impl Candidate {
             drops_rows: description.drops_rows,
             pinned: false,
             compares_pin: false,
+            index_order: false,
             prefer: Preferences {
                 covered_without_demand: B::COVERED_WITHOUT_DEMAND,
                 fetches_since_a_time: B::FETCHES_SINCE_A_TIME,
@@ -892,13 +898,9 @@ impl AccessPolicy for RuleBased {
                 order.direction_for(demand).map(|_| IndexUse::Demand)
             }
         });
-        // G3: the keys alone, since a time, unless the query asks for its first
-        // rows in this index's order: those are G1's alone, as reading them in
-        // no order reads every key since the time for the plan to sort. In an
-        // order no index delivers, such as by ID, the keys since the time are
-        // still fewer than a scan's rows. An index that covers a query holds
-        // no other index's order column today; one that does would need this
-        // to decline for the other index's order too.
+        // Whether the query asks for its first rows in this index's order:
+        // those are G1's alone, as reading them in no order reads every row
+        // since the time for the plan to sort.
         let in_its_order = demand.is_some_and(|demand| {
             !demand.ordering.is_empty() && order.direction_for(demand).is_some()
         });
@@ -907,9 +909,17 @@ impl AccessPolicy for RuleBased {
                 .restriction_of(order.column)
                 .is_some_and(Restriction::bounded_below);
         served.or_else(|| {
-            let keys_alone = candidate.covered && candidate.prefer.covered_without_demand;
+            // G3: the keys alone, since a time, unless another index delivers
+            // the order too, such as the creation order of the keys since a
+            // transition time. In an order no index delivers, such as by ID,
+            // the keys since the time are still fewer than a scan's rows.
+            let keys_alone = candidate.covered
+                && candidate.prefer.covered_without_demand
+                && !candidate.index_order;
             // G7: the records since a time, where the index doesn't cover the
             // query and its reader scans instead of fetching most of them.
+            // Another index's order doesn't stop it: G1 may not serve that
+            // index either, as when the query keeps all its lanes.
             let records = !candidate.covered && candidate.prefer.fetches_since_a_time;
             (since_a_time && (keys_alone || records)).then_some(IndexUse::Unordered)
         })
@@ -1279,18 +1289,36 @@ pub(crate) fn select_access_with(
             u32::try_from(keys.max(1)).unwrap_or(u32::MAX)
         })
     };
-    let mut candidates: Vec<IndexCandidate> = Vec::new();
-    let mut bound = None;
-    for index in &source.indexes {
-        let Some(mut candidate) = index.candidate(filters, projection)? else {
-            continue;
-        };
+    // Each list entry's candidate, and whether any of them delivers the order
+    // the query asks its first rows in (G3).
+    let mut described = source
+        .indexes
+        .iter()
+        .map(|index| index.candidate(filters, projection))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let index_order = demand.is_some_and(|demand| {
+        !demand.ordering.is_empty()
+            && described
+                .iter()
+                .flatten()
+                .filter_map(|candidate| candidate.order)
+                .any(|order| order.direction_for(demand).is_some())
+    });
+    for candidate in described.iter_mut().flatten() {
         candidate.pinned = pinned;
         candidate.compares_pin = compares_pin;
+        candidate.index_order = index_order;
+    }
+    let mut candidates: Vec<IndexCandidate> = Vec::new();
+    let mut bound = None;
+    for (index, candidate) in source.indexes.iter().zip(&described) {
+        let Some(candidate) = candidate else {
+            continue;
+        };
         if candidate.gated && !index_reads {
             continue;
         }
-        let (ordered, compared) = match policy.choose(&candidate, demand) {
+        let (ordered, compared) = match policy.choose(candidate, demand) {
             None => continue,
             Some(IndexUse::Unordered) => (None, false),
             Some(IndexUse::Compared) => (None, true),
@@ -1361,15 +1389,13 @@ pub(crate) fn select_access_with(
     // G6: where nothing was chosen, the first index that covers the query, in
     // no order, instead of scanning every row, if the policy says so.
     if candidates.is_empty() && !around.join_input {
-        for index in &source.indexes {
-            let Some(mut candidate) = index.candidate(filters, projection)? else {
+        for (index, candidate) in source.indexes.iter().zip(&described) {
+            let Some(candidate) = candidate else {
                 continue;
             };
-            candidate.pinned = pinned;
-            candidate.compares_pin = compares_pin;
             if !candidate.covered
                 || (candidate.gated && !index_reads)
-                || !policy.instead_of_scan(&candidate, demand)
+                || !policy.instead_of_scan(candidate, demand)
                 || !workers_know(&nodes, &index.introduced())
                 || !index.admits(filters)?
             {
