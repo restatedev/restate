@@ -41,29 +41,32 @@ pub enum TokenFormat {
 
 /// Exchange a Restate Cloud login or environment API key for a Scoped Access Token
 ///
-/// Prints only the resulting token (or the full exchange JSON with `--format json` / `--json`) to
-/// stdout so it can be captured cleanly (`SAT=$(restate cloud auth create-token ...)`). Refuses to
-/// print a token to an interactive terminal unless stdout is piped/captured or `--print-token` is
-/// passed.
+/// Prints only the resulting token (or full JSON via `--format json` / `--json`)
+/// to stdout so it can be captured (`SAT=$(restate cloud auth create-token ...)`).
+/// Refuses interactive terminals unless piped/captured or `--print-token` is set.
 ///
-/// Credential precedence: `--api-key-file` > `--from-login` > `$RESTATE_API_KEY` > active
-/// `restate cloud login` session. When exchanging an API key, the CLI derives an Ed25519 proof of
-/// possession locally so the key secret never leaves this machine. Omitting `--scope` defaults to
-/// read-only `environment:read` (and prints a notice to stderr); pass `--scope` to request other
-/// scopes (for example `--scope environment:invoke` for an ingress-only API key).
+/// Credential precedence: `--api-key-file` > `--from-login` > `$RESTATE_API_KEY`
+/// > active `restate cloud login` session. When exchanging an API key, the CLI
+/// derives an Ed25519 proof of possession locally so the key secret never
+/// leaves this machine. Omitting `--scope` defaults to read-only
+/// `environment:read` (and prints a notice to stderr); pass `--scope` to
+/// request other scopes (e.g. `--scope environment:invoke` for ingress keys).
 ///
-/// When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set `$RESTATE_ADMIN_URL` or
-/// `$RESTATE_INGRESS_URL` (setting `$RESTATE_AUTH_TOKEN` alone selects an ad-hoc variable server
-/// rather than the Cloud profile).
+/// When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set
+/// `$RESTATE_ADMIN_URL` or `$RESTATE_INGRESS_URL` (`$RESTATE_AUTH_TOKEN` alone
+/// selects an ad-hoc variable server rather than the Cloud profile).
 ///
-/// Environment scopes (tokens can only narrow, never widen, the source credential):
-///   environment:read     Read-only Admin API, SQL queries (`restate sql` / `/query`), logs, metrics
+/// Environment scopes (tokens can only narrow, never widen, the credential):
+///   environment:read     Read-only Admin API, SQL (`restate sql` / `/query`),
+///                        logs, and metrics
 ///   environment:invoke   Invoke services and complete awakeables on Ingress
-///   environment:operate  Cancel/kill/pause/resume/purge invocations, modify services/state/subscriptions
+///   environment:operate  Cancel/kill/pause/resume/purge invocations, modify
+///                        services, state, and subscriptions
 ///   environment:deploy   Register, update, and delete deployments
-///   environment:admin    Full environment administration (update/destroy env, keys, tunnels)
+///   environment:admin    Full admin (update/destroy env, keys, tunnels)
 #[derive(Run, Parser, Collect, Clone)]
 #[cling(run = "run_create_token")]
+#[command(verbatim_doc_comment)]
 #[command(after_help = after_help!(
     examples: [
         "SAT=$(restate cloud auth create-token --duration 15m)",
