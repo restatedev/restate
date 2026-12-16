@@ -45,12 +45,13 @@ pub enum TokenFormat {
 /// to stdout so it can be captured (`SAT=$(restate cloud auth create-token ...)`).
 /// Refuses interactive terminals unless piped/captured or `--print-token` is set.
 ///
-/// Credential precedence: `--api-key-file` > `--from-login` > `$RESTATE_API_KEY`
-/// > active `restate cloud login` session. When exchanging an API key, the CLI
-/// derives an Ed25519 proof of possession locally so the key secret never
-/// leaves this machine. Omitting `--scope` defaults to read-only
-/// `environment:read` (and prints a notice to stderr); pass `--scope` to
-/// request other scopes (e.g. `--scope environment:invoke` for ingress keys).
+/// Credential precedence: `--api-key-file` > `--from-login` >
+/// `$RESTATE_API_KEY` > active `restate cloud login` session. When exchanging
+/// an API key, the CLI derives an Ed25519 proof of possession locally so the
+/// key secret never leaves this machine. Omitting `--scope` defaults to
+/// read-only `environment:read` (and prints a notice to stderr); pass `--scope`
+/// to request other scopes (e.g. `--scope environment:invoke` for ingress
+/// keys).
 ///
 /// When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set
 /// `$RESTATE_ADMIN_URL` or `$RESTATE_INGRESS_URL` (`$RESTATE_AUTH_TOKEN` alone
