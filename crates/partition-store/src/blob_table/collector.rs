@@ -39,6 +39,9 @@ const MIN_RELEASES: u64 = 64;
 /// Releases among a file's blob rows that make it worth compacting, in percent.
 const MIN_RELEASE_PERCENT: u64 = 50;
 
+/// Blob rows in the file, and the releases among them. Both are written for every file with blob
+/// rows, so that the thresholds can be checked against the files on disk.
+const ROWS_PROPERTY: &CStr = c"restate.blob.rows";
 const RELEASES_PROPERTY: &CStr = c"restate.blob.releases";
 
 pub(crate) struct BlobReleaseCollectorFactory;
@@ -99,11 +102,14 @@ impl TablePropertiesCollector for BlobReleaseCollector {
     }
 
     fn finish(&mut self) -> Result<impl IntoIterator<Item = &(CString, CString)>, CollectorError> {
-        if self.releases > 0 {
-            self.properties.push((
-                RELEASES_PROPERTY.to_owned(),
-                CString::new(self.releases.to_string()).unwrap(),
-            ));
+        if self.blob_rows > 0 {
+            for (name, count) in [
+                (ROWS_PROPERTY, self.blob_rows),
+                (RELEASES_PROPERTY, self.releases),
+            ] {
+                self.properties
+                    .push((name.to_owned(), CString::new(count.to_string()).unwrap()));
+            }
         }
         Ok(self.properties.iter())
     }
@@ -161,13 +167,10 @@ mod tests {
 
     #[test]
     fn counts_releases_among_blob_rows() {
-        let context = TablePropertiesCollectorContext {
-            column_family_id: 0,
-            level_at_creation: 1,
-            num_levels: 7,
-            last_level_inclusive_max_seqno_threshold: 0,
+        let properties = |collector: &mut BlobReleaseCollector| -> Vec<_> {
+            collector.finish().unwrap().into_iter().cloned().collect()
         };
-        let mut collector = BlobReleaseCollectorFactory.create(context).unwrap();
+        let mut collector = BlobReleaseCollector::default();
         let mut add = |key: &[u8], value: &[u8], entry_type| {
             collector
                 .add_user_key(key, value, entry_type, 0, 0)
@@ -196,11 +199,31 @@ mod tests {
         }
         // 96 of 192
         assert!(collector.need_compact());
-        let properties: Vec<_> = collector.finish().unwrap().into_iter().cloned().collect();
         assert_eq!(
-            properties,
-            [(RELEASES_PROPERTY.to_owned(), c"96".to_owned())]
+            properties(&mut collector),
+            [
+                (ROWS_PROPERTY.to_owned(), c"192".to_owned()),
+                (RELEASES_PROPERTY.to_owned(), c"96".to_owned())
+            ]
         );
+
+        // Files with blob rows record them even without releases, files without don't.
+        let mut collector = BlobReleaseCollector::default();
+        collector
+            .add_user_key(&blob_key(0), &live, EntryType::EntryPut, 0, 0)
+            .unwrap();
+        assert_eq!(
+            properties(&mut collector),
+            [
+                (ROWS_PROPERTY.to_owned(), c"1".to_owned()),
+                (RELEASES_PROPERTY.to_owned(), c"0".to_owned())
+            ]
+        );
+        let mut collector = BlobReleaseCollector::default();
+        collector
+            .add_user_key(b"zz", &live, EntryType::EntryPut, 0, 0)
+            .unwrap();
+        assert!(properties(&mut collector).is_empty());
     }
 
     /// Decrements of blobs in the bottommost level reach them through background compactions
