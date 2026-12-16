@@ -7784,6 +7784,7 @@ dependencies = [
  "restate-util-string",
  "restate-util-time",
  "restate-workspace-hack",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
