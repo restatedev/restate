@@ -149,7 +149,8 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
             .contains("incompatible primary lookup capability")
         );
     }
-    // Index work round-trips, declares no ordering, and needs the scanner's support.
+    // Index work round-trips, a read compared with a pinned key's rows too,
+    // declares no ordering, and needs the scanner's support.
     let index_work = SourceDescriptor {
         table: StateTable::identity(),
         owner: Some(owner),
@@ -172,12 +173,14 @@ async fn primary_access_codec_validates_keys_scope_and_capability() {
                     ordering: Vec::new(),
                     max_share: None,
                     sorted_fetch: None,
+                    scan_dense_key: false,
                 },
                 IndexCandidate {
                     index: ReString::from_static("entry_by_status_created/1"),
                     ordering: Vec::new(),
                     max_share: None,
                     sorted_fetch: None,
+                    scan_dense_key: true,
                 },
             ],
         }),
@@ -528,6 +531,7 @@ async fn compact_partition_templates_preserve_keys_statistics_and_codec() {
                 ordering: Vec::new(),
                 max_share: None,
                 sorted_fetch: None,
+                scan_dense_key: false,
             }],
             bound: None,
         },
@@ -706,6 +710,7 @@ fn partition_reads_keep_template_order_in_every_lane() {
                 }],
                 max_share: None,
                 sorted_fetch: None,
+                scan_dense_key: false,
             }],
         }),
         Vec::new(),
@@ -1110,6 +1115,7 @@ async fn partition_reads_filter_before_emitting_only_without_a_fetch() {
                 ordering: Vec::new(),
                 max_share: None,
                 sorted_fetch: None,
+                scan_dense_key: false,
             }],
         }),
         None,
@@ -1508,6 +1514,113 @@ async fn table_scans_read_join_keys_by_key_only_without_a_limit() {
         read(None, listing(2_001, 2_001)),
         Keyed::Keys(_, 2_001)
     ));
+}
+
+/// An index read compared with a pinned key's rows, in no order and without a
+/// bound, narrows to a complete join filter's short list only where the list
+/// names the source's primary keys, and keeps its own conditions; any other
+/// index read keeps its read.
+#[restate_core::test]
+async fn compared_index_reads_narrow_only_to_listed_keys() {
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{IsNotNullExpr, in_list, lit};
+
+    let core = TestCoreEnv::create_with_single_node(1, 1).await;
+    let manager = SourceRegistry::local_only(core.metadata.clone());
+    manager.register_declared_scanner::<SysVqueueMetaTable>(Arc::new(
+        SysVqueueMetaTable::create_local_scanner(),
+    ));
+    let schema = VqueueMeta::arrow_schema();
+    let id = col("id", &schema).unwrap();
+    // A complete filter listing `values` of `column`.
+    let listing = |column: &str, values: Vec<ScalarValue>| -> Arc<dyn PhysicalExpr> {
+        let column = col(column, &schema).unwrap();
+        let filter = DynamicFilterPhysicalExpr::new(vec![Arc::clone(&column)], lit(true));
+        let values = values.into_iter().map(lit).collect();
+        filter
+            .update(in_list(column, values, &false, &schema).unwrap())
+            .unwrap();
+        filter.mark_complete();
+        Arc::new(filter)
+    };
+    let ids = listing(
+        "id",
+        (0..3)
+            .map(|i| ScalarValue::from(VQueueId::custom(i, "q").to_string()))
+            .collect(),
+    );
+    let services = listing(
+        "service_name",
+        vec![ScalarValue::LargeUtf8(Some("Greeter".to_owned()))],
+    );
+    // An index read of `candidate` under `bound`, with a condition of its own,
+    // joined on `filter`.
+    let lookup = |candidate: IndexCandidate, bound, filter: &Arc<dyn PhysicalExpr>| {
+        let mut source = SourcePlan::new(
+            SourceDescriptor {
+                table: SysVqueueMetaTable::identity(),
+                owner: Some(core.metadata.my_node_id()),
+                ordering: vec![],
+                limit: None,
+                orders: Vec::new(),
+                restriction: Vec::new(),
+                work: SourceWork::IndexScan(IndexWork {
+                    work: PartitionWork::from_reads(
+                        Default::default(),
+                        vec![PartitionScan {
+                            partition: PartitionId::MIN,
+                        }],
+                    ),
+                    bound,
+                    candidates: vec![candidate],
+                }),
+            },
+            Arc::clone(&schema),
+            Some(Arc::new(IsNotNullExpr::new(Arc::clone(&id)))),
+            None,
+            None,
+        )
+        .unwrap();
+        source.dynamic = vec![Arc::clone(filter)];
+        source.dynamic_lookup(&manager)
+    };
+    let compared = IndexCandidate {
+        index: ReString::from_static("test_index/1"),
+        ordering: Vec::new(),
+        max_share: None,
+        sorted_fetch: None,
+        scan_dense_key: true,
+    };
+    let keyed = |filter| {
+        lookup(compared.clone(), None, filter)
+            .unwrap()
+            .keyed(KeyRange::FULL)
+            .unwrap()
+    };
+    assert!(matches!(keyed(&ids), Keyed::Narrowed(_)));
+    assert!(matches!(keyed(&services), Keyed::Scan));
+    // Not compared, in an order, or under a bound: the read is kept.
+    let ordered = IndexCandidate {
+        ordering: vec![SortedColumn {
+            name: "created_at".into(),
+            descending: true,
+            nulls_first: false,
+        }],
+        ..compared.clone()
+    };
+    for (candidate, bound) in [
+        (
+            IndexCandidate {
+                scan_dense_key: false,
+                ..compared.clone()
+            },
+            None,
+        ),
+        (ordered, None),
+        (compared.clone(), Some(51)),
+    ] {
+        assert!(lookup(candidate, bound, &ids).is_none());
+    }
 }
 
 /// A partition read passes the filters above it, a join's or a Top-K's, into
