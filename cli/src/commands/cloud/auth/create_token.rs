@@ -28,7 +28,7 @@ const STS_TOKEN_EXCHANGE_GRANT: &str = "urn:ietf:params:oauth:grant-type:token-e
 const STS_API_KEY_PROOF_TOKEN_TYPE: &str = "urn:restate:token-type:api-key-proof:v1";
 const STS_WORKOS_ACCESS_TOKEN_TYPE: &str = "urn:restate:token-type:workos-access-token:v1";
 const STS_ENVIRONMENT_API_AUDIENCE: &str = "urn:restate:environment-api";
-const DEFAULT_LOGIN_ENVIRONMENT_SCOPE: &str = "environment:read";
+const DEFAULT_ENVIRONMENT_SCOPE: &str = "environment:read";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,9 +48,9 @@ pub enum TokenFormat {
 ///
 /// Credential precedence: `--api-key-file` > `--from-login` > `$RESTATE_API_KEY` > active
 /// `restate cloud login` session. When exchanging an API key, the CLI derives an Ed25519 proof of
-/// possession locally so the key secret never leaves this machine. In login mode, omitting
-/// `--scope` defaults to read-only `environment:read` (and prints a notice to stderr); API-key
-/// exchange defaults to all scopes permitted by the key.
+/// possession locally so the key secret never leaves this machine. Omitting `--scope` defaults to
+/// read-only `environment:read` (and prints a notice to stderr); pass `--scope` to request other
+/// scopes (for example `--scope environment:invoke` for an ingress-only API key).
 ///
 /// When pairing `$RESTATE_AUTH_TOKEN` with `restate` commands, also set `$RESTATE_ADMIN_URL` or
 /// `$RESTATE_INGRESS_URL` (setting `$RESTATE_AUTH_TOKEN` alone selects an ad-hoc variable server
@@ -86,7 +86,7 @@ pub struct CreateToken {
     #[clap(long, conflicts_with = "api_key_file")]
     from_login: bool,
 
-    /// Requested scope(s), repeatable or space-separated; defaults to `environment:read` for login sessions (environment:read, environment:invoke, environment:operate, environment:deploy, environment:admin)
+    /// Requested scope(s), repeatable or space-separated; defaults to `environment:read` (environment:read, environment:invoke, environment:operate, environment:deploy, environment:admin)
     #[clap(long, value_name = "SCOPE", action = clap::ArgAction::Append)]
     scope: Vec<String>,
 
@@ -132,6 +132,13 @@ pub async fn run_create_token(State(env): State<CliEnv>, opts: &CreateToken) -> 
         env_api_key.as_deref(),
     );
 
+    let (effective_scope, defaulted_scope) = resolve_effective_scope(scope.as_deref());
+    if defaulted_scope {
+        c_eprintln!(
+            "No `--scope` specified; defaulting to read-only `{DEFAULT_ENVIRONMENT_SCOPE}` (pass `--scope` to request other scopes)"
+        );
+    }
+
     let response = match source {
         AuthSource::Login => {
             let workos_token = if opts.from_login {
@@ -143,20 +150,11 @@ pub async fn run_create_token(State(env): State<CliEnv>, opts: &CreateToken) -> 
                     )
                 })?
             };
-            let effective_scope = match scope.as_deref() {
-                Some(explicit) => explicit.to_owned(),
-                None => {
-                    c_eprintln!(
-                        "No `--scope` specified; defaulting login token to read-only `{DEFAULT_LOGIN_ENVIRONMENT_SCOPE}` (pass `--scope` to request other scopes)"
-                    );
-                    DEFAULT_LOGIN_ENVIRONMENT_SCOPE.to_owned()
-                }
-            };
             exchange_login(
                 &endpoint,
                 &workos_token,
                 &environment,
-                &effective_scope,
+                effective_scope,
                 duration_seconds,
             )
             .await?
@@ -169,20 +167,23 @@ pub async fn run_create_token(State(env): State<CliEnv>, opts: &CreateToken) -> 
                 &endpoint,
                 &api_key,
                 &environment,
-                scope.as_deref(),
+                effective_scope,
                 duration_seconds,
                 chrono::Utc::now().timestamp(),
             )
             .await?
         }
         AuthSource::ApiKeyEnv(raw_key) => {
+            c_eprintln!(
+                "Using API key from `$RESTATE_API_KEY` (pass `--from-login` to use your `restate cloud login` session instead)"
+            );
             let api_key = ApiKey::parse(&raw_key)
                 .map_err(|err| RestateCliError::bad_input(format!("{err}")))?;
             exchange_api_key(
                 &endpoint,
                 &api_key,
                 &environment,
-                scope.as_deref(),
+                effective_scope,
                 duration_seconds,
                 chrono::Utc::now().timestamp(),
             )
@@ -322,6 +323,13 @@ fn resolve_environment_id(env: &CliEnv, explicit: Option<&str>) -> Result<String
     }
 }
 
+fn resolve_effective_scope(scope: Option<&str>) -> (&str, bool) {
+    match scope {
+        Some(explicit) => (explicit, false),
+        None => (DEFAULT_ENVIRONMENT_SCOPE, true),
+    }
+}
+
 fn normalize_scopes(scopes: &[String]) -> Result<Option<String>> {
     if scopes.is_empty() {
         return Ok(None);
@@ -382,7 +390,7 @@ async fn exchange_api_key(
     endpoint: &str,
     api_key: &ApiKey,
     environment: &str,
-    scope: Option<&str>,
+    scope: &str,
     duration_seconds: Option<u64>,
     now_seconds: i64,
 ) -> Result<Value> {
@@ -402,10 +410,8 @@ async fn exchange_api_key(
         ),
         ("subject_token", proof),
         ("resource", environment.to_owned()),
+        ("scope", scope.to_owned()),
     ];
-    if let Some(scope) = scope {
-        form.push(("scope", scope.to_owned()));
-    }
     if let Some(duration) = duration_seconds {
         form.push(("requested_duration", duration.to_string()));
     }
@@ -768,6 +774,14 @@ mod tests {
             AuthSource::Login
         );
         assert_eq!(resolve_auth_source(None, false, None), AuthSource::Login);
+        assert_eq!(
+            resolve_effective_scope(None),
+            (DEFAULT_ENVIRONMENT_SCOPE, true)
+        );
+        assert_eq!(
+            resolve_effective_scope(Some("environment:invoke")),
+            ("environment:invoke", false)
+        );
     }
 
     #[tokio::test]
@@ -791,7 +805,7 @@ mod tests {
             &endpoint,
             &api_key,
             "env_201k2pmerext4jcm79tjhyg0ahe",
-            Some("environment:read"),
+            "environment:read",
             Some(900),
             1767225600,
         )
@@ -868,12 +882,12 @@ mod tests {
         let (_home, env) = cloud_env_with_user(&endpoint, &workos_tok);
         let token = env.cloud_access_token().await.unwrap();
         let environment = resolve_environment_id(&env, None).unwrap();
-        assert_eq!(DEFAULT_LOGIN_ENVIRONMENT_SCOPE, "environment:read");
+        assert_eq!(DEFAULT_ENVIRONMENT_SCOPE, "environment:read");
         let response = exchange_login(
             &endpoint,
             &token,
             &environment,
-            DEFAULT_LOGIN_ENVIRONMENT_SCOPE,
+            DEFAULT_ENVIRONMENT_SCOPE,
             None,
         )
         .await
@@ -906,7 +920,7 @@ mod tests {
             &err_endpoint,
             &api_key,
             "env_201k2pmerext4jcm79tjhyg0ahe",
-            Some("environment:read"),
+            "environment:read",
             None,
             1767225600,
         )
