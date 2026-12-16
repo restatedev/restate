@@ -27,7 +27,10 @@ use restate_tracing::warn_ratelimited;
 use crate::config::{Configuration, ListenerOptions, TlsMode};
 use crate::nodes_config::Role;
 
-use super::address::{AdvertisedAddress, AdvertisedHost, BindAddress, ListenerPort, SocketAddress};
+use super::address::{
+    AdminPort, AdvertisedAddress, AdvertisedHost, BindAddress, ControlPort, FabricPort,
+    HttpIngressPort, ListenerPort, SocketAddress,
+};
 
 #[derive(Debug, thiserror::Error, codederror::CodedError)]
 pub enum ListenError {
@@ -56,10 +59,11 @@ pub struct AddressBook {
     data_dir: PathBuf,
     bound_addr: HashMap<std::any::TypeId, AddressesErased, BuildHasherDefault<IdHasher>>,
     listeners: HashMap<std::any::TypeId, ListenersErased, BuildHasherDefault<IdHasher>>,
-    /// Whether the fabric port is served with TLS ([`tls`] is configured).
-    /// Captured at bind time so advertised fabric addresses carry
-    /// the `https://` scheme without every caller threading the flag through.
+    /// Per-port TLS mode captured at bind time so advertised addresses carry the `https://`
+    /// scheme without every caller threading the flag through.
     fabric_tls_mode: TlsMode,
+    ingress_tls_mode: TlsMode,
+    admin_tls_mode: TlsMode,
 }
 
 impl AddressBook {
@@ -69,6 +73,8 @@ impl AddressBook {
             listeners: HashMap::with_hasher(BuildHasherDefault::new()),
             bound_addr: HashMap::with_hasher(BuildHasherDefault::new()),
             fabric_tls_mode: TlsMode::Off,
+            ingress_tls_mode: TlsMode::Off,
+            admin_tls_mode: TlsMode::Off,
         }
     }
 
@@ -113,6 +119,8 @@ impl AddressBook {
         self.bind(config.common.fabric_listener_options(), &mut listenfd)
             .await?;
         self.fabric_tls_mode = config.common.fabric_tls_mode();
+        self.ingress_tls_mode = config.ingress.tls.mode;
+        self.admin_tls_mode = config.admin.tls.mode;
         // todo: add NodeCtl port
 
         Ok(())
@@ -281,9 +289,7 @@ impl AddressBook {
         &self,
         advertised_host: Option<&AdvertisedHost>,
     ) -> AdvertisedAddress<P> {
-        // TLS is only supported for fabric port. Other listeners (admin, ingress, etc.) only support plaintext.
-        // The server should only advertise its TLS address.
-        let advertise_tls = self.fabric_tls_mode.advertises_tls() && P::SUPPORTS_TLS;
+        let advertise_tls = self.tls_mode::<P>().advertises_tls() && P::SUPPORTS_TLS;
         let Some(addresses) = self.bound_addr.get(&std::any::TypeId::of::<P>()) else {
             return AdvertisedAddress::default();
         };
@@ -301,6 +307,21 @@ impl AddressBook {
             )
         } else {
             AdvertisedAddress::default()
+        }
+    }
+
+    fn tls_mode<P: ListenerPort + 'static>(&self) -> TlsMode {
+        let type_id = std::any::TypeId::of::<P>();
+        if type_id == std::any::TypeId::of::<FabricPort>()
+            || type_id == std::any::TypeId::of::<ControlPort>()
+        {
+            self.fabric_tls_mode
+        } else if type_id == std::any::TypeId::of::<HttpIngressPort>() {
+            self.ingress_tls_mode
+        } else if type_id == std::any::TypeId::of::<AdminPort>() {
+            self.admin_tls_mode
+        } else {
+            TlsMode::Off
         }
     }
 }

@@ -67,6 +67,9 @@ restate-types = { workspace = true, features = ["test-util"] }
 hyper = { workspace = true, features = ["full"] }
 hyper-util = { workspace = true, features = ["full"] }
 mockall = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tracing-test = { workspace = true }
 
