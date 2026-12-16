@@ -13,7 +13,7 @@
 //! leads to its registry entry's status, but the two are read from separate snapshots of a
 //! replica and shown apart.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use itertools::Itertools;
@@ -66,6 +66,14 @@ impl MigrationsView {
                     (n + 1, size + r.approx_size_bytes.unwrap_or_default())
                 })
         })
+    }
+
+    /// Works out how far each unfinished job is and when it should end, at `now`, with the
+    /// rates `rates` measured across refreshes, if any; see [`Estimate`].
+    pub fn estimate(&mut self, now: DateTime<Utc>, rates: Option<&Rates>) {
+        if let Ok(jobs) = &mut self.jobs {
+            estimate(jobs, now, rates);
+        }
     }
 
     /// How many replicas have a registry.
@@ -135,12 +143,46 @@ impl MigrationJobRow {
         }
     }
 
-    /// How far it is, in percent: 100 once completed.
+    /// How far it is, in percent: 100 once completed, else its estimate's, none without one.
     pub fn percent(&self) -> f64 {
         match self.state() {
             JobState::Completed => 100.0,
-            _ => f64::from(self.progress_percent.unwrap_or(0).min(100)),
+            _ => self
+                .estimate
+                .as_ref()
+                .map_or_else(
+                    || f64::from(self.progress_percent.unwrap_or(0)),
+                    |e| e.percent.unwrap_or(0.0),
+                )
+                .min(100.0),
         }
+    }
+
+    /// Whether its progress is known: once finished, or from its estimate.
+    pub fn has_progress(&self) -> bool {
+        self.state().is_finished()
+            || self
+                .estimate
+                .as_ref()
+                .map_or_else(|| self.progress_percent.is_some(), |e| e.percent.is_some())
+    }
+
+    /// When it should end, while unfinished.
+    pub fn eta_estimate(&self) -> Option<DateTime<Utc>> {
+        if self.state().is_finished() {
+            return None;
+        }
+        self.estimate.as_ref().map_or(self.eta, |e| e.eta)
+    }
+
+    /// Whether its progress and ETA come from its walk's position in the key space, while
+    /// unfinished: no completed copy of its partition gives the rows it has ahead.
+    pub fn is_approximate(&self) -> bool {
+        !self.state().is_finished()
+            && self
+                .estimate
+                .as_ref()
+                .is_none_or(|e| e.basis == Basis::Keys)
     }
 
     pub fn node(&self) -> Option<PlainNodeId> {
@@ -301,9 +343,14 @@ impl<'a> JobGroup<'a> {
     pub fn last_eta(&self) -> Option<(&'a MigrationJobRow, DateTime<Utc>)> {
         self.jobs
             .iter()
-            .filter(|j| !j.state().is_finished())
-            .filter_map(|j| Some((*j, j.eta?)))
+            .filter_map(|j| Some((*j, j.eta_estimate()?)))
             .max_by_key(|(_, eta)| *eta)
+    }
+
+    /// Whether its progress and last ETA are approximate: some unfinished job's are, or have no
+    /// basis at all.
+    pub fn is_approximate(&self) -> bool {
+        self.counted().any(|j| j.is_approximate())
     }
 
     pub fn started_at(&self) -> Option<DateTime<Utc>> {
@@ -558,6 +605,181 @@ impl<'a> DefinitionGroup<'a> {
     }
 }
 
+/// What an unfinished job's progress and ETA are worked out from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Basis {
+    /// The rows its pass walked out of the rows a completed copy of its partition walked, and the
+    /// rows left at the rate it walks them.
+    Rows,
+    /// Its walk's position in the replica's key range, as the server reports it. Rows crowd the
+    /// keys of a few objects, so on some partitions this is hours off.
+    Keys,
+}
+
+/// How far an unfinished job is and when it should end.
+///
+/// Both copies of a partition walk about the same rows, so once one copy completed a job, the
+/// rows it walked are the other copies' total too: their progress is the rows their pass walked
+/// out of that, capped below 100% until they complete, and their ETA the rows left at the rate
+/// they walk them. Without a completed copy, or past its first pass, a job falls back to what
+/// the server reports from its walk's position in the key space.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Estimate {
+    pub basis: Basis,
+    /// in percent; none before the walk moved
+    pub percent: Option<f64>,
+    pub eta: Option<DateTime<Utc>>,
+    /// the rows its pass should walk: the most a completed copy of its partition walked
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_rows: Option<u64>,
+    /// the rows its walk examines per second: over the last minutes of refreshes when there were
+    /// some, else since its pass started
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows_per_second: Option<f64>,
+}
+
+/// The highest progress a job's rows can show before it completes: only its status says it did.
+const MAX_UNFINISHED_PERCENT: f64 = 99.0;
+
+/// Works out each unfinished job's [`Estimate`] at `now`.
+fn estimate(jobs: &mut [MigrationJobRow], now: DateTime<Utc>, rates: Option<&Rates>) {
+    // Each replica's latest job only: a replica keeps the jobs of an index it dropped and
+    // registered again, which walked the data of another time.
+    let totals: HashMap<(String, u32), u64> = JobGroup::all(jobs)
+        .iter()
+        .flat_map(|group| group.jobs.iter())
+        .filter(|j| j.state() == JobState::Completed && j.passes == 1 && j.walked_one_pass())
+        .filter(|j| j.rows_examined > 0)
+        .fold(HashMap::new(), |mut totals, j| {
+            let total = totals.entry((j.name.clone(), j.partition_id)).or_default();
+            *total = (*total).max(j.rows_examined);
+            totals
+        });
+    for job in jobs.iter_mut() {
+        if job.state().is_finished() {
+            job.estimate = None;
+            continue;
+        }
+        let first_pass = job.passes == 0 && job.walked_one_pass();
+        let rows_per_second = rates
+            .and_then(|rates| rates.rate(job))
+            .or_else(|| first_pass.then(|| average_rate(job, now)).flatten());
+        let total_rows = first_pass
+            .then(|| totals.get(&(job.name.clone(), job.partition_id)).copied())
+            .flatten();
+        job.estimate = Some(match total_rows {
+            Some(total) => {
+                let rows = job.rows_examined;
+                let left = total.saturating_sub(rows);
+                Estimate {
+                    basis: Basis::Rows,
+                    percent: Some((rows as f64 * 100.0 / total as f64).min(MAX_UNFINISHED_PERCENT)),
+                    eta: rows_per_second
+                        .filter(|rate| *rate > 0.0)
+                        .and_then(|rate| eta_after(now, left as f64 / rate)),
+                    total_rows,
+                    rows_per_second,
+                }
+            }
+            None => Estimate {
+                basis: Basis::Keys,
+                percent: job.progress_percent.map(f64::from),
+                eta: job.eta,
+                total_rows: None,
+                rows_per_second,
+            },
+        });
+    }
+}
+
+impl MigrationJobRow {
+    /// Whether the rows it examined are its current or last full pass's alone: that pass began
+    /// with its first slice. Rows examined add up every slice the job ran, and a job that joined a
+    /// walk under way first walks the rest of it without starting a pass, so neither the rows of
+    /// that suffix nor those of earlier passes belong to its pass.
+    fn walked_one_pass(&self) -> bool {
+        matches!(
+            (self.pass_started_at, self.started_at),
+            (Some(pass), Some(first)) if pass <= first
+        )
+    }
+}
+
+/// The rows per second `job`'s first pass walked since it started, until `now`.
+fn average_rate(job: &MigrationJobRow, now: DateTime<Utc>) -> Option<f64> {
+    let elapsed = (now - job.pass_started_at?).num_milliseconds();
+    (elapsed > 0).then(|| job.rows_examined as f64 * 1000.0 / elapsed as f64)
+}
+
+/// `now` plus `seconds`, unless that's past what a timestamp holds.
+fn eta_after(now: DateTime<Utc>, seconds: f64) -> Option<DateTime<Utc>> {
+    let millis = (seconds * 1000.0).ceil();
+    if !millis.is_finite() || millis > i64::MAX as f64 {
+        return None;
+    }
+    now.checked_add_signed(TimeDelta::try_milliseconds(millis as i64)?)
+}
+
+/// The rows each unfinished job has examined at each refresh of a watch, for a rate that follows
+/// changes of pace within minutes. A replica's walk runs at a third of the pace on the leader
+/// than on a follower, so the average since its pass started lags for hours after leadership
+/// moves.
+#[derive(Debug, Default)]
+pub struct Rates {
+    /// by partition, node and job: when, and how many rows its job had examined
+    samples: HashMap<JobKey, VecDeque<(DateTime<Utc>, u64)>>,
+}
+
+/// A job on its replica: partition, node and ID.
+type JobKey = (u32, String, u32);
+
+impl Rates {
+    /// How far back the rate looks.
+    const WINDOW: TimeDelta = TimeDelta::minutes(5);
+    /// The shortest span of samples that gives a rate.
+    const MIN_SPAN: TimeDelta = TimeDelta::seconds(30);
+
+    /// Records the rows `view`'s unfinished jobs examined at `at`, keeping a job's samples over
+    /// [`Self::WINDOW`] and one before it, and forgetting the jobs no longer listed or finished.
+    pub fn record(&mut self, view: &MigrationsView, at: DateTime<Utc>) {
+        let Ok(jobs) = &view.jobs else {
+            return;
+        };
+        let mut samples = std::mem::take(&mut self.samples);
+        for job in jobs.iter().filter(|j| !j.state().is_finished()) {
+            let key = (job.partition_id, job.plain_node_id.clone(), job.job_id);
+            let mut series = samples.remove(&key).unwrap_or_default();
+            match series.back() {
+                // started over: what it walked before no longer counts
+                Some((_, rows)) if *rows > job.rows_examined => series.clear(),
+                Some((seen, _)) if *seen >= at => {
+                    self.samples.insert(key, series);
+                    continue;
+                }
+                _ => {}
+            }
+            series.push_back((at, job.rows_examined));
+            while series.len() > 2 && series[1].0 <= at - Self::WINDOW {
+                series.pop_front();
+            }
+            self.samples.insert(key, series);
+        }
+    }
+
+    /// The rows per second `job` examined over its samples, once they span
+    /// [`Self::MIN_SPAN`].
+    fn rate(&self, job: &MigrationJobRow) -> Option<f64> {
+        let key = (job.partition_id, job.plain_node_id.clone(), job.job_id);
+        let series = self.samples.get(&key)?;
+        let ((from, from_rows), (to, to_rows)) = (series.front()?, series.back()?);
+        let span = *to - *from;
+        (span >= Self::MIN_SPAN).then(|| {
+            to_rows.saturating_sub(*from_rows) as f64 * 1000.0 / span.num_milliseconds() as f64
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -582,6 +804,13 @@ mod tests {
             created_at: DateTime::from_timestamp(i64::from(id), 0),
             ..Default::default()
         }
+    }
+
+    /// `job` with a pass that began with its first slice at `at`, which committed a second later.
+    fn from_the_start(mut job: MigrationJobRow, at: DateTime<Utc>) -> MigrationJobRow {
+        job.pass_started_at = Some(at);
+        job.started_at = Some(at + TimeDelta::seconds(1));
+        job
     }
 
     /// Rows decode from the JSON the query returns, timestamps with their zone; each replica
@@ -711,6 +940,193 @@ mod tests {
         let rows = vec![first, late, cancelled];
         let all = JobGroup::merged(&JobGroup::all(&rows));
         assert_eq!((all.rows_walked(), all.failures()), (100, 1));
+    }
+
+    /// A copy whose rows crowd a few keys: the server's 27% and ETA come from the key space. The
+    /// other copy of its partition completed after 73.9M rows, so 29M walked in two hours is 39%,
+    /// with 44.9M rows left at 4,028 rows/s. A partition without a completed copy keeps the
+    /// server's numbers, marked approximate, and so does a job past its first pass.
+    #[test]
+    fn a_completed_copy_gives_the_rows_ahead() {
+        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let hours = TimeDelta::hours;
+        let mut done = from_the_start(job("N1", 31, 10, "completed", None), now - hours(5));
+        done.passes = 1;
+        done.rows_examined = 73_900_160;
+        let mut running = from_the_start(job("N2", 31, 10, "running", Some(27)), now - hours(2));
+        running.rows_examined = 29_000_000;
+        running.eta = Some(now + hours(9));
+        let mut alone = from_the_start(job("N1", 32, 10, "running", Some(27)), now - hours(1));
+        alone.rows_examined = 5_000;
+        alone.eta = Some(now + hours(3));
+        // past its first pass: its rows count both passes
+        let mut second_pass = job("N2", 31, 11, "running", Some(10));
+        second_pass.name = "entry_by_created/1".to_owned();
+        second_pass.passes = 1;
+        second_pass.rows_examined = 80_000_000;
+        let mut done_twice = job("N1", 31, 11, "completed", None);
+        done_twice.name = "entry_by_created/1".to_owned();
+        done_twice.passes = 2;
+        done_twice.rows_examined = 150_000_000;
+        let mut view = MigrationsView {
+            jobs: Ok(vec![done, running, alone, second_pass, done_twice]),
+            registry: Ok(Vec::new()),
+        };
+        view.estimate(now, None);
+        let jobs = view.jobs.as_ref().unwrap();
+
+        assert_eq!(jobs[0].estimate, None);
+        let estimate = jobs[1].estimate.as_ref().unwrap();
+        assert_eq!(estimate.basis, Basis::Rows);
+        assert_eq!(estimate.total_rows, Some(73_900_160));
+        assert!((estimate.percent.unwrap() - 39.24).abs() < 0.01);
+        let rate = estimate.rows_per_second.unwrap();
+        assert!((rate - 29_000_000.0 / 7_200.0).abs() < 1e-6);
+        let left = (estimate.eta.unwrap() - now).num_milliseconds() as f64 / 1000.0;
+        assert!((left - 44_900_160.0 / rate).abs() < 0.001);
+        assert!(!jobs[1].is_approximate());
+
+        for keys in [&jobs[2], &jobs[3]] {
+            let estimate = keys.estimate.as_ref().unwrap();
+            assert_eq!(estimate.basis, Basis::Keys);
+            assert_eq!(estimate.total_rows, None);
+            assert!(keys.is_approximate());
+        }
+        assert_eq!(jobs[2].percent(), 27.0);
+        assert_eq!(jobs[2].eta_estimate(), Some(now + hours(3)));
+        assert!(jobs[2].estimate.as_ref().unwrap().rows_per_second.is_some());
+        // a later pass's rows don't make a rate since that pass started
+        assert_eq!(jobs[3].estimate.as_ref().unwrap().rows_per_second, None);
+
+        let groups = JobGroup::all(jobs);
+        let service = groups.iter().find(|g| g.name == "service_stats/1").unwrap();
+        assert!(service.is_approximate());
+        // partition 31 ends last at its rows' ETA, in about three hours, not the server's nine
+        let (last, at) = service.last_eta().unwrap();
+        assert_eq!((last.partition_id, at), (31, estimate.eta.unwrap()));
+
+        // walked past the other copy's rows: done only once its status says so
+        let mut view = MigrationsView {
+            jobs: Ok(vec![view.jobs.as_ref().unwrap()[0].clone(), {
+                let mut ahead = jobs[1].clone();
+                ahead.rows_examined = 74_000_000;
+                ahead
+            }]),
+            registry: Ok(Vec::new()),
+        };
+        view.estimate(now, None);
+        let ahead = &view.jobs.as_ref().unwrap()[1];
+        assert_eq!(ahead.percent(), MAX_UNFINISHED_PERCENT);
+        assert_eq!(ahead.eta_estimate(), Some(now));
+        assert!(!JobGroup::all(view.jobs.as_ref().unwrap())[0].is_approximate());
+    }
+
+    /// Rows that aren't one pass's alone give no total and no progress: a copy that joined its
+    /// walk late walked the rest of that walk before its own pass, and a replica's completion of
+    /// an index it dropped since walked the data of another time.
+    #[test]
+    fn only_whole_passes_compare_rows() {
+        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let hours = TimeDelta::hours;
+        let estimated = |jobs: Vec<MigrationJobRow>| {
+            let mut view = MigrationsView {
+                jobs: Ok(jobs),
+                registry: Ok(Vec::new()),
+            };
+            view.estimate(now, None);
+            view.jobs.unwrap()
+        };
+        let mut done = from_the_start(job("N1", 0, 10, "completed", None), now - hours(5));
+        done.passes = 1;
+        done.rows_examined = 1_000_000;
+        // joined late: a suffix from its first slice, then its own pass, rows of both
+        let mut late = job("N2", 0, 10, "running", Some(40));
+        late.started_at = Some(now - hours(3));
+        late.pass_started_at = Some(now - hours(2));
+        late.rows_examined = 700_000;
+        // still in the suffix: no pass started
+        let mut suffix = job("N2", 0, 10, "running", Some(40));
+        suffix.started_at = Some(now - hours(1));
+        suffix.rows_examined = 200_000;
+        for jobs in [
+            estimated(vec![done.clone(), late]),
+            estimated(vec![done.clone(), suffix]),
+        ] {
+            assert_eq!(jobs[1].estimate.as_ref().unwrap().basis, Basis::Keys);
+            assert!(jobs[1].is_approximate());
+        }
+
+        // completed after a suffix: its rows aren't a total for the other copy
+        let mut on_time = from_the_start(job("N2", 0, 10, "running", Some(40)), now - hours(2));
+        on_time.rows_examined = 700_000;
+        let mut done_late = done.clone();
+        done_late.started_at = Some(now - hours(6));
+        let jobs = estimated(vec![done_late, on_time.clone()]);
+        assert_eq!(jobs[1].estimate.as_ref().unwrap().basis, Basis::Keys);
+
+        // N1 dropped and registered the index again: its earlier job completed, its latest runs
+        let mut dropped = done.clone();
+        dropped.job_id = 3;
+        dropped.created_at = DateTime::from_timestamp(3, 0);
+        let mut again = on_time.clone();
+        again.plain_node_id = "N1".to_owned();
+        let jobs = estimated(vec![dropped, again, on_time.clone()]);
+        assert!(jobs[1..].iter().all(|j| j.is_approximate()));
+
+        // the other copy's completion of the same registration is a total
+        let jobs = estimated(vec![done, on_time]);
+        assert_eq!(
+            jobs[1].estimate.as_ref().unwrap().total_rows,
+            Some(1_000_000)
+        );
+    }
+
+    /// Across refreshes the rate follows the last five minutes: a walk that tripled its pace
+    /// when its replica lost leadership shows the new pace, not the average since its pass
+    /// started. A walk that started over drops what it walked before.
+    #[test]
+    fn rates_follow_the_last_minutes() {
+        let start = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let minutes = TimeDelta::minutes;
+        let mut done = from_the_start(job("N1", 0, 10, "completed", None), start - minutes(90));
+        done.passes = 1;
+        done.rows_examined = 10_000_000;
+        let running = from_the_start(job("N2", 0, 10, "running", Some(5)), start);
+        let mut rates = Rates::default();
+        let mut view = MigrationsView {
+            jobs: Ok(vec![done, running]),
+            registry: Ok(Vec::new()),
+        };
+        let mut at = start;
+        let mut rows = 0;
+        // an hour at 1,000 rows/s, then ten minutes at 3,000
+        for minute in 0..70 {
+            rows += if minute < 60 { 60_000 } else { 180_000 };
+            at = start + minutes(minute + 1);
+            view.jobs.as_mut().unwrap()[1].rows_examined = rows;
+            rates.record(&view, at);
+        }
+        view.estimate(at, Some(&rates));
+        let estimate = view.jobs.as_ref().unwrap()[1].estimate.clone().unwrap();
+        assert!((estimate.rows_per_second.unwrap() - 3_000.0).abs() < 1e-6);
+        // without the refreshes: the average since the pass started
+        view.estimate(at, None);
+        let average = view.jobs.as_ref().unwrap()[1].estimate.clone().unwrap();
+        assert!((average.rows_per_second.unwrap() - 5_400_000.0 / 4_200.0).abs() < 1e-6);
+        assert!(estimate.eta.unwrap() < average.eta.unwrap());
+
+        // started over: one sample since isn't a rate yet, so the average stands in
+        view.jobs.as_mut().unwrap()[1].rows_examined = 1_000;
+        rates.record(&view, at + minutes(1));
+        view.estimate(at + minutes(1), Some(&rates));
+        let restarted = view.jobs.as_ref().unwrap()[1].estimate.clone().unwrap();
+        let elapsed = (at + minutes(1) - start).num_seconds() as f64;
+        assert!((restarted.rows_per_second.unwrap() - 1_000.0 / elapsed).abs() < 1e-9);
+
+        // a finished job's samples are forgotten
+        view.jobs.as_mut().unwrap()[1].status = "completed".to_owned();
+        rates.record(&view, at + minutes(2));
+        assert!(rates.samples.is_empty());
     }
 
     /// Definitions leave out the registries' own rows, take the kind of their live entries, and

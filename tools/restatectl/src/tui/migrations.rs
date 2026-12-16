@@ -118,6 +118,44 @@ pub fn percent(value: f64) -> String {
     }
 }
 
+/// A progress in percent as [`percent`] shows it, marked `~` when it's approximate: from a walk's
+/// position in the key space.
+pub fn approx_percent(value: f64, approximate: bool) -> String {
+    if approximate {
+        format!("~{}", percent(value))
+    } else {
+        percent(value)
+    }
+}
+
+/// An ETA as [`eta_text`] shows it, marked `~` when it's approximate.
+pub fn approx_eta(eta: Option<DateTime<Utc>>, now: DateTime<Utc>, approximate: bool) -> String {
+    match eta {
+        Some(_) if approximate => format!("~{}", eta_text(eta, now)),
+        _ => eta_text(eta, now),
+    }
+}
+
+/// A job's progress, `-` while unknown.
+pub fn job_percent(job: &MigrationJobRow) -> String {
+    if job.has_progress() {
+        approx_percent(job.percent(), job.is_approximate())
+    } else {
+        "-".to_owned()
+    }
+}
+
+/// The rows a job's walk examines per second: `12k/s`.
+pub fn rate_text(job: &MigrationJobRow) -> String {
+    job.estimate
+        .as_ref()
+        .and_then(|e| e.rows_per_second)
+        .map_or_else(
+            || "-".to_owned(),
+            |rate| format!("{}/s", count(rate.round() as u64)),
+        )
+}
+
 /// When `eta` is, local time, and how far away: `17:59 in 2h55m`.
 pub fn eta_text(eta: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     let Some(eta) = eta else {
@@ -245,13 +283,20 @@ pub fn job_groups_table(
                     group.jobs.len()
                 )),
                 group_bar(group, bar_width),
-                Line::from(span(percent(group.percent()), theme::bold())),
+                Line::from(span(
+                    approx_percent(group.percent(), group.is_approximate()),
+                    theme::bold(),
+                )),
                 Line::from(match group.finished_at() {
                     Some(at) => span(
                         format!("done {} ago", short_duration((now - at).num_seconds())),
                         theme::fg(GREEN),
                     ),
-                    None => Span::raw(eta_text(group.last_eta().map(|(_, eta)| eta), now)),
+                    None => Span::raw(approx_eta(
+                        group.last_eta().map(|(_, eta)| eta),
+                        now,
+                        group.is_approximate(),
+                    )),
                 }),
                 Line::from(took(group.elapsed(now), group.finished_at().is_some())),
                 Line::from(count(group.rows_changed())),
@@ -296,9 +341,11 @@ pub fn job_groups_table(
             span(" completed jobs  ", theme::muted()),
             span("█", theme::fg(BLUE)),
             span(
-                " the others' share of the work · DURATION: from the first job's start to the last \
-                 one's end · ROWS: rows changed in one copy of the data · FAILURES: failed \
-                 attempts on all replicas, of the walk it may share with other definitions",
+                " the others' share of the work · ~: from the walk's position in the key space, \
+                 without a completed copy of the partition to compare rows with · DURATION: from \
+                 the first job's start to the last one's end · ROWS: rows changed in one copy of \
+                 the data · FAILURES: failed attempts on all replicas, of the walk it may share \
+                 with other definitions",
                 theme::muted(),
             ),
         ])),
@@ -333,18 +380,16 @@ pub fn jobs_table(jobs: &[&MigrationJobRow], now: DateTime<Utc>, bar_width: u16)
                 ),
                 Line::from(state_span(state)),
                 bar(&[(job.percent() / 100.0, state_color(state))], bar_width),
-                Line::from(match job.progress_percent {
-                    None if !state.is_finished() => "-".to_owned(),
-                    _ => percent(job.percent()),
-                }),
+                Line::from(job_percent(job)),
                 Line::from(match job.finished_at {
                     Some(at) if state.is_finished() => {
                         format!("done {} ago", short_duration((now - at).num_seconds()))
                     }
-                    _ => eta_text(job.eta, now),
+                    _ => approx_eta(job.eta_estimate(), now, job.is_approximate()),
                 }),
                 Line::from(took(job.elapsed(now), state.is_finished())),
                 Line::from(job.passes.to_string()),
+                Line::from(rate_text(job)),
                 Line::from(count(job.rows_changed)),
                 Line::from(if job.failures == 0 {
                     span("0", theme::muted())
@@ -371,11 +416,12 @@ pub fn jobs_table(jobs: &[&MigrationJobRow], now: DateTime<Utc>, bar_width: u16)
             "ETA",
             "DURATION",
             "PASSES",
+            "RATE",
             "ROWS",
             "FAILURES",
             "",
         ],
-        right: vec![0, 3, 6, 8, 9, 10, 11],
+        right: vec![0, 3, 6, 8, 9, 10, 11, 12],
         rows,
         legend: None,
         sorted: None,
@@ -660,9 +706,7 @@ impl Tiles {
                     JobState::Cancelled => "–".to_owned(),
                     JobState::Failing => format!("✗{}", job.consecutive_failures),
                     JobState::Pending => "…".to_owned(),
-                    _ => job
-                        .progress_percent
-                        .map_or_else(|| "-".to_owned(), |p| format!("{p}%")),
+                    _ => job_percent(job),
                 };
                 Tile {
                     label: format!("P{} {}", job.partition_id, job.plain_node_id),
@@ -694,7 +738,7 @@ impl Tiles {
                 let (value, fill) = match (e.status.as_str(), job) {
                     ("complete", _) => ("✓".to_owned(), 1.0),
                     ("dropped", _) => ("✗".to_owned(), 0.0),
-                    (_, Some(job)) => (percent(job.percent()), job.percent() / 100.0),
+                    (_, Some(job)) => (job_percent(job), job.percent() / 100.0),
                     (_, None) => ("…".to_owned(), 0.0),
                 };
                 Tile {

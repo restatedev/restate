@@ -1145,6 +1145,8 @@ pub(crate) fn migrations_of(view: &ClusterView) -> migrations::MigrationsView {
                     eta: (!complete).then(|| now + minutes(i64::from(120 - progress))),
                     created_at: Some(now - minutes(40)),
                     started_at: Some(now - minutes(39)),
+                    pass_started_at: Some(now - minutes(39)),
+                    passes: u32::from(complete),
                     finished_at: complete.then(|| now - minutes(5)),
                     rows_examined: u64::from(progress) * 2_000,
                     rows_changed: u64::from(progress) * 1_000,
