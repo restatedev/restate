@@ -34,7 +34,7 @@ pub enum TableStyle {
 #[derive(ValueEnum, Clone, Copy, Eq, PartialEq, Default, Debug)]
 #[clap(rename_all = "kebab-case")]
 pub enum ColorMode {
-    /// Colorize when stdout is a terminal (honors NO_COLOR / CLICOLOR_FORCE / TERM)
+    /// Colorize when the output stream is a terminal (honors NO_COLOR / CLICOLOR_FORCE / TERM)
     #[default]
     Auto,
     /// Always colorize, even when piped

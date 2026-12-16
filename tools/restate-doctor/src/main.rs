@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use std::io::Write;
+use std::process::ExitCode;
 
 use cling::prelude::*;
 use crossterm::execute;
@@ -16,7 +17,7 @@ use crossterm::execute;
 use restate_doctor::CliApp;
 
 #[tokio::main(flavor = "multi_thread")]
-async fn main() -> ClingFinished<CliApp> {
+async fn main() -> ExitCode {
     // Increase file descriptor limit to handle large RocksDB databases with many SST files
     if rlimit::increase_nofile_limit(u64::MAX).is_err() {
         eprintln!("Warning: Failed to increase the number of open file descriptors limit.");
@@ -39,5 +40,5 @@ async fn main() -> ClingFinished<CliApp> {
         std::process::exit(1);
     });
 
-    Cling::parse_and_run().await
+    restate_cli_util::exit::finish(Cling::<CliApp>::parse_and_run().await)
 }
