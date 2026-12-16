@@ -200,6 +200,29 @@ pub enum RegisterDeploymentRequest {
         #[serde(default = "restate_serde_util::default::bool::<false>")]
         dry_run: bool,
 
+        /// # Deployment version id
+        ///
+        /// User provided version id of this deployment. It must be unique across deployments,
+        /// 1 to 256 ASCII alphanumeric characters or `.`, `_`, `+`, `-`, and must not start with `dp_`.
+        ///
+        /// The version id can be used wherever a deployment id is accepted, and in the
+        /// `x-restate-deployment-version` ingress header to send requests to this deployment.
+        ///
+        /// Available since Admin API V6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version_id: Option<String>,
+
+        /// # Latest
+        ///
+        /// If `false`, the deployment doesn't become the latest for the services it serves:
+        /// new invocations keep using the current latest deployment, unless they're sent with the
+        /// `x-restate-deployment-version` ingress header. Make it the latest later with
+        /// `POST /deployments/{deployment}/promote`.
+        ///
+        /// Defaults to `true`. Available since Admin API V6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest: Option<bool>,
+
         /// # Authentication
         ///
         /// Optional per-deployment authentication configuration. When set to `GoogleIdToken`,
@@ -261,6 +284,29 @@ pub enum RegisterDeploymentRequest {
         /// `force` and `breaking` will be respected.
         #[serde(default = "restate_serde_util::default::bool::<false>")]
         dry_run: bool,
+
+        /// # Deployment version id
+        ///
+        /// User provided version id of this deployment. It must be unique across deployments,
+        /// 1 to 256 ASCII alphanumeric characters or `.`, `_`, `+`, `-`, and must not start with `dp_`.
+        ///
+        /// The version id can be used wherever a deployment id is accepted, and in the
+        /// `x-restate-deployment-version` ingress header to send requests to this deployment.
+        ///
+        /// Available since Admin API V6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version_id: Option<String>,
+
+        /// # Latest
+        ///
+        /// If `false`, the deployment doesn't become the latest for the services it serves:
+        /// new invocations keep using the current latest deployment, unless they're sent with the
+        /// `x-restate-deployment-version` ingress header. Make it the latest later with
+        /// `POST /deployments/{deployment}/promote`.
+        ///
+        /// Defaults to `true`. Available since Admin API V6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest: Option<bool>,
     },
 }
 
@@ -276,6 +322,12 @@ pub struct ServiceNameRevPair {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegisterDeploymentResponse {
     pub id: DeploymentId,
+
+    /// # Deployment version id
+    ///
+    /// User provided version id of this deployment, unique across deployments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
     pub services: Vec<ServiceMetadata>,
 
     /// # Minimum Service Protocol version
@@ -420,6 +472,12 @@ pub struct HttpDeploymentResponse {
     /// # Deployment ID
     pub id: DeploymentId,
 
+    /// # Deployment version id
+    ///
+    /// User provided version id of this deployment, unique across deployments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+
     /// # Deployment URI
     ///
     /// URI used to invoke this service deployment.
@@ -503,6 +561,12 @@ pub struct LambdaDeploymentResponse {
 
     /// # Deployment ID
     pub id: DeploymentId,
+
+    /// # Deployment version id
+    ///
+    /// User provided version id of this deployment, unique across deployments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
 
     /// # Lambda ARN
     ///
@@ -608,6 +672,12 @@ pub struct HttpDetailedDeploymentResponse {
     /// # Deployment ID
     pub id: DeploymentId,
 
+    /// # Deployment version id
+    ///
+    /// User provided version id of this deployment, unique across deployments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
+
     /// # Deployment URI
     ///
     /// URI used to invoke this service deployment.
@@ -691,6 +761,12 @@ pub struct LambdaDetailedDeploymentResponse {
 
     /// # Deployment ID
     pub id: DeploymentId,
+
+    /// # Deployment version id
+    ///
+    /// User provided version id of this deployment, unique across deployments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<String>,
 
     /// # Lambda ARN
     ///
@@ -873,6 +949,7 @@ mod tests {
         HttpDeploymentResponse {
             ty: HttpDeploymentType::Http,
             id: DeploymentId::new(),
+            version_id: None,
             uri: "http://localhost:9080/".parse().unwrap(),
             protocol_type: ProtocolType::BidiStream,
             http_version: Version::HTTP_2,
@@ -892,6 +969,7 @@ mod tests {
         LambdaDeploymentResponse {
             ty: LambdaDeploymentType::Lambda,
             id: DeploymentId::new(),
+            version_id: None,
             arn: "arn:aws:lambda:eu-central-1:1234567890:function:svc:1"
                 .parse()
                 .unwrap(),

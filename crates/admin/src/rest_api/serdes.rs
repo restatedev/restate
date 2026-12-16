@@ -91,7 +91,7 @@ where
     match deployment_id {
         Some(deployment_id) => schema_registry
             .get_deployment(deployment_id)
-            .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id)),
+            .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id.to_string())),
         None => schema_registry
             .resolve_latest_deployment_for_service(service_name)
             .ok_or_else(|| MetaApiError::ServiceNotFound(service_name.to_string())),

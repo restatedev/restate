@@ -34,6 +34,9 @@ pub enum AdminApiVersion {
     V4 = 4,
     /// Added with v1.8.0. Added AWS-to-GCP workload identity federation to deployment auth.
     V5 = 5,
+    /// Added with v1.9.0. Added deployment version ids, registering deployments without making
+    /// them the latest, and promoting deployments.
+    V6 = 6,
 }
 
 impl AdminApiVersion {

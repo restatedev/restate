@@ -241,7 +241,11 @@ where
             )
             .nest(
                 "/v5",
-                with_api_version_middleware(router, AdminApiVersion::V5),
+                with_api_version_middleware(router.clone(), AdminApiVersion::V5),
+            )
+            .nest(
+                "/v6",
+                with_api_version_middleware(router, AdminApiVersion::V6),
             )
             .layer(CompressionLayer::new())
             .layer(

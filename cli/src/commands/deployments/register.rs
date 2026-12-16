@@ -407,6 +407,8 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
             force: Some(force),
             dry_run,
             auth: id_token_auth.clone(),
+            version_id: None,
+            latest: None,
         },
         DeploymentEndpoint::Lambda(arn) => RegisterDeploymentRequest::Lambda {
             arn: arn.to_string(),
@@ -416,6 +418,8 @@ pub async fn run_register(State(env): State<CliEnv>, discover_opts: &Register) -
             breaking,
             force: Some(force),
             dry_run,
+            version_id: None,
+            latest: None,
         },
         DeploymentEndpoint::Connect(_) => unreachable!("resolved to a URL above"),
     };
