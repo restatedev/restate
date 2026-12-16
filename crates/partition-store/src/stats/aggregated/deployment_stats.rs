@@ -10,6 +10,9 @@
 
 use std::ops::ControlFlow;
 
+use bytes::Bytes;
+
+use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::{Stage, Status};
 use restate_storage_query_api::schema::{RecordProgress, row_written};
 use restate_storage_query_api::selection::Selection;
@@ -20,8 +23,13 @@ use restate_storage_query_api::{LogicalSchema, PreparedRead, RowSink, SchemaBind
 use restate_types::vqueues::EffectiveStatus;
 
 use crate::keys::codecs::{ServiceNameCodec, StringCodec};
+use crate::keys::header::IndexScope;
+use crate::keys::{KeyDecoder, KeyKind};
+use crate::registry::IndexKind;
+use crate::scan::PhysicalScan;
 use crate::stats::macros::define_aggregated_stat;
-use crate::{Result, break_on_err};
+use crate::stats::{HEADER_LENGTH, Stat};
+use crate::{ReadSnapshot, Result, break_on_err};
 
 use super::StageStatusGauge;
 use super::binding::{self, GaugeRow};
@@ -124,6 +132,85 @@ impl SchemaBinding for DeploymentStatsBinding {
             emit(&row)?;
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// The most `deployment_stats/1` keys a read checks for one deployment, one
+/// per service with entries pinned to it. A deployment usually has a few
+/// services; for one with more, the read stops at the key past this many and
+/// opens every lane, as an unchecked read does.
+pub(crate) const MAX_CHECKED_COUNT_KEYS: u64 = 64;
+
+/// The longest deployment ID whose counts a read checks. Deployment IDs have
+/// 26 bytes, so a longer value names no deployment; it is not copied into a
+/// key prefix.
+const MAX_CHECKED_DEPLOYMENT_BYTES: usize = 64;
+
+/// What a check of a deployment's counts on a snapshot proved
+/// ([`ReadSnapshot::pinned_pairs`]).
+#[derive(Debug)]
+pub(crate) enum PinnedPairs {
+    /// Not checked: the snapshot's `deployment_stats/1` isn't Complete, or the
+    /// value is too long to be a deployment ID.
+    Unchecked,
+    /// The deployment has more than [`MAX_CHECKED_COUNT_KEYS`] keys: nothing
+    /// is proved, not even by the keys read.
+    TooMany,
+    /// The stage and status pairs that count some of its entries: no entry
+    /// pinned to it is in any other pair.
+    Pairs(Vec<(Stage, Status)>),
+}
+
+impl ReadSnapshot {
+    /// The pairs in which this snapshot counts an entry pinned to
+    /// `deployment`. The counts are written with the entries and read in this
+    /// snapshot, so a pair they leave out holds none of its entries here.
+    /// `keys` counts the keys read, those of a check that fails or reads too
+    /// many included. The pairs are at most the distinct stage and status
+    /// pairs, and the prefix at most a key header and the deployment's
+    /// encoding: 9 bytes per 8, so 72 for `MAX_CHECKED_DEPLOYMENT_BYTES`.
+    pub(crate) fn pinned_pairs(&self, deployment: &str, keys: &mut u64) -> Result<PinnedPairs> {
+        if deployment.len() > MAX_CHECKED_DEPLOYMENT_BYTES {
+            return Ok(PinnedPairs::Unchecked);
+        }
+        let Ok(index) = self.complete_index(DeploymentStats::DEFINITION, IndexKind::Aggregate)
+        else {
+            return Ok(PinnedPairs::Unchecked);
+        };
+        let mut prefix = Vec::new();
+        DeploymentStatsKey::prefix(
+            IndexScope {
+                partition: self.partition_id(),
+                index,
+            },
+            &mut prefix,
+        )
+        .deployment_id(deployment);
+        let mut cursor =
+            self.physical_cursor(PhysicalScan::Prefix(KeyKind::Stats, Bytes::from(prefix)))?;
+        let mut pairs = Vec::new();
+        while let Some((key, value)) = cursor.peek()? {
+            *keys += 1;
+            if *keys > MAX_CHECKED_COUNT_KEYS {
+                return Ok(PinnedPairs::TooMany);
+            }
+            let payload = key
+                .get(HEADER_LENGTH..)
+                .ok_or(StorageError::DataIntegrityError)?;
+            let key = KeyDecoder::<DeploymentStatsKey>::from_payload(payload).decode_all()?;
+            if key.deployment_id == deployment
+                && let Some(counts) = binding::decode::<DeploymentStats>(value)?
+            {
+                for (bucket, count) in counts {
+                    let pair = (bucket.stage, bucket.status);
+                    if count > 0 && !pairs.contains(&pair) {
+                        pairs.push(pair);
+                    }
+                }
+            }
+            cursor.advance()?;
+        }
+        Ok(PinnedPairs::Pairs(pairs))
     }
 }
 

@@ -69,20 +69,23 @@ use restate_storage_query_api::tables::index::{
     EntryStatusByStatusTransitioned as StatusTransitionedIndex,
 };
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId};
+use restate_util_string::ReString;
 
-use crate::index::{PartitionKeyFilter, RegisteredIndex};
+use crate::index::{IndexValueRef, PartitionKeyFilter, RegisteredIndex};
 use crate::invocation_status_table::entry_index_read::{
-    EntryIndexExecution, EntryIndexPath, Execution, Held, ScanReason, SharedMemory,
+    DeploymentCheck, EntryIndexExecution, EntryIndexPath, Execution, Held, ScanReason, SharedMemory,
 };
 use crate::keys::selection::{KeySelection, OrderedKeySchema, PrepareKeySelection};
 use crate::keys::{EncodeTableKey, KeyDecoder, KeyKind};
 use crate::ordered_runs::{OrderedRuns, OrderedRunsDiscovery, OrderedRunsLimits};
 use crate::partition_db::PhysicalPartition;
 use crate::registry::IndexKind;
+use crate::stats::aggregated::PinnedPairs;
 use crate::status_lanes::{Lanes, StatusLanes};
 use crate::table::PhysicalTable;
 use crate::{ReadSnapshot, Result};
 
+use super::entry_index::EntryByStatusTransitionedValueRef;
 use super::entry_targets::{IndexedTarget, TargetFields};
 use super::read_cursor::EntryKeyRow;
 use super::{
@@ -97,24 +100,28 @@ use super::{
 /// ([`crate::status_lanes`]), or `entry_by_created/1`, whose runs are its hours
 /// and services.
 pub(crate) trait EntryIndex: RegisteredIndex + PhysicalTable<Key: OrderedKeySchema> {
-    /// What `key` says its entry's current status must still say, and the
-    /// target `key` and its `value` hold if the read resolves `fields` of it.
+    /// What `key` says its entry's current status must still say, the target
+    /// `key` and its `value` hold if the read resolves `fields` of it and, if
+    /// `created_at`, the entry's creation time where only `value` holds it.
     fn reference(
         key: KeyDecoder<'_, Self::Key>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)>;
+        created_at: bool,
+    ) -> Result<Keyed>;
 
     /// The time the index orders by, as the status records it.
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp;
 }
 
 impl EntryIndex for EntryByStatusCreated {
+    /// Its key holds the creation time.
     fn reference(
         key: KeyDecoder<'_, EntryByStatusCreatedKey>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)> {
+        _created_at: bool,
+    ) -> Result<Keyed> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
@@ -133,7 +140,11 @@ impl EntryIndex for EntryByStatusCreated {
                 )
             })
             .transpose()?;
-        Ok((reference, target))
+        Ok(Keyed {
+            reference,
+            target,
+            created_at: None,
+        })
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -142,29 +153,36 @@ impl EntryIndex for EntryByStatusCreated {
 }
 
 impl EntryIndex for EntryByStatusTransitioned {
+    /// Its value holds the creation time, decoded once with the target, and
+    /// only for what the read asks.
     fn reference(
         key: KeyDecoder<'_, EntryByStatusTransitionedKey>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)> {
+        created_at: bool,
+    ) -> Result<Keyed> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
             lane: Some((key.stage, key.status)),
             at: key.transitioned_at.0,
         };
-        let target = fields
-            .any()
-            .then(|| {
-                IndexedTarget::status_transitioned(
-                    key.target_service_name,
-                    value,
-                    key.canonical_id,
-                    fields,
-                )
-            })
+        let value = (fields.any() || created_at)
+            .then(|| EntryByStatusTransitionedValueRef::decode(value))
             .transpose()?;
-        Ok((reference, target))
+        let target = value.filter(|_| fields.any()).map(|value| {
+            IndexedTarget::status_transitioned(
+                key.target_service_name,
+                value,
+                key.canonical_id,
+                fields,
+            )
+        });
+        Ok(Keyed {
+            reference,
+            target,
+            created_at: value.filter(|_| created_at).map(|value| value.created_at),
+        })
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -174,11 +192,13 @@ impl EntryIndex for EntryByStatusTransitioned {
 
 /// Its keys hold no stage or status: they don't move when those change.
 impl EntryIndex for EntryByCreated {
+    /// Its key holds the creation time.
     fn reference(
         key: KeyDecoder<'_, EntryByCreatedKey>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)> {
+        _created_at: bool,
+    ) -> Result<Keyed> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
@@ -189,7 +209,11 @@ impl EntryIndex for EntryByCreated {
             .any()
             .then(|| IndexedTarget::created(key.target_service_name, value, fields))
             .transpose()?;
-        Ok((reference, target))
+        Ok(Keyed {
+            reference,
+            target,
+            created_at: None,
+        })
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -225,6 +249,9 @@ pub struct IndexedRead<K> {
     keys: IndexKeys<K>,
     direction: ReadDirection,
     partition_keys: PartitionKeyFilter,
+    /// The deployment every entry the query matches is pinned to, if it names
+    /// one: a status index's lane its counts leave out stays closed.
+    deployment: Option<ReString>,
 }
 
 /// The keys an [`IndexedRead`] merges.
@@ -245,9 +272,23 @@ impl<K> IndexedRead<K> {
         self
     }
 
+    /// Restricts the read to entries pinned to `deployment`: a status index's
+    /// lane in which the partition's Complete `deployment_stats/1` counts none
+    /// of its entries, on the read's snapshot, stays closed. Without Complete
+    /// counts, or for a deployment with more keys than a read checks, every
+    /// lane opens.
+    pub fn with_deployment(mut self, deployment: Option<ReString>) -> Self {
+        self.deployment = deployment;
+        self
+    }
+
     /// The bytes its selections and partition keys hold.
     fn retained_bytes(&self) -> usize {
         self.partition_keys.heap_bytes()
+            + self
+                .deployment
+                .as_ref()
+                .map_or(0, |deployment| deployment.len())
             + match &self.keys {
                 IndexKeys::Lanes(lanes) => lanes.retained_bytes(),
                 IndexKeys::Hours(selection) => selection.shared_retained_bytes(),
@@ -272,6 +313,7 @@ impl CreatedRead {
             keys: IndexKeys::Hours(Arc::new(EntryByCreatedKey::prepare_candidates(selection)?)),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
+            deployment: None,
         })
     }
 
@@ -299,6 +341,7 @@ impl StatusCreatedRead {
             keys: IndexKeys::Lanes(lanes),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
+            deployment: None,
         })
     }
 
@@ -326,6 +369,7 @@ impl StatusTransitionedRead {
             keys: IndexKeys::Lanes(lanes),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
+            deployment: None,
         })
     }
 
@@ -352,6 +396,16 @@ pub(crate) struct Reference {
     /// A status index's lane: the stage and status its key holds.
     lane: Option<(Stage, Status)>,
     at: UniqueTimestamp,
+}
+
+/// What an index key and its value give a read ([`EntryIndex::reference`]).
+pub(crate) struct Keyed {
+    reference: Reference,
+    /// The fields of the entry's target the read resolves, if any.
+    target: Option<IndexedTarget>,
+    /// The entry's creation time, where only the value holds it and the read
+    /// asks for it: `entry_by_status_transitioned/1`'s.
+    created_at: Option<UniqueTimestamp>,
 }
 
 /// The index keys a cursor merges, in the order of the index's time.
@@ -433,6 +487,10 @@ pub(super) struct IndexedCursor<I: EntryIndex> {
     keys_only: bool,
     /// What the read keeps of each entry's target ([`Self::target`]).
     fields: TargetFields,
+    /// Whether a keys-only read hands out each entry's creation time where
+    /// only the index's value holds it, and that of the key it positioned on.
+    created_at: bool,
+    key_created_at: Option<UniqueTimestamp>,
     /// The partition keys whose index keys the read uses; others are skipped.
     partition_keys: PartitionKeyFilter,
     /// Last: the runs and the fetched window are dropped before the snapshot.
@@ -459,12 +517,14 @@ impl IndexedCursor<EntryByStatusCreated> {
         keys_only: bool,
         fields: TargetFields,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, fields)
+        Self::open(snapshot, read, execution, window, keys_only, fields, false)
     }
 }
 
 impl IndexedCursor<EntryByStatusTransitioned> {
-    /// As [`IndexedCursor::status_created`].
+    /// As [`IndexedCursor::status_created`]. A keys-only read hands out each
+    /// entry's creation time too if `created_at`, which the index's values
+    /// hold; it decodes none otherwise.
     pub(super) fn status_transitioned(
         snapshot: &ReadSnapshot,
         read: &StatusTransitionedRead,
@@ -472,8 +532,17 @@ impl IndexedCursor<EntryByStatusTransitioned> {
         window: NonZeroUsize,
         keys_only: bool,
         fields: TargetFields,
+        created_at: bool,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, fields)
+        Self::open(
+            snapshot,
+            read,
+            execution,
+            window,
+            keys_only,
+            fields,
+            keys_only && created_at,
+        )
     }
 }
 
@@ -487,7 +556,7 @@ impl IndexedCursor<EntryByCreated> {
         keys_only: bool,
         fields: TargetFields,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, fields)
+        Self::open(snapshot, read, execution, window, keys_only, fields, false)
     }
 }
 
@@ -495,7 +564,8 @@ impl<I: EntryIndex> IndexedCursor<I> {
     /// The cursor, or `None` if the read scans instead. Nothing is held then.
     /// Either way, `execution` learns the path before this returns.
     /// `window` bounds a window's references, at most [`WINDOW`]; a keys-only
-    /// read holds one.
+    /// read holds one, and hands out the creation times its values hold if
+    /// `created_at`.
     fn open(
         snapshot: &ReadSnapshot,
         read: &IndexedRead<I::Key>,
@@ -503,6 +573,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
         window: NonZeroUsize,
         keys_only: bool,
         fields: TargetFields,
+        created_at: bool,
     ) -> Result<Option<Self>> {
         let window_size = if keys_only {
             1
@@ -514,21 +585,38 @@ impl<I: EntryIndex> IndexedCursor<I> {
             chosen,
             fetched,
             skipped,
+            deployment_check,
             ..
         } = execution.take()?;
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened =
-            match Self::try_open(snapshot, read, memory, window_size, fields, &mut discovered) {
-                Ok(opened) => opened,
-                Err(error) => {
-                    if discovered > 0 {
-                        fetched(0, discovered);
-                    }
-                    return Err(error);
+        // As does a check of a deployment's counts.
+        let mut checked = None;
+        let opened = Self::try_open(
+            snapshot,
+            read,
+            memory,
+            window_size,
+            fields,
+            &mut discovered,
+            &mut checked,
+        );
+        if let Some(mut check) = checked {
+            if let Ok(Ok((Runs::Lanes(lanes), _))) = &opened {
+                check.lanes_ruled_out = lanes.ruled_out();
+            }
+            deployment_check(check);
+        }
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                if discovered > 0 {
+                    fetched(0, discovered);
                 }
-            };
+                return Err(error);
+            }
+        };
         let cursor = match opened {
             Ok((runs, held)) => Ok(Self {
                 runs: Some(runs),
@@ -549,6 +637,8 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 ended: None,
                 keys_only,
                 fields,
+                created_at,
+                key_created_at: None,
                 partition_keys: read.partition_keys.clone(),
                 snapshot: Some(snapshot.clone()),
             }),
@@ -568,6 +658,8 @@ impl<I: EntryIndex> IndexedCursor<I> {
         Ok(cursor.ok())
     }
 
+    /// `checked` learns what the read did with its deployment's counts, if it
+    /// checked them.
     #[allow(clippy::type_complexity)]
     fn try_open(
         snapshot: &ReadSnapshot,
@@ -576,6 +668,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
         window_size: usize,
         fields: TargetFields,
         discovered: &mut u64,
+        checked: &mut Option<DeploymentCheck>,
     ) -> Result<std::result::Result<(Runs<I>, Held), (ScanReason, u64)>> {
         if let Some(reason) = unusable::<I>(snapshot)? {
             return Ok(Err((reason, 0)));
@@ -595,15 +688,35 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 + window_size * KEY_LEN,
         )?;
         let runs = match &read.keys {
-            IndexKeys::Lanes(lanes) => Lanes::open(
-                snapshot,
-                lanes,
-                read.direction,
-                LIMITS,
-                (&memory, &mut held),
-                discovered,
-            )?
-            .map(Runs::Lanes),
+            IndexKeys::Lanes(lanes) => {
+                let admitted = match read.deployment.as_deref() {
+                    Some(deployment) => {
+                        let check = checked.insert(DeploymentCheck::default());
+                        match snapshot.pinned_pairs(deployment, &mut check.count_keys)? {
+                            PinnedPairs::Pairs(pairs) => Some(pairs),
+                            PinnedPairs::TooMany => {
+                                check.gave_up = true;
+                                None
+                            }
+                            PinnedPairs::Unchecked => {
+                                *checked = None;
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                Lanes::open(
+                    snapshot,
+                    lanes,
+                    admitted.as_deref(),
+                    read.direction,
+                    LIMITS,
+                    (&memory, &mut held),
+                    discovered,
+                )?
+                .map(Runs::Lanes)
+            }
             IndexKeys::Hours(selection) => match snapshot.ordered_runs_counted::<I>(
                 Arc::clone(selection),
                 HOUR_RUN_FIELDS,
@@ -689,7 +802,11 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 CursorStep::Skipped => CursorStep::Skipped,
                 CursorStep::Record => {
                     let (key, value) = runs.current()?;
-                    let (reference, target) = I::reference(key, value, self.fields)?;
+                    let Keyed {
+                        reference,
+                        target,
+                        created_at,
+                    } = I::reference(key, value, self.fields, self.created_at)?;
                     if !self.partition_keys.admits(reference.id.partition_key()) {
                         return Ok(CursorStep::Skipped);
                     }
@@ -697,6 +814,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
                     self.window.push(reference);
                     self.window_targets.clear();
                     self.window_targets.extend(target);
+                    self.key_created_at = created_at;
                     self.current = Some(0);
                     CursorStep::Record
                 }
@@ -726,7 +844,10 @@ impl<I: EntryIndex> IndexedCursor<I> {
             CursorStep::Skipped => {}
             CursorStep::Record => {
                 let (key, value) = runs.current()?;
-                let (reference, target) = I::reference(key, value, self.fields)?;
+                // A fetched status holds its creation time.
+                let Keyed {
+                    reference, target, ..
+                } = I::reference(key, value, self.fields, false)?;
                 if self.partition_keys.admits(reference.id.partition_key()) {
                     self.window.push(reference);
                     self.window_targets.extend(target);
@@ -880,7 +1001,7 @@ impl KeySteps for IndexedCursor<EntryByStatusTransitioned> {
         Ok(EntryKeyRow {
             id: key.id,
             lane: key.lane,
-            created_at: None,
+            created_at: self.key_created_at,
             transitioned_at: Some(key.at),
             target: None,
         })
@@ -1861,6 +1982,16 @@ mod tests {
             fallback: scan_all(),
             execution,
             targets: TargetFields::None,
+            created_at: false,
+        };
+        let transitioned_with_creation = |execution| EntryKeyScan::StatusTransitioned {
+            read: Arc::new(
+                StatusTransitionedRead::prepare(&by_transitioned, ReadDirection::Forward).unwrap(),
+            ),
+            fallback: scan_all(),
+            execution,
+            targets: TargetFields::None,
+            created_at: true,
         };
         // The rows read, up to `stop`, the path, what was reported and what
         // the read holds once dropped.
@@ -1948,6 +2079,28 @@ mod tests {
         assert!(
             statuses == 0 && keys > 0 && held == 0,
             "{statuses} {keys} {held}"
+        );
+
+        // With the creation times the index's values hold, decoded on demand:
+        // still no status.
+        let (rows, path, (statuses, keys), held) =
+            read(&tracked, &transitioned_with_creation, None);
+        let with_creation: Vec<_> = entries
+            .iter()
+            .rev()
+            .filter(|entry| finished(&entry.1) && entry.4.to_unix_millis().as_u64() >= since)
+            .map(|entry| EntryKeyRow {
+                created_at: Some(entry.3),
+                ..row(entry, false)
+            })
+            .collect();
+        assert_eq!(rows, with_creation);
+        assert!(
+            matches!(path, Some(EntryIndexPath::Index { runs: 2 }))
+                && statuses == 0
+                && keys > 0
+                && held == 0,
+            "{path:?} {statuses} {keys} {held}"
         );
 
         // Dropped after its first row, as past a LIMIT.

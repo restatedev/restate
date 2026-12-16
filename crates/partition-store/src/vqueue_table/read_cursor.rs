@@ -374,7 +374,7 @@ impl ReadSnapshot {
                 execution,
             } => {
                 let indexed = IndexedCursor::status_transitioned(
-                    self, &read, &execution, window, false, fields,
+                    self, &read, &execution, window, false, fields, false,
                 )?;
                 return Ok(cursor(self.indexed_or(indexed, fallback)?));
             }
@@ -635,6 +635,8 @@ pub struct EntryKeyRow {
     /// The entry's stage and stored status, a status index's lane. `None`
     /// through `entry_by_created/1`, whose keys don't hold them.
     pub lane: Option<(Stage, Status)>,
+    /// `None` through `entry_by_status_transitioned/1` unless the read asks
+    /// for it ([`EntryKeyScan::StatusTransitioned`]).
     pub created_at: Option<UniqueTimestamp>,
     pub transitioned_at: Option<UniqueTimestamp>,
     /// `None` unless the read asks for targets ([`EntryKeyScan`]).
@@ -660,6 +662,9 @@ pub enum EntryKeyScan {
         fallback: Arc<KeySelection<EntryStatusKey>>,
         execution: Arc<EntryIndexExecution>,
         targets: TargetFields,
+        /// Whether each row has its entry's creation time, which the index's
+        /// values hold ([`EntryKeyRow::created_at`]): decoded only if so.
+        created_at: bool,
     },
     Created {
         read: Arc<CreatedRead>,
@@ -713,9 +718,12 @@ impl CursorScan<EntryKeyRecords> for ReadSnapshot {
                 fallback,
                 execution,
                 targets,
+                created_at,
             } => (
-                IndexedCursor::status_transitioned(self, &read, &execution, window, true, targets)?
-                    .map(|cursor| Box::new(cursor) as Box<dyn KeySteps>),
+                IndexedCursor::status_transitioned(
+                    self, &read, &execution, window, true, targets, created_at,
+                )?
+                .map(|cursor| Box::new(cursor) as Box<dyn KeySteps>),
                 fallback,
                 targets,
             ),

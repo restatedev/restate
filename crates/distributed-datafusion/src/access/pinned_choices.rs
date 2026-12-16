@@ -28,9 +28,10 @@
 //!
 //! The candidates are listed in the planner's preference order. A candidate
 //! read in its index's order shows the order it ships in parentheses; one
-//! read in no order shows none. `; bound n` is the fallback bound: how many
-//! rows a partition that can't read any candidate keeps, sorted. `scan`: no
-//! index.
+//! read in no order shows none; one each partition compares with the rows of
+//! the partition key the query pins shows `vs key` (G0). `; bound n` is the
+//! fallback bound: how many rows a partition that can't read any candidate
+//! keeps, sorted. `scan`: no index.
 //!
 //! The source reads the columns the query selects, its condition's and its
 //! order's: a candidate whose keys hold all of them is a covered read. An
@@ -114,6 +115,11 @@ impl Planner {
     /// What the planner chooses for `sql`, a query of the module's form, as one
     /// line.
     fn plan(&self, sql: &str) -> String {
+        self.plan_around(sql, Surroundings::default())
+    }
+
+    /// What the planner chooses for `sql` in a plan that relies on `around`.
+    fn plan_around(&self, sql: &str, around: Surroundings) -> String {
         let query = sql.strip_prefix("SELECT ").expect("a SELECT");
         let (query, limit) = match query.rsplit_once(" LIMIT ") {
             Some((query, limit)) => (query, Some(limit.parse::<usize>().unwrap())),
@@ -177,11 +183,13 @@ impl Planner {
                 .cloned()
                 .collect(),
         });
-        match select_access(
+        match select_access_with(
+            &RuleBased,
             &self.source,
             condition.as_ref(),
             demand.as_ref(),
             &projection,
+            around,
         )
         .unwrap()
         {
@@ -203,10 +211,15 @@ impl Planner {
                                 )
                             })
                             .collect::<Vec<_>>();
-                        if order.is_empty() {
-                            candidate.index.to_string()
+                        let compared = if candidate.scan_dense_key {
+                            " vs key"
                         } else {
-                            format!("{} ({})", candidate.index, order.join(", "))
+                            ""
+                        };
+                        if order.is_empty() {
+                            format!("{}{compared}", candidate.index)
+                        } else {
+                            format!("{} ({}){compared}", candidate.index, order.join(", "))
                         }
                     })
                     .collect::<Vec<_>>()
@@ -322,6 +335,26 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "scan"),
         ("SELECT id WHERE scope = 'tenant' AND effective_status = 'failed' ORDER BY created_at DESC NULLS LAST LIMIT 5",
             "scan"),
+        // But one key's statuses since a time: the creation index, which each
+        // partition compares with the key's statuses, reading whichever has
+        // fewer bytes (G0, as G7). Not for any of its first rows, its keys
+        // alone, several keys, or up to a time.
+        ("SELECT modified_at WHERE scope = 'tenant' AND created_at >= T1",
+            "entry_by_created/1 vs key"),
+        ("SELECT modified_at WHERE scope IS NULL AND target_service_key = 'k' AND created_at >= T1",
+            "entry_by_created/1 vs key"),
+        ("SELECT modified_at WHERE scope = 'tenant' AND created_at >= T1 LIMIT 5",
+            "scan"),
+        ("SELECT modified_at WHERE scope = 'tenant' AND created_at >= T1 ORDER BY created_at DESC NULLS LAST LIMIT 5",
+            "scan"),
+        ("SELECT id WHERE scope = 'tenant' AND created_at >= T1",
+            "scan"),
+        ("SELECT count(*) WHERE scope = 'tenant' AND created_at >= T1",
+            "scan"),
+        ("SELECT modified_at WHERE scope IN ('a', 'b') AND created_at >= T1",
+            "scan"),
+        ("SELECT modified_at WHERE scope = 'tenant' AND created_at <= T1",
+            "scan"),
         // A status narrows the status index's lanes: it comes first, the
         // creation index after it, in the same order.
         ("SELECT id WHERE effective_status = 'failed' ORDER BY created_at DESC NULLS LAST LIMIT 5",
@@ -424,6 +457,12 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_created/1"),
         ("SELECT modified_at WHERE created_at >= T1 ORDER BY modified_at DESC NULLS LAST LIMIT 5",
             "entry_by_created/1"),
+        // In the transition order, which the transition index delivers but
+        // can't serve with all its lanes: the statuses since the time.
+        ("SELECT id, transitioned_at WHERE created_at >= T1 ORDER BY transitioned_at DESC NULLS LAST LIMIT 5",
+            "entry_by_created/1"),
+        ("SELECT id, transitioned_at WHERE created_at >= T1 ORDER BY transitioned_at ASC NULLS FIRST LIMIT 5",
+            "entry_by_created/1"),
         // The status index holds the status, the creation index the caller;
         // neither both.
         ("SELECT status WHERE invoked_by_service_name = 'Edge' AND created_at >= T1",
@@ -519,6 +558,21 @@ async fn each_table_chooses_its_index_reads_as_today() {
         // So for a page in an order no index delivers, for the plan to sort.
         ("SELECT entry_id WHERE created_at >= T1 ORDER BY entry_id ASC NULLS LAST LIMIT 5",
             "entry_by_status_created/1, entry_by_created/1"),
+        // The transition index's values hold the creation time: its keys alone
+        // answer a page of those created since a time, newest transitioned
+        // first, and the keys transitioned since a time, which a scan or the
+        // stage tables would read all of.
+        ("SELECT entry_id, transitioned_at WHERE stage = 'finished' AND status IN ('succeeded') AND created_at > T1 ORDER BY transitioned_at DESC NULLS LAST LIMIT 250",
+            "entry_by_status_transitioned/1 (transitioned_at DESC NULLS LAST); bound 250"),
+        ("SELECT entry_id, created_at WHERE transitioned_at >= T1",
+            "entry_by_status_transitioned/1"),
+        ("SELECT entry_id, created_at WHERE stage = 'finished' AND transitioned_at >= T1",
+            "entry_by_status_transitioned/1, vqueue_stages"),
+        // But not a page in the creation order another index delivers.
+        ("SELECT entry_id, created_at WHERE transitioned_at >= T1 ORDER BY created_at DESC NULLS LAST LIMIT 250",
+            "entry_by_created/1 (created_at DESC NULLS LAST); bound 250"),
+        ("SELECT entry_id, created_at WHERE stage = 'finished' AND status = 'succeeded' AND transitioned_at >= T1 ORDER BY created_at DESC NULLS LAST LIMIT 250",
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 250"),
     ];
     let mut mismatches = invocations.mismatches(&invocation_rows);
     mismatches.extend(entries.mismatches(&entry_rows));
@@ -835,4 +889,44 @@ async fn covered_reads_walk_an_index_instead_of_a_scan() {
     let mut mismatches = invocations.mismatches(&invocation_rows);
     mismatches.extend(entries.mismatches(&entry_rows));
     assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
+}
+
+/// A read compared with the rows of the one partition key a query pins (G0)
+/// is chosen only where nothing around the source takes its first rows or
+/// merges on its key order, which the source's demand may not show, such as
+/// a JOIN's; a JOIN's input is otherwise compared alike. With key-pinned scans
+/// off, the query reads the creation index's statuses since the time, as any
+/// other (G7).
+#[restate_core::test]
+async fn a_pinned_key_is_compared_where_nothing_relies_on_its_rows() {
+    let (invocations, _) = planners().await;
+    let since = "SELECT modified_at WHERE scope = 'tenant' AND created_at >= T1";
+    let join_input = Surroundings {
+        join_input: true,
+        ..Surroundings::default()
+    };
+    assert_eq!(
+        invocations.plan_around(since, join_input),
+        "entry_by_created/1 vs key"
+    );
+    for around in [
+        Surroundings {
+            merges: true,
+            ..join_input
+        },
+        Surroundings {
+            limited: true,
+            ..join_input
+        },
+        Surroundings {
+            limited: true,
+            ..Surroundings::default()
+        },
+    ] {
+        assert_eq!(invocations.plan_around(since, around), "scan", "{around:?}");
+    }
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_key_pinned_scans = true;
+    Configuration::set(config);
+    assert_eq!(invocations.plan(since), "entry_by_created/1");
 }

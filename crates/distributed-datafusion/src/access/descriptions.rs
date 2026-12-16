@@ -278,7 +278,8 @@ fn descriptions_state_what_the_planner_hooks_stated() {
         ),
         "P4"
     );
-    // P5: `entry_by_status_transitioned/1` for entries, finished ones.
+    // P5: `entry_by_status_transitioned/1` for entries, finished ones, whose
+    // values hold their creation time too.
     let entries = EntryStatusByStatusTransitionedDomains {
         stage: finished(),
         ..Default::default()
@@ -291,7 +292,7 @@ fn descriptions_state_what_the_planner_hooks_stated() {
         pinned::<StoredStatusTransitioned>(
             finished_lanes(kept),
             newest("transitioned_at"),
-            tags(&status_covers(TransitionedAt))
+            tags(&[status_covers(TransitionedAt), vec![CreatedAt]].concat())
         ),
         "P5"
     );

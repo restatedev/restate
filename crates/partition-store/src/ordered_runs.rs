@@ -161,7 +161,7 @@ use crate::keys::{KeyDecoder, KeyKind};
 use crate::query_read::SnapshotCursor;
 use crate::scan::PhysicalScan;
 use crate::table::PhysicalTable;
-use crate::{RangeEstimate, ReadSnapshot, Result, ScanMode};
+use crate::{ApproximateBytes, RangeEstimate, ReadSnapshot, Result, ScanMode};
 
 #[cfg(test)]
 mod tests;
@@ -511,8 +511,9 @@ impl ReadSnapshot {
 
     /// RocksDB's estimate of the keys of `T` that a read of `request` spans in
     /// this snapshot's partition, from its first key to the end of its scan,
-    /// and of all of `T`'s keys there; `None` if the table isn't active or the
-    /// request selects none of its keys here. It reads no key, but it is coarse
+    /// and of all of `T`'s keys there; `None` if the table isn't active, the
+    /// request selects none of its keys here, or it lists keys' headers, whose
+    /// span holds the keys between them. It reads no key, but it is coarse
     /// ([`ApproximateBytes`](crate::ApproximateBytes)), and of the data as it
     /// is now rather than as of this snapshot.
     pub fn approximate_range<T>(
@@ -535,6 +536,9 @@ impl ReadSnapshot {
         ) else {
             return Ok(None);
         };
+        if selection.lists_headers() {
+            return Ok(None);
+        }
         let (kind, start, end) = total_bounds(selection.scan())?;
         let (_, whole_start, whole_end) = total_bounds(&whole.0)?;
         let estimates = self
@@ -1075,6 +1079,96 @@ where
     /// How many runs the read merges; none once they're exhausted.
     pub fn runs(&self) -> usize {
         self.inner.as_ref().map_or(0, |merge| merge.runs.len())
+    }
+
+    /// RocksDB's estimate of the keys the read may visit, before it advances:
+    /// each discovered run's, from its first match to the end of what the
+    /// selection may match in it, and a bucketed read's later buckets', from
+    /// the next bucket to the end of its scan. Tighter than
+    /// [`ReadSnapshot::approximate_range`] where the selection bounds the
+    /// fields after the runs' prefix, such as a few seconds of each service's
+    /// invocations in an hour. `None` once the read has advanced. As coarse as
+    /// that, and of the data as it is now. Reads no key; charges the bounds it
+    /// copies while it estimates.
+    pub fn approximate_runs(
+        &mut self,
+        snapshot: &ReadSnapshot,
+    ) -> Result<Option<ApproximateBytes>> {
+        let Some(merge) = self.inner.as_deref_mut() else {
+            // No run, or none left.
+            return Ok(Some(ApproximateBytes::default()));
+        };
+        if merge.primed || !merge.heads.is_empty() || self.current.is_some() {
+            return Ok(None);
+        }
+        let Merge {
+            selection,
+            runs,
+            shape,
+            next_bucket,
+            ..
+        } = merge;
+        // Every range's bounds are copied, and the ranges listed.
+        let slots = runs.len() + 1;
+        let mut charged = slots * (size_of::<(Box<[u8]>, Box<[u8]>)>() + size_of::<Range<'_>>());
+        self.memory.grow(charged)?;
+        let estimated = (|| {
+            let mut bounds = Vec::with_capacity(slots);
+            for run in runs.iter() {
+                let resume = run
+                    .resume
+                    .as_deref()
+                    .ok_or(StorageError::DataIntegrityError)?;
+                let range = match shape.direction {
+                    ReadDirection::Forward => {
+                        let end = selection.end_within(&run.prefix, shape.run_fields)?;
+                        self.memory.grow(resume.len() + end.len())?;
+                        charged += resume.len() + end.len();
+                        (Box::from(resume), Box::from(end))
+                    }
+                    ReadDirection::Backward => {
+                        let floor = run
+                            .floor
+                            .as_deref()
+                            .ok_or(StorageError::DataIntegrityError)?;
+                        self.memory.grow(floor.len() + resume.len())?;
+                        charged += floor.len() + resume.len();
+                        (Box::from(floor), Box::from(resume))
+                    }
+                };
+                bounds.push(range);
+            }
+            self.memory.selection(selection)?;
+            if let Some(next) = next_bucket {
+                let (_, start, end) = total_bounds(selection.scan())?;
+                let other = match shape.direction {
+                    ReadDirection::Forward => end,
+                    ReadDirection::Backward => start,
+                };
+                self.memory.grow(next.len() + other.len())?;
+                charged += next.len() + other.len();
+                bounds.push(match shape.direction {
+                    ReadDirection::Forward => (next.clone(), Box::from(&other[..])),
+                    ReadDirection::Backward => (Box::from(&other[..]), next.clone()),
+                });
+            }
+            let ranges: Vec<_> = bounds
+                .iter()
+                .map(|(start, end)| Range::new(start, end))
+                .collect();
+            snapshot
+                .storage_snapshot()
+                .approximate_sizes(<T::Key as OrderedKeySchema>::KEY_KIND, &ranges)
+                .map_err(|error| StorageError::Generic(error.into()))
+        })();
+        self.memory.shrink(charged);
+        Ok(Some(estimated?.into_iter().fold(
+            ApproximateBytes::default(),
+            |sum, range| ApproximateBytes {
+                memtables: sum.memtables.saturating_add(range.memtables),
+                files: sum.files.saturating_add(range.files),
+            },
+        )))
     }
 }
 

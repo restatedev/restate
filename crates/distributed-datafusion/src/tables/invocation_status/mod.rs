@@ -363,6 +363,7 @@ impl StatusScanner {
                     "unsupported index '{}'",
                     read.name()
                 );
+                let fallback = scan()?;
                 // The planner's choice is fixed, its order too; the restriction is
                 // derived again from the shipped predicate, and the predicate stays
                 // residual.
@@ -405,8 +406,14 @@ impl StatusScanner {
                     // or LIMIT to stop it early, scans instead where that's much
                     // of the index (rule G7), and may fetch them sorted by their
                     // keys, as the planning node says.
+                    // Where the planning node found that the query pins one
+                    // key, it scans that key's statuses instead where they're
+                    // denser than the index keys it would walk (rule G0).
                     if !keys_only && read.is_unordered() && limit.is_none() {
-                        let index = index.scan_wide_ranges(read.max_share());
+                        let mut index = index.scan_wide_ranges(read.max_share());
+                        if read.scans_dense_key() {
+                            index = index.scan_dense_key(Arc::clone(&fallback));
+                        }
                         match read.sorted_fetch() {
                             Some(keys) => (index.fetch_sorted(keys), keys_only),
                             None => (index, keys_only),
@@ -421,7 +428,7 @@ impl StatusScanner {
                     .with_partition_keys(crate::selection::partition_key_filter(&partition_keys));
                 StatusAccess::EntryIndex {
                     index: Arc::new(index),
-                    fallback: scan()?,
+                    fallback,
                     keys_only,
                 }
             }
@@ -582,11 +589,12 @@ impl StatusRead {
                 } => {
                     // Why a read scanned, and how much of the index a read
                     // examined: the runs it merged and the keys it went through.
-                    let (not_migrated, not_complete, too_many_runs, wide_range) = (
+                    let (not_migrated, not_complete, too_many_runs, wide_range, dense_key) = (
                         metrics.counter("entry_index_scans_not_migrated"),
                         metrics.counter("entry_index_scans_not_complete"),
                         metrics.counter("entry_index_scans_too_many_runs"),
                         metrics.counter("entry_index_scans_wide_range"),
+                        metrics.counter("entry_index_scans_dense_key"),
                     );
                     // RocksDB's estimates of the index's bytes a read spans,
                     // and of all of them, where the read checked them.
@@ -596,6 +604,10 @@ impl StatusRead {
                         metrics.counter("entry_index_bytes_memtables"),
                         metrics.counter("entry_index_bytes_files"),
                     ];
+                    // A read that compares a pinned key's statuses reports its
+                    // estimates too, each only where it took it: a missing one
+                    // isn't zero.
+                    let compared = metrics.clone();
                     let runs = metrics.counter("entry_index_runs");
                     let examined = metrics.counter("entry_index_keys_examined");
                     let execution = EntryIndexExecution::new(
@@ -613,6 +625,7 @@ impl StatusRead {
                                         ScanReason::NotComplete => not_complete.add(1),
                                         ScanReason::TooManyRuns => too_many_runs.add(1),
                                         ScanReason::WideRange => wide_range.add(1),
+                                        ScanReason::DenseKey => dense_key.add(1),
                                     }
                                 }
                             }
@@ -635,6 +648,31 @@ impl StatusRead {
                         for (counter, bytes) in estimates.iter().zip(bytes) {
                             counter.add(usize::try_from(bytes).unwrap_or(usize::MAX));
                         }
+                    })
+                    .with_estimates(move |estimates| {
+                        let add = |name, bytes: u64| {
+                            compared
+                                .counter(name)
+                                .add(usize::try_from(bytes).unwrap_or(usize::MAX))
+                        };
+                        let Some(pinned) = estimates.pinned else {
+                            return;
+                        };
+                        add("entry_index_pinned_bytes_memtables", pinned.range.memtables);
+                        add("entry_index_pinned_bytes_files", pinned.range.files);
+                        add(
+                            "entry_index_statuses_bytes_memtables",
+                            pinned.whole.memtables,
+                        );
+                        add("entry_index_statuses_bytes_files", pinned.whole.files);
+                        if let Some(runs) = estimates.runs {
+                            add("entry_index_runs_bytes_memtables", runs.memtables);
+                            add("entry_index_runs_bytes_files", runs.files);
+                        }
+                        add(
+                            "entry_index_estimate_micros",
+                            u64::try_from(estimates.elapsed.as_micros()).unwrap_or(u64::MAX),
+                        );
                     });
                     let execution = Arc::new(execution);
                     if keys_only {

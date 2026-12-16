@@ -131,7 +131,7 @@ async fn any_policy_ships_only_correct_reads() {
             Some(&running),
             Some(demand),
             &projection,
-            false,
+            Surroundings::default(),
         ) {
             Ok(Access::Index { candidates, bound }) => (candidates, bound),
             other => panic!("{other:?}"),
@@ -230,7 +230,7 @@ async fn any_policy_ships_only_correct_reads() {
             Some(&running),
             Some(&page),
             &projection,
-            false,
+            Surroundings::default(),
         ),
         Ok(Access::Scan)
     ));
