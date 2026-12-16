@@ -262,6 +262,19 @@ mod mocks {
                 .resolve_latest_invocation_target(service_name, handler_name)
         }
 
+        fn resolve_invocation_target_for_deployment(
+            &self,
+            deployment_id: &DeploymentId,
+            service_name: impl AsRef<str>,
+            handler_name: impl AsRef<str>,
+        ) -> Option<InvocationTargetMetadata> {
+            self.1.resolve_invocation_target_for_deployment(
+                deployment_id,
+                service_name,
+                handler_name,
+            )
+        }
+
         fn resolve_invocation_attempt_options(
             &self,
             deployment_id: &DeploymentId,

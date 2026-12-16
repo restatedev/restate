@@ -142,6 +142,8 @@ where
                 allow_breaking,
                 overwrite,
                 apply_mode,
+                version_id: None,
+                latest: true,
             }
         }
         RegisterDeploymentRequest::Lambda {
@@ -164,6 +166,8 @@ where
             allow_breaking,
             overwrite,
             apply_mode,
+            version_id: None,
+            latest: true,
         },
     };
 

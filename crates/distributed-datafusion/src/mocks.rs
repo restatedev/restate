@@ -241,6 +241,9 @@ impl DeploymentResolver for MockSchemas {
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         self.deployments.clone()
     }
+    fn resolve_deployment_id(&self, _: &str) -> Option<DeploymentId> {
+        unimplemented!("query tables only list deployments")
+    }
 }
 
 #[derive(Clone, Debug)]

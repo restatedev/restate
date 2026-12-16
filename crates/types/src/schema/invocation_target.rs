@@ -42,6 +42,15 @@ pub trait InvocationTargetResolver {
         handler_name: impl AsRef<str>,
     ) -> Option<InvocationTargetMetadata>;
 
+    /// Like [`Self::resolve_latest_invocation_target`], but for the service revision served by the
+    /// given deployment. Returns None if the deployment doesn't serve the service handler.
+    fn resolve_invocation_target_for_deployment(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<InvocationTargetMetadata>;
+
     /// Resolve latest service type, for the given service name
     fn resolve_latest_service_type(&self, service_name: impl AsRef<str>) -> Option<ServiceType>;
 
@@ -578,25 +587,52 @@ pub mod test_util {
     #[derive(Debug, Clone)]
     pub struct MockService(ServiceType, HashMap<String, InvocationTargetMetadata>);
 
+    impl MockService {
+        fn new(
+            service_type: ServiceType,
+            handlers: impl IntoIterator<Item = (impl ToString, InvocationTargetMetadata)>,
+        ) -> Self {
+            Self(
+                service_type,
+                handlers
+                    .into_iter()
+                    .map(|(s, i)| (s.to_string(), i))
+                    .collect(),
+            )
+        }
+    }
+
     #[derive(Debug, Default, Clone)]
-    pub struct MockInvocationTargetResolver(HashMap<String, MockService>);
+    pub struct MockInvocationTargetResolver {
+        latest: HashMap<String, MockService>,
+        by_deployment: HashMap<DeploymentId, HashMap<String, MockService>>,
+    }
 
     impl MockInvocationTargetResolver {
+        /// Adds the latest revision of a service.
         pub fn add(
             &mut self,
             service_name: &str,
             service_type: ServiceType,
             handlers: impl IntoIterator<Item = (impl ToString, InvocationTargetMetadata)>,
         ) {
-            self.0.insert(
+            self.latest.insert(
                 service_name.to_owned(),
-                MockService(
-                    service_type,
-                    handlers
-                        .into_iter()
-                        .map(|(s, i)| (s.to_string(), i))
-                        .collect(),
-                ),
+                MockService::new(service_type, handlers),
+            );
+        }
+
+        /// Adds the revision of a service served by the given deployment.
+        pub fn add_for_deployment(
+            &mut self,
+            deployment_id: DeploymentId,
+            service_name: &str,
+            service_type: ServiceType,
+            handlers: impl IntoIterator<Item = (impl ToString, InvocationTargetMetadata)>,
+        ) {
+            self.by_deployment.entry(deployment_id).or_default().insert(
+                service_name.to_owned(),
+                MockService::new(service_type, handlers),
             );
         }
     }
@@ -607,16 +643,30 @@ pub mod test_util {
             service_name: impl AsRef<str>,
             handler_name: impl AsRef<str>,
         ) -> Option<InvocationTargetMetadata> {
-            self.0
+            self.latest
                 .get(service_name.as_ref())
                 .and_then(|c| c.1.get(handler_name.as_ref()).cloned())
+        }
+
+        fn resolve_invocation_target_for_deployment(
+            &self,
+            deployment_id: &DeploymentId,
+            service_name: impl AsRef<str>,
+            handler_name: impl AsRef<str>,
+        ) -> Option<InvocationTargetMetadata> {
+            self.by_deployment
+                .get(deployment_id)?
+                .get(service_name.as_ref())?
+                .1
+                .get(handler_name.as_ref())
+                .cloned()
         }
 
         fn resolve_latest_service_type(
             &self,
             service_name: impl AsRef<str>,
         ) -> Option<ServiceType> {
-            self.0.get(service_name.as_ref()).map(|s| s.0)
+            self.latest.get(service_name.as_ref()).map(|s| s.0)
         }
 
         fn resolve_invocation_attempt_options(
@@ -625,7 +675,7 @@ pub mod test_util {
             service_name: impl AsRef<str>,
             handler_name: impl AsRef<str>,
         ) -> Option<InvocationAttemptOptions> {
-            self.0.get(service_name.as_ref()).and_then(|c| {
+            self.latest.get(service_name.as_ref()).and_then(|c| {
                 c.1.get(handler_name.as_ref())
                     .map(|_| InvocationAttemptOptions {
                         abort_timeout: None,

@@ -36,6 +36,9 @@ pub struct Schema {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[serde_as(as = "restate_serde_util::MapAsVec")]
     kafka_clusters: HashMap<String, KafkaCluster>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    override_active_service_revisions: HashMap<String, DeploymentId>,
 }
 
 impl restate_serde_util::MapAsVecItem for KafkaCluster {
@@ -53,6 +56,7 @@ impl From<SchemaUnindexed> for Schema {
             deployments,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
             bilrost_encoded: _,
         }: SchemaUnindexed,
     ) -> Self {
@@ -61,6 +65,7 @@ impl From<SchemaUnindexed> for Schema {
             version,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
         }
     }
 }
@@ -74,6 +79,7 @@ impl TryFrom<Schema> for SchemaUnindexed {
             version,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
         }: Schema,
     ) -> Result<Self, Self::Error> {
         let Some(deployments_v2) = deployments_v2 else {
@@ -88,6 +94,7 @@ impl TryFrom<Schema> for SchemaUnindexed {
                 .collect(),
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
             bilrost_encoded: false,
         };
 
@@ -107,6 +114,9 @@ pub struct SchemaLite {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[serde_as(as = "restate_serde_util::MapAsVec")]
     kafka_clusters: HashMap<String, KafkaCluster>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    override_active_service_revisions: HashMap<String, DeploymentId>,
 }
 
 impl From<SchemaUnindexedLite> for SchemaLite {
@@ -116,6 +126,7 @@ impl From<SchemaUnindexedLite> for SchemaLite {
             deployments,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
             bilrost_encoded: _,
         }: SchemaUnindexedLite,
     ) -> Self {
@@ -124,6 +135,7 @@ impl From<SchemaUnindexedLite> for SchemaLite {
             version,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
         }
     }
 }
@@ -137,6 +149,7 @@ impl TryFrom<SchemaLite> for SchemaUnindexedLite {
             version,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
         }: SchemaLite,
     ) -> Result<Self, Self::Error> {
         let Some(deployments_v2) = deployments_v2 else {
@@ -151,6 +164,7 @@ impl TryFrom<SchemaLite> for SchemaUnindexedLite {
                 .collect(),
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
             bilrost_encoded: false,
         };
 

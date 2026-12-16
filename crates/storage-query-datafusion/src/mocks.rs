@@ -196,6 +196,9 @@ impl DeploymentResolver for MockSchemas {
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         self.1.get_deployments()
     }
+    fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
+        self.1.resolve_deployment_id(id_or_version_id)
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -110,6 +110,9 @@ impl DeploymentResolver for ServiceCatalog {
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         ().get_deployments()
     }
+    fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
+        ().resolve_deployment_id(id_or_version_id)
+    }
 }
 
 async fn query_error(session: &dyn QuerySession, sql: &str) -> String {

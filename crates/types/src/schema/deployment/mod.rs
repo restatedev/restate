@@ -66,6 +66,8 @@ pub struct Deployment {
     pub created_at: MillisSinceEpoch,
     /// User provided metadata during registration
     pub metadata: HashMap<String, String>,
+    /// User provided version id, unique across deployments.
+    pub version_id: Option<String>,
     /// # Info
     ///
     /// List of configuration/deprecation information related to this deployment.
@@ -245,6 +247,23 @@ impl DeploymentType {
     }
 }
 
+/// Prefix of the string form of a [`DeploymentId`]. Deployment version ids can't start with it,
+/// so that a string always identifies a deployment unambiguously.
+pub const DEPLOYMENT_ID_PREFIX: &str = "dp_";
+
+/// Maximum length of a deployment version id.
+pub const MAX_DEPLOYMENT_VERSION_ID_LEN: usize = 256;
+
+/// Checks a user provided deployment version id: 1 to [`MAX_DEPLOYMENT_VERSION_ID_LEN`] ASCII
+/// alphanumeric characters or `.`, `_`, `+`, `-`, not starting with [`DEPLOYMENT_ID_PREFIX`].
+pub fn is_valid_deployment_version_id(version_id: &str) -> bool {
+    (1..=MAX_DEPLOYMENT_VERSION_ID_LEN).contains(&version_id.len())
+        && !version_id.starts_with(DEPLOYMENT_ID_PREFIX)
+        && version_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
 pub trait DeploymentResolver {
     fn resolve_latest_deployment_for_service(
         &self,
@@ -272,6 +291,9 @@ pub trait DeploymentResolver {
     ) -> Option<(Deployment, Vec<ServiceMetadata>)>;
 
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)>;
+
+    /// Resolves a deployment id or a deployment version id to the id of an existing deployment.
+    fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId>;
 }
 
 impl<T: DeploymentResolver> DeploymentResolver for &T {
@@ -313,6 +335,10 @@ impl<T: DeploymentResolver> DeploymentResolver for &T {
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         (**self).get_deployments()
     }
+
+    fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
+        (**self).resolve_deployment_id(id_or_version_id)
+    }
 }
 
 impl<T: DeploymentResolver> DeploymentResolver for Arc<T> {
@@ -353,6 +379,10 @@ impl<T: DeploymentResolver> DeploymentResolver for Arc<T> {
 
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         (**self).get_deployments()
+    }
+
+    fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
+        (**self).resolve_deployment_id(id_or_version_id)
     }
 }
 
@@ -577,6 +607,7 @@ pub mod test_util {
                 created_at: MillisSinceEpoch::now(),
                 metadata: Default::default(),
                 additional_headers: Default::default(),
+                version_id: None,
                 info: vec![],
             }
         }
@@ -598,6 +629,7 @@ pub mod test_util {
                 created_at: MillisSinceEpoch::now(),
                 metadata: Default::default(),
                 additional_headers: Default::default(),
+                version_id: None,
                 info: vec![],
             }
         }
@@ -672,6 +704,16 @@ pub mod test_util {
                 .map(|deployment| (deployment.clone(), vec![]))
                 .collect()
         }
+
+        fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
+            self.deployments
+                .values()
+                .find(|deployment| {
+                    deployment.id.to_string() == id_or_version_id
+                        || deployment.version_id.as_deref() == Some(id_or_version_id)
+                })
+                .map(|deployment| deployment.id)
+        }
     }
 
     impl DeploymentResolver for () {
@@ -709,6 +751,10 @@ pub mod test_util {
 
         fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
             vec![]
+        }
+
+        fn resolve_deployment_id(&self, _: &str) -> Option<DeploymentId> {
+            None
         }
     }
 }
