@@ -481,8 +481,15 @@ enum Keys {
 }
 
 impl Keys {
-    /// The read of the keys, with the `targets` fields of each entry's target.
-    fn scan(self, execution: Arc<EntryIndexExecution>, targets: TargetFields) -> EntryKeyScan {
+    /// The read of the keys, with the `targets` fields of each entry's target
+    /// and, if `created_at`, its creation time, which the transition index's
+    /// values hold and the others' keys.
+    fn scan(
+        self,
+        execution: Arc<EntryIndexExecution>,
+        targets: TargetFields,
+        created_at: bool,
+    ) -> EntryKeyScan {
         match self {
             Self::StatusCreated { read, fallback } => EntryKeyScan::StatusCreated {
                 read,
@@ -495,6 +502,7 @@ impl Keys {
                 fallback,
                 execution,
                 targets,
+                created_at,
             },
             Self::Created { read, fallback } => EntryKeyScan::Created {
                 read,
@@ -666,6 +674,9 @@ impl EntryStatusRead {
         let projection = Arc::clone(&self.projection);
         // Only a read that shows or filters on a target resolves the entries'.
         let targets = target_fields(&projection);
+        // Nor does one decode a creation time it doesn't show or filter on.
+        let created_at = VqueueEntryStatus::sql_name(VqueueEntryStatusColumn::CreatedAt)
+            .is_some_and(|name| projection.column_with_name(name).is_some());
         let access = self.access.clone();
         let limit = self.limit;
         let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&projection), 1);
@@ -684,7 +695,7 @@ impl EntryStatusRead {
                     return scan_rows_into::<EntryKeyRecords, VqueueEntryStatus, _>(
                         store,
                         &executor,
-                        Arc::new(keys.scan(execution, targets)),
+                        Arc::new(keys.scan(execution, targets, created_at)),
                         BatchSink::new(
                             Batches::<VqueueEntryStatus>::new(
                                 projection,

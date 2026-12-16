@@ -70,7 +70,7 @@ use restate_storage_query_api::tables::index::{
 };
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId};
 
-use crate::index::{PartitionKeyFilter, RegisteredIndex};
+use crate::index::{IndexValueRef, PartitionKeyFilter, RegisteredIndex};
 use crate::invocation_status_table::entry_index_read::{
     EntryIndexExecution, EntryIndexPath, Execution, Held, ScanReason, SharedMemory,
 };
@@ -83,6 +83,7 @@ use crate::status_lanes::{Lanes, StatusLanes};
 use crate::table::PhysicalTable;
 use crate::{ReadSnapshot, Result};
 
+use super::entry_index::EntryByStatusTransitionedValueRef;
 use super::entry_targets::{IndexedTarget, TargetFields};
 use super::read_cursor::EntryKeyRow;
 use super::{
@@ -97,24 +98,28 @@ use super::{
 /// ([`crate::status_lanes`]), or `entry_by_created/1`, whose runs are its hours
 /// and services.
 pub(crate) trait EntryIndex: RegisteredIndex + PhysicalTable<Key: OrderedKeySchema> {
-    /// What `key` says its entry's current status must still say, and the
-    /// target `key` and its `value` hold if the read resolves `fields` of it.
+    /// What `key` says its entry's current status must still say, the target
+    /// `key` and its `value` hold if the read resolves `fields` of it and, if
+    /// `created_at`, the entry's creation time where only `value` holds it.
     fn reference(
         key: KeyDecoder<'_, Self::Key>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)>;
+        created_at: bool,
+    ) -> Result<Keyed>;
 
     /// The time the index orders by, as the status records it.
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp;
 }
 
 impl EntryIndex for EntryByStatusCreated {
+    /// Its key holds the creation time.
     fn reference(
         key: KeyDecoder<'_, EntryByStatusCreatedKey>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)> {
+        _created_at: bool,
+    ) -> Result<Keyed> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
@@ -133,7 +138,11 @@ impl EntryIndex for EntryByStatusCreated {
                 )
             })
             .transpose()?;
-        Ok((reference, target))
+        Ok(Keyed {
+            reference,
+            target,
+            created_at: None,
+        })
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -142,29 +151,36 @@ impl EntryIndex for EntryByStatusCreated {
 }
 
 impl EntryIndex for EntryByStatusTransitioned {
+    /// Its value holds the creation time, decoded once with the target, and
+    /// only for what the read asks.
     fn reference(
         key: KeyDecoder<'_, EntryByStatusTransitionedKey>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)> {
+        created_at: bool,
+    ) -> Result<Keyed> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
             lane: Some((key.stage, key.status)),
             at: key.transitioned_at.0,
         };
-        let target = fields
-            .any()
-            .then(|| {
-                IndexedTarget::status_transitioned(
-                    key.target_service_name,
-                    value,
-                    key.canonical_id,
-                    fields,
-                )
-            })
+        let value = (fields.any() || created_at)
+            .then(|| EntryByStatusTransitionedValueRef::decode(value))
             .transpose()?;
-        Ok((reference, target))
+        let target = value.filter(|_| fields.any()).map(|value| {
+            IndexedTarget::status_transitioned(
+                key.target_service_name,
+                value,
+                key.canonical_id,
+                fields,
+            )
+        });
+        Ok(Keyed {
+            reference,
+            target,
+            created_at: value.filter(|_| created_at).map(|value| value.created_at),
+        })
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -174,11 +190,13 @@ impl EntryIndex for EntryByStatusTransitioned {
 
 /// Its keys hold no stage or status: they don't move when those change.
 impl EntryIndex for EntryByCreated {
+    /// Its key holds the creation time.
     fn reference(
         key: KeyDecoder<'_, EntryByCreatedKey>,
         value: &[u8],
         fields: TargetFields,
-    ) -> Result<(Reference, Option<IndexedTarget>)> {
+        _created_at: bool,
+    ) -> Result<Keyed> {
         let key = key.decode_all()?;
         let reference = Reference {
             id: key.canonical_id,
@@ -189,7 +207,11 @@ impl EntryIndex for EntryByCreated {
             .any()
             .then(|| IndexedTarget::created(key.target_service_name, value, fields))
             .transpose()?;
-        Ok((reference, target))
+        Ok(Keyed {
+            reference,
+            target,
+            created_at: None,
+        })
     }
 
     fn time(header: &RawStatusHeaderRef<'_>) -> UniqueTimestamp {
@@ -354,6 +376,16 @@ pub(crate) struct Reference {
     at: UniqueTimestamp,
 }
 
+/// What an index key and its value give a read ([`EntryIndex::reference`]).
+pub(crate) struct Keyed {
+    reference: Reference,
+    /// The fields of the entry's target the read resolves, if any.
+    target: Option<IndexedTarget>,
+    /// The entry's creation time, where only the value holds it and the read
+    /// asks for it: `entry_by_status_transitioned/1`'s.
+    created_at: Option<UniqueTimestamp>,
+}
+
 /// The index keys a cursor merges, in the order of the index's time.
 enum Runs<I: EntryIndex> {
     /// A status index's lanes.
@@ -433,6 +465,10 @@ pub(super) struct IndexedCursor<I: EntryIndex> {
     keys_only: bool,
     /// What the read keeps of each entry's target ([`Self::target`]).
     fields: TargetFields,
+    /// Whether a keys-only read hands out each entry's creation time where
+    /// only the index's value holds it, and that of the key it positioned on.
+    created_at: bool,
+    key_created_at: Option<UniqueTimestamp>,
     /// The partition keys whose index keys the read uses; others are skipped.
     partition_keys: PartitionKeyFilter,
     /// Last: the runs and the fetched window are dropped before the snapshot.
@@ -459,12 +495,14 @@ impl IndexedCursor<EntryByStatusCreated> {
         keys_only: bool,
         fields: TargetFields,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, fields)
+        Self::open(snapshot, read, execution, window, keys_only, fields, false)
     }
 }
 
 impl IndexedCursor<EntryByStatusTransitioned> {
-    /// As [`IndexedCursor::status_created`].
+    /// As [`IndexedCursor::status_created`]. A keys-only read hands out each
+    /// entry's creation time too if `created_at`, which the index's values
+    /// hold; it decodes none otherwise.
     pub(super) fn status_transitioned(
         snapshot: &ReadSnapshot,
         read: &StatusTransitionedRead,
@@ -472,8 +510,17 @@ impl IndexedCursor<EntryByStatusTransitioned> {
         window: NonZeroUsize,
         keys_only: bool,
         fields: TargetFields,
+        created_at: bool,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, fields)
+        Self::open(
+            snapshot,
+            read,
+            execution,
+            window,
+            keys_only,
+            fields,
+            keys_only && created_at,
+        )
     }
 }
 
@@ -487,7 +534,7 @@ impl IndexedCursor<EntryByCreated> {
         keys_only: bool,
         fields: TargetFields,
     ) -> Result<Option<Self>> {
-        Self::open(snapshot, read, execution, window, keys_only, fields)
+        Self::open(snapshot, read, execution, window, keys_only, fields, false)
     }
 }
 
@@ -495,7 +542,8 @@ impl<I: EntryIndex> IndexedCursor<I> {
     /// The cursor, or `None` if the read scans instead. Nothing is held then.
     /// Either way, `execution` learns the path before this returns.
     /// `window` bounds a window's references, at most [`WINDOW`]; a keys-only
-    /// read holds one.
+    /// read holds one, and hands out the creation times its values hold if
+    /// `created_at`.
     fn open(
         snapshot: &ReadSnapshot,
         read: &IndexedRead<I::Key>,
@@ -503,6 +551,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
         window: NonZeroUsize,
         keys_only: bool,
         fields: TargetFields,
+        created_at: bool,
     ) -> Result<Option<Self>> {
         let window_size = if keys_only {
             1
@@ -549,6 +598,8 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 ended: None,
                 keys_only,
                 fields,
+                created_at,
+                key_created_at: None,
                 partition_keys: read.partition_keys.clone(),
                 snapshot: Some(snapshot.clone()),
             }),
@@ -689,7 +740,11 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 CursorStep::Skipped => CursorStep::Skipped,
                 CursorStep::Record => {
                     let (key, value) = runs.current()?;
-                    let (reference, target) = I::reference(key, value, self.fields)?;
+                    let Keyed {
+                        reference,
+                        target,
+                        created_at,
+                    } = I::reference(key, value, self.fields, self.created_at)?;
                     if !self.partition_keys.admits(reference.id.partition_key()) {
                         return Ok(CursorStep::Skipped);
                     }
@@ -697,6 +752,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
                     self.window.push(reference);
                     self.window_targets.clear();
                     self.window_targets.extend(target);
+                    self.key_created_at = created_at;
                     self.current = Some(0);
                     CursorStep::Record
                 }
@@ -726,7 +782,10 @@ impl<I: EntryIndex> IndexedCursor<I> {
             CursorStep::Skipped => {}
             CursorStep::Record => {
                 let (key, value) = runs.current()?;
-                let (reference, target) = I::reference(key, value, self.fields)?;
+                // A fetched status holds its creation time.
+                let Keyed {
+                    reference, target, ..
+                } = I::reference(key, value, self.fields, false)?;
                 if self.partition_keys.admits(reference.id.partition_key()) {
                     self.window.push(reference);
                     self.window_targets.extend(target);
@@ -880,7 +939,7 @@ impl KeySteps for IndexedCursor<EntryByStatusTransitioned> {
         Ok(EntryKeyRow {
             id: key.id,
             lane: key.lane,
-            created_at: None,
+            created_at: self.key_created_at,
             transitioned_at: Some(key.at),
             target: None,
         })
@@ -1861,6 +1920,16 @@ mod tests {
             fallback: scan_all(),
             execution,
             targets: TargetFields::None,
+            created_at: false,
+        };
+        let transitioned_with_creation = |execution| EntryKeyScan::StatusTransitioned {
+            read: Arc::new(
+                StatusTransitionedRead::prepare(&by_transitioned, ReadDirection::Forward).unwrap(),
+            ),
+            fallback: scan_all(),
+            execution,
+            targets: TargetFields::None,
+            created_at: true,
         };
         // The rows read, up to `stop`, the path, what was reported and what
         // the read holds once dropped.
@@ -1948,6 +2017,28 @@ mod tests {
         assert!(
             statuses == 0 && keys > 0 && held == 0,
             "{statuses} {keys} {held}"
+        );
+
+        // With the creation times the index's values hold, decoded on demand:
+        // still no status.
+        let (rows, path, (statuses, keys), held) =
+            read(&tracked, &transitioned_with_creation, None);
+        let with_creation: Vec<_> = entries
+            .iter()
+            .rev()
+            .filter(|entry| finished(&entry.1) && entry.4.to_unix_millis().as_u64() >= since)
+            .map(|entry| EntryKeyRow {
+                created_at: Some(entry.3),
+                ..row(entry, false)
+            })
+            .collect();
+        assert_eq!(rows, with_creation);
+        assert!(
+            matches!(path, Some(EntryIndexPath::Index { runs: 2 }))
+                && statuses == 0
+                && keys > 0
+                && held == 0,
+            "{path:?} {statuses} {keys} {held}"
         );
 
         // Dropped after its first row, as past a LIMIT.

@@ -174,6 +174,22 @@ async fn declared_columns_are_written_as_the_entry_status_rows() {
             [1, 0, 0, records.by_status_targets.len()],
             "{change:?}"
         );
+        // The transition index's values hold the creation time, which a read
+        // for no target decodes as well, and a read that doesn't ask for it
+        // leaves out.
+        let times = {
+            use VqueueEntryStatusColumn::*;
+            [CreatedAt, TransitionedAt]
+        };
+        assert_eq!(
+            (
+                records.check(&records.by_transition_times, &[], &[], &times),
+                shown(&records.by_transition_keys, "created_at"),
+                shown(&records.by_transition_keys, "transitioned_at"),
+            ),
+            (Ok(()), 0, records.by_transition_keys.len()),
+            "{change:?}"
+        );
 
         let wrong = [
             records.check(&records.stages, METADATA_STORED, &[], &[]),
@@ -237,6 +253,10 @@ struct Records {
     by_transition: Vec<Record>,
     /// `by_status` read for the target alone, without the origin.
     by_status_targets: Vec<Record>,
+    /// `by_transition` read for no target, with the creation time, and
+    /// without it.
+    by_transition_times: Vec<Record>,
+    by_transition_keys: Vec<Record>,
 }
 
 impl Records {
@@ -321,14 +341,20 @@ impl Records {
             execution,
             targets: TargetFields::WithOrigin,
         });
-        let by_transition = index_keys(&snapshot, |execution| EntryKeyScan::StatusTransitioned {
-            read: Arc::new(
-                StatusTransitionedRead::prepare(&Selection::All.into(), forward).unwrap(),
-            ),
-            fallback: fallback(),
-            execution,
-            targets: TargetFields::WithOrigin,
-        });
+        let by_transition_with = |targets, created_at| {
+            index_keys(&snapshot, |execution| EntryKeyScan::StatusTransitioned {
+                read: Arc::new(
+                    StatusTransitionedRead::prepare(&Selection::All.into(), forward).unwrap(),
+                ),
+                fallback: fallback(),
+                execution,
+                targets,
+                created_at,
+            })
+        };
+        let by_transition = by_transition_with(TargetFields::WithOrigin, true);
+        let by_transition_times = by_transition_with(TargetFields::None, true);
+        let by_transition_keys = by_transition_with(TargetFields::None, false);
         let by_status_targets = index_keys(&snapshot, |execution| EntryKeyScan::StatusCreated {
             read: Arc::new(StatusCreatedRead::prepare(&Selection::All.into(), forward).unwrap()),
             fallback: fallback(),
@@ -342,6 +368,8 @@ impl Records {
             by_status,
             by_transition,
             by_status_targets,
+            by_transition_times,
+            by_transition_keys,
         }
     }
 

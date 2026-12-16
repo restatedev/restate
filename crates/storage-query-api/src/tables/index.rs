@@ -384,12 +384,13 @@ crate::define_schema! {
 
 crate::define_schema! {
     /// Vqueue entries in a known stage by stage, status, transition hour and
-    /// service, newest transitioned first, each with its handler and scope:
-    /// the entry index `entry_by_status_transitioned/1`, read instead of
-    /// scanning `sys_vqueue_entry_status` for the entries of some stages and
-    /// statuses in a window of transition times. Each stage and status is
-    /// newest transitioned first; no column orders the index as a whole. Not
-    /// shown as a table.
+    /// service, newest transitioned first, each with its handler, scope and
+    /// creation time: the entry index `entry_by_status_transitioned/1`, read
+    /// instead of scanning `sys_vqueue_entry_status` for the entries of some
+    /// stages and statuses in a window of transition times, such as the newest
+    /// finished of those created since a time. Each stage and status is newest
+    /// transitioned first; no column orders the index as a whole. Not shown as
+    /// a table.
     entry_status_by_status_transitioned {
         name: "entry_by_status_transitioned/1",
         primary: vqueue_entry_status::VqueueEntryStatus,
@@ -418,7 +419,9 @@ crate::define_schema! {
                 partition_key, entry_id, canonical_id, sequence_number, entry_kind,
             },
         }
-        stored { handler => target_handler_name, scope => scope }
+        // An entry's creation time never changes, and each transition rewrites
+        // its key with it.
+        stored { handler => target_handler_name, scope => scope, created_at => created_at }
     }
 }
 

@@ -457,6 +457,12 @@ async fn each_table_chooses_its_index_reads_as_today() {
             "entry_by_created/1"),
         ("SELECT modified_at WHERE created_at >= T1 ORDER BY modified_at DESC NULLS LAST LIMIT 5",
             "entry_by_created/1"),
+        // In the transition order, which the transition index delivers but
+        // can't serve with all its lanes: the statuses since the time.
+        ("SELECT id, transitioned_at WHERE created_at >= T1 ORDER BY transitioned_at DESC NULLS LAST LIMIT 5",
+            "entry_by_created/1"),
+        ("SELECT id, transitioned_at WHERE created_at >= T1 ORDER BY transitioned_at ASC NULLS FIRST LIMIT 5",
+            "entry_by_created/1"),
         // The status index holds the status, the creation index the caller;
         // neither both.
         ("SELECT status WHERE invoked_by_service_name = 'Edge' AND created_at >= T1",
@@ -552,6 +558,21 @@ async fn each_table_chooses_its_index_reads_as_today() {
         // So for a page in an order no index delivers, for the plan to sort.
         ("SELECT entry_id WHERE created_at >= T1 ORDER BY entry_id ASC NULLS LAST LIMIT 5",
             "entry_by_status_created/1, entry_by_created/1"),
+        // The transition index's values hold the creation time: its keys alone
+        // answer a page of those created since a time, newest transitioned
+        // first, and the keys transitioned since a time, which a scan or the
+        // stage tables would read all of.
+        ("SELECT entry_id, transitioned_at WHERE stage = 'finished' AND status IN ('succeeded') AND created_at > T1 ORDER BY transitioned_at DESC NULLS LAST LIMIT 250",
+            "entry_by_status_transitioned/1 (transitioned_at DESC NULLS LAST); bound 250"),
+        ("SELECT entry_id, created_at WHERE transitioned_at >= T1",
+            "entry_by_status_transitioned/1"),
+        ("SELECT entry_id, created_at WHERE stage = 'finished' AND transitioned_at >= T1",
+            "entry_by_status_transitioned/1, vqueue_stages"),
+        // But not a page in the creation order another index delivers.
+        ("SELECT entry_id, created_at WHERE transitioned_at >= T1 ORDER BY created_at DESC NULLS LAST LIMIT 250",
+            "entry_by_created/1 (created_at DESC NULLS LAST); bound 250"),
+        ("SELECT entry_id, created_at WHERE stage = 'finished' AND status = 'succeeded' AND transitioned_at >= T1 ORDER BY created_at DESC NULLS LAST LIMIT 250",
+            "entry_by_status_created/1 (created_at DESC NULLS LAST), entry_by_created/1 (created_at DESC NULLS LAST); bound 250"),
     ];
     let mut mismatches = invocations.mismatches(&invocation_rows);
     mismatches.extend(entries.mismatches(&entry_rows));
