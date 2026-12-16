@@ -1352,6 +1352,8 @@ experimental! {
     /// enabled even if this option is turned off, including on stores restored from its
     /// snapshots, and you **cannot** roll back to a Restate-server version older than v1.8.2.
     ///
+    /// On the actors build this is always on, and the option does nothing.
+    ///
     /// Since v1.8.2
     write_blob_table,
 }

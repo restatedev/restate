@@ -29,12 +29,13 @@ impl StorageFeature for super::JournalEntryBlobsFeature {
         &RESTATE_VERSION_1_8_2
     }
 
+    // On by default on the actors branch, as if `experimental-enable-write-blob-table` were set.
     fn should_enable(
-        config: &Configuration,
+        _config: &Configuration,
         _current_version: &SemanticRestateVersion,
         _is_store_empty: bool,
     ) -> bool {
-        config.common.experimental.is_write_blob_table_enabled()
+        true
     }
 
     fn is_enabled(features: &StorageFeatures) -> bool {

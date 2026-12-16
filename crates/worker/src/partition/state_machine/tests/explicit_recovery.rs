@@ -49,7 +49,7 @@ use restate_types::journal_events::{
     ResultReceivedEvent, TransientErrorEvent, WokenBy,
 };
 use restate_types::journal_v2::{
-    BuiltInSignal, CallRequest, CommandType, Signal, SignalId, SignalResult,
+    BuiltInSignal, CallRequest, CommandType, OutputCommand, Signal, SignalId, SignalResult,
 };
 use restate_types::logs::Lsn;
 use restate_types::partitions::{PartitionFeatureChange, PersistedFeatures};
@@ -848,7 +848,8 @@ async fn paused_lost_and_failed_attempts_are_recorded() {
 }
 
 /// The handler returns, with a value or with a failure: the attempt is recorded as returned, and
-/// the invocation completes.
+/// the invocation completes. Without the output blob feature, the journal ends with the output
+/// too, and the status keeps its own copy.
 #[restate_core::test]
 async fn returned_attempts_are_recorded() {
     let mut env = Env::with_vqueues().await;
@@ -884,6 +885,15 @@ async fn returned_attempts_are_recorded() {
                     }
                 }
             )]
+        );
+        assert_eq!(
+            env.inner
+                .read_journal_entry::<OutputCommand>(inv.id, 1)
+                .await,
+            OutputCommand {
+                result: output.clone().into(),
+                name: Default::default(),
+            }
         );
         assert_that!(
             env.status(inv.id).await,

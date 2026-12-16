@@ -640,11 +640,12 @@ where
             {
                 feature_changes.push(PartitionFeatureChange::EnableVqLifecycleRefined);
             }
-            if config.common.experimental.is_write_blob_table_enabled()
-                && !processor
-                    .fsm()
-                    .features()
-                    .is_invocation_status_output_blob_enabled()
+            // On by default on the actors branch, as if `experimental-enable-write-blob-table`
+            // were set: the output of an invocation shares its Output entry's blob.
+            if !processor
+                .fsm()
+                .features()
+                .is_invocation_status_output_blob_enabled()
             {
                 feature_changes.push(PartitionFeatureChange::EnableInvocationStatusOutputBlob);
             }
@@ -1479,8 +1480,10 @@ mod tests {
             .into_typed::<VersionBarrierCommand>()
             .into_inner()
             .unwrap();
+        // The output blob is on by default on the actors branch.
         let expected: &[PartitionFeatureChange] = if indexes {
             &[
+                PartitionFeatureChange::EnableInvocationStatusOutputBlob,
                 PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
                 PartitionFeatureChange::EnablePreflightSignalRecording,
                 PartitionFeatureChange::EnableByteOffsets,
@@ -1488,6 +1491,7 @@ mod tests {
             ]
         } else {
             &[
+                PartitionFeatureChange::EnableInvocationStatusOutputBlob,
                 PartitionFeatureChange::EnablePreflightInvocationTerminationRetention,
                 PartitionFeatureChange::EnablePreflightSignalRecording,
                 PartitionFeatureChange::EnableVqLifecycleRefined,

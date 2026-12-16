@@ -110,8 +110,8 @@ storage_features! {
     pub Registry,
 
     /// Journal entries with a large content store it in the blob table. Enabled with the
-    /// experimental write blob table option, and kept afterwards so that binaries that can't
-    /// read these entries can't open the store.
+    /// experimental write blob table option (always, on the actors branch), and kept afterwards
+    /// so that binaries that can't read these entries can't open the store.
     ///
     /// Since v1.8.2
     pub JournalEntryBlobs,
@@ -743,9 +743,13 @@ mod tests {
             LoadedStorageFeatures::load(None, StorageVersion::V1_5, &current_version).unwrap();
         let mut config = Configuration::default();
 
+        // Journal entry blobs are on by default on the actors branch, for any store.
         assert_eq!(
             features.automatic_changes(&config, &current_version, false),
-            [KnownStorageFeature::VqueueMetadataCleanupV1]
+            [
+                KnownStorageFeature::VqueueMetadataCleanupV1,
+                KnownStorageFeature::JournalEntryBlobs,
+            ]
         );
         assert_eq!(
             features.automatic_changes(&config, &current_version, true),
@@ -754,6 +758,7 @@ mod tests {
                 KnownStorageFeature::MigratedToScopedStateTable,
                 KnownStorageFeature::MigratedToScopedPromiseTable,
                 KnownStorageFeature::VqueueMetadataCleanupV1,
+                KnownStorageFeature::JournalEntryBlobs,
             ]
         );
 

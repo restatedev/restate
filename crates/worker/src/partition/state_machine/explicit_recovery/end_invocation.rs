@@ -12,9 +12,11 @@
 //! execution `EndInvocationCommand`: here the output is always given, as the handler never
 //! journals an output entry.
 //!
-//! The result is stored like the durable family stores it: with the output blob feature, an
-//! Output entry is appended to the journal (after the Input), and the completed status shares
-//! its content blob if the result is large enough to have one. Otherwise it is inlined.
+//! The runtime appends that Output entry itself (after the Input) whenever the journal is kept:
+//! that is where the output shows, as in the durable family. With the output blob feature the
+//! completed status shares the entry's content blob, if the result is large enough to have one,
+//! and the entry is appended also when only the status is kept. Otherwise the status inlines the
+//! result.
 
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::blob_table::WriteBlobTable;
@@ -111,17 +113,20 @@ where
         },
     );
 
-    // As in `EndInvocationCommand`: the Output entry is appended if something is retained, even
-    // if the journal is dropped right after, as the blob outlives the journal. The family's
-    // journal (its Input) is in journal v2: the family exists only on partitions that write
-    // journal v2 by default.
-    let append_output_entry = ctx
+    // Unlike in `EndInvocationCommand`, the Output entry is appended without the output blob
+    // feature too: no handler of the family journals one, so the journal would never show the
+    // output. With the feature, as there, it is appended even if the journal is dropped right
+    // after, if the status is kept: the blob outlives the journal. The family's journal (its
+    // Input) is in journal v2: the family exists only on partitions that write journal v2 by
+    // default.
+    let output_blob_enabled = ctx
         .processor
         .fsm()
         .features()
-        .is_invocation_status_output_blob_enabled()
-        && ctx.processor.fsm().features().use_journal_v2_as_default()
-        && !(journal_retention.is_zero() && completion_retention.is_zero());
+        .is_invocation_status_output_blob_enabled();
+    let append_output_entry = ctx.processor.fsm().features().use_journal_v2_as_default()
+        && (!journal_retention.is_zero()
+            || (output_blob_enabled && !completion_retention.is_zero()));
     let output_blob_id = if append_output_entry {
         let entry = journal_v2::Entry::from(OutputCommand {
             result: response_result.clone().into(),
@@ -149,7 +154,9 @@ where
     if completion_retention.is_zero() {
         ctx.do_free_invocation(&invocation_id, None)?;
     } else {
-        let response_result_ref = match output_blob_id {
+        // Without the feature the status keeps its own copy: only the feature lets it refer to a
+        // blob
+        let response_result_ref = match output_blob_id.filter(|_| output_blob_enabled) {
             Some(blob_id) => {
                 // The completed status shares the blob, released when it's purged
                 ctx.storage.increment_ref_count(blob_id, 1);

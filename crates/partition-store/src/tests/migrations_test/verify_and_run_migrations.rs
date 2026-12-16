@@ -34,7 +34,7 @@ use restate_types::logs::Lsn;
 use restate_types::partitions::{Partition, StorageVersion};
 use restate_types::sharding::KeyRange;
 use restate_types::vqueues::VQueueId;
-use restate_types::{RESTATE_VERSION_1_7_9, RESTATE_VERSION_1_7_10, SemanticRestateVersion};
+use restate_types::{RESTATE_VERSION_1_7_10, RESTATE_VERSION_1_8_2, SemanticRestateVersion};
 
 use crate::PartitionStoreManager;
 use crate::fsm_table::{
@@ -275,7 +275,9 @@ async fn scoped_tables_migrate_independently_and_bump_version() {
         .expect("migrate state table");
 
     assert_eq!(storage_version(&store), StorageVersion::V1_5);
-    assert_eq!(min_restate_version(&store), *RESTATE_VERSION_1_7_9);
+    // Journal entry blobs, on by default on the actors branch, hold the minimum at v1.8.2,
+    // above the v1.7.9 the scoped tables need.
+    assert_eq!(min_restate_version(&store), *RESTATE_VERSION_1_8_2);
     let features = store.storage_features();
     assert!(features.is_migrated_to_scoped_state_table);
     assert!(!features.is_migrated_to_scoped_promise_table);
@@ -321,7 +323,7 @@ async fn scoped_tables_migrate_independently_and_bump_version() {
     assert!(scoped_tables_migrated(&store));
     assert_eq!(
         store.get_min_restate_version().await.unwrap(),
-        (*RESTATE_VERSION_1_7_9).clone()
+        (*RESTATE_VERSION_1_8_2).clone()
     );
     assert_eq!(count_legacy_state(&store), 0);
     assert_eq!(count_legacy_promise(&store), 0);
