@@ -246,6 +246,23 @@ pub(crate) struct Execution {
     pub(crate) estimated: Box<dyn FnOnce(RangeEstimate) + Send>,
     /// Learns every estimate the read took, if it checked one.
     pub(crate) estimates: Box<dyn FnOnce(EntryIndexEstimates) + Send>,
+    /// Learns what a read of a deployment's entries did with its counts, if
+    /// it checked them.
+    pub(crate) deployment_check: Box<dyn FnOnce(DeploymentCheck) + Send>,
+}
+
+/// What a status index read of the entries pinned to a deployment learned from
+/// the partition's counts of them as it opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeploymentCheck {
+    /// The counts' keys read, those of a check that failed or gave up
+    /// included.
+    pub count_keys: u64,
+    /// Whether the check gave up: the deployment had more keys than a read
+    /// checks, so every lane opened.
+    pub gave_up: bool,
+    /// Lanes with keys that hold none of the entries, left closed.
+    pub lanes_ruled_out: usize,
 }
 
 /// What a read that checks how much of the index it spans
@@ -322,7 +339,20 @@ impl EntryIndexExecution {
             skipped: Box::new(|_| {}),
             estimated: Box::new(|_| {}),
             estimates: Box::new(|_| {}),
+            deployment_check: Box::new(|_| {}),
         })))
+    }
+
+    /// Also tells `checked` what a read of a deployment's entries did with
+    /// its counts, for a read that checks them ([`DeploymentCheck`]).
+    pub fn with_deployment_check(
+        self,
+        checked: impl FnOnce(DeploymentCheck) + Send + 'static,
+    ) -> Self {
+        if let Some(execution) = self.0.lock().expect("not poisoned").as_mut() {
+            execution.deployment_check = Box::new(checked);
+        }
+        self
     }
 
     /// Also tells `estimates` every estimate the read took before it opened,
@@ -1323,6 +1353,7 @@ impl EntryIndexCursor {
             IndexRead::Status(lanes) => Lanes::open(
                 snapshot,
                 lanes,
+                None,
                 read.direction,
                 LIMITS,
                 (&memory, &mut held),
@@ -1332,6 +1363,7 @@ impl EntryIndexCursor {
             IndexRead::Transitioned(lanes) => Lanes::open(
                 snapshot,
                 lanes,
+                None,
                 read.direction,
                 LIMITS,
                 (&memory, &mut held),

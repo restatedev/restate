@@ -69,16 +69,18 @@ use restate_storage_query_api::tables::index::{
     EntryStatusByStatusTransitioned as StatusTransitionedIndex,
 };
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId};
+use restate_util_string::ReString;
 
 use crate::index::{IndexValueRef, PartitionKeyFilter, RegisteredIndex};
 use crate::invocation_status_table::entry_index_read::{
-    EntryIndexExecution, EntryIndexPath, Execution, Held, ScanReason, SharedMemory,
+    DeploymentCheck, EntryIndexExecution, EntryIndexPath, Execution, Held, ScanReason, SharedMemory,
 };
 use crate::keys::selection::{KeySelection, OrderedKeySchema, PrepareKeySelection};
 use crate::keys::{EncodeTableKey, KeyDecoder, KeyKind};
 use crate::ordered_runs::{OrderedRuns, OrderedRunsDiscovery, OrderedRunsLimits};
 use crate::partition_db::PhysicalPartition;
 use crate::registry::IndexKind;
+use crate::stats::aggregated::PinnedPairs;
 use crate::status_lanes::{Lanes, StatusLanes};
 use crate::table::PhysicalTable;
 use crate::{ReadSnapshot, Result};
@@ -247,6 +249,9 @@ pub struct IndexedRead<K> {
     keys: IndexKeys<K>,
     direction: ReadDirection,
     partition_keys: PartitionKeyFilter,
+    /// The deployment every entry the query matches is pinned to, if it names
+    /// one: a status index's lane its counts leave out stays closed.
+    deployment: Option<ReString>,
 }
 
 /// The keys an [`IndexedRead`] merges.
@@ -267,9 +272,23 @@ impl<K> IndexedRead<K> {
         self
     }
 
+    /// Restricts the read to entries pinned to `deployment`: a status index's
+    /// lane in which the partition's Complete `deployment_stats/1` counts none
+    /// of its entries, on the read's snapshot, stays closed. Without Complete
+    /// counts, or for a deployment with more keys than a read checks, every
+    /// lane opens.
+    pub fn with_deployment(mut self, deployment: Option<ReString>) -> Self {
+        self.deployment = deployment;
+        self
+    }
+
     /// The bytes its selections and partition keys hold.
     fn retained_bytes(&self) -> usize {
         self.partition_keys.heap_bytes()
+            + self
+                .deployment
+                .as_ref()
+                .map_or(0, |deployment| deployment.len())
             + match &self.keys {
                 IndexKeys::Lanes(lanes) => lanes.retained_bytes(),
                 IndexKeys::Hours(selection) => selection.shared_retained_bytes(),
@@ -294,6 +313,7 @@ impl CreatedRead {
             keys: IndexKeys::Hours(Arc::new(EntryByCreatedKey::prepare_candidates(selection)?)),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
+            deployment: None,
         })
     }
 
@@ -321,6 +341,7 @@ impl StatusCreatedRead {
             keys: IndexKeys::Lanes(lanes),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
+            deployment: None,
         })
     }
 
@@ -348,6 +369,7 @@ impl StatusTransitionedRead {
             keys: IndexKeys::Lanes(lanes),
             direction,
             partition_keys: PartitionKeyFilter::ALL,
+            deployment: None,
         })
     }
 
@@ -563,21 +585,38 @@ impl<I: EntryIndex> IndexedCursor<I> {
             chosen,
             fetched,
             skipped,
+            deployment_check,
             ..
         } = execution.take()?;
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let opened =
-            match Self::try_open(snapshot, read, memory, window_size, fields, &mut discovered) {
-                Ok(opened) => opened,
-                Err(error) => {
-                    if discovered > 0 {
-                        fetched(0, discovered);
-                    }
-                    return Err(error);
+        // As does a check of a deployment's counts.
+        let mut checked = None;
+        let opened = Self::try_open(
+            snapshot,
+            read,
+            memory,
+            window_size,
+            fields,
+            &mut discovered,
+            &mut checked,
+        );
+        if let Some(mut check) = checked {
+            if let Ok(Ok((Runs::Lanes(lanes), _))) = &opened {
+                check.lanes_ruled_out = lanes.ruled_out();
+            }
+            deployment_check(check);
+        }
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                if discovered > 0 {
+                    fetched(0, discovered);
                 }
-            };
+                return Err(error);
+            }
+        };
         let cursor = match opened {
             Ok((runs, held)) => Ok(Self {
                 runs: Some(runs),
@@ -619,6 +658,8 @@ impl<I: EntryIndex> IndexedCursor<I> {
         Ok(cursor.ok())
     }
 
+    /// `checked` learns what the read did with its deployment's counts, if it
+    /// checked them.
     #[allow(clippy::type_complexity)]
     fn try_open(
         snapshot: &ReadSnapshot,
@@ -627,6 +668,7 @@ impl<I: EntryIndex> IndexedCursor<I> {
         window_size: usize,
         fields: TargetFields,
         discovered: &mut u64,
+        checked: &mut Option<DeploymentCheck>,
     ) -> Result<std::result::Result<(Runs<I>, Held), (ScanReason, u64)>> {
         if let Some(reason) = unusable::<I>(snapshot)? {
             return Ok(Err((reason, 0)));
@@ -646,15 +688,35 @@ impl<I: EntryIndex> IndexedCursor<I> {
                 + window_size * KEY_LEN,
         )?;
         let runs = match &read.keys {
-            IndexKeys::Lanes(lanes) => Lanes::open(
-                snapshot,
-                lanes,
-                read.direction,
-                LIMITS,
-                (&memory, &mut held),
-                discovered,
-            )?
-            .map(Runs::Lanes),
+            IndexKeys::Lanes(lanes) => {
+                let admitted = match read.deployment.as_deref() {
+                    Some(deployment) => {
+                        let check = checked.insert(DeploymentCheck::default());
+                        match snapshot.pinned_pairs(deployment, &mut check.count_keys)? {
+                            PinnedPairs::Pairs(pairs) => Some(pairs),
+                            PinnedPairs::TooMany => {
+                                check.gave_up = true;
+                                None
+                            }
+                            PinnedPairs::Unchecked => {
+                                *checked = None;
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                Lanes::open(
+                    snapshot,
+                    lanes,
+                    admitted.as_deref(),
+                    read.direction,
+                    LIMITS,
+                    (&memory, &mut held),
+                    discovered,
+                )?
+                .map(Runs::Lanes)
+            }
             IndexKeys::Hours(selection) => match snapshot.ordered_runs_counted::<I>(
                 Arc::clone(selection),
                 HOUR_RUN_FIELDS,
