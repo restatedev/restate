@@ -377,17 +377,28 @@ where
             inner: mut service, ..
         } = self;
 
+        // One invoker drains outputs from many tasks on this thread. Charge Tokio's
+        // cooperative budget once per batch of steps so that receiving an output
+        // and forwarding its effects don't each consume a unit.
+        const STEPS_PER_BUDGET_UNIT: usize = 32;
         let cancel = cancellation_token();
+        let mut steps = 0;
         loop {
             let options = updateable_options.live_load();
             if cancel
-                .run_until_cancelled(service.step(options))
+                .run_until_cancelled(tokio::task::unconstrained(service.step(options)))
                 .await
                 .is_none()
             {
                 debug!("Shutting down the invoker");
                 service.handle_shutdown();
                 break;
+            }
+
+            steps += 1;
+            if steps == STEPS_PER_BUDGET_UNIT {
+                tokio::task::consume_budget().await;
+                steps = 0;
             }
         }
 
