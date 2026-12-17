@@ -1288,9 +1288,10 @@ fn update_draining_deployment_add_service() {
         .assert_service_revision(ANOTHER_GREETER_SERVICE_NAME, 1);
 }
 
-/// A deployment that starts serving a service registered elsewhere gets a new revision of it.
-/// Schemas written by older versions can hold the same revision in two deployments; the latest
-/// deployment must then be the same for every decoded copy of the schema.
+/// A deployment that starts serving a service registered elsewhere gets a new revision of it, but
+/// doesn't become its latest deployment. Schemas written by older versions can hold the same
+/// revision in two deployments; the latest deployment must then be the same for every decoded copy
+/// of the schema.
 #[test]
 fn update_deployment_add_service_registered_in_other_deployment() {
     use bytes::BytesMut;
@@ -1315,7 +1316,7 @@ fn update_deployment_add_service_registered_in_other_deployment() {
         .unwrap()
         .1;
 
-    // Deployment 2 starts serving the greeter service as well and becomes its latest deployment.
+    // Deployment 2 starts serving the greeter service as well, deployment 1 stays its latest.
     updater
         .update_deployment(UpdateDeploymentRequest {
             deployment_address: DeploymentAddress::mock_uri("http://localhost:9081"),
@@ -1328,15 +1329,17 @@ fn update_deployment_add_service_registered_in_other_deployment() {
         .unwrap();
     let mut schema = updater.into_inner();
 
-    schema.assert_service_deployment(GREETER_SERVICE_NAME, deployment_2_id);
-    schema.assert_service_revision(GREETER_SERVICE_NAME, 2);
+    schema.assert_service_deployment(GREETER_SERVICE_NAME, deployment_1_id);
+    schema.assert_service_revision(GREETER_SERVICE_NAME, 1);
     schema.assert_service_revision(ANOTHER_GREETER_SERVICE_NAME, 1);
-    let (_, deployment_1_services) = schema
-        .get_deployment_and_services(&deployment_1_id)
-        .unwrap();
-    assert_eq!(deployment_1_services[0].revision, 1);
+    assert_eq!(
+        schema.unindexed.deployments[&deployment_2_id].services[GREETER_SERVICE_NAME].revision,
+        2
+    );
 
-    // Older versions assigned revision 1 in deployment 2, which deployment 1 already holds.
+    // Older versions assigned revision 1 in deployment 2, which deployment 1 already holds, and
+    // didn't store which deployment is the latest.
+    schema.unindexed.override_active_service_revisions.clear();
     let greeter = schema
         .unindexed
         .deployments
@@ -3887,6 +3890,44 @@ mod deployment_versions {
         .unwrap();
 
         assert_that!(latest_greeter_deployment(&schema), eq(v2));
+    }
+
+    #[test]
+    fn removing_the_no_latest_deployment_leaves_nothing_to_promote() {
+        let (schema, v1, v2) = register_v1_and_v2(false);
+        let schema = SchemaUpdater::update(schema, |updater| {
+            updater.remove_deployments([v2]);
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+
+        let result = SchemaUpdater::new(schema).promote_deployment(v1);
+
+        assert_that!(result, ok(eq(false)));
+    }
+
+    #[test]
+    fn update_serving_a_new_service_keeps_its_latest_deployment() {
+        let mut updater = SchemaUpdater::default();
+        let (_, v1) = updater
+            .add_deployment(request("http://localhost:9081", V1, true))
+            .unwrap();
+        let (_, v2) = updater
+            .add_deployment(AddDeploymentRequest {
+                deployment_address: DeploymentAddress::mock_uri("http://localhost:9082"),
+                ..add_deployment_request(vec![another_greeter_service()])
+            })
+            .unwrap();
+
+        updater
+            .update_deployment(UpdateDeploymentRequest {
+                deployment_address: DeploymentAddress::mock_uri("http://localhost:9082"),
+                overwrite: Overwrite::Yes,
+                ..update_deployment_request(v2, vec![greeter_service(), another_greeter_service()])
+            })
+            .unwrap();
+
+        assert_that!(latest_greeter_deployment(&updater.into_inner()), eq(v1));
     }
 
     #[test]

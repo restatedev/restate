@@ -387,16 +387,22 @@ impl SchemaUpdater {
     }
 
     fn mark_updated(&mut self) {
-        // Drop the overrides whose deployment doesn't serve the service anymore.
+        // Keep only the overrides that change the latest deployment: their deployment still serves
+        // the service, and isn't the one with the highest revision, which is the latest anyway.
+        // Removing the overridden deployment makes the highest revision the latest again.
         let SchemaUnindexed {
             deployments,
             override_active_service_revisions,
             ..
         } = &mut self.schema.unindexed;
+        let highest_revisions = ActiveServiceRevision::create_index(deployments.values());
         override_active_service_revisions.retain(|service_name, deployment_id| {
             deployments
                 .get(deployment_id)
                 .is_some_and(|deployment| deployment.services.contains_key(service_name))
+                && highest_revisions
+                    .get(service_name)
+                    .is_some_and(|highest| highest.deployment_id != *deployment_id)
         });
         self.schema.rebuild_indexes();
         self.modified = true;
@@ -591,9 +597,7 @@ impl SchemaUpdater {
                 && active.deployment_id != deployment_id
             {
                 // Keep the previous latest, the index isn't rebuilt yet.
-                overrides
-                    .entry(service_name)
-                    .or_insert(active.deployment_id);
+                overrides.insert(service_name, active.deployment_id);
             }
         }
 
@@ -903,6 +907,9 @@ impl SchemaUpdater {
 
             // Compute service schemas
             let mut computed_services = HashMap::with_capacity(proposed_services.len());
+            // Services this deployment starts serving keep their latest deployment, if they have
+            // one: only registering or promoting a deployment makes it the latest.
+            let mut kept_latest = Vec::new();
             for (service_name, new_service) in proposed_services {
                 let existing_service_revision = existing_deployment
                     .services
@@ -942,6 +949,12 @@ impl SchemaUpdater {
                     previous_service_revision,
                     ServiceLevelSettingsBehavior::UseDefaults,
                 )?;
+
+                if existing_service_revision.is_none()
+                    && let Some(active) = active_service_revision
+                {
+                    kept_latest.push((service_name.clone(), active.deployment_id));
+                }
 
                 // We let mark_updated do the index update
                 match active_service_revision {
@@ -987,6 +1000,10 @@ impl SchemaUpdater {
                     limits: existing_deployment.limits,
                 },
             );
+            self.schema
+                .unindexed
+                .override_active_service_revisions
+                .extend(kept_latest);
 
             self.mark_updated();
 
