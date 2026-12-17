@@ -3652,10 +3652,15 @@ mod deployment_versions {
     use restate_platform::storage::StorageCodecKind;
 
     use crate::schema::SchemaUnindexedLite;
+    use crate::schema::deployment::DeploymentIdOrVersionId;
     use crate::storage::StorageCodec;
 
     const V1: &str = "greeter-v1";
     const V2: &str = "greeter-v2";
+
+    fn version_id(version_id: &str) -> DeploymentIdOrVersionId {
+        DeploymentIdOrVersionId::VersionId(version_id.to_owned())
+    }
 
     fn request(uri: &str, version_id: &str, latest: bool) -> AddDeploymentRequest {
         AddDeploymentRequest {
@@ -3696,24 +3701,14 @@ mod deployment_versions {
     fn version_id_resolves_to_its_deployment() {
         let (schema, _, v2) = register_v1_and_v2(true);
 
-        assert_that!(schema.resolve_deployment_id(V2), some(eq(v2)));
-    }
-
-    #[test]
-    fn deployment_id_prefix_matches_deployment_ids() {
-        assert_that!(
-            DeploymentId::new()
-                .to_string()
-                .starts_with(DEPLOYMENT_ID_PREFIX),
-            eq(true)
-        );
+        assert_that!(schema.resolve_deployment_id(&version_id(V2)), some(eq(v2)));
     }
 
     #[test]
     fn deployment_id_resolves_to_itself() {
         let (schema, v1, _) = register_v1_and_v2(true);
 
-        assert_that!(schema.resolve_deployment_id(&v1.to_string()), some(eq(v1)));
+        assert_that!(schema.resolve_deployment_id(&v1.into()), some(eq(v1)));
     }
 
     #[test]
@@ -3796,7 +3791,10 @@ mod deployment_versions {
         })
         .unwrap();
 
-        assert_that!(schema.resolve_deployment_id("greeter-v1-bis"), some(eq(v1)));
+        assert_that!(
+            schema.resolve_deployment_id(&version_id("greeter-v1-bis")),
+            some(eq(v1))
+        );
     }
 
     #[test]
@@ -3923,7 +3921,7 @@ mod deployment_versions {
         assert_that!(
             (
                 latest_greeter_deployment(&decoded),
-                decoded.resolve_deployment_id(V2)
+                decoded.resolve_deployment_id(&version_id(V2))
             ),
             eq((v1, Some(v2)))
         );
@@ -3938,7 +3936,7 @@ mod deployment_versions {
         assert_that!(
             (
                 latest_greeter_deployment(&decoded),
-                decoded.resolve_deployment_id(V2)
+                decoded.resolve_deployment_id(&version_id(V2))
             ),
             eq((v1, Some(v2)))
         );
@@ -3953,7 +3951,7 @@ mod deployment_versions {
         assert_that!(
             (
                 latest_greeter_deployment(&lite),
-                lite.resolve_deployment_id(V2)
+                lite.resolve_deployment_id(&version_id(V2))
             ),
             eq((v1, Some(v2)))
         );

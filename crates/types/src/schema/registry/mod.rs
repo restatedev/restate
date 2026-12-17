@@ -31,7 +31,8 @@ use crate::deployment::{
 use crate::identifiers::{DeploymentId, LambdaARN, ServiceRevision, SubscriptionId};
 use crate::net::address::{AdvertisedAddress, HttpIngressPort};
 use crate::schema::deployment::{
-    Deployment, DeploymentResolver, DeploymentType, is_valid_deployment_version_id,
+    Deployment, DeploymentIdOrVersionId, DeploymentResolver, DeploymentType,
+    is_valid_deployment_version_id,
 };
 use crate::schema::kafka::{KafkaCluster, KafkaClusterName, KafkaClusterResolver};
 use crate::schema::metadata::updater;
@@ -446,7 +447,7 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry>
 {
     pub async fn update_deployment(
         &self,
-        deployment_id: DeploymentId,
+        deployment: &DeploymentIdOrVersionId,
         UpdateDeploymentRequest {
             update_deployment_address,
             additional_headers,
@@ -454,10 +455,10 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry>
             apply_mode,
         }: UpdateDeploymentRequest,
     ) -> Result<(Deployment, Vec<ServiceMetadata>), SchemaRegistryError> {
-        let Some(existing_deployment) = self.metadata_service.get().get_deployment(&deployment_id)
-        else {
-            return Err(SchemaError::NotFound(deployment_id.to_string()).into());
+        let Some(existing_deployment) = self.get_deployment(deployment) else {
+            return Err(SchemaError::NotFound(format!("deployment '{deployment}'")).into());
         };
+        let deployment_id = existing_deployment.id;
 
         let existing_http_auth = match &existing_deployment.ty {
             DeploymentType::Http { auth, .. } => auth.clone(),
@@ -637,13 +638,21 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
 {
     pub async fn delete_deployment(
         &self,
-        deployment_id: DeploymentId,
+        deployment: &DeploymentIdOrVersionId,
     ) -> Result<(), SchemaRegistryError> {
+        let not_found = || -> SchemaRegistryError {
+            SchemaError::NotFound(format!("deployment '{deployment}'")).into()
+        };
+        let deployment_id = self
+            .metadata_service
+            .get()
+            .resolve_deployment_id(deployment)
+            .ok_or_else(not_found)?;
         let result = self.delete_deployments([deployment_id]).await?;
         if result.not_found.is_empty() {
             Ok(())
         } else {
-            Err(SchemaError::NotFound(format!("deployment with id '{deployment_id}'")).into())
+            Err(not_found())
         }
     }
 
@@ -691,8 +700,16 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
     /// Makes the deployment the latest for all the services it serves.
     pub async fn promote_deployment(
         &self,
-        deployment_id: DeploymentId,
+        deployment: &DeploymentIdOrVersionId,
     ) -> Result<(Deployment, Vec<ServiceMetadata>), SchemaRegistryError> {
+        let not_found = || -> SchemaRegistryError {
+            SchemaError::NotFound(format!("deployment '{deployment}'")).into()
+        };
+        let deployment_id = self
+            .metadata_service
+            .get()
+            .resolve_deployment_id(deployment)
+            .ok_or_else(not_found)?;
         // Set when the deployment already is the latest, to tell that case apart from a failed update.
         let unchanged = AtomicBool::new(false);
         let result = self
@@ -718,9 +735,7 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
                 .get_deployment_and_services(&deployment_id),
             Err(err) => return Err(err),
         };
-        deployment_and_services.ok_or_else(|| {
-            SchemaError::NotFound(format!("deployment with id '{deployment_id}'")).into()
-        })
+        deployment_and_services.ok_or_else(not_found)
     }
 
     pub async fn modify_service(
@@ -797,22 +812,15 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
 
     pub fn get_deployment_and_services(
         &self,
-        deployment_id: DeploymentId,
+        deployment: &DeploymentIdOrVersionId,
     ) -> Option<(Deployment, Vec<ServiceMetadata>)> {
-        self.metadata_service
-            .get()
-            .get_deployment_and_services(&deployment_id)
+        let schema = self.metadata_service.get();
+        schema.get_deployment_and_services(&schema.resolve_deployment_id(deployment)?)
     }
 
-    pub fn get_deployment(&self, deployment_id: DeploymentId) -> Option<Deployment> {
-        self.metadata_service.get().get_deployment(&deployment_id)
-    }
-
-    /// Resolves a deployment id or a deployment version id to the id of an existing deployment.
-    pub fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
-        self.metadata_service
-            .get()
-            .resolve_deployment_id(id_or_version_id)
+    pub fn get_deployment(&self, deployment: &DeploymentIdOrVersionId) -> Option<Deployment> {
+        let schema = self.metadata_service.get();
+        schema.get_deployment(&schema.resolve_deployment_id(deployment)?)
     }
 
     pub fn resolve_latest_deployment_for_service(

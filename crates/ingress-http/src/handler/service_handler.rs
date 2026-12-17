@@ -33,7 +33,7 @@ use restate_types::invocation::{
 };
 use restate_types::limit_key::LimitKey;
 use restate_types::nodes_config::ClusterFeature;
-use restate_types::schema::deployment::DeploymentResolver;
+use restate_types::schema::deployment::{DeploymentIdOrVersionId, DeploymentResolver};
 use restate_types::schema::invocation_target::{
     DeploymentStatus, InvocationTargetMetadata, InvocationTargetResolver,
 };
@@ -181,7 +181,7 @@ where
                             HandlerError::ServiceHandlerNotInDeployment(
                                 service_name.to_string(),
                                 handler_name.clone(),
-                                deployment_version,
+                                deployment_version.to_string(),
                             )
                         })?,
                 ),
@@ -472,17 +472,19 @@ fn parse_delay(query: Option<&str>) -> Result<Option<Duration>, HandlerError> {
 fn parse_deployment_version(
     headers: &HeaderMap,
     schemas: &impl DeploymentResolver,
-) -> Result<Option<(String, DeploymentId)>, HandlerError> {
+) -> Result<Option<(DeploymentIdOrVersionId, DeploymentId)>, HandlerError> {
     let Some(deployment_version) = headers.get(DEPLOYMENT_VERSION_HEADER) else {
         return Ok(None);
     };
-    let deployment_version = deployment_version
+    let deployment_version: DeploymentIdOrVersionId = deployment_version
         .to_str()
-        .map_err(|e| HandlerError::BadHeader(DEPLOYMENT_VERSION_HEADER, e))?;
+        .map_err(|e| HandlerError::BadHeader(DEPLOYMENT_VERSION_HEADER, e))?
+        .parse()
+        .map_err(HandlerError::BadDeploymentVersion)?;
     let deployment_id = schemas
-        .resolve_deployment_id(deployment_version)
-        .ok_or_else(|| HandlerError::DeploymentVersionNotFound(deployment_version.to_owned()))?;
-    Ok(Some((deployment_version.to_owned(), deployment_id)))
+        .resolve_deployment_id(&deployment_version)
+        .ok_or_else(|| HandlerError::DeploymentVersionNotFound(deployment_version.to_string()))?;
+    Ok(Some((deployment_version, deployment_id)))
 }
 
 fn parse_idempotency(headers: &HeaderMap) -> Result<Option<ByteString>, HandlerError> {

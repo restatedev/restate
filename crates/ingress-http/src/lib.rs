@@ -127,7 +127,9 @@ mod mocks {
     use restate_types::net::address::{AdvertisedAddress, HttpIngressPort};
     use restate_types::retries::RetryIter;
     use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
-    use restate_types::schema::deployment::{Deployment, DeploymentResolver};
+    use restate_types::schema::deployment::{
+        Deployment, DeploymentIdOrVersionId, DeploymentResolver,
+    };
     use restate_types::schema::invocation_target::test_util::MockInvocationTargetResolver;
     use restate_types::schema::invocation_target::{
         DEFAULT_IDEMPOTENCY_RETENTION, InvocationAttemptOptions, InvocationTargetMetadata,
@@ -349,8 +351,11 @@ mod mocks {
             self.2.get_deployments()
         }
 
-        fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
-            self.2.resolve_deployment_id(id_or_version_id)
+        fn resolve_deployment_id(
+            &self,
+            deployment: &DeploymentIdOrVersionId,
+        ) -> Option<DeploymentId> {
+            self.2.resolve_deployment_id(deployment)
         }
     }
 

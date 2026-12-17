@@ -38,7 +38,7 @@ use restate_types::net::address::{AdvertisedAddress, HttpIngressPort};
 use restate_types::net::remote_query_scanner::RemoteQueryScannerOpen;
 use restate_types::partition_table::{Partition, PartitionTable};
 use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
-use restate_types::schema::deployment::{Deployment, DeploymentResolver};
+use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId, DeploymentResolver};
 use restate_types::schema::service::test_util::MockServiceMetadataResolver;
 use restate_types::schema::service::{ServiceMetadata, ServiceMetadataResolver};
 use restate_types::sharding::KeyRange;
@@ -196,8 +196,8 @@ impl DeploymentResolver for MockSchemas {
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         self.1.get_deployments()
     }
-    fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
-        self.1.resolve_deployment_id(id_or_version_id)
+    fn resolve_deployment_id(&self, deployment: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+        self.1.resolve_deployment_id(deployment)
     }
 }
 

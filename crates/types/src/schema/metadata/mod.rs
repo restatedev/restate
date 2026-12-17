@@ -43,7 +43,7 @@ use crate::net::address::{AdvertisedAddress, HttpIngressPort};
 use crate::net::metadata::{MetadataContainer, MetadataKind};
 use crate::retries::{RetryIter, RetryPolicy};
 use crate::schema::deployment::{
-    DEPLOYMENT_ID_PREFIX, DeploymentResolver, DeploymentType, ProtocolType,
+    DeploymentIdOrVersionId, DeploymentResolver, DeploymentType, ProtocolType,
 };
 use crate::schema::info::SchemaInfo;
 use crate::schema::invocation_target::{
@@ -1112,14 +1112,12 @@ impl DeploymentResolver for Schema {
             .collect()
     }
 
-    fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
-        if id_or_version_id.starts_with(DEPLOYMENT_ID_PREFIX) {
-            id_or_version_id
-                .parse::<DeploymentId>()
-                .ok()
-                .filter(|id| self.deployments.contains_key(id))
-        } else {
-            self.version_id_to_deployment.get(id_or_version_id).copied()
+    fn resolve_deployment_id(&self, deployment: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+        match deployment {
+            DeploymentIdOrVersionId::Id(id) => self.deployments.contains_key(id).then_some(*id),
+            DeploymentIdOrVersionId::VersionId(version_id) => {
+                self.version_id_to_deployment.get(version_id).copied()
+            }
         }
     }
 }

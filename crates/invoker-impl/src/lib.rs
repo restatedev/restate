@@ -1814,7 +1814,7 @@ mod tests {
     use restate_types::journal_v2::{Command, Encoder, Entry, OutputCommand, OutputResult};
     use restate_types::live::Constant;
     use restate_types::retries::{RetryIter, RetryPolicy};
-    use restate_types::schema::deployment::Deployment;
+    use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId};
     use restate_types::schema::invocation_target::{
         InvocationAttemptOptions, InvocationTargetMetadata, OnMaxAttempts,
     };
@@ -2064,7 +2064,7 @@ mod tests {
             vec![]
         }
 
-        fn resolve_deployment_id(&self, _: &str) -> Option<DeploymentId> {
+        fn resolve_deployment_id(&self, _: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
             None
         }
     }

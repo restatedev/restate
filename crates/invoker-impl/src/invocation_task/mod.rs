@@ -832,6 +832,7 @@ mod tests {
         DeploymentAffinity, ServiceInvocationSpanContext, ServiceType,
     };
     use restate_types::retries::RetryIter;
+    use restate_types::schema::deployment::DeploymentIdOrVersionId;
     use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
     use restate_types::schema::invocation_target::{InvocationTargetMetadata, OnMaxAttempts};
     use restate_types::schema::service::ServiceMetadata;
@@ -1068,8 +1069,11 @@ mod tests {
             self.registry.get_deployments()
         }
 
-        fn resolve_deployment_id(&self, id_or_version_id: &str) -> Option<DeploymentId> {
-            self.registry.resolve_deployment_id(id_or_version_id)
+        fn resolve_deployment_id(
+            &self,
+            deployment: &DeploymentIdOrVersionId,
+        ) -> Option<DeploymentId> {
+            self.registry.resolve_deployment_id(deployment)
         }
     }
 

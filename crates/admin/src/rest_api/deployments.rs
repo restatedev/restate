@@ -27,11 +27,10 @@ use restate_types::config::Configuration;
 use restate_types::deployment::{HttpDeploymentAddress, LambdaDeploymentAddress};
 use restate_types::identifiers::{DeploymentId, InvalidLambdaARN, ServiceRevision};
 use restate_types::schema;
-use restate_types::schema::deployment::{Deployment, DeploymentType};
+use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId, DeploymentType};
 use restate_types::schema::registry::{
     AddDeploymentResult, AllowBreakingChanges, ApplyMode, DeleteDeploymentsResult, DiscoveryClient,
-    MetadataService, Overwrite, SchemaRegistry, TelemetryClient, effective_http_patch_inputs,
-    validate_http_auth,
+    MetadataService, Overwrite, TelemetryClient, effective_http_patch_inputs, validate_http_auth,
 };
 use restate_types::schema::service::ServiceMetadata;
 
@@ -231,16 +230,15 @@ where
 )]
 pub async fn get_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-    Path(deployment): Path<String>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
 ) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
 where
     Metadata: MetadataService,
 {
-    let deployment_id = resolve_deployment_id(&state.schema_registry, &deployment)?;
     let (deployment, services) = state
         .schema_registry
-        .get_deployment_and_services(deployment_id)
-        .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id.to_string()))?;
+        .get_deployment_and_services(&deployment)
+        .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
     Ok(to_detailed_deployment_response(deployment, services).into())
 }
@@ -299,7 +297,7 @@ pub struct DeleteDeploymentParams {
 )]
 pub async fn delete_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-    Path(deployment): Path<String>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
     Query(DeleteDeploymentParams { force }): Query<DeleteDeploymentParams>,
 ) -> Result<StatusCode, DeleteDeploymentError>
 where
@@ -308,10 +306,9 @@ where
     if force != Some(true) {
         return Err(GracefulDeploymentDeletionNotSupportedError.into());
     }
-    let deployment_id = resolve_deployment_id(&state.schema_registry, &deployment)?;
     state
         .schema_registry
-        .delete_deployment(deployment_id)
+        .delete_deployment(&deployment)
         .await
         .inspect_err(|e| warn_it!(e))
         .map_err(MetaApiError::from)?;
@@ -414,7 +411,7 @@ pub async fn update_deployment<Metadata, Discovery, Telemetry, Invocations, Tran
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Extension(version): Extension<AdminApiVersion>,
     method: Method,
-    Path(deployment): Path<String>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
     Json(payload): Json<UpdateDeploymentRequest>,
 ) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
 where
@@ -426,8 +423,6 @@ where
     {
         return Err(MetaApiError::DeprecatedPutDeployment);
     }
-    let deployment_id = resolve_deployment_id(&state.schema_registry, &deployment)?;
-
     // -- Bunch of data structures mapping back and forth
     let (overwrite, dry_run) = match &payload {
         UpdateDeploymentRequest::Http {
@@ -458,8 +453,8 @@ where
                 // No changes to do, just return 200
                 let (deployment, services) = state
                     .schema_registry
-                    .get_deployment_and_services(deployment_id)
-                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id.to_string()))?;
+                    .get_deployment_and_services(&deployment)
+                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
                 return Ok(to_detailed_deployment_response(deployment, services).into());
             }
@@ -477,8 +472,8 @@ where
             // register call would be.
             let existing_deployment = state
                 .schema_registry
-                .get_deployment(deployment_id)
-                .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id.to_string()))?;
+                .get_deployment(&deployment)
+                .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
             if let DeploymentType::Http {
                 address: existing_uri,
                 auth: Some(restate_types::deployment::HttpAuth::GoogleIdToken(existing_auth)),
@@ -519,8 +514,8 @@ where
                 // No changes to do, just return 200
                 let (deployment, services) = state
                     .schema_registry
-                    .get_deployment_and_services(deployment_id)
-                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id.to_string()))?;
+                    .get_deployment_and_services(&deployment)
+                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
                 return Ok(to_detailed_deployment_response(deployment, services).into());
             }
@@ -548,7 +543,7 @@ where
     let (deployment, services) = state
         .schema_registry
         .update_deployment(
-            deployment_id,
+            &deployment,
             schema::registry::UpdateDeploymentRequest {
                 update_deployment_address,
                 additional_headers: additional_headers.map(Into::into),
@@ -582,30 +577,18 @@ where
 )]
 pub async fn promote_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-    Path(deployment): Path<String>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
 ) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
 where
     Metadata: MetadataService,
 {
-    let deployment_id = resolve_deployment_id(&state.schema_registry, &deployment)?;
     let (deployment, services) = state
         .schema_registry
-        .promote_deployment(deployment_id)
+        .promote_deployment(&deployment)
         .await
         .inspect_err(|e| warn_it!(e))?;
 
     Ok(to_detailed_deployment_response(deployment, services).into())
-}
-
-/// Resolves the deployment path parameter, a deployment id or a deployment version id.
-#[allow(clippy::result_large_err)]
-fn resolve_deployment_id<Metadata: MetadataService, Discovery, Telemetry>(
-    schema_registry: &SchemaRegistry<Metadata, Discovery, Telemetry>,
-    deployment: &str,
-) -> Result<DeploymentId, MetaApiError> {
-    schema_registry
-        .resolve_deployment_id(deployment)
-        .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_owned()))
 }
 
 fn to_register_response(

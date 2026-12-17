@@ -253,12 +253,12 @@ pub async fn delete_deployments() {
 
     // Deleting a single unknown deployment fails.
     let err = schema_registry
-        .delete_deployment(deployment_1)
+        .delete_deployment(&deployment_1.into())
         .await
         .unwrap_err();
     assert_eq!(err.status_code(), StatusCode::NOT_FOUND);
     schema_registry
-        .delete_deployment(deployment_3)
+        .delete_deployment(&deployment_3.into())
         .await
         .unwrap();
     assert!(
