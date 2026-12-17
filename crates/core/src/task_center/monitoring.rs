@@ -90,10 +90,10 @@ fn submit_runtime_metrics(runtime: impl Into<ReString>, stats: RuntimeMetrics) {
                 .absolute(stats.worker_noop_count(idx));
             counter!("restate.tokio.worker_steal_count", &labels)
                 .absolute(stats.worker_steal_count(idx));
-            gauge!("restate.tokio.worker_total_busy_duration_seconds", &labels)
-                .set(stats.worker_total_busy_duration(idx).as_secs_f64());
         }
         // Main metrics we want in non-debug mode
+        gauge!("restate.tokio.worker_total_busy_duration_seconds", &labels)
+            .set(stats.worker_total_busy_duration(idx).as_secs_f64());
         counter!("restate.tokio.worker_poll_count", &labels).absolute(stats.worker_poll_count(idx));
         gauge!("restate.tokio.worker_mean_poll_time", &labels)
             .set(stats.worker_mean_poll_time(idx).as_secs_f64());
