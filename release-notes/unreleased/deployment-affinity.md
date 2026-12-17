@@ -9,10 +9,15 @@ to. With it, Restate runs those child invocations on the same deployment as the 
 instead of on the latest deployment of the called service. There are two policies:
 
 - `PREFERRED`: run the child on the caller's deployment if that deployment serves the called
-  handler. Otherwise, run it on the latest deployment, as today.
-- `REQUIRED`: run the child only on the caller's deployment. If that deployment was removed or
-  doesn't serve the called handler, the child fails right away with error `RT0011`, without
-  retrying. A caller waiting for its result receives that failure.
+  handler with a compatible service protocol version. Otherwise, run it on the latest deployment,
+  as today.
+- `REQUIRED`: run the child only on the caller's deployment. If that deployment doesn't serve the
+  called handler, or doesn't support a compatible service protocol version, the child fails right
+  away with error `RT0011`, without retrying. A caller waiting for its result receives that
+  failure.
+
+With either policy, if the caller's deployment was removed, the child keeps retrying until you
+kill it, like an invocation running on a removed deployment.
 
 The affinity applies to direct children only. For grandchildren to stick to the deployment as
 well, the called service must declare a deployment affinity too. A handler-level setting overrides

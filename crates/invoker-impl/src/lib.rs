@@ -2046,9 +2046,10 @@ mod tests {
             None
         }
 
-        fn get_deployment_if_has_service(
+        fn get_deployment_if_has_handler(
             &self,
             _: &DeploymentId,
+            _: impl AsRef<str>,
             _: impl AsRef<str>,
         ) -> Option<Deployment> {
             None

@@ -39,12 +39,12 @@ pub(crate) enum InvokerError {
     #[code(restate_errors::RT0011)]
     NoDeploymentForService,
     #[error(
-        "the invocation has a deployment id associated, but it was not found in the registry. This might indicate that a deployment was forcefully removed from the registry, but there are still in-flight invocations pinned to it"
+        "the invocation is pinned to, or has an affinity to, deployment {0}, but it was not found in the registry. This might indicate that the deployment was forcefully removed from the registry while invocations were still using it, or that this node didn't receive it yet"
     )]
     #[code(restate_errors::RT0011)]
     UnknownDeployment(DeploymentId),
     #[error(
-        "the caller of this invocation requires it to run on deployment {0}, but that deployment was not found in the registry, doesn't serve this handler, or doesn't support a compatible service protocol version"
+        "the caller of this invocation requires it to run on deployment {0}, but that deployment doesn't serve this handler or doesn't support a compatible service protocol version"
     )]
     #[code(restate_errors::RT0011)]
     DeploymentAffinityUnavailable(DeploymentId),

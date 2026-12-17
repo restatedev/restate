@@ -637,35 +637,49 @@ fn select_deployment<Schemas: DeploymentResolver + InvocationTargetResolver>(
     let has_changed = true;
 
     // If an affinity policy is set for this invocation, let's apply it.
-    let deployment = if let Some(affinity) = &journal_metadata.deployment_affinity {
-        match (
-            schemas.get_deployment_if_has_service(
+    if let Some(affinity) = &journal_metadata.deployment_affinity {
+        let affine = schemas
+            .get_deployment_if_has_handler(
                 &affinity.deployment_id,
                 invocation_target.service_name(),
-            ),
-            affinity.policy,
-        ) {
-            (d @ Some(_), _) => d,
-            (_, DeploymentAffinityPolicy::Required) => {
+                invocation_target.handler_name(),
+            )
+            .and_then(|deployment| {
+                let protocol_version = ServiceProtocolVersion::pick(
+                    &deployment.supported_protocol_versions,
+                    allow_protocol_v8,
+                )?;
+                Some((deployment, protocol_version))
+            });
+
+        match (affine, affinity.policy) {
+            (Some((deployment, protocol_version)), _) => {
+                return Ok((deployment, protocol_version, has_changed));
+            }
+            // This node might not know the deployment yet because of metadata propagation,
+            // so fail with an error the invoker retries.
+            (None, _) if schemas.get_deployment(&affinity.deployment_id).is_none() => {
+                return Err(InvokerError::UnknownDeployment(affinity.deployment_id));
+            }
+            // Deployments are immutable: if a known deployment can't run this invocation now,
+            // it never will, so the policy decides.
+            (None, DeploymentAffinityPolicy::Required) => {
                 return Err(InvokerError::DeploymentAffinityUnavailable(
                     affinity.deployment_id,
                 ));
             }
-            (_, DeploymentAffinityPolicy::Preferred) => {
+            (None, DeploymentAffinityPolicy::Preferred) => {
                 debug!(
                     "Cannot run on the preferred deployment {}, falling back to the latest deployment",
                     affinity.deployment_id
                 );
-                None
             }
         }
-    } else {
-        None
-    };
+    }
 
     // In all other cases, simply resolve latest deployment
-    let deployment = deployment
-        .or_else(|| schemas.resolve_latest_deployment_for_service(invocation_target.service_name()))
+    let deployment = schemas
+        .resolve_latest_deployment_for_service(invocation_target.service_name())
         .ok_or(InvokerError::NoDeploymentForService)?;
 
     // Let's make sure the chosen deployment supports the service protocol version we need
@@ -1026,9 +1040,10 @@ mod tests {
             self.registry.get_deployment(deployment_id)
         }
 
-        fn get_deployment_if_has_service(
+        fn get_deployment_if_has_handler(
             &self,
             deployment_id: &DeploymentId,
+            _: impl AsRef<str>,
             _: impl AsRef<str>,
         ) -> Option<Deployment> {
             self.served
@@ -1103,7 +1118,14 @@ mod tests {
     fn schemas(
         affinity_deployment_serves_target: bool,
     ) -> (MockSchemas, DeploymentId, DeploymentId) {
-        let (latest, affine) = (deployment(), deployment());
+        schemas_with_affine(deployment(), affinity_deployment_serves_target)
+    }
+
+    fn schemas_with_affine(
+        affine: Deployment,
+        affinity_deployment_serves_target: bool,
+    ) -> (MockSchemas, DeploymentId, DeploymentId) {
+        let latest = deployment();
         let (latest_id, affine_id) = (latest.id, affine.id);
 
         let mut registry = MockDeploymentMetadataRegistry::default();
@@ -1170,7 +1192,53 @@ mod tests {
     }
 
     #[test]
-    fn required_affinity_fails_when_deployment_unavailable() {
+    fn preferred_affinity_falls_back_when_protocol_version_unsupported() {
+        let mut affine = deployment();
+        affine.supported_protocol_versions = 1..=1;
+        let (schemas, latest_id, affine_id) = schemas_with_affine(affine, true);
+        let affinity = DeploymentAffinity {
+            deployment_id: affine_id,
+            policy: DeploymentAffinityPolicy::Preferred,
+        };
+
+        assert_that!(
+            selected_deployment(&schemas, &journal_metadata(None, Some(affinity))),
+            ok(eq(latest_id))
+        );
+    }
+
+    #[test]
+    fn preferred_affinity_retries_when_deployment_unknown() {
+        let (schemas, _, _) = schemas(true);
+        let unknown_id = DeploymentId::new();
+        let affinity = DeploymentAffinity {
+            deployment_id: unknown_id,
+            policy: DeploymentAffinityPolicy::Preferred,
+        };
+
+        assert_that!(
+            selected_deployment(&schemas, &journal_metadata(None, Some(affinity))),
+            err(pat!(InvokerError::UnknownDeployment(eq(unknown_id))))
+        );
+    }
+
+    #[test]
+    fn required_affinity_retries_when_deployment_unknown() {
+        let (schemas, _, _) = schemas(true);
+        let unknown_id = DeploymentId::new();
+        let affinity = DeploymentAffinity {
+            deployment_id: unknown_id,
+            policy: DeploymentAffinityPolicy::Required,
+        };
+
+        assert_that!(
+            selected_deployment(&schemas, &journal_metadata(None, Some(affinity))),
+            err(pat!(InvokerError::UnknownDeployment(eq(unknown_id))))
+        );
+    }
+
+    #[test]
+    fn required_affinity_fails_when_deployment_does_not_serve_handler() {
         let (schemas, _, affine_id) = schemas(false);
         let affinity = DeploymentAffinity {
             deployment_id: affine_id,
