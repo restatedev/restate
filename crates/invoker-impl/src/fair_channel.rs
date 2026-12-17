@@ -24,9 +24,7 @@ use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker, ready};
-
-use tokio::task::coop;
+use std::task::{Context, Poll, Waker};
 
 /// What a message counts for against its queue's capacity, roughly its size in bytes.
 pub(crate) trait Weight {
@@ -84,14 +82,10 @@ impl<T: Weight> Receiver<T> {
 
     /// Polls for the next message, round-robin across the senders.
     pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<T> {
-        // Like tokio's channels, consume task budget so that draining many queued messages
-        // yields to the other tasks on this thread.
-        let coop = ready!(coop::poll_proceed(cx));
         let Some(queue) = self.ready.queues.borrow_mut().pop_front() else {
             register(&self.ready.waker, cx.waker());
             return Poll::Pending;
         };
-        coop.made_progress();
         let (message, remaining) = {
             let mut messages = queue.messages.borrow_mut();
             let message = messages.pop_front().expect("ready queues aren't empty");
