@@ -203,7 +203,8 @@ pub enum RegisterDeploymentRequest {
         /// # Deployment version id
         ///
         /// User provided version id of this deployment. It must be unique across deployments,
-        /// 1 to 256 ASCII alphanumeric characters or `.`, `_`, `+`, `-`, and must not start with `dp_`.
+        /// 1 to 256 ASCII letters, digits, `.`, `_` or `-`, with at least one letter or digit, and
+        /// must not start with `dp_`.
         ///
         /// The version id can be used wherever a deployment id is accepted, and in the
         /// `x-restate-deployment-version` ingress header to send requests to this deployment.
@@ -288,7 +289,8 @@ pub enum RegisterDeploymentRequest {
         /// # Deployment version id
         ///
         /// User provided version id of this deployment. It must be unique across deployments,
-        /// 1 to 256 ASCII alphanumeric characters or `.`, `_`, `+`, `-`, and must not start with `dp_`.
+        /// 1 to 256 ASCII letters, digits, `.`, `_` or `-`, with at least one letter or digit, and
+        /// must not start with `dp_`.
         ///
         /// The version id can be used wherever a deployment id is accepted, and in the
         /// `x-restate-deployment-version` ingress header to send requests to this deployment.

@@ -257,13 +257,19 @@ pub const DEPLOYMENT_ID_PREFIX: &str = "dp_";
 pub const MAX_DEPLOYMENT_VERSION_ID_LEN: usize = 256;
 
 /// Checks a user provided deployment version id: 1 to [`MAX_DEPLOYMENT_VERSION_ID_LEN`] ASCII
-/// alphanumeric characters or `.`, `_`, `+`, `-`, not starting with [`DEPLOYMENT_ID_PREFIX`].
+/// letters, digits, `.`, `_` or `-`, with at least one letter or digit, not starting with
+/// [`DEPLOYMENT_ID_PREFIX`].
+///
+/// These are URL unreserved characters, so a version id is the same in a URL path or query
+/// without escaping. Requiring a letter or digit excludes `.` and `..`, which clients drop from
+/// URL paths.
 pub fn is_valid_deployment_version_id(version_id: &str) -> bool {
     (1..=MAX_DEPLOYMENT_VERSION_ID_LEN).contains(&version_id.len())
         && !version_id.starts_with(DEPLOYMENT_ID_PREFIX)
         && version_id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && version_id.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 /// A deployment, by deployment id or by deployment version id. Parsing tells them apart by the
@@ -282,8 +288,8 @@ pub enum InvalidDeploymentIdOrVersionId {
     #[error("invalid deployment id: {0}")]
     Id(#[from] IdDecodeError),
     #[error(
-        "invalid deployment version id '{0}': it must be 1 to {max} ASCII alphanumeric characters \
-         or '.', '_', '+', '-'",
+        "invalid deployment version id '{0}': it must be 1 to {max} ASCII letters, digits, '.', '_' \
+         or '-', with at least one letter or digit",
         max = MAX_DEPLOYMENT_VERSION_ID_LEN
     )]
     VersionId(String),
@@ -528,6 +534,19 @@ mod deployment_id_or_version_id_tests {
     fn invalid_version_id_is_rejected() {
         assert_that!(
             "greeter v1".parse::<DeploymentIdOrVersionId>(),
+            err(anything())
+        );
+    }
+
+    #[test]
+    fn dot_segment_version_id_is_rejected() {
+        assert_that!("..".parse::<DeploymentIdOrVersionId>(), err(anything()));
+    }
+
+    #[test]
+    fn version_id_that_is_not_url_safe_is_rejected() {
+        assert_that!(
+            "greeter+build1".parse::<DeploymentIdOrVersionId>(),
             err(anything())
         );
     }

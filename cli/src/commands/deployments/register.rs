@@ -325,8 +325,8 @@ fn parse_version_id(version_id: &str) -> Result<String, String> {
         Ok(version_id.to_owned())
     } else {
         Err(format!(
-            "must be 1 to {MAX_DEPLOYMENT_VERSION_ID_LEN} letters, digits, '.', '_', '+' or '-', \
-             and must not start with '{DEPLOYMENT_ID_PREFIX}'"
+            "must be 1 to {MAX_DEPLOYMENT_VERSION_ID_LEN} letters, digits, '.', '_' or '-', with at \
+             least one letter or digit, and must not start with '{DEPLOYMENT_ID_PREFIX}'"
         ))
     }
 }

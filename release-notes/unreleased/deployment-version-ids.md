@@ -24,11 +24,12 @@ you can:
   `remove` and `promote`, and in the admin API's `/deployments/{deployment}` routes.
   `restate deployments list` shows a `version_id` column.
 
-A version id has 1 to 256 characters: letters, digits, `.`, `_`, `+` and `-`. It can't start with
-`dp_`, which deployment ids start with. It must be unique: registering a version id that another
-deployment has fails, even with `--force`; remove the other deployment first to reuse it.
-Registering an already registered endpoint with a different version id fails unless you use
-`--force`, which also changes its version id.
+A version id has 1 to 256 characters: letters, digits, `.`, `_` and `-`, with at least one letter
+or digit, so it can be used in URLs as is. It can't start with `dp_`, which deployment ids start
+with. It must be unique: registering a version id that another deployment has fails, even with
+`--force`; remove the other deployment first to reuse it. Registering an already registered
+endpoint with a different version id fails unless you use `--force`, which also changes its version
+id.
 
 ### Why This Matters
 
@@ -38,8 +39,7 @@ register it, try it with real requests, make it the latest, and roll back if som
 
 ### Impact on Users
 
-- Nothing changes unless you set a version id or use `--no-latest`: registering a deployment still
-  makes it the latest for its services.
+- Registering a deployment without `--no-latest` still makes it the latest for its services.
 - The `restate` CLI refuses `--version-id`, `--no-latest` and `promote` against servers that don't
   support them (admin API older than v6).
 

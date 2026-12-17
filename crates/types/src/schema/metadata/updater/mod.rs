@@ -230,7 +230,7 @@ pub(in crate::schema) enum DeploymentError {
     #[code(restate_errors::META0016)]
     DifferentSupportedProtocolVersions(RangeInclusive<i32>, RangeInclusive<i32>),
     #[error(
-        "invalid deployment version id '{0}': it must be 1 to {max} ASCII alphanumeric characters or '.', '_', '+', '-', and must not start with '{prefix}'",
+        "invalid deployment version id '{0}': it must be 1 to {max} ASCII letters, digits, '.', '_' or '-', with at least one letter or digit, and must not start with '{prefix}'",
         max = MAX_DEPLOYMENT_VERSION_ID_LEN,
         prefix = DEPLOYMENT_ID_PREFIX
     )]
