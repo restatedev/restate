@@ -451,28 +451,13 @@ impl SchemaUpdater {
             .collect::<Result<HashMap<_, _>, _>>()?;
 
         // Did we find an existing deployment with a conflicting endpoint url?
+        // The registry checks the same deployment before discovery.
         let existing_deployment = self
             .schema
-            .deployments
-            .iter()
-            .filter(|(_, deployment)| {
-                deployment
-                    .semantic_eq_with_address_and_headers(&deployment_address, &additional_headers)
-            })
-            // There are few situations where we might have multiple deployments for the same endpoint:
-            // * If there is some different configuration of the Configuration.admin.deployment_routing_headers between nodes,
-            //   and some registration was previously accepted.
-            // * If update_deployment was used on at least one deployment, pointing to the same address of another deployment,
-            //   resulting in having two deployments pointing at the same address.
-            //
-            // We pick max_by created_at, because with force the user wants to override the last deployment version, and not old ones.
-            .max_by(|(_, x), (_, y)| x.created_at.cmp(&y.created_at));
+            .deployment_at(&deployment_address, &additional_headers);
 
-        let (deployment_id, version_id) = if let Some((
-            existing_deployment_id,
-            existing_deployment,
-        )) = existing_deployment
-        {
+        let (deployment_id, version_id) = if let Some(existing_deployment) = existing_deployment {
+            let existing_deployment_id = &existing_deployment.id;
             let existing_version_id = &existing_deployment.version_id;
             if overwrite == Overwrite::No
                 && let Some(requested) = &version_id

@@ -213,6 +213,30 @@ impl Schema {
         self.unindexed.bilrost_encoded = enabled;
     }
 
+    /// The deployment registered at the given endpoint. There are few situations where there can
+    /// be several:
+    /// * If there is some different configuration of the Configuration.admin.deployment_routing_headers between nodes,
+    ///   and some registration was previously accepted.
+    /// * If update_deployment was used on at least one deployment, pointing to the same address of another deployment,
+    ///   resulting in having two deployments pointing at the same address.
+    ///
+    /// We pick the newest one, because with force the user wants to override the last deployment
+    /// version, and not old ones. The deployment id breaks ties, so that every node picks the same.
+    fn deployment_at(
+        &self,
+        deployment_address: &DeploymentAddress,
+        additional_headers: &Headers,
+    ) -> Option<&Deployment> {
+        self.unindexed
+            .deployments
+            .values()
+            .filter(|deployment| {
+                deployment
+                    .semantic_eq_with_address_and_headers(deployment_address, additional_headers)
+            })
+            .max_by(|x, y| x.created_at.cmp(&y.created_at).then(x.id.cmp(&y.id)))
+    }
+
     /// Rebuilds the derived indexes. Must be called after every change to `unindexed`.
     fn rebuild_indexes(&mut self) {
         let deployments = &self.unindexed.deployments;
@@ -1029,19 +1053,15 @@ impl DeploymentResolver for Schema {
         deployment_address: &DeploymentAddress,
         additional_headers: &Headers,
     ) -> Option<(deployment::Deployment, Vec<service::ServiceMetadata>)> {
-        self.deployments
-            .iter()
-            .find(|(_, d)| {
-                d.semantic_eq_with_address_and_headers(deployment_address, additional_headers)
-            })
-            .map(|(dp_id, dp)| {
+        self.deployment_at(deployment_address, additional_headers)
+            .map(|dp| {
                 (
                     dp.to_deployment(),
                     dp.services
                         .values()
                         .map(|s| {
                             s.to_service_metadata(
-                                *dp_id,
+                                dp.id,
                                 dp.ty.as_ref().map(|ty| ty.protocol_type()),
                             )
                         })

@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use codederror::{BoxedCodedError, CodedError};
 use http::{StatusCode, Uri};
 use itertools::Itertools;
+use parking_lot::Mutex;
 use tracing::subscriber::NoSubscriber;
 
 use crate::deployment;
@@ -640,20 +641,20 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         &self,
         deployment: &DeploymentIdOrVersionId,
     ) -> Result<(), SchemaRegistryError> {
-        let not_found = || -> SchemaRegistryError {
-            SchemaError::NotFound(format!("deployment '{deployment}'")).into()
-        };
-        let deployment_id = self
-            .metadata_service
-            .get()
-            .resolve_deployment_id(deployment)
-            .ok_or_else(not_found)?;
-        let result = self.delete_deployments([deployment_id]).await?;
-        if result.not_found.is_empty() {
-            Ok(())
-        } else {
-            Err(not_found())
-        }
+        self.metadata_service
+            .update(|schema| {
+                // Resolved in the schema being updated, as this node's copy can be older.
+                let deployment_id = schema
+                    .resolve_deployment_id(deployment)
+                    .ok_or_else(|| SchemaError::NotFound(format!("deployment '{deployment}'")))?;
+                SchemaUpdater::update_and_return(schema, |updater| {
+                    updater.remove_deployments([deployment_id]);
+                    Ok::<_, SchemaError>(())
+                })
+                .map_err(Into::into)
+            })
+            .await?;
+        Ok(())
     }
 
     /// Deletes the given deployments with a single schema update (one schema version bump).
@@ -707,17 +708,16 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         let not_found = || -> SchemaRegistryError {
             SchemaError::NotFound(format!("deployment '{deployment}'")).into()
         };
-        let deployment_id = self
-            .metadata_service
-            .get()
-            .resolve_deployment_id(deployment)
-            .ok_or_else(not_found)?;
 
         if !apply_mode.should_apply() {
             // --- Dry run
+            let schema = self.metadata_service.get().clone();
+            let deployment_id = schema
+                .resolve_deployment_id(deployment)
+                .ok_or_else(not_found)?;
             // Suppress logging output in case of a dry run
             let schema = tracing::subscriber::with_default(NoSubscriber::new(), || {
-                SchemaUpdater::update(self.metadata_service.get().clone(), |updater| {
+                SchemaUpdater::update(schema, |updater| {
                     updater.promote_deployment(deployment_id).map(|_| ())
                 })
             })?;
@@ -726,32 +726,33 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
                 .ok_or_else(not_found);
         }
 
-        // Set when the deployment already is the latest, to tell that case apart from a failed update.
-        let unchanged = AtomicBool::new(false);
+        // Set when the deployment already is the latest, as the update is then aborted.
+        let unchanged = Mutex::new(None);
         let result = self
             .metadata_service
             .update(|schema| {
-                SchemaUpdater::update_and_return(schema, |updater| {
-                    if !updater.promote_deployment(deployment_id)? {
-                        unchanged.store(true, Ordering::Relaxed);
-                        // Abort the update, so that the unchanged schema isn't written.
-                        return Err(SchemaError::NotFound("changes".to_owned()));
-                    }
-                    Ok(())
-                })
-                .map_err(Into::into)
+                // Resolved in the schema being updated, as this node's copy can be older.
+                let deployment_id = schema
+                    .resolve_deployment_id(deployment)
+                    .ok_or_else(not_found)?;
+                let (changed, schema) = SchemaUpdater::update_and_return(schema, |updater| {
+                    updater.promote_deployment(deployment_id)
+                })?;
+                if !changed {
+                    *unchanged.lock() = schema.get_deployment_and_services(&deployment_id);
+                    // Abort the update, so that the unchanged schema isn't written.
+                    return Err(not_found());
+                }
+                Ok((deployment_id, schema))
             })
             .await;
 
-        let deployment_and_services = match result {
-            Ok((_, schema)) => schema.get_deployment_and_services(&deployment_id),
-            Err(_) if unchanged.load(Ordering::Relaxed) => self
-                .metadata_service
-                .get()
-                .get_deployment_and_services(&deployment_id),
-            Err(err) => return Err(err),
-        };
-        deployment_and_services.ok_or_else(not_found)
+        match result {
+            Ok((deployment_id, schema)) => schema
+                .get_deployment_and_services(&deployment_id)
+                .ok_or_else(not_found),
+            Err(err) => unchanged.into_inner().ok_or(err),
+        }
     }
 
     pub async fn modify_service(
