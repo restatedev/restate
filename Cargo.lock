@@ -8917,7 +8917,7 @@ dependencies = [
 
 [[package]]
 name = "restate-service-protocol-explicit-recovery"
-version = "1.8.2-rc.3"
+version = "1.8.2"
 dependencies = [
  "bytes",
  "bytes-utils",
@@ -9422,8 +9422,8 @@ dependencies = [
 
 [[package]]
 name = "restate-web-ui"
-version = "1.1.18"
-source = "git+https://github.com/restatedev/restate-web-ui-crate?tag=v1.1.18#e4eaf5af5f96555249e6368a3070174d27e2d444"
+version = "1.1.9"
+source = "git+https://github.com/restatedev/restate-web-ui-crate?branch=session-objects-protocol#88c455c4cfb3286bffe3e69dda6c637a9bddf8f2"
 
 [[package]]
 name = "restate-worker"
