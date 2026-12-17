@@ -27,7 +27,7 @@ use restate_cli_util::CliContext;
 use restate_cli_util::ui::console::Styled;
 use restate_cli_util::ui::stylesheet::Style;
 use restate_cli_util::{c_eprintln, c_error, c_indent_table, c_indentln};
-use restate_types::identifiers::LambdaARN;
+use restate_types::identifiers::{DeploymentId, LambdaARN};
 use restate_types::schema::deployment::{
     DEPLOYMENT_ID_PREFIX, MAX_DEPLOYMENT_VERSION_ID_LEN, is_valid_deployment_version_id,
 };
@@ -669,6 +669,17 @@ async fn register(
         None
     };
 
+    let kept_latest = if discover_opts.no_latest {
+        services_keeping_latest(
+            &client,
+            &dry_run_response,
+            existing_deployment.as_ref().map(|existing| existing.id()),
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
     let mut f = Formatter::new();
     if let Some(ref existing_deployment) = existing_deployment {
         f.warning(&format!(
@@ -687,7 +698,7 @@ async fn register(
         &client,
         dry_run_response,
         existing_deployment,
-        !discover_opts.no_latest,
+        &kept_latest,
     )
     .await?;
     f.confirm(
@@ -716,14 +727,44 @@ async fn register(
         .await?;
 
     progress.finish_and_clear();
-    print_registration_result(f, registration_result, !discover_opts.no_latest)
+    print_registration_result(f, registration_result, &kept_latest)
+}
+
+/// With `--no-latest`, the services of the deployment that keep their current latest deployment:
+/// those another deployment is the latest for. The deployment becomes the latest for the others,
+/// as only it serves them. `overwritten` is the deployment that `--force` overwrites, if any.
+async fn services_keeping_latest(
+    client: &AdminClient,
+    dry_run_response: &RegisterDeploymentResponse,
+    overwritten: Option<DeploymentId>,
+) -> Result<Vec<String>> {
+    let services = client
+        .get_services()
+        .await?
+        .into_body()
+        .await
+        .context("Failed to get the latest deployment of the services")?
+        .services;
+    let mut kept_latest: Vec<String> = services
+        .into_iter()
+        .filter(|latest| {
+            Some(latest.deployment_id) != overwritten
+                && dry_run_response
+                    .services
+                    .iter()
+                    .any(|service| service.name == latest.name)
+        })
+        .map(|latest| latest.name)
+        .collect();
+    kept_latest.sort_unstable();
+    Ok(kept_latest)
 }
 
 /// Print the outcome of a successful registration, pointing at read-only follow-ups.
 fn print_registration_result(
     mut f: Formatter,
     result: RegisterDeploymentResponse,
-    latest: bool,
+    kept_latest: &[String],
 ) -> Result<()> {
     f.detail(
         "deployment",
@@ -741,7 +782,7 @@ fn print_registration_result(
                         Field::styled(version_id, Style::Info)
                     }),
             ),
-            ("latest", latest_field(latest)),
+            ("latest", latest_field(kept_latest)),
         ],
     );
     let rows: Vec<Vec<Field>> = result
@@ -768,7 +809,7 @@ fn print_registration_result(
         "see the registered deployment's details",
         IncludeFormatting::Yes,
     );
-    if !latest {
+    if !kept_latest.is_empty() {
         f.next_step(
             &format!(
                 "restate deployments promote {}",
@@ -789,15 +830,18 @@ fn print_registration_result(
     f.finish()
 }
 
-/// Whether the deployment is, or becomes, the latest deployment of its services. Human output
+/// Whether the deployment is, or becomes, the latest deployment of all its services. Human output
 /// only mentions it when it doesn't, as that's the exception.
-fn latest_field(latest: bool) -> Field {
-    if latest {
+fn latest_field(kept_latest: &[String]) -> Field {
+    if kept_latest.is_empty() {
         Field::json_only(true)
     } else {
         Field::with_display(
             false,
-            "no, new invocations keep going to the current latest deployment",
+            format!(
+                "not for {}: new invocations keep going to the current latest deployment",
+                kept_latest.join(", ")
+            ),
         )
     }
 }
@@ -806,7 +850,14 @@ fn latest_field(latest: bool) -> Field {
 const VERSION_ID_CONFLICT_CODE: &str = "META0019";
 
 /// Columns of the `changes` plan table (one row per affected service).
-const CHANGE_HEADERS: [&str; 5] = ["service", "change", "revision", "service_type", "handlers"];
+const CHANGE_HEADERS: [&str; 6] = [
+    "service",
+    "change",
+    "revision",
+    "service_type",
+    "handlers",
+    "latest",
+];
 
 /// Why re-registering an already registered endpoint changes nothing.
 const ALREADY_REGISTERED_NOTE: &str = "This endpoint is already registered and registration is \
@@ -829,7 +880,7 @@ async fn print_registration_changes(
     client: &AdminClient,
     dry_run_result: RegisterDeploymentResponse,
     existing_deployment: Option<DetailedDeploymentResponse>,
-    latest: bool,
+    kept_latest: &[String],
 ) -> Result<()> {
     let discovered_service_names = dry_run_result
         .services
@@ -855,9 +906,12 @@ async fn print_registration_changes(
                 Field::styled(version_id, Style::Info)
             }),
     ));
-    deployment_rows.push(("latest", latest_field(latest)));
+    deployment_rows.push(("latest", latest_field(kept_latest)));
     // Human output has nothing to show for a plain registration.
-    if CliContext::get().json_output() || dry_run_result.version_id.is_some() || !latest {
+    if CliContext::get().json_output()
+        || dry_run_result.version_id.is_some()
+        || !kept_latest.is_empty()
+    {
         f.detail("deployment", &deployment_rows);
     }
 
@@ -876,6 +930,7 @@ async fn print_registration_changes(
                     Field::new(svc.revision),
                     Field::new(service_type_machine(&svc.ty)),
                     Field::new(handlers),
+                    Field::new(!kept_latest.contains(&svc.name)),
                 ]
             })
             .collect();
@@ -889,6 +944,7 @@ async fn print_registration_changes(
                         vec![
                             Field::new(svc.name),
                             Field::new("remove"),
+                            Field::new(Value::Null),
                             Field::new(Value::Null),
                             Field::new(Value::Null),
                             Field::new(Value::Null),
