@@ -60,10 +60,12 @@ pub trait AdminClientInterface {
         id: &str,
         force: bool,
     ) -> impl Future<Output = reqwest::Result<Envelope<()>>> + Send + 'static;
-    /// Makes the deployment, by id or version id, the latest for its services.
+    /// Makes the deployment, by id or version id, the latest for its services. With `dry_run`, only
+    /// checks that it could.
     fn promote_deployment(
         &self,
         id_or_version_id: &str,
+        dry_run: bool,
     ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static;
     fn bulk_remove_deployments(
         &self,
@@ -261,10 +263,15 @@ impl AdminClientInterface for AdminClient {
     fn promote_deployment(
         &self,
         id_or_version_id: &str,
+        dry_run: bool,
     ) -> impl Future<Output = reqwest::Result<Envelope<DetailedDeploymentResponse>>> + Send + 'static
     {
         let url = self.versioned_url(["deployments", id_or_version_id, "promote"]);
-        self.run(reqwest::Method::POST, url)
+        self.run_with_body(
+            reqwest::Method::POST,
+            url,
+            PromoteDeploymentRequest { dry_run },
+        )
     }
 
     fn bulk_remove_deployments(

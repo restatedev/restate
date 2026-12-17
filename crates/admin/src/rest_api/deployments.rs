@@ -570,21 +570,28 @@ where
     params(
         ("deployment" = String, Path, description = "Deployment id or deployment version id"),
     ),
+    request_body = Option<PromoteDeploymentRequest>,
     responses(
-        (status = 200, description = "The deployment is the latest for all the services it serves", body = DetailedDeploymentResponse),
+        (status = 200, description = "The deployment is the latest for all the services it serves, or would be with `dry_run`", body = DetailedDeploymentResponse),
         MetaApiError
     )
 )]
 pub async fn promote_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Path(deployment): Path<DeploymentIdOrVersionId>,
+    payload: Option<Json<PromoteDeploymentRequest>>,
 ) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
 where
     Metadata: MetadataService,
 {
+    let apply_mode = if payload.is_some_and(|Json(request)| request.dry_run) {
+        ApplyMode::DryRun
+    } else {
+        ApplyMode::Apply
+    };
     let (deployment, services) = state
         .schema_registry
-        .promote_deployment(&deployment)
+        .promote_deployment(&deployment, apply_mode)
         .await
         .inspect_err(|e| warn_it!(e))?;
 

@@ -59,8 +59,9 @@ pub async fn run_promote(State(env): State<CliEnv>, opts: &Promote) -> Result<()
         .into());
     }
 
+    // The server's dry run checks that the deployment can be promoted, and returns it.
     let deployment = client
-        .get_deployment(&opts.deployment)
+        .promote_deployment(&opts.deployment, true)
         .await?
         .into_body()
         .await?;
@@ -113,7 +114,7 @@ pub async fn run_promote(State(env): State<CliEnv>, opts: &Promote) -> Result<()
     )?;
 
     client
-        .promote_deployment(&opts.deployment)
+        .promote_deployment(&opts.deployment, false)
         .await?
         .into_body()
         .await?;

@@ -940,6 +940,20 @@ pub enum UpdateDeploymentRequest {
     },
 }
 
+/// Promote deployment request. The body is optional: without it, the deployment is promoted.
+///
+/// Available since Admin API V6.
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PromoteDeploymentRequest {
+    /// # Dry-run mode
+    ///
+    /// If `true`, the deployment is not promoted. This is useful to check that the promotion
+    /// would succeed before doing it.
+    #[serde(default = "restate_serde_util::default::bool::<false>")]
+    pub dry_run: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -697,10 +697,12 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         }
     }
 
-    /// Makes the deployment the latest for all the services it serves.
+    /// Makes the deployment the latest for all the services it serves. A dry run only checks that
+    /// it could.
     pub async fn promote_deployment(
         &self,
         deployment: &DeploymentIdOrVersionId,
+        apply_mode: ApplyMode,
     ) -> Result<(Deployment, Vec<ServiceMetadata>), SchemaRegistryError> {
         let not_found = || -> SchemaRegistryError {
             SchemaError::NotFound(format!("deployment '{deployment}'")).into()
@@ -710,6 +712,20 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
             .get()
             .resolve_deployment_id(deployment)
             .ok_or_else(not_found)?;
+
+        if !apply_mode.should_apply() {
+            // --- Dry run
+            // Suppress logging output in case of a dry run
+            let schema = tracing::subscriber::with_default(NoSubscriber::new(), || {
+                SchemaUpdater::update(self.metadata_service.get().clone(), |updater| {
+                    updater.promote_deployment(deployment_id).map(|_| ())
+                })
+            })?;
+            return schema
+                .get_deployment_and_services(&deployment_id)
+                .ok_or_else(not_found);
+        }
+
         // Set when the deployment already is the latest, to tell that case apart from a failed update.
         let unchanged = AtomicBool::new(false);
         let result = self
