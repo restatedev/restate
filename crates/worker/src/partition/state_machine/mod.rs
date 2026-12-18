@@ -81,7 +81,7 @@ use restate_types::identifiers::{
     AwakeableIdentifier, BaseEntryId, EntryIndex, ExternalSignalIdentifier, InvocationId,
     InvocationUuid, PartitionProcessorRpcRequestId, ServiceId, StateMutationId,
 };
-use restate_types::identifiers::{DeploymentId, PartitionKey, WithPartitionKey};
+use restate_types::identifiers::{DeploymentId, PartitionId, PartitionKey, WithPartitionKey};
 use restate_types::invocation::client::{
     CancelInvocationResponse, InvocationOutput, InvocationOutputResponse, KillInvocationResponse,
     PauseInvocationResponse, PurgeInvocationResponse, ResumeInvocationResponse,
@@ -221,12 +221,13 @@ pub struct LeaderContext {
 
 impl LeaderContext {
     pub fn new(
+        partition_id: PartitionId,
         quantized_action_size: Option<NonZeroUsize>,
         hot_key_threshold: Option<NonZeroU64>,
     ) -> Self {
         Self {
             quantized_action_size,
-            hot_keys: Box::new(HotKeyTracker::new(hot_key_threshold)),
+            hot_keys: Box::new(HotKeyTracker::new(partition_id, hot_key_threshold)),
         }
     }
 

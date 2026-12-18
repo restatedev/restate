@@ -21,7 +21,7 @@ use rand::rngs::SmallRng;
 use smallvec::SmallVec;
 use tokio::time::Instant;
 
-use restate_types::identifiers::PartitionKey;
+use restate_types::identifiers::{PartitionId, PartitionKey};
 use restate_types::invocation::InvocationTarget;
 use restate_types::time::MillisSinceEpoch;
 use restate_util_string::ReString;
@@ -68,6 +68,7 @@ const MIN_PARTITION_KEY_SHARE: f64 = 0.01;
 /// Invocations of services without key or scope only count towards the partition's actions.
 #[derive(Debug)]
 pub(super) struct HotKeyTracker {
+    partition_id: PartitionId,
     /// The hot partition keys of a window are counted if set.
     threshold: Option<NonZeroU64>,
     /// Actions of the current window, across all partition keys.
@@ -106,8 +107,9 @@ struct Slot {
 }
 
 impl HotKeyTracker {
-    pub(super) fn new(threshold: Option<NonZeroU64>) -> Self {
+    pub(super) fn new(partition_id: PartitionId, threshold: Option<NonZeroU64>) -> Self {
         Self {
+            partition_id,
             threshold,
             partition_actions: 0,
             slots: IndexMap::with_capacity_and_hasher(CAPACITY, RandomState::new()),
@@ -255,6 +257,7 @@ impl HotKeyTracker {
             };
             entries.extend(std::mem::take(&mut slot.targets).into_iter().map(|target| {
                 MostActiveTargetEntry {
+                    partition_id: self.partition_id,
                     partition_key,
                     partition_key_actions,
                     partition_actions: self.partition_actions,
@@ -401,7 +404,7 @@ mod tests {
 
     #[test]
     fn counts_partition_keys_reaching_threshold_per_window() {
-        let mut tracker = HotKeyTracker::new(NonZeroU64::new(10));
+        let mut tracker = HotKeyTracker::new(PartitionId::MIN, NonZeroU64::new(10));
         let start = tracker.window_started_at;
         let start_ms = tracker.window_started_at_ms;
         let rotate = |tracker: &mut HotKeyTracker, elapsed: Duration| {
@@ -432,6 +435,7 @@ mod tests {
         let entry =
             |partition_key, partition_key_actions, target: &InvocationTarget, num_actions| {
                 MostActiveTargetEntry {
+                    partition_id: PartitionId::MIN,
                     partition_key,
                     partition_key_actions,
                     partition_actions: 44,
@@ -525,7 +529,7 @@ mod tests {
 
     #[test]
     fn full_tracker_admits_through_the_filter_and_reports_only_guaranteed_counts() {
-        let mut tracker = HotKeyTracker::new(NonZeroU64::new(100));
+        let mut tracker = HotKeyTracker::new(PartitionId::MIN, NonZeroU64::new(100));
         let start = tracker.window_started_at;
         let hot = PartitionKey::MAX;
         let newcomer = PartitionKey::MAX - 1;

@@ -21,6 +21,10 @@ pub(super) fn append_most_active_target_row(
 
     row.partition_key(entry.partition_key);
 
+    if row.is_partition_id_defined() {
+        row.partition_id(entry.partition_id.into());
+    }
+
     if row.is_scope_defined()
         && let Some(scope) = &entry.scope
     {
