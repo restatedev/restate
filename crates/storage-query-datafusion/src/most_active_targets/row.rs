@@ -44,9 +44,6 @@ pub(super) fn append_most_active_target_row(
     if row.is_partition_action_share_defined() {
         row.partition_action_share(entry.partition_action_share());
     }
-    if row.is_partition_key_action_share_defined() {
-        row.partition_key_action_share(entry.partition_key_action_share());
-    }
     if row.is_window_start_defined() {
         row.window_start(entry.window_start.as_u64() as i64);
     }

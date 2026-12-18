@@ -38,7 +38,7 @@ define_table!(
     num_actions: DataType::UInt64,
 
     /// The share of the partition's actions within the window that the partition key received,
-    /// from 0 to 1. Approximate, see the table description.
+    /// from 0 to 1, rounded down to 4 decimal places. Approximate, see the table description.
     partition_action_share: DataType::Float64,
 
     /// Start of the window.
