@@ -82,11 +82,13 @@ fn append_row(builder: &mut MostActiveTargetsBatchBuilder, entry: &MostActiveTar
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::datatypes::SchemaRef;
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::common::DFSchema;
-    use datafusion::prelude::{SessionContext, col, lit};
+    use datafusion::prelude::{Expr, SessionContext, col, lit};
     use futures::TryStreamExt;
 
+    use restate_storage_query_api::tables::most_active_partition_keys::MostActivePartitionKeys;
     use restate_types::Scope;
     use restate_types::identifiers::PartitionId;
     use restate_types::invocation::InvocationTarget;
@@ -96,32 +98,42 @@ mod tests {
 
     use crate::access::PrimaryRead;
     use crate::table_providers::{PartitionReadContext, ReadMetrics};
+    use crate::tables::most_active_partition_keys::SysMostActivePartitionKeysTable;
 
     use super::*;
 
     #[restate_core::test]
     async fn captured_most_active_targets_route_and_materialize_by_partition_key() {
         let scope = Scope::try_non_interned("tenant").unwrap();
+        // The leader sorts the rows by partition key, then by descending actions.
         let entries: Vec<_> = [
             (
                 7,
-                InvocationTarget::scoped_service("Greeter", "greet", scope),
+                InvocationTarget::scoped_service("Greeter", "greet", scope.clone()),
+                400,
             ),
-            (42, InvocationTarget::mock_virtual_object()),
+            (
+                7,
+                InvocationTarget::scoped_service("Mailer", "send", scope),
+                200,
+            ),
+            (42, InvocationTarget::mock_virtual_object(), 600),
         ]
         .into_iter()
-        .map(|(partition_key, target)| MostActiveTargetEntry {
-            partition_id: PartitionId::MIN,
-            partition_key,
-            partition_key_actions: 600,
-            partition_actions: 1_000,
-            scope: target.scope().map(|scope| ReString::new(scope.as_str())),
-            service_name: ReString::new(target.service_name()),
-            service_key: target.key().map(ReString::new),
-            num_actions: 600,
-            window_start: MillisSinceEpoch::new(1_000),
-            window_end: MillisSinceEpoch::new(61_000),
-        })
+        .map(
+            |(partition_key, target, num_actions)| MostActiveTargetEntry {
+                partition_id: PartitionId::MIN,
+                partition_key,
+                partition_key_actions: 600,
+                partition_actions: 1_000,
+                scope: target.scope().map(|scope| ReString::new(scope.as_str())),
+                service_name: ReString::new(target.service_name()),
+                service_key: target.key().map(ReString::new),
+                num_actions,
+                window_start: MillisSinceEpoch::new(1_000),
+                window_end: MillisSinceEpoch::new(61_000),
+            },
+        )
         .collect();
         let context = PartitionReadContext::from_capture(CapturedPartitionRead {
             partition: PartitionId::MIN,
@@ -132,19 +144,16 @@ mod tests {
             },
             timing: restate_worker_api::CaptureTiming::admitted_at(tokio::time::Instant::now()),
         });
-        let scanner = Arc::new(SysMostActiveTargetsTable::create_local_scanner());
-        let schema = MostActiveTargets::arrow_schema();
-        let df_schema = DFSchema::try_from(schema.as_ref().clone()).unwrap();
         let session = SessionContext::new();
-        for (expr, expected) in [
-            (col("num_actions").eq(lit(600u64)), vec!["7", "42"]),
-            (col("partition_key").eq(lit(42u64)), vec!["42"]),
-            (col("partition_key").eq(lit(43u64)), vec![]),
-        ] {
-            let predicate = session.create_physical_expr(expr, &df_schema).unwrap();
+        let read = async |scanner: Arc<dyn ScanPartition>,
+                          schema: SchemaRef,
+                          expr: Option<Expr>,
+                          limit| {
+            let df_schema = DFSchema::try_from(schema.as_ref().clone()).unwrap();
+            let predicate =
+                expr.map(|expr| session.create_physical_expr(expr, &df_schema).unwrap());
             let prepared = scanner
-                .clone()
-                .prepare_read(PrimaryRead::Scan, schema.clone(), Some(predicate), None)
+                .prepare_read(PrimaryRead::Scan, schema, predicate, limit)
                 .unwrap();
             assert_eq!(
                 prepared.capture_requirements(),
@@ -153,19 +162,35 @@ mod tests {
                     ..Default::default()
                 }
             );
-            let batches = prepared
+            prepared
                 .execute(context.clone(), 1, ReadMetrics::default())
                 .unwrap()
                 .try_collect::<Vec<_>>()
                 .await
-                .unwrap();
+                .unwrap()
+        };
+
+        let targets: Arc<dyn ScanPartition> =
+            Arc::new(SysMostActiveTargetsTable::create_local_scanner());
+        for (expr, expected) in [
+            (col("num_actions").gt_eq(lit(200u64)), vec!["7", "7", "42"]),
+            (col("partition_key").eq(lit(7u64)), vec!["7", "7"]),
+            (col("partition_key").eq(lit(43u64)), vec![]),
+        ] {
+            let batches = read(
+                targets.clone(),
+                MostActiveTargets::arrow_schema(),
+                Some(expr),
+                None,
+            )
+            .await;
             let mut partition_keys = Vec::new();
             for batch in &batches {
                 let column = |name| batch.column_by_name(name).unwrap();
                 for row in 0..batch.num_rows() {
                     let partition_key =
                         array_value_to_string(column("partition_key"), row).unwrap();
-                    // Only the scoped service has a scope, and only the object a key.
+                    // Only the scoped services have a scope, and only the object a key.
                     let scoped = partition_key == "7";
                     assert_eq!(column("scope").is_null(row), !scoped);
                     assert_eq!(column("service_key").is_null(row), scoped);
@@ -178,6 +203,39 @@ mod tests {
                 }
             }
             assert_eq!(partition_keys, expected);
+        }
+
+        // The partition keys table keeps one row per partition key, and the limit counts those
+        // rows: a limit of two still reaches the second partition key.
+        let partition_keys: Arc<dyn ScanPartition> =
+            Arc::new(SysMostActivePartitionKeysTable::create_local_scanner());
+        for (expr, limit, expected) in [
+            (None, Some(2), vec!["7: 600", "42: 600"]),
+            (
+                Some(col("partition_key").eq(lit(7u64))),
+                None,
+                vec!["7: 600"],
+            ),
+        ] {
+            let batches = read(
+                partition_keys.clone(),
+                MostActivePartitionKeys::arrow_schema(),
+                expr,
+                limit,
+            )
+            .await;
+            let mut rows = Vec::new();
+            for batch in &batches {
+                let column = |name| batch.column_by_name(name).unwrap();
+                for row in 0..batch.num_rows() {
+                    rows.push(format!(
+                        "{}: {}",
+                        array_value_to_string(column("partition_key"), row).unwrap(),
+                        array_value_to_string(column("num_actions"), row).unwrap(),
+                    ));
+                }
+            }
+            assert_eq!(rows, expected);
         }
     }
 }

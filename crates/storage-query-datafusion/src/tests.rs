@@ -439,6 +439,38 @@ async fn query_sys_most_active_targets() {
         )
     );
     assert!(records.column(2).is_null(0));
+
+    // The partition keys table has one row per partition key, with the partition key's counts.
+    let records = query(
+        "SELECT partition_key, partition_id, num_actions, partition_action_share, window_end \
+         FROM sys_most_active_partition_keys ORDER BY partition_key",
+    )
+    .await;
+    assert_eq!(records.num_rows(), 2);
+    assert_that!(
+        records,
+        row!(
+            0,
+            {
+                "partition_key" => UInt64Array: eq(7),
+                "partition_id" => UInt32Array: eq(0),
+                "num_actions" => UInt64Array: eq(600),
+                "partition_action_share" => Float64Array: eq(0.3),
+                "window_end" => TimestampMillisecondArray: eq(61_000),
+            }
+        )
+    );
+    assert_that!(
+        records,
+        row!(
+            1,
+            {
+                "partition_key" => UInt64Array: eq(42),
+                "num_actions" => UInt64Array: eq(900),
+                "partition_action_share" => Float64Array: eq(0.45),
+            }
+        )
+    );
 }
 
 #[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
