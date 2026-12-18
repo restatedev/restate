@@ -15,7 +15,9 @@ use restate_storage_api::fsm_table::WriteFsmTable;
 use restate_storage_api::invocation_status_table::InvocationStatus;
 use restate_storage_api::outbox_table::WriteOutboxTable;
 use restate_types::identifiers::InvocationId;
-use restate_types::invocation::{ServiceInvocation, ServiceInvocationResponseSink, Source};
+use restate_types::invocation::{
+    DeploymentAffinity, ServiceInvocation, ServiceInvocationResponseSink, Source,
+};
 use restate_types::journal_v2::command::{CallCommand, CallRequest, OneWayCallCommand};
 use restate_types::journal_v2::raw::RawEntry;
 use restate_types::journal_v2::{CallInvocationIdCompletion, CompletionId, Entry};
@@ -109,7 +111,16 @@ where
             completion_retention_duration,
             journal_retention_duration,
             limit_key,
+            deployment_affinity_policy,
         } = self.request;
+
+        // The callee should run on the deployment of the caller.
+        let deployment_affinity = deployment_affinity_policy
+            .zip(caller_invocation_metadata.pinned_deployment.as_ref())
+            .map(|(policy, pinned_deployment)| DeploymentAffinity {
+                deployment_id: pinned_deployment.deployment_id,
+                policy,
+            });
 
         // Prepare the service invocation to propose
         let service_invocation = ServiceInvocation {
@@ -127,6 +138,7 @@ where
             journal_retention_duration,
             idempotency_key,
             limit_key,
+            deployment_affinity,
             ..ServiceInvocation::initialize(
                 invocation_id,
                 invocation_target,
@@ -157,20 +169,24 @@ mod tests {
     use crate::partition::state_machine::Action;
     use crate::partition::state_machine::tests::fixtures::invoker_entry_effect;
     use crate::partition::state_machine::tests::{TestEnv, fixtures, matchers};
+    use crate::partition::types::InvokerEffectKind;
     use bytes::Bytes;
     use googletest::prelude::{all, assert_that, contains, eq, none, pat};
     use googletest::{elements_are, property};
-    use restate_types::identifiers::{InvocationId, ServiceId};
+    use restate_types::deployment::PinnedDeployment;
+    use restate_types::identifiers::{DeploymentId, InvocationId, ServiceId};
     use restate_types::invocation::{
-        Header, InvocationResponse, InvocationTarget, JournalCompletionTarget, ResponseResult,
-        ServiceInvocationResponseSink,
+        DeploymentAffinity, DeploymentAffinityPolicy, Header, InvocationResponse, InvocationTarget,
+        JournalCompletionTarget, ResponseResult, ServiceInvocationResponseSink,
     };
     use restate_types::journal_v2::{
         CallCommand, CallCompletion, CallInvocationIdCompletion, CallRequest, CallResult,
         CommandType, Entry, EntryMetadata, EntryType, NotificationId, OneWayCallCommand,
     };
+    use restate_types::service_protocol::ServiceProtocolVersion;
     use restate_types::time::MillisSinceEpoch;
     use restate_wal_protocol::v2::{Command, commands};
+    use restate_worker_api::invoker::Effect;
     use rstest::rstest;
     use std::time::{Duration, SystemTime};
 
@@ -260,6 +276,55 @@ mod tests {
                 matchers::entry_eq(call_invocation_id_completion),
                 matchers::entry_eq(call_completion),
             ]
+        );
+
+        test_env.shutdown().await;
+    }
+
+    #[restate_core::test]
+    async fn call_with_deployment_affinity_runs_callee_on_caller_deployment() {
+        let mut test_env = TestEnv::create().await;
+        let invocation_id = fixtures::mock_start_invocation(&mut test_env).await;
+        let caller_deployment_id = DeploymentId::new();
+        let _ = test_env
+            .apply(commands::InvokerEffectCommand::test_envelope(Effect {
+                invocation_id,
+                kind: InvokerEffectKind::PinnedDeployment(PinnedDeployment::new(
+                    caller_deployment_id,
+                    ServiceProtocolVersion::V5,
+                )),
+            }))
+            .await;
+
+        let callee_invocation_target = InvocationTarget::mock_service();
+        let callee_invocation_id = InvocationId::mock_generate(&callee_invocation_target);
+        let call_command = CallCommand {
+            request: CallRequest {
+                deployment_affinity_policy: Some(DeploymentAffinityPolicy::Required),
+                ..CallRequest::mock(callee_invocation_id, callee_invocation_target)
+            },
+            invocation_id_completion_id: 1,
+            result_completion_id: 2,
+            name: Default::default(),
+        };
+        let actions = test_env
+            .apply(invoker_entry_effect(invocation_id, call_command))
+            .await;
+
+        assert_that!(
+            actions,
+            contains(pat!(Action::NewOutboxMessage {
+                message: pat!(
+                    restate_storage_api::outbox_table::OutboxMessage::ServiceInvocation(pat!(
+                        restate_types::invocation::ServiceInvocation {
+                            deployment_affinity: eq(Some(DeploymentAffinity {
+                                deployment_id: caller_deployment_id,
+                                policy: DeploymentAffinityPolicy::Required,
+                            }))
+                        }
+                    ))
+                )
+            }))
         );
 
         test_env.shutdown().await;

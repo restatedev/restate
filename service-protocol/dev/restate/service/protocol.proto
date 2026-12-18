@@ -50,6 +50,9 @@ enum ServiceProtocolVersion {
   // Added:
   // * Ephemeral commands: GetStateEphemeralCommandMessage and GetStateEphemeralNotificationMessage
   V8 = 8;
+  // Added:
+  // * CallCommandMessage.affinity and OneWayCallCommandMessage.affinity
+  V9 = 9;
 }
 
 // --- Core frames ---
@@ -589,6 +592,10 @@ message CallCommandMessage {
   uint32 invocation_id_notification_idx = 10;
   uint32 result_completion_id = 11;
   string name = 12;
+
+  // Deployment the callee runs on.
+  // Since V9.
+  DeploymentAffinity affinity = 13;
 }
 
 // Notification for CallCommandMessage and OneWayCallCommandMessage
@@ -649,6 +656,25 @@ message OneWayCallCommandMessage {
 
   uint32 invocation_id_notification_idx = 10;
   string name = 12;
+
+  // Deployment the callee runs on.
+  // Since V9.
+  DeploymentAffinity affinity = 13;
+}
+
+// Deployment a call or send runs on.
+//
+// Affinity applies only when the callee starts: once it runs on a deployment, it stays on it.
+// It applies only to the callee itself, not to the invocations the callee calls or sends to.
+enum DeploymentAffinity {
+  // Run on the latest deployment of the called service.
+  DEPLOYMENT_AFFINITY_NONE = 0;
+  // Run on the caller's deployment if it serves the called handler with a compatible service protocol version,
+  // otherwise on the latest deployment of the called service.
+  DEPLOYMENT_AFFINITY_PREFERRED = 1;
+  // Run only on the caller's deployment. If it doesn't serve the called handler with a compatible service protocol version,
+  // the callee fails without retrying.
+  DEPLOYMENT_AFFINITY_REQUIRED = 2;
 }
 
 // Completable: No

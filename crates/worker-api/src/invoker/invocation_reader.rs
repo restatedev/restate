@@ -19,7 +19,7 @@ use restate_memory::{
 };
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{EntryIndex, InvocationId, ServiceId};
-use restate_types::invocation::ServiceInvocationSpanContext;
+use restate_types::invocation::{DeploymentAffinity, ServiceInvocationSpanContext};
 use restate_types::journal::CompletionResult;
 use restate_types::journal::raw::PlainRawEntry;
 use restate_types::schema::invocation_target::StatePreloadPolicy;
@@ -41,6 +41,8 @@ pub struct JournalMetadata {
     pub length: EntryIndex,
     pub span_context: ServiceInvocationSpanContext,
     pub pinned_deployment: Option<PinnedDeployment>,
+    /// Deployment to run on, if the invocation isn't pinned yet.
+    pub deployment_affinity: Option<DeploymentAffinity>,
     /// This value is not agreed among Partition processor replicas right now.
     ///
     /// The upper bound for the total clock skew is the clock skew of the different machines
@@ -55,12 +57,14 @@ impl JournalMetadata {
         length: EntryIndex,
         span_context: ServiceInvocationSpanContext,
         pinned_deployment: Option<PinnedDeployment>,
+        deployment_affinity: Option<DeploymentAffinity>,
         last_modification_date: MillisSinceEpoch,
         random_seed: u64,
         journal_kind: JournalKind,
     ) -> Self {
         Self {
             pinned_deployment,
+            deployment_affinity,
             span_context,
             length,
             last_modification_date,

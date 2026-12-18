@@ -14,9 +14,9 @@ use crate::errors::InvocationError;
 use std::ops::RangeInclusive;
 
 pub const MIN_INFLIGHT_SERVICE_PROTOCOL_VERSION: ServiceProtocolVersion =
-    ServiceProtocolVersion::V1;
+    ServiceProtocolVersion::V4;
 pub const MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION: ServiceProtocolVersion =
-    ServiceProtocolVersion::V8;
+    ServiceProtocolVersion::V9;
 
 pub const MIN_DISCOVERABLE_SERVICE_PROTOCOL_VERSION: ServiceProtocolVersion =
     ServiceProtocolVersion::V5;
@@ -46,17 +46,11 @@ impl ServiceProtocolVersion {
             && *self <= MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION
     }
 
-    /// Pick the version to use for running an invocation
+    /// Pick the version to use for running an invocation, up to `max_version`.
     pub fn pick(
         deployment_supported_versions: &RangeInclusive<i32>,
-        enable_protocol_v8: bool,
+        max_version: ServiceProtocolVersion,
     ) -> Option<ServiceProtocolVersion> {
-        let max_version = if enable_protocol_v8 {
-            MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION
-        } else {
-            ServiceProtocolVersion::V7
-        };
-
         if *deployment_supported_versions.start() <= i32::from(max_version)
             && *deployment_supported_versions.end()
                 >= i32::from(MIN_INFLIGHT_SERVICE_PROTOCOL_VERSION)
@@ -503,23 +497,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pick_v8_only_when_enabled() {
-        assert_eq!(
-            ServiceProtocolVersion::pick(&(5..=8), true),
-            Some(ServiceProtocolVersion::V8)
-        );
-        assert_eq!(
-            ServiceProtocolVersion::pick(&(5..=8), false),
-            Some(ServiceProtocolVersion::V7)
-        );
-        assert_eq!(
-            ServiceProtocolVersion::pick(&(5..=7), true),
-            Some(ServiceProtocolVersion::V7)
-        );
-        assert_eq!(ServiceProtocolVersion::pick(&(8..=8), false), None);
-        assert_eq!(
-            ServiceProtocolVersion::pick(&(8..=8), true),
-            Some(ServiceProtocolVersion::V8)
-        );
+    fn pick_up_to_max_version() {
+        use ServiceProtocolVersion::*;
+
+        assert_eq!(ServiceProtocolVersion::pick(&(5..=9), V9), Some(V9));
+        assert_eq!(ServiceProtocolVersion::pick(&(5..=8), V9), Some(V8));
+        assert_eq!(ServiceProtocolVersion::pick(&(5..=9), V8), Some(V8));
+        assert_eq!(ServiceProtocolVersion::pick(&(5..=9), V7), Some(V7));
+        assert_eq!(ServiceProtocolVersion::pick(&(5..=7), V9), Some(V7));
+        assert_eq!(ServiceProtocolVersion::pick(&(8..=9), V7), None);
     }
 }

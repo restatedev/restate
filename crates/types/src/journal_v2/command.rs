@@ -23,7 +23,10 @@ use crate::errors::IdDecodeError;
 use crate::identifiers::{
     AwakeableIdentifier, ExternalSignalIdentifier, IdempotencyId, InvocationId, ServiceId,
 };
-use crate::invocation::{Header, InvocationQuery, InvocationTarget, ServiceInvocationSpanContext};
+use crate::invocation::{
+    DeploymentAffinityPolicy, Header, InvocationQuery, InvocationTarget,
+    ServiceInvocationSpanContext,
+};
 use crate::journal_v2::raw::{TryFromEntry, TryFromEntryError};
 use crate::journal_v2::{
     CompletionId, Entry, EntryMetadata, EntryType, Failure, GetStateResult, SignalId, SignalResult,
@@ -279,6 +282,9 @@ pub struct CallRequest {
     /// Since v1.7.0
     #[serde(default, skip_serializing_if = "LimitKey::is_none")]
     pub limit_key: LimitKey<ReString>,
+    /// Deployment affinity the caller requests for the callee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_affinity_policy: Option<DeploymentAffinityPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +437,7 @@ mod test_util {
                 completion_retention_duration: Default::default(),
                 journal_retention_duration: Default::default(),
                 limit_key: Default::default(),
+                deployment_affinity_policy: None,
             }
         }
     }

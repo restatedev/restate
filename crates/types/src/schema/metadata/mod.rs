@@ -1010,6 +1010,22 @@ impl DeploymentResolver for Schema {
             .map(|dp| dp.to_deployment())
     }
 
+    fn get_deployment_if_has_handler(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<deployment::Deployment> {
+        self.deployments
+            .get(deployment_id)
+            .filter(|dp| {
+                dp.services
+                    .get(service_name.as_ref())
+                    .is_some_and(|svc| svc.handlers.contains_key(handler_name.as_ref()))
+            })
+            .map(|dp| dp.to_deployment())
+    }
+
     fn get_deployment_and_services(
         &self,
         deployment_id: &DeploymentId,

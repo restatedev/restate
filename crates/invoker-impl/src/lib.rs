@@ -54,6 +54,7 @@ use restate_types::journal_v2::{
 use restate_types::live::{Live, LiveLoad};
 use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::invocation_target::InvocationTargetResolver;
+use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::sharding::KeyRange;
 use restate_types::time::MillisSinceEpoch;
 use restate_util_time::DurationExt;
@@ -162,7 +163,7 @@ struct DefaultInvocationTaskRunner<Schemas> {
     client: ServiceClient,
     schemas: Live<Schemas>,
     action_token_bucket: Option<TokenBucket>,
-    allow_protocol_v8: bool,
+    max_protocol_version: ServiceProtocolVersion,
 }
 
 impl<IR, Schemas> InvocationTaskRunner<IR> for DefaultInvocationTaskRunner<Schemas>
@@ -207,7 +208,7 @@ where
                 limit_key,
                 idempotency_key,
                 opts.max_awaited_future_depth,
-                self.allow_protocol_v8,
+                self.max_protocol_version,
             )
             .run(storage_reader, budget),
         )
@@ -300,10 +301,10 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
                     client,
                     schemas: Live::clone(&schemas),
                     action_token_bucket,
-                    allow_protocol_v8: Configuration::pinned()
+                    max_protocol_version: Configuration::pinned()
                         .common
                         .experimental
-                        .is_protocol_v8_enabled(),
+                        .max_service_protocol_version(),
                 },
                 schemas,
                 invocation_tasks: Default::default(),
@@ -2040,6 +2041,15 @@ mod tests {
         }
 
         fn get_deployment(&self, _: &DeploymentId) -> Option<Deployment> {
+            None
+        }
+
+        fn get_deployment_if_has_handler(
+            &self,
+            _: &DeploymentId,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
+        ) -> Option<Deployment> {
             None
         }
 

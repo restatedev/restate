@@ -195,6 +195,7 @@ impl InvocationReaderTransaction for InvokerStorageReaderTransaction<'_> {
                 invoked_status.journal_metadata.length,
                 invoked_status.journal_metadata.span_context,
                 invoked_status.pinned_deployment,
+                invoked_status.deployment_affinity,
                 invoked_status.timestamps.modification_time(),
                 random_seed,
                 journal_kind,

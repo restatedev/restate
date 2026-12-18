@@ -43,8 +43,8 @@ use restate_types::Scope;
 use restate_types::errors::{GenericError, InvocationError};
 use restate_types::identifiers::{EntryIndex, InvocationId};
 use restate_types::invocation::{
-    Header, InvocationTarget, InvocationTargetType, ServiceInvocationSpanContext, ServiceType,
-    SpanRelation,
+    DeploymentAffinityPolicy, Header, InvocationTarget, InvocationTargetType,
+    ServiceInvocationSpanContext, ServiceType, SpanRelation,
 };
 use restate_types::journal;
 use restate_types::journal_v2::command::{CallRequest, InputCommand};
@@ -1238,6 +1238,7 @@ where
                         EncodingError::MessageEncoding(MessageType::OneWayCallCommand, err)
                     ))
                 );
+                let deployment_affinity_policy = cmd.affinity().into_policy();
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
@@ -1250,6 +1251,7 @@ where
                             idempotency_key: cmd.idempotency_key.map(|s| s.into()),
                             scope: cmd.scope,
                             limit_key: cmd.limit_key,
+                            deployment_affinity_policy,
                             span_relation: SpanRelation::Linked(
                                 attempt_span.span_context().clone().into()
                             )
@@ -1287,6 +1289,7 @@ where
                         EncodingError::MessageEncoding(MessageType::CallCommand, err)
                     ))
                 );
+                let deployment_affinity_policy = cmd.affinity().into_policy();
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
@@ -1299,6 +1302,7 @@ where
                             idempotency_key: cmd.idempotency_key.map(|s| s.into()),
                             scope: cmd.scope,
                             limit_key: cmd.limit_key,
+                            deployment_affinity_policy,
                             span_relation: SpanRelation::Parent(
                                 attempt_span.span_context().clone().into()
                             )
@@ -1621,9 +1625,9 @@ where
             | ServiceProtocolVersion::V4
             | ServiceProtocolVersion::V5
             | ServiceProtocolVersion::V6 => TerminalLoopState::SuspendedV2(future.flatten()),
-            ServiceProtocolVersion::V7 | ServiceProtocolVersion::V8 => {
-                TerminalLoopState::SuspendedV3(future)
-            }
+            ServiceProtocolVersion::V7
+            | ServiceProtocolVersion::V8
+            | ServiceProtocolVersion::V9 => TerminalLoopState::SuspendedV3(future),
         }
     }
 
@@ -1699,6 +1703,7 @@ pub struct InvokeRequest {
     idempotency_key: Option<ByteString>,
     scope: Option<String>,
     limit_key: Option<String>,
+    deployment_affinity_policy: Option<DeploymentAffinityPolicy>,
     span_relation: SpanRelation,
     parameter: Bytes,
 }
@@ -1796,6 +1801,7 @@ fn resolve_call_request(
         completion_retention_duration: invocation_retention.completion_retention,
         journal_retention_duration: invocation_retention.journal_retention,
         limit_key,
+        deployment_affinity_policy: request.deployment_affinity_policy,
     })
 }
 
@@ -2009,7 +2015,7 @@ mod tests {
             LimitKey::None,
             None,
             1000,
-            false,
+            restate_types::service_protocol::ServiceProtocolVersion::V7,
         );
         let deployment_type = DeploymentType::Http {
             address: "http://localhost:9080".parse().unwrap(),
@@ -2038,6 +2044,7 @@ mod tests {
                 JournalMetadata::new(
                     1,
                     ServiceInvocationSpanContext::empty(),
+                    None,
                     None,
                     MillisSinceEpoch::UNIX_EPOCH,
                     0,

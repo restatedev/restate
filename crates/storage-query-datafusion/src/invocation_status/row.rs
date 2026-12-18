@@ -105,6 +105,17 @@ pub(crate) fn append_invocation_status_row<'a>(
         row.idempotency_key(key)
     }
 
+    if (row.is_affinity_deployment_id_defined() || row.is_affinity_policy_defined())
+        && let Some(affinity) = invocation_status.deployment_affinity()
+    {
+        if row.is_affinity_deployment_id_defined() {
+            row.fmt_affinity_deployment_id(affinity.deployment_id);
+        }
+        if row.is_affinity_policy_defined() {
+            row.affinity_policy(<&'static str>::from(affinity.policy));
+        }
+    }
+
     if needs_invoked_by(&row) {
         fill_invoked_by(&mut row, invocation_status.source()?)?;
     }

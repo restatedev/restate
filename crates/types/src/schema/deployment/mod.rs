@@ -259,6 +259,13 @@ pub trait DeploymentResolver {
 
     fn get_deployment(&self, deployment_id: &DeploymentId) -> Option<Deployment>;
 
+    fn get_deployment_if_has_handler(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<Deployment>;
+
     fn get_deployment_and_services(
         &self,
         deployment_id: &DeploymentId,
@@ -285,6 +292,15 @@ impl<T: DeploymentResolver> DeploymentResolver for &T {
 
     fn get_deployment(&self, deployment_id: &DeploymentId) -> Option<Deployment> {
         (**self).get_deployment(deployment_id)
+    }
+
+    fn get_deployment_if_has_handler(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<Deployment> {
+        (**self).get_deployment_if_has_handler(deployment_id, service_name, handler_name)
     }
 
     fn get_deployment_and_services(
@@ -317,6 +333,15 @@ impl<T: DeploymentResolver> DeploymentResolver for Arc<T> {
 
     fn get_deployment(&self, deployment_id: &DeploymentId) -> Option<Deployment> {
         (**self).get_deployment(deployment_id)
+    }
+
+    fn get_deployment_if_has_handler(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<Deployment> {
+        (**self).get_deployment_if_has_handler(deployment_id, service_name, handler_name)
     }
 
     fn get_deployment_and_services(
@@ -621,6 +646,16 @@ pub mod test_util {
             self.deployments.get(deployment_id).cloned()
         }
 
+        /// The mock doesn't track which services a deployment hosts.
+        fn get_deployment_if_has_handler(
+            &self,
+            deployment_id: &DeploymentId,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
+        ) -> Option<Deployment> {
+            self.get_deployment(deployment_id)
+        }
+
         fn get_deployment_and_services(
             &self,
             deployment_id: &DeploymentId,
@@ -653,6 +688,15 @@ pub mod test_util {
         }
 
         fn get_deployment(&self, _: &DeploymentId) -> Option<Deployment> {
+            None
+        }
+
+        fn get_deployment_if_has_handler(
+            &self,
+            _: &DeploymentId,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
+        ) -> Option<Deployment> {
             None
         }
 

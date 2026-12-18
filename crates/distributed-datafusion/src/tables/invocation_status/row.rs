@@ -160,6 +160,16 @@ pub(super) fn append_row(
     {
         row.pinned_service_protocol_version(version.as_repr().unsigned_abs());
     }
+    if (row.is_affinity_deployment_id_defined() || row.is_affinity_policy_defined())
+        && let Some(affinity) = status.deployment_affinity()
+    {
+        if row.is_affinity_deployment_id_defined() {
+            row.fmt_affinity_deployment_id(affinity.deployment_id);
+        }
+        if row.is_affinity_policy_defined() {
+            row.affinity_policy(<&'static str>::from(affinity.policy));
+        }
+    }
     if row.is_created_using_restate_version_defined() {
         row.created_using_restate_version(status.created_using_restate_version()?);
     }

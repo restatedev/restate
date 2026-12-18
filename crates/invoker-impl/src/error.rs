@@ -39,10 +39,15 @@ pub(crate) enum InvokerError {
     #[code(restate_errors::RT0011)]
     NoDeploymentForService,
     #[error(
-        "the invocation has a deployment id associated, but it was not found in the registry. This might indicate that a deployment was forcefully removed from the registry, but there are still in-flight invocations pinned to it"
+        "the invocation is pinned to, or has an affinity to, deployment {0}, but it was not found in the registry. This might indicate that the deployment was forcefully removed from the registry while invocations were still using it, or that this node didn't receive it yet"
     )]
     #[code(restate_errors::RT0011)]
     UnknownDeployment(DeploymentId),
+    #[error(
+        "the caller of this invocation requires it to run on deployment {0}, but that deployment doesn't serve this handler or doesn't support a compatible service protocol version"
+    )]
+    #[code(restate_errors::RT0011)]
+    DeploymentAffinityUnavailable(DeploymentId),
 
     #[error("unexpected http status code: {0}")]
     #[code(restate_errors::RT0012)]
@@ -160,7 +165,7 @@ pub(crate) enum InvokerError {
     #[error("cannot talk to service endpoint '{0}' because its service protocol versions [{start}, {end}] are incompatible with the server's service protocol versions [{min}, {max}].", start = .1.start(), end = .1.end(), min = i32::from(MIN_INFLIGHT_SERVICE_PROTOCOL_VERSION), max = i32::from(MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION))]
     #[code(restate_errors::RT0013)]
     IncompatibleServiceEndpoint(DeploymentId, RangeInclusive<i32>),
-    #[error("cannot resume invocation because it was created with an incompatible service protocol version '{}' and the server does not support upgrading versions yet", .0.as_repr())]
+    #[error("cannot resume invocation because it was created with an incompatible service protocol version '{}' and the server does not support upgrading journal protocol versions", .0.as_repr())]
     #[code(restate_errors::RT0014)]
     ResumeWithWrongServiceProtocolVersion(ServiceProtocolVersion),
 
@@ -177,12 +182,6 @@ pub(crate) enum InvokerError {
         code: http::StatusCode,
         retry_after: Option<Duration>,
     },
-    #[error(
-        "service {0} is exposed by the deprecated deployment {1}, please upgrade the SDK used by the service."
-    )]
-    #[code(restate_errors::RT0020)]
-    DeploymentDeprecated(String, DeploymentId),
-
     #[error("{0}")]
     #[code(restate_errors::RT0001)]
     OutOfMemory(InvocationMemoryExhausted),
@@ -304,7 +303,7 @@ impl InvokerError {
                 RequestedErrorBehavior::retry(*retry_after)
             }
             InvokerError::MaxFutureDepthReached { .. } => RequestedErrorBehavior::Pause,
-            InvokerError::DeploymentDeprecated { .. } => RequestedErrorBehavior::Fail,
+            InvokerError::DeploymentAffinityUnavailable(_) => RequestedErrorBehavior::Fail,
             _ => RequestedErrorBehavior::Retry,
         }
     }
@@ -647,6 +646,8 @@ fn specialized_restate_error_code_for_invocation_error(
 mod tests {
     use std::num::NonZeroUsize;
 
+    use googletest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -667,5 +668,14 @@ mod tests {
         assert!(!memory(OutOfMemoryKind::UpperBoundExceeded).is_transient());
         assert!(memory(OutOfMemoryKind::PoolExhausted).is_transient());
         assert!(InvokerError::ContentTooLarge.is_transient());
+    }
+
+    #[test]
+    fn deployment_affinity_unavailable_fails_invocation() {
+        assert_that!(
+            InvokerError::DeploymentAffinityUnavailable(DeploymentId::new())
+                .requested_error_behavior(),
+            eq(RequestedErrorBehavior::Fail)
+        );
     }
 }

@@ -47,6 +47,9 @@ enum ServiceProtocolVersion {
   // Added:
   // * Ephemeral commands: GetStateEphemeralCommandMessage and GetStateEphemeralNotificationMessage
   V8 = 8;
+  // Added:
+  // * CallCommandMessage.affinity and OneWayCallCommandMessage.affinity
+  V9 = 9;
 }
 
 // --- Core frames ---
