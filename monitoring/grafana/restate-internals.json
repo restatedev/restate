@@ -2522,7 +2522,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "",
+      "description": "Requests blocked waiting for a free h2 stream: currently, and on average over the interval",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2575,7 +2575,7 @@
               }
             ]
           },
-          "unit": "percentunit"
+          "unit": "short"
         },
         "overrides": []
       },
@@ -2583,143 +2583,6 @@
         "h": 7,
         "w": 8,
         "x": 0,
-        "y": 45
-      },
-      "id": 215,
-      "options": {
-        "legend": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "hideZeros": false,
-          "mode": "single",
-          "sort": "none"
-        }
-      },
-      "pluginVersion": "12.0.2+security-01",
-      "targets": [
-        {
-          "editorMode": "code",
-          "expr": "avg(restate_connection_pool_connection_utilization{cluster_name=\"$cluster\", node_name=~\"$node\", quantile=\"1.0\"})",
-          "legendFormat": "P100",
-          "range": true,
-          "refId": "A",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          }
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "avg(restate_connection_pool_connection_utilization{cluster_name=\"$cluster\", node_name=~\"$node\", quantile=\"0.99\"})",
-          "hide": false,
-          "legendFormat": "P99",
-          "range": true,
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "avg(restate_connection_pool_connection_utilization{cluster_name=\"$cluster\", node_name=~\"$node\", quantile=\"0.9\"})",
-          "hide": false,
-          "legendFormat": "P90",
-          "range": true,
-          "refId": "C"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "avg(restate_connection_pool_connection_utilization{cluster_name=\"$cluster\", node_name=~\"$node\", quantile=\"0.5\"})",
-          "hide": false,
-          "legendFormat": "P50",
-          "range": true,
-          "refId": "D"
-        }
-      ],
-      "title": "Connection Utilisation",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "Time a request was waiting to get assigned a free h2 stream",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "fixedColor": "green",
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "barWidthFactor": 0.6,
-            "drawStyle": "line",
-            "fillOpacity": 30,
-            "gradientMode": "opacity",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green"
-              },
-              {
-                "color": "red",
-                "value": 80
-              }
-            ]
-          },
-          "unit": "s"
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 8,
-        "x": 8,
         "y": 45
       },
       "id": 213,
@@ -2742,8 +2605,8 @@
       "targets": [
         {
           "editorMode": "code",
-          "expr": "avg(restate_connection_pool_acquire_stream_duration_seconds{cluster_name=\"$cluster\", node_name=~\"$node\", quantile=\"1.0\"})",
-          "legendFormat": "P100",
+          "expr": "sum by (node_name) (restate_connection_pool_acquire_stream_waiters{cluster_name=\"$cluster\", node_name=~\"$node\"})",
+          "legendFormat": "{{node_name}} waiting",
           "range": true,
           "refId": "A",
           "datasource": {
@@ -2757,14 +2620,115 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "avg(restate_connection_pool_acquire_stream_duration_seconds{cluster_name=\"$cluster\", node_name=~\"$node\", quantile=\"0.99\"})",
+          "expr": "sum by (node_name) (rate(restate_connection_pool_acquire_stream_wait_millis_total{cluster_name=\"$cluster\", node_name=~\"$node\"}[$__rate_interval])) / 1000",
           "hide": false,
-          "legendFormat": "P99",
+          "legendFormat": "{{node_name}} avg waiting",
           "range": true,
           "refId": "B"
         }
       ],
       "title": "Blocked on free stream",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Average time requests that had to wait for a free h2 stream spent waiting, by node. Only counts waits that ended; see \"Blocked on free stream\" for ongoing stalls.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "fixedColor": "green",
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 30,
+            "gradientMode": "opacity",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green"
+              },
+              {
+                "color": "red",
+                "value": 80
+              }
+            ]
+          },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 8,
+        "y": 45
+      },
+      "id": 221,
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "hideZeros": false,
+          "mode": "single",
+          "sort": "none"
+        }
+      },
+      "pluginVersion": "12.0.2+security-01",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (node_name) (rate(restate_connection_pool_acquire_stream_wait_millis_total{cluster_name=\"$cluster\", node_name=~\"$node\"}[$__rate_interval])) / sum by (node_name) (rate(restate_connection_pool_acquire_stream_waits_total{cluster_name=\"$cluster\", node_name=~\"$node\"}[$__rate_interval]))",
+          "legendFormat": "{{node_name}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Avg wait for a free stream",
       "type": "timeseries"
     },
     {
