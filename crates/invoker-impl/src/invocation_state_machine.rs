@@ -25,6 +25,12 @@ use restate_types::vqueues::VQueueId;
 use restate_worker_api::resources::ReservedResources;
 
 use crate::error::RequestedErrorBehavior;
+use crate::invocation_task::RequestStreamEnd;
+use crate::metric_definitions::{
+    SUSPENSION_REASON_EAGER_SUSPENSION, SUSPENSION_REASON_INACTIVITY_TIMEOUT,
+    SUSPENSION_REASON_INACTIVITY_TIMEOUT_UNACKED, SUSPENSION_REASON_PAUSE,
+    SUSPENSION_REASON_REQUEST_RESPONSE, SUSPENSION_REASON_SDK,
+};
 use crate::state_machine_manager::SuspensionInProgress;
 
 use super::*;
@@ -223,6 +229,9 @@ enum AttemptState<K: TimerKey> {
         // queues waiting for the permit need another suspension.
         // Boxed to keep the state machine small: few attempts ever get one.
         requested_eager_suspension: Option<Box<SuspensionInProgress>>,
+        // Whether commands or run completions of the attempt were still waiting to be stored
+        // when the inactivity timeout closed the request stream.
+        unacked_at_inactivity_timeout: bool,
     },
 
     WaitingRetry {
@@ -330,6 +339,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             should_notify_pinned_deployment: false,
             suspendable_mark: None,
             requested_eager_suspension: None,
+            unacked_at_inactivity_timeout: false,
         };
     }
 
@@ -827,6 +837,48 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         }
     }
 
+    /// Records whether commands or run completions of the attempt were still waiting to be
+    /// stored when the inactivity timeout closed the request stream. What the deployment writes
+    /// afterwards, e.g. the result of a run that outlasted the timeout, doesn't count.
+    ///
+    /// An ack that arrives between the timeout and this call is missed, so this undercounts.
+    pub(super) fn notify_inactivity_timeout(&mut self) {
+        if let AttemptState::InFlight {
+            journal_tracker,
+            unacked_at_inactivity_timeout,
+            ..
+        } = &mut self.invocation_state
+        {
+            *unacked_at_inactivity_timeout = !journal_tracker.can_retry();
+        }
+    }
+
+    /// Why the attempt ended suspended, as the `reason` label of the suspension counter.
+    ///
+    /// An inactivity timeout that fires while writes of the attempt are still waiting to be
+    /// stored separates a suspend loop under load from an invocation that simply waits for a
+    /// result, see [`Self::notify_inactivity_timeout`].
+    pub(super) fn suspension_reason(&self, request_stream_end: RequestStreamEnd) -> &'static str {
+        match request_stream_end {
+            RequestStreamEnd::Open => SUSPENSION_REASON_SDK,
+            RequestStreamEnd::RequestResponse => SUSPENSION_REASON_REQUEST_RESPONSE,
+            RequestStreamEnd::InactivityTimeout => match &self.invocation_state {
+                AttemptState::InFlight {
+                    unacked_at_inactivity_timeout: true,
+                    ..
+                } => SUSPENSION_REASON_INACTIVITY_TIMEOUT_UNACKED,
+                _ => SUSPENSION_REASON_INACTIVITY_TIMEOUT,
+            },
+            // The invoker closes the channel of a running attempt only to suspend it eagerly or
+            // to pause it. A pause can still arrive after an eager suspension closed the channel,
+            // not the other way around.
+            RequestStreamEnd::ClosedByInvoker if self.requested_eager_suspension() => {
+                SUSPENSION_REASON_EAGER_SUSPENSION
+            }
+            RequestStreamEnd::ClosedByInvoker => SUSPENSION_REASON_PAUSE,
+        }
+    }
+
     pub(crate) fn should_emit_transient_error_event(
         &mut self,
         new_error_event: &TransientErrorEvent,
@@ -1282,6 +1334,61 @@ mod tests {
         assert!(
             invocation_state_machine.is_ready_to_retry(),
             "correct timer key should mark timer as fired"
+        );
+    }
+
+    #[test(tokio::test)]
+    async fn suspension_reason_by_request_stream_end() {
+        let mut ism = create_test_invocation_state_machine();
+        let _rx = start_with_protocol(&mut ism, ServiceProtocolVersion::V7);
+
+        assert_eq!(ism.suspension_reason(RequestStreamEnd::Open), "sdk");
+        assert_eq!(
+            ism.suspension_reason(RequestStreamEnd::RequestResponse),
+            "request_response"
+        );
+
+        // Everything stored when the timeout fired. A run that completes afterwards and
+        // suspends before its result is stored doesn't change that.
+        ism.notify_new_command(1, false);
+        ism.notify_stored_ack(1);
+        ism.notify_inactivity_timeout();
+        ism.notify_new_notification_proposal(
+            NotificationType::Completion(CompletionType::Run),
+            NotificationId::CompletionId(7),
+            false,
+        );
+        assert_eq!(
+            ism.suspension_reason(RequestStreamEnd::InactivityTimeout),
+            "inactivity_timeout"
+        );
+
+        // The run completion was still waiting to be stored when the timeout fired. An ack
+        // arriving later doesn't change that either.
+        ism.notify_inactivity_timeout();
+        ism.notify_entry(2, NotificationId::CompletionId(7));
+        assert_eq!(
+            ism.suspension_reason(RequestStreamEnd::InactivityTimeout),
+            "inactivity_timeout_unacked"
+        );
+
+        // A pause that arrives after an eager suspension closed the channel.
+        assert!(ism.notify_eager_suspend(|| SuspensionInProgress::start(
+            Default::default(),
+            Default::default()
+        )));
+        assert!(!ism.notify_pause());
+        assert_eq!(
+            ism.suspension_reason(RequestStreamEnd::ClosedByInvoker),
+            "eager_suspension"
+        );
+
+        let mut ism = create_test_invocation_state_machine();
+        let _rx = start_with_protocol(&mut ism, ServiceProtocolVersion::V7);
+        assert!(!ism.notify_pause());
+        assert_eq!(
+            ism.suspension_reason(RequestStreamEnd::ClosedByInvoker),
+            "pause"
         );
     }
 }

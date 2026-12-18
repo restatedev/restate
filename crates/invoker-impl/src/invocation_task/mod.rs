@@ -210,10 +210,11 @@ impl fair_channel::Weight for InvocationTaskOutput {
                 // Sent once per attempt, when the deployment is selected or responds.
                 InvocationTaskOutputInner::PinnedDeployment(..)
                 | InvocationTaskOutputInner::ServerHeaderReceived(_)
+                | InvocationTaskOutputInner::InactivityTimeoutFired
                 // Terminal: the last output of an attempt.
                 | InvocationTaskOutputInner::Closed
-                | InvocationTaskOutputInner::SuspendedV2(_)
-                | InvocationTaskOutputInner::SuspendedV3(_)
+                | InvocationTaskOutputInner::SuspendedV2(..)
+                | InvocationTaskOutputInner::SuspendedV3(..)
                 | InvocationTaskOutputInner::Failed(..)
                 | InvocationTaskOutputInner::ShouldYield { .. } => UNMEASURED_PAYLOAD_WEIGHT,
             }
@@ -252,9 +253,12 @@ pub(super) enum InvocationTaskOutputInner {
         /// handler is declared non-preemptable.
         suspendable: bool,
     },
+    /// The inactivity timeout closed the request stream. Sent before anything the deployment
+    /// writes afterwards, so the invoker can tell what was still waiting to be stored then.
+    InactivityTimeoutFired,
     Closed,
-    SuspendedV2(HashSet<NotificationId>),
-    SuspendedV3(UnresolvedFuture),
+    SuspendedV2(HashSet<NotificationId>, RequestStreamEnd),
+    SuspendedV3(UnresolvedFuture, RequestStreamEnd),
     Failed(InvokerError, LocalMemoryPool),
     /// The invocation task yielded due to memory pressure.
     /// The budget was dropped, returning memory to the global pool.
@@ -262,6 +266,22 @@ pub(super) enum InvocationTaskOutputInner {
         oom: InvocationMemoryExhausted,
         budget: LocalMemoryPool,
     },
+}
+
+/// How the request stream to the deployment ended. An SDK suspends once the request stream is
+/// closed, so this tells why an attempt ended suspended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum RequestStreamEnd {
+    /// Still open: the SDK suspended on its own.
+    #[default]
+    Open,
+    /// Closed right after the replay, because the deployment runs in request/response mode.
+    RequestResponse,
+    /// Closed because nothing was exchanged with the deployment for the inactivity timeout.
+    InactivityTimeout,
+    /// Closed because the invoker closed the notification channel, to pause the invocation or
+    /// to suspend it eagerly.
+    ClosedByInvoker,
 }
 
 /// Sender half of the invoker body channel.
@@ -332,6 +352,7 @@ pub(super) struct InvocationTask<DMR> {
     message_size_limit: NonZeroUsize,
     retry_count_since_last_stored_entry: u32,
     max_awaited_future_depth: usize,
+    request_stream_end: RequestStreamEnd,
 
     // Invoker tx/rx
     schemas: Live<DMR>,
@@ -442,6 +463,7 @@ where
             limit_key,
             idempotency_key,
             max_awaited_future_depth,
+            request_stream_end: RequestStreamEnd::Open,
             max_protocol_version,
         }
     }
@@ -483,8 +505,12 @@ where
                 unreachable!("This is not supposed to happen. This is a runtime bug")
             }
             TerminalLoopState::Closed => InvocationTaskOutputInner::Closed,
-            TerminalLoopState::SuspendedV2(v) => InvocationTaskOutputInner::SuspendedV2(v),
-            TerminalLoopState::SuspendedV3(v) => InvocationTaskOutputInner::SuspendedV3(v),
+            TerminalLoopState::SuspendedV2(v) => {
+                InvocationTaskOutputInner::SuspendedV2(v, self.request_stream_end)
+            }
+            TerminalLoopState::SuspendedV3(v) => {
+                InvocationTaskOutputInner::SuspendedV3(v, self.request_stream_end)
+            }
             TerminalLoopState::Failed(e) => {
                 // Best effort to release excessive memory. Note there can still be effects in flight
                 // that are being replicated and thereby occupy memory. Best if we periodically check
