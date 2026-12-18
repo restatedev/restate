@@ -13,7 +13,7 @@ use crate::clients::{AdminClient, AdminClientInterface};
 use crate::ui::fmt::DryRun;
 use anyhow::{Context, Result, bail};
 use cling::prelude::*;
-use restate_admin_rest_model::services::ModifyServiceRequest;
+use restate_admin_rest_model::services::ConfigurationPatch;
 use restate_types::invocation::ServiceType;
 use restate_types::schema::service::HandlerMetadataType;
 use std::fs::File;
@@ -89,7 +89,7 @@ async fn edit(env: &CliEnv, opts: &Edit) -> Result<()> {
     )?;
 
     // Now load back file into string and parse it
-    let modify_request: ModifyServiceRequest = toml::from_str(
+    let patch: ConfigurationPatch = toml::from_str(
         &std::fs::read_to_string(edit_file_path).context("Cannot read the edited config file")?,
     )
     .context("Cannot parse the edited config file")?;
@@ -99,7 +99,7 @@ async fn edit(env: &CliEnv, opts: &Edit) -> Result<()> {
         &opts.service,
         opts.handler.as_deref(),
         admin_client,
-        modify_request,
+        patch,
         &DryRun::default(),
     )
     .await

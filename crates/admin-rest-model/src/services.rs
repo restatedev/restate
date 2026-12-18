@@ -24,12 +24,20 @@ pub struct ListServicesResponse {
     pub services: Vec<ServiceMetadata>,
 }
 
-/// Changes to the configuration of a service, or of one of its handlers.
+/// Changes to the configuration of a service.
 ///
-/// Only the options that are set are changed. Options set on a handler override the ones set on its service.
+/// Only the options that are set are changed.
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ModifyServiceRequest {
+#[serde(transparent)]
+pub struct ModifyServiceRequest(
+    #[cfg_attr(feature = "schema", schema(inline))] pub ConfigurationPatch,
+);
+
+/// Options of a service or handler configuration to change.
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigurationPatch {
     /// # Public
     ///
     /// If true, the service/handler can be invoked through the ingress.
@@ -96,16 +104,16 @@ pub struct ModifyServiceRequest {
     pub abort_timeout: Option<Duration>,
 }
 
-impl From<ModifyServiceRequest> for restate_types::schema::registry::ModifyServiceRequest {
+impl From<ConfigurationPatch> for restate_types::schema::registry::ModifyServiceRequest {
     fn from(
-        ModifyServiceRequest {
+        ConfigurationPatch {
             public,
             idempotency_retention,
             workflow_completion_retention,
             journal_retention,
             inactivity_timeout,
             abort_timeout,
-        }: ModifyServiceRequest,
+        }: ConfigurationPatch,
     ) -> Self {
         Self {
             public,

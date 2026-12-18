@@ -12,7 +12,6 @@ use axum::Json;
 use axum::extract::{Path, State};
 
 use restate_admin_rest_model::handlers::*;
-use restate_admin_rest_model::services::ModifyServiceRequest;
 use restate_errors::warn_it;
 use restate_types::schema;
 use restate_types::schema::registry::MetadataService;
@@ -108,12 +107,12 @@ where
 pub async fn modify_service_handler<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Path((service_name, handler_name)): Path<(String, String)>,
-    Json(modify_request): Json<ModifyServiceRequest>,
+    Json(ModifyHandlerRequest(patch)): Json<ModifyHandlerRequest>,
 ) -> Result<Json<HandlerMetadata>, MetaApiError>
 where
     Metadata: MetadataService,
 {
-    let modify_request = schema::registry::ModifyServiceRequest::from(modify_request);
+    let modify_request = schema::registry::ModifyServiceRequest::from(patch);
     if modify_request.is_empty() {
         // No need to do anything
         return get_service_handler(State(state), Path((service_name, handler_name))).await;

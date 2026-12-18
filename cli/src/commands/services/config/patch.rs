@@ -13,7 +13,8 @@ use cling::prelude::*;
 use comfy_table::Table;
 use const_format::concatcp;
 
-use restate_admin_rest_model::services::ModifyServiceRequest;
+use restate_admin_rest_model::handlers::ModifyHandlerRequest;
+use restate_admin_rest_model::services::{ConfigurationPatch, ModifyServiceRequest};
 use restate_cli_util::ui::console::StyledTable;
 use restate_cli_util::{CliContext, c_println, c_success};
 use restate_util_time::{DurationExt, FriendlyDuration};
@@ -127,7 +128,7 @@ pub async fn run_patch(State(env): State<CliEnv>, opts: &Patch) -> Result<()> {
 
 async fn patch(env: &CliEnv, opts: &Patch) -> Result<()> {
     let admin_client = AdminClient::new(env).await?;
-    let modify_request = ModifyServiceRequest {
+    let patch = ConfigurationPatch {
         public: opts.public,
         idempotency_retention: opts.idempotency_retention.map(FriendlyDuration::to_std),
         workflow_completion_retention: opts
@@ -142,18 +143,18 @@ async fn patch(env: &CliEnv, opts: &Patch) -> Result<()> {
         &opts.service,
         opts.handler.as_deref(),
         admin_client,
-        modify_request,
+        patch,
         &opts.dry_run,
     )
     .await
 }
 
-/// Applies `modify_request` to the service, or to one of its handlers if `handler_name` is set.
+/// Applies `patch` to the service, or to one of its handlers if `handler_name` is set.
 pub(super) async fn apply_configuration_patch(
     service_name: &str,
     handler_name: Option<&str>,
     admin_client: AdminClient,
-    modify_request: ModifyServiceRequest,
+    patch: ConfigurationPatch,
     dry_run: &DryRun,
 ) -> Result<()> {
     // (machine key, human label, new value, human display) of every requested change.
@@ -164,34 +165,30 @@ pub(super) async fn apply_configuration_patch(
         })
     };
     let changes: Vec<(&str, &str, Field, String)> = [
-        modify_request
+        patch
             .public
             .map(|public| ("public", "Public:", Field::new(public), public.to_string())),
         duration_change(
             "idempotency_retention",
             "Idempotent requests retention:",
-            &modify_request.idempotency_retention,
+            &patch.idempotency_retention,
         ),
         duration_change(
             "workflow_completion_retention",
             "Workflow retention:",
-            &modify_request.workflow_completion_retention,
+            &patch.workflow_completion_retention,
         ),
         duration_change(
             "journal_retention",
             "Journal retention:",
-            &modify_request.journal_retention,
+            &patch.journal_retention,
         ),
         duration_change(
             "inactivity_timeout",
             "Inactivity timeout:",
-            &modify_request.inactivity_timeout,
+            &patch.inactivity_timeout,
         ),
-        duration_change(
-            "abort_timeout",
-            "Abort timeout:",
-            &modify_request.abort_timeout,
-        ),
+        duration_change("abort_timeout", "Abort timeout:", &patch.abort_timeout),
     ]
     .into_iter()
     .flatten()
@@ -235,7 +232,7 @@ pub(super) async fn apply_configuration_patch(
 
     if let Some(handler_name) = handler_name {
         let _ = admin_client
-            .patch_service_handler(service_name, handler_name, modify_request)
+            .patch_service_handler(service_name, handler_name, ModifyHandlerRequest(patch))
             .await?
             .into_body()
             .await?;
@@ -244,7 +241,7 @@ pub(super) async fn apply_configuration_patch(
         }
     } else {
         let _ = admin_client
-            .patch_service(service_name, modify_request)
+            .patch_service(service_name, ModifyServiceRequest(patch))
             .await?
             .into_body()
             .await?;
