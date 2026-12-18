@@ -188,7 +188,8 @@ where
     ///      with `unpolled ∪ polled` and loop back to poll them. The union
     ///      favors newly added connections to the pool.
     ///   4. **Otherwise**, every reachable candidate is in `polled` (already
-    ///      polled to `Pending` with a waker registered on `cx`) — return
+    ///      polled to `Pending` with a waker registered on `cx`) — keep them
+    ///      as `PollCandidates`, so their registrations stay alive, and return
     ///      `Poll::Pending`.
     ///
     /// **Back-pressure.** A new connection is created at most once per
@@ -386,6 +387,11 @@ where
                             candidates: unpolled,
                         });
                     } else {
+                        // Keep the candidates: their in-progress permit
+                        // acquisitions hold the wakers registered on `cx`.
+                        // Dropping them would lose the wake-up.
+                        self.state =
+                            Some(AuthorityPoolState::PollCandidates { candidates: polled });
                         return Poll::Pending;
                     }
                 }
@@ -664,6 +670,49 @@ mod test {
 
         // The stream opened before the deadline still completes.
         held.collect().await.unwrap();
+    }
+
+    /// A caller parked on a saturated pool is woken when a stream is
+    /// released, even while the connection opened for it is still not ready.
+    #[tokio::test]
+    async fn parked_caller_wakes_on_released_stream() {
+        let connector = TestConnector::new(1);
+        let mut pool = AuthorityPool::new(
+            connector.clone(),
+            PoolConfig {
+                initial_max_send_streams: NonZeroU32::new(1).unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let held = send_empty_request(&mut pool).await;
+        let busy_id = pool.shared.inner.read().connections[0].id();
+
+        // The connection opened by the next caller never becomes ready, so it
+        // can only be served by the stream that `held` releases.
+        connector.stall();
+        let mut waiter = pool.clone();
+        let task = tokio::spawn(async move {
+            futures::future::poll_fn(|cx| waiter.poll_ready(cx))
+                .await
+                .unwrap();
+            match waiter.state {
+                Some(AuthorityPoolState::Ready(conn)) => conn.id(),
+                _ => panic!("expected Ready state after poll_ready"),
+            }
+        });
+
+        // Let the waiter expand the pool and park.
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        assert_eq!(pool.shared.inner.read().connections.len(), 2);
+
+        drop(held);
+        let selected = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("parked caller was not woken")
+            .unwrap();
+        assert_eq!(selected, busy_id);
     }
 
     /// Concurrent requests with body echo work correctly through the pool.
