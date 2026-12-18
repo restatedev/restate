@@ -86,7 +86,8 @@ use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_api::vqueue_table::metadata::{VQueueMeta, VQueueMetaRef};
 use restate_storage_api::vqueue_table::{
     EntryChange, EntryContext, EntryKey, EntryStateRef, EntryStatusHeader, EntryValue,
-    ReadVQueueTable, ScanVQueueTable, Stage, StoredEntryRef, VQueueDisposition, WriteVQueueTable,
+    ReadVQueueTable, ScanVQueueTable, ScopeCounter, Stage, StoredEntryRef, VQueueDisposition,
+    WriteVQueueTable,
 };
 use restate_storage_api::vqueue_table::{RawStatusHeader, RawStatusHeaderRef};
 use restate_types::config::Configuration;
@@ -287,6 +288,15 @@ impl PartitionStoreTransaction<'_> {
 }
 
 impl WriteVQueueTable for PartitionStoreTransaction<'_> {
+    fn count_scope_entry(
+        &mut self,
+        context: &EntryContext<'_>,
+        kind: EntryKind,
+        counter: ScopeCounter,
+    ) {
+        crate::scope_counters_table::count(self, context, kind, counter);
+    }
+
     fn create_vqueue(&mut self, qid: &VQueueId, meta: &VQueueMeta) {
         let key_buffer = MetaKey::from(qid).to_bytes();
         let value_buf = {

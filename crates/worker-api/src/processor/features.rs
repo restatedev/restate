@@ -93,6 +93,14 @@ pub trait PartitionFeatures {
         self.has_feature(PartitionFeatureChange::EnableVqLifecycleRefined)
     }
 
+    /// Whether the partition counts, per scope, the entries that enter its vqueues and those
+    /// that end.
+    ///
+    /// *Since v1.9.0*
+    fn is_scope_counters_enabled(&self) -> bool {
+        self.has_feature(PartitionFeatureChange::EnableScopeCounters)
+    }
+
     /// The newest Restate version the enabled changes require. Changes are enabled only by
     /// version barriers, so every replica of the partition is held to it, unlike the stored
     /// minimum version, which storage features raise on each replica on its own.

@@ -1278,6 +1278,7 @@ async fn stats_tables_follow_indexing_and_index_tables_never_show() {
                     "sys_locks",
                     "sys_blob",
                     "sys_promise",
+                    "sys_scope_counters",
                     "sys_vqueue_meta",
                     "sys_vqueue_entry_status",
                     "sys_vqueues",

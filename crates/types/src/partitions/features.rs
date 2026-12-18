@@ -19,7 +19,8 @@ use crate::storage::{
 };
 use crate::{
     RESTATE_VERSION_1_6_0, RESTATE_VERSION_1_7_0, RESTATE_VERSION_1_7_5, RESTATE_VERSION_1_7_8,
-    RESTATE_VERSION_1_8_0, RESTATE_VERSION_1_8_1, RESTATE_VERSION_1_8_2, SemanticRestateVersion,
+    RESTATE_VERSION_1_8_0, RESTATE_VERSION_1_8_1, RESTATE_VERSION_1_8_2, RESTATE_VERSION_1_9_0,
+    SemanticRestateVersion,
 };
 
 /// A change to the set of state-machine features enabled on a partition.
@@ -111,6 +112,12 @@ pub enum PartitionFeatureChange {
     ///
     /// *Since v1.8.2*
     RetireJournalV1 = 11,
+    /// Count, per scope, the invocations and state mutations that enter the partition's vqueues
+    /// and those that end, by outcome, from the record that applies this change on. The counts
+    /// never decrease, so a poller can derive rates from them.
+    ///
+    /// *Since v1.9.0*
+    EnableScopeCounters = 12,
 }
 
 /// The partition features this server requires. Each one retires logic this server no longer
@@ -147,6 +154,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => &RESTATE_VERSION_1_8_2,
             Self::EnableInvocationStatusOutputBlob => &RESTATE_VERSION_1_8_2,
             Self::RetireJournalV1 => &RESTATE_VERSION_1_8_2,
+            Self::EnableScopeCounters => &RESTATE_VERSION_1_9_0,
         }
     }
 
@@ -160,7 +168,8 @@ impl PartitionFeatureChange {
             Self::EnablePreflightInvocationTerminationRetention
             | Self::EnablePreflightSignalRecording
             | Self::EnableByteOffsets
-            | Self::EnableVqLifecycleRefined => true,
+            | Self::EnableVqLifecycleRefined
+            | Self::EnableScopeCounters => true,
             // These still need their own enablement decision.
             Self::EnableJournalV2
             | Self::EnableVqueues
@@ -192,6 +201,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => "vq_lifecycle_refined",
             Self::EnableInvocationStatusOutputBlob => "invocation_status_output_blob",
             Self::RetireJournalV1 => "journal_v1_retired",
+            Self::EnableScopeCounters => "scope_counters",
         }
     }
 
@@ -235,6 +245,7 @@ impl PartitionFeatureChange {
                 !std::mem::replace(&mut features.invocation_status_output_blob, true)
             }
             Self::RetireJournalV1 => !std::mem::replace(&mut features.journal_v1_retired, true),
+            Self::EnableScopeCounters => !std::mem::replace(&mut features.scope_counters, true),
         }
     }
 }
@@ -331,6 +342,12 @@ pub struct PersistedFeatures {
     /// *Since v1.8.2*
     #[bilrost(tag(11))]
     pub journal_v1_retired: bool,
+    /// The partition counts, per scope, the entries that enter its vqueues and those that end
+    /// ([`PartitionFeatureChange::EnableScopeCounters`]).
+    ///
+    /// *Since v1.9.0*
+    #[bilrost(tag(12))]
+    pub scope_counters: bool,
 }
 
 impl PersistedFeatures {
@@ -357,6 +374,7 @@ impl PersistedFeatures {
                 self.invocation_status_output_blob
             }
             PartitionFeatureChange::RetireJournalV1 => self.journal_v1_retired,
+            PartitionFeatureChange::EnableScopeCounters => self.scope_counters,
         }
     }
 

@@ -34,6 +34,7 @@ use crate::tables::partition_state::{PartitionStateReports, PartitionStateTable}
 use crate::tables::promise::SysPromiseTable;
 use crate::tables::rules::schema::SysRulesTable;
 use crate::tables::scheduler_status::schema::SysSchedulerTable;
+use crate::tables::scope_counters::SysScopeCountersTable;
 use crate::tables::service::schema::SysServiceTable;
 use crate::tables::state::StateTable;
 use crate::tables::stats::deployment_stats::schema::{
@@ -135,6 +136,9 @@ fn register_storage_sources(sources: &SourceRegistry) {
     SysPromiseTable::register_scanners(sources);
     sources.register_declared_scanner::<SysJournalEventsTable>(Arc::new(
         SysJournalEventsTable::create_local_scanner(),
+    ));
+    sources.register_declared_scanner::<SysScopeCountersTable>(Arc::new(
+        SysScopeCountersTable::create_local_scanner(),
     ));
     sources.register_declared_scanner::<SysLocksTable>(Arc::new(
         SysLocksTable::create_local_scanner(),

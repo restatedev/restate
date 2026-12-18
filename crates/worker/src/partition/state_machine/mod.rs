@@ -312,6 +312,32 @@ impl<S, P: HasFsm> StateMachineApplyContext<'_, S, P> {
     }
 }
 
+impl<S: WriteVQueueTable, P: HasFsm> StateMachineApplyContext<'_, S, P> {
+    /// Adds one to `counter` of a scoped entry of `qid`, once the partition counts its scopes.
+    fn count_scope_entry(
+        &mut self,
+        qid: &VQueueId,
+        target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
+        kind: vqueues::EntryKind,
+        counter: Option<vqueue_table::ScopeCounter>,
+    ) {
+        if let Some(counter) = counter
+            && self.processor.fsm().features().is_scope_counters_enabled()
+        {
+            self.storage.count_scope_entry(
+                &vqueue_table::EntryContext {
+                    qid,
+                    target,
+                    origin,
+                },
+                kind,
+                counter,
+            );
+        }
+    }
+}
+
 trait CommandHandler<CTX> {
     async fn apply(self, ctx: CTX) -> Result<(), Error>;
 }
@@ -1095,6 +1121,13 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             metadata.execution_time,
             EntryId::from(invocation_id),
             entry_metadata,
+        );
+        self.count_scope_entry(
+            qid,
+            &metadata.invocation_target.entry_target_ref(),
+            metadata.entry_origin(),
+            vqueues::EntryKind::Invocation,
+            Some(vqueue_table::ScopeCounter::Admitted),
         );
 
         // 1. Check if we need to schedule it
@@ -1995,6 +2028,13 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     new_status,
                     completion_retention,
                 );
+                self.count_scope_entry(
+                    vqueue_id,
+                    &invocation_target.entry_target_ref(),
+                    metadata.entry_origin(),
+                    vqueues::EntryKind::Invocation,
+                    vqueue_table::ScopeCounter::ended(new_status),
+                );
 
                 // Backfill for invocations created before creation_seq was introduced
                 metadata
@@ -2151,6 +2191,13 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     metadata.entry_origin(),
                     new_status,
                     completion_retention,
+                );
+                self.count_scope_entry(
+                    vqueue_id,
+                    &invocation_target.entry_target_ref(),
+                    metadata.entry_origin(),
+                    vqueues::EntryKind::Invocation,
+                    vqueue_table::ScopeCounter::ended(new_status),
                 );
 
                 // Backfill for invocations created before creation_seq was introduced
@@ -3098,6 +3145,13 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     EntryOrigin::default(),
                     wait_stats,
                     status,
+                );
+                self.count_scope_entry(
+                    qid,
+                    &state_mutation.entry_target_ref(),
+                    EntryOrigin::default(),
+                    vqueues::EntryKind::StateMutation,
+                    vqueue_table::ScopeCounter::ended(status),
                 );
             }
         }
@@ -5530,6 +5584,13 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             None,
             entry_id,
             vqueue_table::EntryMetadata::default(),
+        );
+        self.count_scope_entry(
+            &qid,
+            &input.entry_target_ref(),
+            EntryOrigin::default(),
+            vqueues::EntryKind::StateMutation,
+            Some(vqueue_table::ScopeCounter::Admitted),
         );
 
         self.storage

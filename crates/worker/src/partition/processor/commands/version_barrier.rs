@@ -206,6 +206,9 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                     // Only affects transitions applied after this point; entries keep what they
                     // recorded before.
                     PartitionFeatureChange::EnableVqLifecycleRefined => {}
+                    // The counters count the entries that enter or end after this point; entries
+                    // already in the partition end without having been counted as arrived.
+                    PartitionFeatureChange::EnableScopeCounters => {}
                     // Moves the input of invocations not pinned to a deployment yet to journal
                     // v2, kills the other invocations whose journal is stored in journal v1, and
                     // deletes the journal v1 table.

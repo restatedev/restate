@@ -13,7 +13,8 @@ use restate_types::vqueues::{CanonicalEntryId, Seq, Stage, VQueueId};
 
 use super::metadata::VQueueMeta;
 use super::{
-    EntryContext, EntryId, EntryKey, EntryStateRef, EntryStatusHeader, EntryValue, StoredEntryRef,
+    EntryContext, EntryId, EntryKey, EntryKind, EntryStateRef, EntryStatusHeader, EntryValue,
+    ScopeCounter, StoredEntryRef,
 };
 use crate::Result;
 
@@ -119,6 +120,16 @@ pub trait WriteVQueueTable {
 
     /// Deletes a vqueue item.
     fn delete_vqueue_input_payload(&mut self, qid: &VQueueId, id: &CanonicalEntryId);
+
+    /// Adds one to `counter` of a scoped entry, under its partition key, scope, limit key,
+    /// target and `kind`. An unscoped entry is not counted. This operation does not read
+    /// storage.
+    fn count_scope_entry(
+        &mut self,
+        context: &EntryContext<'_>,
+        kind: EntryKind,
+        counter: ScopeCounter,
+    );
 }
 
 pub trait ReadVQueueTable {
