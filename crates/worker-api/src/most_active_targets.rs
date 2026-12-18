@@ -35,11 +35,19 @@ pub struct MostActiveTargetEntry {
 impl MostActiveTargetEntry {
     /// The share of the partition's actions that this service and key received, from 0 to 1.
     pub fn partition_action_share(&self) -> f64 {
-        self.num_actions as f64 / self.partition_actions.max(1) as f64
+        self.share_of_partition(self.num_actions)
     }
 
     /// The share of the partition's actions that the partition key received, from 0 to 1.
     pub fn partition_key_action_share(&self) -> f64 {
-        self.partition_key_actions as f64 / self.partition_actions.max(1) as f64
+        self.share_of_partition(self.partition_key_actions)
+    }
+
+    /// The share of the partition's actions that `actions` are, rounded down to 4 decimal places.
+    fn share_of_partition(&self, actions: u64) -> f64 {
+        const SCALE: u64 = 10_000;
+        let scaled =
+            u128::from(actions) * u128::from(SCALE) / u128::from(self.partition_actions.max(1));
+        scaled as f64 / SCALE as f64
     }
 }

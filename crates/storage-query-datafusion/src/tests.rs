@@ -388,8 +388,7 @@ async fn query_sys_most_active_targets() {
     // Filtering on the partition key reads only that partition key's rows.
     let records = query(
         "SELECT partition_key, service_name, service_key, num_actions, partition_action_share, \
-         partition_key_action_share, window_start, window_end FROM sys_most_active_targets \
-         WHERE partition_key = 42",
+         window_start, window_end FROM sys_most_active_targets WHERE partition_key = 42",
     )
     .await;
     assert_eq!(records.num_rows(), 2);
@@ -403,7 +402,6 @@ async fn query_sys_most_active_targets() {
                 "service_key" => LargeStringArray: eq("user-42"),
                 "num_actions" => UInt64Array: eq(700),
                 "partition_action_share" => Float64Array: eq(0.35),
-                "partition_key_action_share" => Float64Array: eq(0.45),
                 "window_start" => TimestampMillisecondArray: eq(1_000),
                 "window_end" => TimestampMillisecondArray: eq(61_000),
             }
@@ -418,7 +416,6 @@ async fn query_sys_most_active_targets() {
                 "service_key" => LargeStringArray: eq("user-42"),
                 "num_actions" => UInt64Array: eq(200),
                 "partition_action_share" => Float64Array: eq(0.1),
-                "partition_key_action_share" => Float64Array: eq(0.45),
             }
         )
     );

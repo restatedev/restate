@@ -30,6 +30,8 @@ define_schema! {
     /// The counts and shares are approximate, and never higher than the actual ones. When a
     /// partition key has more than 4 services and keys, the 4 shown are picked at random, weighted
     /// towards the busier ones.
+    ///
+    /// See `sys_most_active_partition_keys` for the total actions of each partition key.
     most_active_targets {
         name: "sys_most_active_targets",
         sharding: ShardingScheme::ByPartitionKey { is_leader_required: true },
@@ -50,14 +52,9 @@ define_schema! {
             /// table description.
             num_actions: u64 => DataType::UInt64,
             /// The share of the partition's actions within the window that this service and key
-            /// received, from 0 to 1. Approximate, see the table description.
+            /// received, from 0 to 1, rounded down to 4 decimal places. Approximate, see the table
+            /// description.
             partition_action_share: OrderedF64 => DataType::Float64,
-            /// The share of the partition's actions within the window that the partition key
-            /// received, across all of its services and keys, from 0 to 1. The same for every row
-            /// of a partition key, and possibly more than the sum of their
-            /// `partition_action_share`, as up to 4 of its services and keys are shown.
-            /// Approximate, see the table description.
-            partition_key_action_share: OrderedF64 => DataType::Float64,
             /// Start of the window.
             window_start: MillisSinceEpoch => TimestampMillisecond,
             /// End of the window.

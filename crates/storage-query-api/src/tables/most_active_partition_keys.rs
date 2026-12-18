@@ -41,7 +41,8 @@ define_schema! {
             /// and keys. Approximate, see the table description.
             num_actions: u64 => DataType::UInt64,
             /// The share of the partition's actions within the window that the partition key
-            /// received, from 0 to 1. Approximate, see the table description.
+            /// received, from 0 to 1, rounded down to 4 decimal places. Approximate, see the table
+            /// description.
             partition_action_share: OrderedF64 => DataType::Float64,
             /// Start of the window.
             window_start: MillisSinceEpoch => TimestampMillisecond,

@@ -75,7 +75,6 @@ fn append_row(builder: &mut MostActiveTargetsBatchBuilder, entry: &MostActiveTar
     }
     row.num_actions(entry.num_actions);
     row.partition_action_share(entry.partition_action_share());
-    row.partition_key_action_share(entry.partition_key_action_share());
     row.window_start(entry.window_start.as_u64() as i64);
     row.window_end(entry.window_end.as_u64() as i64);
 }
