@@ -163,7 +163,6 @@ impl PinnedDeployment {
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, bilrost::Enumeration,
 )]
-#[cfg_attr(feature = "utoipa-schema", derive(utoipa::ToSchema))]
 pub enum DeploymentAffinityPolicy {
     /// Run on the caller's deployment if it can, otherwise on the latest deployment.
     Preferred = 1,

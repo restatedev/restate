@@ -256,8 +256,8 @@ jobs:
       restateImageCacheKey: ${{ needs.docker.outputs.tarballCacheKey }}
       serviceImage: "ghcr.io/restatedev/test-services-node:main"
 
-  sdk-typescript-protocol-v8:
-    name: Run SDK-Typescript integration tests with Protocol V8
+  sdk-typescript-protocol-next:
+    name: Run SDK-Typescript integration tests with the experimental protocol versions
     permissions:
       contents: read
       issues: read
@@ -271,8 +271,8 @@ jobs:
       restateCommit: ${{ github.event.pull_request.head.sha || github.sha }}
       restateImageCacheKey: ${{ needs.docker.outputs.tarballCacheKey }}
       envVars: |
-        RESTATE_experimental_enable_protocol_v8=true
-      testArtifactOutput: sdk-typescript-protocol-v8-test-report
+        RESTATE_experimental_enable_protocol_next=true
+      testArtifactOutput: sdk-typescript-protocol-next-test-report
       serviceImage: "ghcr.io/restatedev/test-services-node:main"
 
   sdk-typescript-bilrost-schema:

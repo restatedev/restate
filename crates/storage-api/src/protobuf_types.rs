@@ -3067,10 +3067,6 @@ pub mod v1 {
                     invocation_target,
                     completion_retention_duration,
                     journal_retention_duration,
-                    deployment_affinity_policy: value
-                        .deployment_affinity_policy
-                        .and_then(|policy| deployment_affinity::Policy::try_from(policy).ok())
-                        .and_then(deployment_affinity_policy_from_pb),
                 })
             }
         }
@@ -3087,9 +3083,6 @@ pub mod v1 {
                     journal_retention_duration: Some(Duration::from(
                         value.journal_retention_duration,
                     )),
-                    deployment_affinity_policy: value
-                        .deployment_affinity_policy
-                        .map(|policy| deployment_affinity::Policy::from(policy).into()),
                 }
             }
         }
@@ -5278,7 +5271,6 @@ pub mod v1 {
                 span_context: ServiceInvocationSpanContext::empty(),
                 completion_retention_duration: Duration::ZERO,
                 journal_retention_duration: Duration::ZERO,
-                deployment_affinity_policy: None,
             };
             let mut stored = entry::CallOrSendCommandMetadata::from(call.clone());
             assert!(stored.span_context.is_some());

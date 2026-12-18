@@ -635,8 +635,6 @@ message Entry {
     SpanContext span_context = 3;
     Duration completion_retention_duration = 4;
     Duration journal_retention_duration = 5;
-    // Deployment affinity the caller requests for the callee.
-    optional DeploymentAffinity.Policy deployment_affinity_policy = 6;
   }
 
   enum EntryType {

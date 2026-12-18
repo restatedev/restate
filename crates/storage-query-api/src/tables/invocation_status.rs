@@ -132,7 +132,7 @@ define_schema! {
             /// The deployment affinity policy of this invocation, either:
             /// * `preferred`: run on `affinity_deployment_id` if possible, otherwise on the latest
             ///   deployment.
-            /// * `required`: run only on `affinity_deployment_id`, retrying until it is possible.
+            /// * `required`: run only on `affinity_deployment_id`, failing the invocation otherwise.
             affinity_policy: Option<ReString> => DataType::Utf8,
             /// The ID of the trace that is assigned to this invocation. Only relevant when tracing is
             /// enabled.

@@ -95,6 +95,10 @@ const SERVICE_PROTOCOL_VERSION_V8: HeaderValue =
     HeaderValue::from_static("application/vnd.restate.invocation.v8");
 
 #[allow(clippy::declare_interior_mutable_const)]
+const SERVICE_PROTOCOL_VERSION_V9: HeaderValue =
+    HeaderValue::from_static("application/vnd.restate.invocation.v9");
+
+#[allow(clippy::declare_interior_mutable_const)]
 const X_RESTATE_SERVER: HeaderName = HeaderName::from_static("x-restate-server");
 
 /// Collects state entries from an [`EagerState`] stream into the START message, up to `size_limit`.
@@ -320,8 +324,6 @@ pub(super) struct InvocationTask<DMR> {
     abort_timeout: Duration,
     /// Whether the invoked handler allows eager suspension, resolved per attempt.
     preemptable: bool,
-    /// Deployment affinity of the invocations this attempt calls or sends to, resolved per attempt.
-    deployment_affinity: Option<DeploymentAffinityPolicy>,
     /// Bounds the replay phase, during which the task holds a storage snapshot. Unlike the
     /// timeouts above, it cannot be overridden per service or handler.
     replay_timeout: Duration,
@@ -339,7 +341,7 @@ pub(super) struct InvocationTask<DMR> {
     // throttling
     action_token_bucket: Option<TokenBucket>,
 
-    allow_protocol_v8: bool,
+    max_protocol_version: ServiceProtocolVersion,
 }
 
 /// This is needed to split the run_internal in multiple loop functions and have shortcircuiting.
@@ -417,7 +419,7 @@ where
         limit_key: LimitKey<ReString>,
         idempotency_key: Option<ReString>,
         max_awaited_future_depth: usize,
-        allow_protocol_v8: bool,
+        max_protocol_version: ServiceProtocolVersion,
     ) -> Self {
         Self {
             client,
@@ -427,7 +429,6 @@ where
             inactivity_timeout: default_inactivity_timeout,
             abort_timeout: default_abort_timeout,
             preemptable: true,
-            deployment_affinity: None,
             replay_timeout,
             // Make sure eager_state_size_limit is capped to message size limit
             eager_state_size_limit: cmp::min(eager_state_size_limit, message_size_limit.get()),
@@ -441,7 +442,7 @@ where
             limit_key,
             idempotency_key,
             max_awaited_future_depth,
-            allow_protocol_v8,
+            max_protocol_version,
         }
     }
 
@@ -542,7 +543,7 @@ where
                 schemas,
                 &self.invocation_target,
                 &journal_metadata,
-                self.allow_protocol_v8
+                self.max_protocol_version
             ));
 
         let invocation_attempt_options = schemas
@@ -556,7 +557,6 @@ where
                 inactivity_timeout: None,
                 state_preload_policy: StatePreloadPolicy::All,
                 preemptable: true,
-                deployment_affinity: None,
             });
 
         // Override the inactivity timeout and abort timeout, if available
@@ -567,7 +567,6 @@ where
             self.abort_timeout = abort_timeout;
         }
         self.preemptable = invocation_attempt_options.preemptable;
-        self.deployment_affinity = invocation_attempt_options.deployment_affinity;
 
         // The eager state size limit (a memory safety cap) always applies and comes solely from
         // the server config; the per-handler/service config only carries the eager/lazy *policy*.
@@ -606,7 +605,7 @@ fn select_deployment<Schemas: DeploymentResolver + InvocationTargetResolver>(
     schemas: &Schemas,
     invocation_target: &InvocationTarget,
     journal_metadata: &JournalMetadata,
-    allow_protocol_v8: bool,
+    max_protocol_version: ServiceProtocolVersion,
 ) -> Result<(Deployment, ServiceProtocolVersion, bool), InvokerError> {
     // If we have a pinned deployment, we just have to use that one.
     if let Some(pinned_deployment) = &journal_metadata.pinned_deployment {
@@ -647,7 +646,7 @@ fn select_deployment<Schemas: DeploymentResolver + InvocationTargetResolver>(
             .and_then(|deployment| {
                 let protocol_version = ServiceProtocolVersion::pick(
                     &deployment.supported_protocol_versions,
-                    allow_protocol_v8,
+                    max_protocol_version,
                 )?;
                 Some((deployment, protocol_version))
             });
@@ -683,14 +682,16 @@ fn select_deployment<Schemas: DeploymentResolver + InvocationTargetResolver>(
         .ok_or(InvokerError::NoDeploymentForService)?;
 
     // Let's make sure the chosen deployment supports the service protocol version we need
-    let chosen_service_protocol_version =
-        ServiceProtocolVersion::pick(&deployment.supported_protocol_versions, allow_protocol_v8)
-            .ok_or_else(|| {
-                InvokerError::IncompatibleServiceEndpoint(
-                    deployment.id,
-                    deployment.supported_protocol_versions.clone(),
-                )
-            })?;
+    let chosen_service_protocol_version = ServiceProtocolVersion::pick(
+        &deployment.supported_protocol_versions,
+        max_protocol_version,
+    )
+    .ok_or_else(|| {
+        InvokerError::IncompatibleServiceEndpoint(
+            deployment.id,
+            deployment.supported_protocol_versions.clone(),
+        )
+    })?;
 
     Ok((deployment, chosen_service_protocol_version, has_changed))
 }
@@ -722,6 +723,7 @@ fn service_protocol_version_to_header_value(
         ServiceProtocolVersion::V6 => SERVICE_PROTOCOL_VERSION_V6,
         ServiceProtocolVersion::V7 => SERVICE_PROTOCOL_VERSION_V7,
         ServiceProtocolVersion::V8 => SERVICE_PROTOCOL_VERSION_V8,
+        ServiceProtocolVersion::V9 => SERVICE_PROTOCOL_VERSION_V9,
     }
 }
 
@@ -831,6 +833,7 @@ mod tests {
     use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
     use restate_types::schema::invocation_target::{InvocationTargetMetadata, OnMaxAttempts};
     use restate_types::schema::service::ServiceMetadata;
+    use restate_types::service_protocol::MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION;
     use restate_types::time::MillisSinceEpoch;
     use restate_worker_api::invoker::invocation_reader::JournalKind;
     use restate_worker_api::invoker::{InvocationReaderError, invocation_reader::EagerState};
@@ -1086,7 +1089,6 @@ mod tests {
                     inactivity_timeout: None,
                     state_preload_policy: StatePreloadPolicy::All,
                     preemptable: true,
-                    deployment_affinity: None,
                 })
         }
 
@@ -1159,8 +1161,13 @@ mod tests {
         schemas: &MockSchemas,
         journal_metadata: &JournalMetadata,
     ) -> std::result::Result<DeploymentId, InvokerError> {
-        select_deployment(schemas, &target(), journal_metadata, true)
-            .map(|(deployment, _, _)| deployment.id)
+        select_deployment(
+            schemas,
+            &target(),
+            journal_metadata,
+            MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION,
+        )
+        .map(|(deployment, _, _)| deployment.id)
     }
 
     #[test]

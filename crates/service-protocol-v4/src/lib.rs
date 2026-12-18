@@ -46,9 +46,28 @@ pub mod proto {
 
     mod pb_conversion {
         use restate_types::{
+            deployment::DeploymentAffinityPolicy,
             errors::ConversionError,
             journal_v2::{CombinatorType, NotificationId, SignalId, UnresolvedFuture},
         };
+
+        impl super::DeploymentAffinity {
+            pub fn into_policy(self) -> Option<DeploymentAffinityPolicy> {
+                match self {
+                    Self::None => None,
+                    Self::Preferred => Some(DeploymentAffinityPolicy::Preferred),
+                    Self::Required => Some(DeploymentAffinityPolicy::Required),
+                }
+            }
+
+            pub fn from_policy(policy: Option<DeploymentAffinityPolicy>) -> Self {
+                match policy {
+                    None => Self::None,
+                    Some(DeploymentAffinityPolicy::Preferred) => Self::Preferred,
+                    Some(DeploymentAffinityPolicy::Required) => Self::Required,
+                }
+            }
+        }
 
         impl From<CombinatorType> for super::CombinatorType {
             fn from(value: CombinatorType) -> Self {
@@ -525,9 +544,9 @@ mod dto {
                     let suspension_v6 = self.as_suspension_v6();
                     prost::Message::encode(&suspension_v6, buf)?;
                 }
-                ServiceProtocolVersion::V7 | ServiceProtocolVersion::V8 => {
-                    prost::Message::encode(self, buf)?
-                }
+                ServiceProtocolVersion::V7
+                | ServiceProtocolVersion::V8
+                | ServiceProtocolVersion::V9 => prost::Message::encode(self, buf)?,
             };
 
             Ok(())
@@ -555,9 +574,9 @@ mod dto {
                     let suspension_v6 = self.as_suspension_v6();
                     prost::Message::encoded_len(&suspension_v6)
                 }
-                ServiceProtocolVersion::V7 | ServiceProtocolVersion::V8 => {
-                    prost::Message::encoded_len(self)
-                }
+                ServiceProtocolVersion::V7
+                | ServiceProtocolVersion::V8
+                | ServiceProtocolVersion::V9 => prost::Message::encoded_len(self),
             }
         }
     }
@@ -582,9 +601,9 @@ mod dto {
                 | ServiceProtocolVersion::V4
                 | ServiceProtocolVersion::V5
                 | ServiceProtocolVersion::V6 => SuspensionMessageV6::decode(buf)?.into(),
-                ServiceProtocolVersion::V7 | ServiceProtocolVersion::V8 => {
-                    <SuspensionMessage as prost::Message>::decode(buf)?
-                }
+                ServiceProtocolVersion::V7
+                | ServiceProtocolVersion::V8
+                | ServiceProtocolVersion::V9 => <SuspensionMessage as prost::Message>::decode(buf)?,
             };
 
             Ok(msg)

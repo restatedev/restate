@@ -18,7 +18,6 @@ use serde::Serialize;
 use restate_util_time::FriendlyDuration;
 
 use crate::config::{DEFAULT_ABORT_TIMEOUT, DEFAULT_INACTIVITY_TIMEOUT};
-use crate::deployment::DeploymentAffinityPolicy;
 use crate::identifiers::{DeploymentId, ServiceRevision};
 use crate::invocation::{
     InvocationTargetType, ServiceType, VirtualObjectHandlerType, WorkflowHandlerType,
@@ -200,14 +199,6 @@ pub struct ServiceMetadata {
     /// If false, invocations of this service only suspend when the inactivity timeout fires.
     #[serde(default = "restate_serde_util::default::bool::<true>")]
     pub preemptable: bool,
-
-    /// # Deployment affinity
-    ///
-    /// If set, the invocations this service calls or sends to run on the deployment of the
-    /// calling invocation: `Preferred` falls back to their latest deployment when that's not
-    /// possible, `Required` fails them. If unset, they run on their latest deployment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deployment_affinity: Option<DeploymentAffinityPolicy>,
 
     /// # Retry policy
     ///
@@ -453,17 +444,6 @@ pub struct HandlerMetadata {
     #[serde(default = "restate_serde_util::default::bool::<true>")]
     pub preemptable: bool,
 
-    /// # Deployment affinity
-    ///
-    /// If set, the invocations this handler calls or sends to run on the deployment of the
-    /// calling invocation: `Preferred` falls back to their latest deployment when that's not
-    /// possible, `Required` fails them. If unset, they run on their latest deployment.
-    ///
-    /// This is the effective value: the handler's own setting if declared, otherwise the
-    /// service's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deployment_affinity: Option<DeploymentAffinityPolicy>,
-
     /// # Public
     ///
     /// If true, this handler can be invoked through the ingress.
@@ -627,7 +607,6 @@ pub mod test_util {
                                 enable_lazy_state: None,
                                 state_preload_policy: None,
                                 preemptable: true,
-                                deployment_affinity: None,
                                 public: true,
                                 input_description: "any".to_string(),
                                 output_description: "any".to_string(),
@@ -653,7 +632,6 @@ pub mod test_util {
                 enable_lazy_state: false,
                 state_preload_policy: Default::default(),
                 preemptable: true,
-                deployment_affinity: None,
                 retry_policy: Default::default(),
                 info: vec![],
             }
@@ -682,7 +660,6 @@ pub mod test_util {
                                 enable_lazy_state: None,
                                 state_preload_policy: None,
                                 preemptable: true,
-                                deployment_affinity: None,
                                 public: true,
                                 input_description: "any".to_string(),
                                 output_description: "any".to_string(),
@@ -708,7 +685,6 @@ pub mod test_util {
                 enable_lazy_state: false,
                 state_preload_policy: Default::default(),
                 preemptable: true,
-                deployment_affinity: None,
                 retry_policy: Default::default(),
                 info: vec![],
             }

@@ -1239,6 +1239,7 @@ where
                         EncodingError::MessageEncoding(MessageType::OneWayCallCommand, err)
                     ))
                 );
+                let deployment_affinity_policy = cmd.affinity().into_policy();
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
@@ -1251,7 +1252,7 @@ where
                             idempotency_key: cmd.idempotency_key.map(|s| s.into()),
                             scope: cmd.scope,
                             limit_key: cmd.limit_key,
-                            deployment_affinity_policy: self.invocation_task.deployment_affinity,
+                            deployment_affinity_policy,
                             span_relation: SpanRelation::Linked(
                                 attempt_span.span_context().clone().into()
                             )
@@ -1272,7 +1273,6 @@ where
                             span_context: request.span_context,
                             completion_retention_duration: request.completion_retention_duration,
                             journal_retention_duration: request.journal_retention_duration,
-                            deployment_affinity_policy: request.deployment_affinity_policy,
                         })),
                     ),
                     attempt_span,
@@ -1290,6 +1290,7 @@ where
                         EncodingError::MessageEncoding(MessageType::CallCommand, err)
                     ))
                 );
+                let deployment_affinity_policy = cmd.affinity().into_policy();
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
@@ -1302,7 +1303,7 @@ where
                             idempotency_key: cmd.idempotency_key.map(|s| s.into()),
                             scope: cmd.scope,
                             limit_key: cmd.limit_key,
-                            deployment_affinity_policy: self.invocation_task.deployment_affinity,
+                            deployment_affinity_policy,
                             span_relation: SpanRelation::Parent(
                                 attempt_span.span_context().clone().into()
                             )
@@ -1323,7 +1324,6 @@ where
                             span_context: request.span_context,
                             completion_retention_duration: request.completion_retention_duration,
                             journal_retention_duration: request.journal_retention_duration,
-                            deployment_affinity_policy: request.deployment_affinity_policy,
                         })),
                     ),
                     attempt_span,
@@ -1626,9 +1626,9 @@ where
             | ServiceProtocolVersion::V4
             | ServiceProtocolVersion::V5
             | ServiceProtocolVersion::V6 => TerminalLoopState::SuspendedV2(future.flatten()),
-            ServiceProtocolVersion::V7 | ServiceProtocolVersion::V8 => {
-                TerminalLoopState::SuspendedV3(future)
-            }
+            ServiceProtocolVersion::V7
+            | ServiceProtocolVersion::V8
+            | ServiceProtocolVersion::V9 => TerminalLoopState::SuspendedV3(future),
         }
     }
 
@@ -2016,7 +2016,7 @@ mod tests {
             LimitKey::None,
             None,
             1000,
-            false,
+            restate_types::service_protocol::ServiceProtocolVersion::V7,
         );
         let deployment_type = DeploymentType::Http {
             address: "http://localhost:9080".parse().unwrap(),

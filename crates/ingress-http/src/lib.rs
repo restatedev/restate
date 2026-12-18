@@ -179,7 +179,6 @@ mod mocks {
                         enable_lazy_state: None,
                         state_preload_policy: None,
                         preemptable: true,
-                        deployment_affinity: None,
                         public: true,
                         input_description: "any".to_string(),
                         output_description: "any".to_string(),
@@ -203,7 +202,6 @@ mod mocks {
                 enable_lazy_state: false,
                 state_preload_policy: Default::default(),
                 preemptable: true,
-                deployment_affinity: None,
                 retry_policy: Default::default(),
                 info: vec![],
             });

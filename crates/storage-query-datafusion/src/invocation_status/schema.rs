@@ -120,7 +120,7 @@ define_table!(sys_invocation_status(
     /// The deployment affinity policy of this invocation, either:
     /// * `preferred`: run on `affinity_deployment_id` if possible, otherwise on the latest
     ///   deployment.
-    /// * `required`: run only on `affinity_deployment_id`, retrying until it is possible.
+    /// * `required`: run only on `affinity_deployment_id`, failing the invocation otherwise.
     affinity_policy: DataType::LargeUtf8,
 
     /// The ID of the trace that is assigned to this invocation. Only relevant when tracing is

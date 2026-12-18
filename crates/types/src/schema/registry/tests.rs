@@ -40,7 +40,6 @@ fn greeter_service_greet_handler() -> endpoint_manifest::Handler {
         eager_state_keys_whitelist: vec![],
         ingress_private: None,
         preemptable: None,
-        deployment_affinity: None,
         retry_policy_on_max_attempts: None,
     }
 }
@@ -51,7 +50,6 @@ fn greeter_service() -> endpoint_manifest::Service {
         documentation: None,
         ingress_private: None,
         preemptable: None,
-        deployment_affinity: None,
         ty: endpoint_manifest::ServiceType::Service,
         name: GREETER_SERVICE_NAME.parse().unwrap(),
         retry_policy_exponentiation_factor: None,

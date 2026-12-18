@@ -40,6 +40,7 @@ use crate::net::listener::AddressBook;
 use crate::nodes_config::{QualifiedAddress, Role};
 use crate::replication::ReplicationProperty;
 use crate::retries::RetryPolicy;
+use crate::service_protocol::{MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION, ServiceProtocolVersion};
 
 const MIN_ROCKSDB_MEMORY: NonZeroByteCount =
     NonZeroByteCount::new(NonZeroUsize::new(256 * 1024 * 1024).unwrap());
@@ -1330,6 +1331,23 @@ experimental! {
     /// Since v1.8.2
     indexes,
 
+    /// # Enables the experimental service protocol versions
+    ///
+    /// Set to `true` to let invocations use the experimental service protocol versions, when the
+    /// SDK supports them:
+    ///
+    /// - V8 adds support for reading state without recording it in the journal.
+    /// - V9 adds a deployment affinity to calls and sends.
+    ///
+    /// Only enable once all nodes run v1.9.0 or newer. Once enabled, you **cannot** roll back to a
+    /// Restate-server version older than v1.9.0, as in-flight invocations might be pinned to an
+    /// experimental protocol version.
+    ///
+    /// Replaces `experimental-enable-protocol-v8`.
+    ///
+    /// Since v1.9.0
+    protocol_next,
+
     /// # Enables service protocol v8
     ///
     /// Set to `true` to enable the experimental service protocol v8,
@@ -1339,6 +1357,8 @@ experimental! {
     /// Restate-server version older than v1.8.2, as in-flight invocations might be pinned to v8.
     ///
     /// Since v1.8.2
+    ///
+    /// Deprecated since v1.9.0: use `experimental-enable-protocol-next` instead.
     protocol_v8,
 
     /// # Write large journal entries into the blob table
@@ -1354,6 +1374,19 @@ experimental! {
     ///
     /// Since v1.8.2
     write_blob_table,
+}
+
+impl Experimental {
+    /// The newest service protocol version invocations may use.
+    pub fn max_service_protocol_version(&self) -> ServiceProtocolVersion {
+        if self.is_protocol_next_enabled() {
+            MAX_INFLIGHT_SERVICE_PROTOCOL_VERSION
+        } else if self.is_protocol_v8_enabled() {
+            ServiceProtocolVersion::V8
+        } else {
+            ServiceProtocolVersion::V7
+        }
+    }
 }
 
 serde_with::with_prefix!(pub prefix_tokio_console "tokio_console_");

@@ -17,6 +17,7 @@ use bytes::{Buf, Bytes};
 use bytestring::ByteString;
 use prost::Message;
 
+use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::errors::{GenericError, IdDecodeError, InvocationError};
 use restate_types::identifiers::{
     AwakeableIdentifier, ExternalSignalIdentifier, IdempotencyId, InvocationId, ServiceId,
@@ -153,6 +154,8 @@ impl Encoder for ServiceProtocolV4Codec {
                     name: name.to_string(),
                     invocation_id_notification_idx: invocation_id_completion_id,
                     result_completion_id,
+                    affinity: proto::DeploymentAffinity::from_policy(deployment_affinity_policy)
+                        .into(),
                 }
                 .encode_to_vec(),
             )
@@ -163,7 +166,6 @@ impl Encoder for ServiceProtocolV4Codec {
                     span_context,
                     completion_retention_duration,
                     journal_retention_duration,
-                    deployment_affinity_policy,
                 },
             )))
             .into(),
@@ -206,6 +208,8 @@ impl Encoder for ServiceProtocolV4Codec {
                     },
                     name: name.to_string(),
                     invocation_id_notification_idx: invocation_id_completion_id,
+                    affinity: proto::DeploymentAffinity::from_policy(deployment_affinity_policy)
+                        .into(),
                 }
                 .encode_to_vec(),
             )
@@ -216,7 +220,6 @@ impl Encoder for ServiceProtocolV4Codec {
                     span_context,
                     completion_retention_duration,
                     journal_retention_duration,
-                    deployment_affinity_policy,
                 },
             )))
             .into(),
@@ -676,6 +679,13 @@ macro_rules! decode_or_bail {
     };
 }
 
+/// Unknown values mean no affinity.
+fn deployment_affinity_policy(affinity: i32) -> Option<DeploymentAffinityPolicy> {
+    proto::DeploymentAffinity::try_from(affinity)
+        .unwrap_or_default()
+        .into_policy()
+}
+
 impl ServiceProtocolV4Codec {
     /// Decodes a command from its parts, without requiring the content to be owned as [`Bytes`].
     pub fn decode_command(
@@ -739,6 +749,7 @@ impl ServiceProtocolV4Codec {
                     invocation_id_notification_idx,
                     result_completion_id,
                     name,
+                    affinity,
                     ..
                 } = decode_or_bail!(serialized_content, CallCommandMessage);
                 assert!(let
@@ -756,7 +767,7 @@ impl ServiceProtocolV4Codec {
                         idempotency_key: idempotency_key.map(|s| s.into()),
                         completion_retention_duration: metadata.completion_retention_duration,
                         journal_retention_duration: metadata.journal_retention_duration,
-                        deployment_affinity_policy: metadata.deployment_affinity_policy,
+                        deployment_affinity_policy: deployment_affinity_policy(affinity),
                         limit_key: if let Some(limit_key) = limit_key {
                             limit_key.parse().map_err(GenericError::from)?
                         } else {
@@ -778,6 +789,7 @@ impl ServiceProtocolV4Codec {
                     limit_key,
                     invocation_id_notification_idx,
                     name,
+                    affinity,
                     ..
                 } = decode_or_bail!(serialized_content, OneWayCallCommandMessage);
                 assert!(let
@@ -795,7 +807,7 @@ impl ServiceProtocolV4Codec {
                         idempotency_key: idempotency_key.map(|s| s.into()),
                         completion_retention_duration: metadata.completion_retention_duration,
                         journal_retention_duration: metadata.journal_retention_duration,
-                        deployment_affinity_policy: metadata.deployment_affinity_policy,
+                        deployment_affinity_policy: deployment_affinity_policy(affinity),
                         limit_key: if let Some(limit_key) = limit_key {
                             limit_key.parse().map_err(GenericError::from)?
                         } else {
