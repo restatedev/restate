@@ -284,7 +284,8 @@ impl HotKeyTracker {
     }
 
     /// Services and keys of the top partition keys of the last completed window, in ascending
-    /// order of partition key and then descending order of actions.
+    /// order of partition key and then descending order of actions. `sys_most_active_partition_keys`
+    /// keeps the first row of each partition key, so it relies on this order.
     pub(super) fn last_window(&self) -> &Arc<[MostActiveTargetEntry]> {
         &self.last_window
     }

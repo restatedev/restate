@@ -104,9 +104,12 @@ impl DataFusionQueryEngine {
             .experimental
             .is_most_active_targets_table_enabled()
         {
+            use crate::tables::most_active_partition_keys::SysMostActivePartitionKeysTable;
             use crate::tables::most_active_targets::SysMostActiveTargetsTable;
-            opts.excluded_tables
-                .push(SysMostActiveTargetsTable::identity());
+            opts.excluded_tables.extend([
+                SysMostActivePartitionKeysTable::identity(),
+                SysMostActiveTargetsTable::identity(),
+            ]);
         }
         let ctx = self.env.create_session(&opts)?;
         Ok(Arc::new(RestateQuerySession {

@@ -74,6 +74,7 @@ pub mod locks;
 pub mod loglet_workers;
 pub mod logs;
 pub mod migration_jobs;
+pub mod most_active_partition_keys;
 pub mod most_active_targets;
 pub mod nodes;
 pub mod partition_features;

@@ -46,6 +46,8 @@ pub(crate) struct LivePartitionScanner<S: LogicalSchema, R> {
     partition_key: fn(&R) -> PartitionKey,
     append: fn(&mut S::RowBuilder, &R),
     order: Option<LiveOrder<R>>,
+    /// Skips a row that is the same as the row before it, as [`Vec::dedup_by`] does.
+    dedup: Option<fn(&R, &R) -> bool>,
 }
 
 /// For a source whose reads declare an order of their rows' IDs: a row's values
@@ -90,7 +92,14 @@ impl<S: LogicalSchema, R> LivePartitionScanner<S, R> {
             partition_key,
             append,
             order: None,
+            dedup: None,
         }
+    }
+
+    /// Skips every row for which `same` holds with the row before it within the read's keys.
+    pub(crate) fn dedup_by(mut self, same: fn(&R, &R) -> bool) -> Self {
+        self.dedup = Some(same);
+        self
     }
 
     /// Declares that rows come in the order of their IDs: `key` gives a row's
@@ -171,6 +180,7 @@ impl<S: LogicalSchema, R: Send + Sync + 'static> PreparedPartitionRead for Prepa
         )?);
         let partition_key = self.scanner.partition_key;
         let append = self.scanner.append;
+        let dedup = self.scanner.dedup;
         let order = self
             .scanner
             .order
@@ -187,9 +197,16 @@ impl<S: LogicalSchema, R: Send + Sync + 'static> PreparedPartitionRead for Prepa
             );
             let outcome = async {
                 let mut previous = None;
+                let mut last = None;
                 for row in rows
                     .iter()
                     .filter(|row| range.contains(&partition_key(row)))
+                    .filter(|row| {
+                        let duplicate =
+                            dedup.zip(last).is_some_and(|(same, last)| same(last, *row));
+                        last = Some(*row);
+                        !duplicate
+                    })
                 {
                     // A read that is done stops before checking a row it won't write.
                     if sink.reserve().await?.is_break() {
