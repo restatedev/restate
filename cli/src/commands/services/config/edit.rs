@@ -69,6 +69,7 @@ async fn edit(env: &CliEnv, opts: &Edit) -> Result<()> {
     // Interactive (the user already reviewed the changes in the editor): no `--dry-run`.
     super::patch::apply_service_configuration_patch(
         &opts.service,
+        None,
         admin_client,
         modify_request,
         &DryRun::default(),

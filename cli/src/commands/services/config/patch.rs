@@ -13,6 +13,7 @@ use cling::prelude::*;
 use comfy_table::Table;
 use const_format::concatcp;
 
+use restate_admin_rest_model::handlers::ModifyHandlerRequest;
 use restate_admin_rest_model::services::ModifyServiceRequest;
 use restate_cli_util::ui::console::StyledTable;
 use restate_cli_util::{CliContext, c_println, c_success};
@@ -49,7 +50,8 @@ pub(super) const ABORT_TIMEOUT_EDIT_DESCRIPTION: &str =
 
 /// Change a service's configuration from the command line (non-interactive)
 ///
-/// Only the options passed are changed. Durations take a human friendly format (e.g.
+/// Only the options passed are changed. With `--handler`, they are changed for that handler
+/// only, overriding the service's values. Durations take a human friendly format (e.g.
 /// `5d 1h 30m 15s`) or ISO8601. Registering a new deployment of the service resets these settings to what the service
 /// code defines, or to the server defaults.
 #[derive(Run, Parser, Collect, Clone)]
@@ -58,6 +60,7 @@ pub(super) const ABORT_TIMEOUT_EDIT_DESCRIPTION: &str =
     examples: [
         "restate services config patch Greeter --public false --dry-run",
         "restate services config patch Greeter --idempotency-retention 1d --journal-retention 1d --yes",
+        "restate services config patch Greeter --handler greet --inactivity-timeout 5m --yes",
     ],
     learn_more: "https://docs.restate.dev/services/configuration",
 ))]
@@ -111,6 +114,10 @@ pub struct Patch {
     /// Service name
     service: String,
 
+    /// Change the configuration of this handler instead of the whole service
+    #[clap(long)]
+    handler: Option<String>,
+
     #[clap(flatten)]
     dry_run: DryRun,
 }
@@ -132,12 +139,20 @@ async fn patch(env: &CliEnv, opts: &Patch) -> Result<()> {
         abort_timeout: opts.abort_timeout.map(FriendlyDuration::to_std),
     };
 
-    apply_service_configuration_patch(&opts.service, admin_client, modify_request, &opts.dry_run)
-        .await
+    apply_service_configuration_patch(
+        &opts.service,
+        opts.handler.as_deref(),
+        admin_client,
+        modify_request,
+        &opts.dry_run,
+    )
+    .await
 }
 
+/// Applies `modify_request` to the service, or to one of its handlers if `handler_name` is set.
 pub(super) async fn apply_service_configuration_patch(
     service_name: &str,
+    handler_name: Option<&str>,
     admin_client: AdminClient,
     modify_request: ModifyServiceRequest,
     dry_run: &DryRun,
@@ -189,20 +204,18 @@ pub(super) async fn apply_service_configuration_patch(
         let rows: Vec<Vec<Field>> = changes
             .iter()
             .map(|(key, _, value, _)| {
-                vec![
-                    Field::new(service_name),
-                    Field::new("update"),
-                    Field::new(*key),
-                    value.clone(),
-                ]
+                let mut row = vec![Field::new(service_name)];
+                row.extend(handler_name.map(Field::new));
+                row.extend([Field::new("update"), Field::new(*key), value.clone()]);
+                row
             })
             .collect();
-        f.table(
-            "changes",
-            &["service", "change", "field", "new_value"],
-            &rows,
-            IfEmpty::Nothing,
-        );
+        let headers: &[&str] = if handler_name.is_some() {
+            &["service", "handler", "change", "field", "new_value"]
+        } else {
+            &["service", "change", "field", "new_value"]
+        };
+        f.table("changes", headers, &rows, IfEmpty::Nothing);
     }
     if changes.is_empty() {
         if !json {
@@ -221,14 +234,40 @@ pub(super) async fn apply_service_configuration_patch(
     }
     f.confirm(dry_run, "Are you sure you want to apply these changes?")?;
 
-    let _ = admin_client
-        .patch_service(service_name, modify_request)
-        .await?
-        .into_body()
-        .await?;
-
-    if !json {
-        c_success!("Service {service_name} configuration updated");
+    if let Some(handler_name) = handler_name {
+        let ModifyServiceRequest {
+            public,
+            idempotency_retention,
+            workflow_completion_retention,
+            journal_retention,
+            inactivity_timeout,
+            abort_timeout,
+        } = modify_request;
+        let modify_request = ModifyHandlerRequest {
+            public,
+            idempotency_retention,
+            workflow_completion_retention,
+            journal_retention,
+            inactivity_timeout,
+            abort_timeout,
+        };
+        let _ = admin_client
+            .patch_service_handler(service_name, handler_name, modify_request)
+            .await?
+            .into_body()
+            .await?;
+        if !json {
+            c_success!("Handler {service_name}/{handler_name} configuration updated");
+        }
+    } else {
+        let _ = admin_client
+            .patch_service(service_name, modify_request)
+            .await?
+            .into_body()
+            .await?;
+        if !json {
+            c_success!("Service {service_name} configuration updated");
+        }
     }
     f.next_step(
         &format!("restate services config view {service_name}"),

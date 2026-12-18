@@ -42,7 +42,7 @@ use crate::schema::subscriptions::{ListSubscriptionFilter, Subscription, Subscri
 use crate::schema::Redaction;
 pub use crate::schema::metadata::updater::{
     AddDeploymentResult, AllowBreakingChanges, AllowOrphanSubscriptions, DeleteDeploymentsResult,
-    ModifyServiceRequest, Overwrite,
+    ModifyHandlerRequest, ModifyServiceRequest, Overwrite,
 };
 // -- Schema registry error and other types
 
@@ -682,6 +682,36 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         let response = schema
             .resolve_latest_service(&service_name)
             .expect("service was just modified");
+
+        Ok(response)
+    }
+
+    pub async fn modify_handler(
+        &self,
+        service_name: String,
+        handler_name: String,
+        request: ModifyHandlerRequest,
+    ) -> Result<HandlerMetadata, SchemaRegistryError> {
+        let (_, schema) = self
+            .metadata_service
+            .update(|schema| {
+                if schema.resolve_latest_service(&service_name).is_some() {
+                    Ok((
+                        (),
+                        SchemaUpdater::update(schema, |updater| {
+                            updater.modify_handler(&service_name, &handler_name, request.clone())
+                        })?,
+                    ))
+                } else {
+                    Err(SchemaError::NotFound(format!("service with name '{service_name}'")).into())
+                }
+            })
+            .await?;
+
+        let response = schema
+            .resolve_latest_service(&service_name)
+            .and_then(|mut m| m.handlers.remove(&handler_name))
+            .expect("handler was just modified");
 
         Ok(response)
     }
