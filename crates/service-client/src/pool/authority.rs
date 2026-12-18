@@ -294,13 +294,6 @@ where
                         let available_streams = candidate.available_streams();
                         let max_streams = candidate.max_concurrent_streams();
 
-                        // sanity check: Avoid NaN in histograms.
-                        if max_streams != 0 {
-                            histogram!(CONNECTION_POOL_CONNECTION_UTILIZATION).record(
-                                (max_streams - available_streams) as f64 / max_streams as f64,
-                            );
-                        }
-
                         total_connections += 1;
                         total_available_streams =
                             total_available_streams.saturating_add(available_streams);
@@ -395,6 +388,9 @@ where
                             candidates: unpolled,
                         });
                     } else {
+                        // Dropping the pending acquires would unregister their wakers.
+                        self.state =
+                            Some(AuthorityPoolState::PollCandidates { candidates: polled });
                         return Poll::Pending;
                     }
                 }
@@ -444,6 +440,13 @@ where
         let Some(AuthorityPoolState::Ready(mut conn)) = self.state.take() else {
             panic!("expect poll_ready() was called until ready");
         };
+
+        let max_streams = conn.max_concurrent_streams();
+        // A peer may lower its stream limit below the current in-flight count.
+        if max_streams != 0 {
+            histogram!(CONNECTION_POOL_CONNECTION_UTILIZATION)
+                .record(conn.inflight().min(max_streams) as f64 / max_streams as f64);
+        }
 
         conn.request(request)
     }
