@@ -6,7 +6,8 @@
 You can now change the configuration of a single handler, not just of a whole service:
 
 - Admin API: `PATCH /services/{service}/handlers/{handler}`
-- CLI: `restate services config patch <service> --handler <handler> ...`
+- CLI: `restate services config patch <service> --handler <handler> ...`, or interactively with
+  `restate services config edit <service> --handler <handler>`
 
 It accepts the same options as the service-level `PATCH /services/{service}`: `public`,
 `idempotency_retention`, `workflow_completion_retention`, `journal_retention`,
@@ -21,8 +22,9 @@ redeploying. Now you can adjust it from the Admin API or the CLI.
 - Handler values take precedence over the service values and the server defaults.
 - `workflow_completion_retention` can only be set on a workflow's `run` handler, and
   `idempotency_retention` cannot be set on it.
-- As with the service-level settings, registering the deployment again resets these values to
-  what the service code defines.
+- A handler cannot be made public while its service is private.
+- As with the service-level settings, registering a new deployment of the service (or forcing the
+  re-registration of an existing one) resets these values to what the service code defines.
 - The CLI's `--handler` option requires a Restate server that has the new endpoint.
 
 ### Migration Guidance

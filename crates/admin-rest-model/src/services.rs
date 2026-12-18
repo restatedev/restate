@@ -96,6 +96,28 @@ pub struct ModifyServiceRequest {
     pub abort_timeout: Option<Duration>,
 }
 
+impl From<ModifyServiceRequest> for restate_types::schema::registry::ModifyServiceRequest {
+    fn from(
+        ModifyServiceRequest {
+            public,
+            idempotency_retention,
+            workflow_completion_retention,
+            journal_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }: ModifyServiceRequest,
+    ) -> Self {
+        Self {
+            public,
+            idempotency_retention,
+            journal_retention,
+            workflow_completion_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModifyServiceStateRequest {
