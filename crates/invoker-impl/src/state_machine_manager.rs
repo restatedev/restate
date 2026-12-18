@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -19,11 +20,12 @@ use tracing::trace;
 use restate_platform::hash::HashMap;
 use restate_types::LimitKey;
 use restate_types::identifiers::InvocationId;
-use restate_types::journal_v2::UnresolvedFuture;
+use restate_types::journal_v2::{CommandIndex, UnresolvedFuture};
 use restate_types::sharding::KeyRange;
 use restate_worker_api::invoker::{
     FencedEffect, SuspensionDemand, SuspensionResource, invocation_reader::InvocationReader,
 };
+use restate_worker_api::resources::UserPermitParker;
 
 use crate::InvocationStateMachine;
 
@@ -43,15 +45,25 @@ const EAGER_SUSPENSION_MIN_IDLE: Duration = Duration::from_millis(200);
 /// An invocation is only suspended eagerly once it has been marked for at least
 /// `eager_suspension_min_idle` ([`EAGER_SUSPENSION_MIN_IDLE`]): awaits that complete sooner
 /// would cost a replay for little gain.
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub(super) struct InvocationStateMachineManager<SR> {
     output_tx: mpsc::Sender<FencedEffect>,
     invocation_state_machines: HashMap<InvocationId, InvocationStateMachine>,
     suspendable: SuspendableIndex,
     eager_suspension_min_idle: Duration,
     eager_suspension_timer: EagerSuspensionTimer,
+    #[debug(skip)]
+    permit_parker: Option<Rc<dyn UserPermitParker>>,
     _partition_key_range: KeyRange,
     storage_reader: SR,
+}
+
+impl<SR> InvocationStateMachineManager<SR> {
+    /// Connects this invoker to the partition scheduler's `UserLimiter` so waiting invocations
+    /// can park their per-scope/limit-key concurrency permits while keeping their stream warm.
+    pub(super) fn set_permit_parker(&mut self, permit_parker: Rc<dyn UserPermitParker>) {
+        self.permit_parker = Some(permit_parker);
+    }
 }
 
 impl<SR> InvocationStateMachineManager<SR>
@@ -70,6 +82,7 @@ where
             suspendable: Default::default(),
             eager_suspension_min_idle: EAGER_SUSPENSION_MIN_IDLE,
             eager_suspension_timer: Default::default(),
+            permit_parker: None,
             _partition_key_range: partition_key_range,
             storage_reader,
         }
@@ -238,6 +251,99 @@ where
             self.suspendable
                 .remove(&suspension_resources(ism), seq, *invocation_id);
         }
+    }
+
+    /// Parks the invocation's per-scope/limit-key concurrency permit back into the scheduler's
+    /// `UserLimiter` while the SDK is blocked on an await point with its stream kept warm.
+    ///
+    /// Keeps the suspendable index consistent: once parked, the invocation is no longer indexed
+    /// under `LimitKeyConcurrency` (it already released that slot) and remains indexed only
+    /// under `InvokerConcurrency` so node-wide stream limits can still eagerly suspend it.
+    pub(super) fn park_limit_key_permit(
+        &mut self,
+        invocation_id: &InvocationId,
+        awaiting_on: &UnresolvedFuture,
+    ) -> bool {
+        let Some(parker) = &self.permit_parker else {
+            return false;
+        };
+        let Some(ism) = self.invocation_state_machines.get_mut(invocation_id) else {
+            return false;
+        };
+        if !ism.can_park_limit_key_permit(awaiting_on) {
+            return false;
+        }
+        let existing_seq = ism.suspendable_seq();
+        if let Some(seq) = existing_seq {
+            self.suspendable
+                .remove(&suspension_resources(ism), seq, *invocation_id);
+        }
+        let Some((scope, limit_key)) = ism.park_limit_key_permit_unchecked() else {
+            if let Some(seq) = existing_seq {
+                self.suspendable
+                    .insert(&suspension_resources(ism), seq, *invocation_id);
+            }
+            return false;
+        };
+        parker.park_limit_key_permit(&scope, &limit_key);
+        if let Some(seq) = existing_seq {
+            self.suspendable
+                .insert(&suspension_resources(ism), seq, *invocation_id);
+        }
+        true
+    }
+
+    /// Ensures the invocation holds its `LimitKeyConcurrency` permit before resuming execution.
+    ///
+    /// - If the permit is not parked, returns `true`.
+    /// - If parked and the scheduler's `UserLimiter` currently has headroom, synchronously
+    ///   re-acquires the permit on the warm stream and returns `true`.
+    /// - If parked and the concurrency limit is currently full, closes `notifications_tx` so
+    ///   the SDK suspends cleanly and re-enters the vqueue, returning `false`.
+    pub(super) fn ensure_limit_key_permit_or_suspend(
+        &mut self,
+        invocation_id: &InvocationId,
+    ) -> bool {
+        let Some(ism) = self.invocation_state_machines.get_mut(invocation_id) else {
+            return true;
+        };
+        let Some((scope, limit_key)) = ism
+            .parked_limit_key_permit()
+            .map(|(scope, limit_key)| (scope.clone(), limit_key.clone()))
+        else {
+            return true;
+        };
+        let reacquired = self
+            .permit_parker
+            .as_ref()
+            .is_some_and(|parker| parker.try_reacquire_limit_key_permit(&scope, &limit_key));
+        let existing_seq = ism.suspendable_seq();
+        if let Some(seq) = existing_seq {
+            self.suspendable
+                .remove(&suspension_resources(ism), seq, *invocation_id);
+        }
+        if reacquired {
+            ism.restore_parked_limit_key_permit();
+            if let Some(seq) = existing_seq {
+                self.suspendable
+                    .insert(&suspension_resources(ism), seq, *invocation_id);
+            }
+            true
+        } else {
+            ism.close_for_suspension();
+            false
+        }
+    }
+
+    /// Whether `notify_stored_ack(command_index)` will forward a `CommandAck` to the SDK.
+    pub(super) fn needs_command_ack(
+        &self,
+        invocation_id: &InvocationId,
+        command_index: CommandIndex,
+    ) -> bool {
+        self.invocation_state_machines
+            .get(invocation_id)
+            .is_some_and(|ism| ism.needs_command_ack(command_index))
     }
 
     /// Whether the current attempt of the invocation was told to suspend eagerly.

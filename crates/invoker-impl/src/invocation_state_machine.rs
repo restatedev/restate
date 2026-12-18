@@ -231,6 +231,11 @@ enum AttemptState<K: TimerKey> {
         // queues waiting for the permit need another suspension.
         // Boxed to keep the state machine small: few attempts ever get one.
         requested_eager_suspension: Option<Box<SuspensionInProgress>>,
+        // Set while this invocation's per-scope/limit-key concurrency permit is parked back with
+        // the scheduler's `UserLimiter` because the SDK is blocked on an await point with its
+        // stream kept warm. Must be re-acquired before the SDK resumes executing user code.
+        // Boxed (like `requested_eager_suspension`) to keep `AttemptState` compact.
+        parked_limit_key_permit: Option<Box<(Scope, LimitKey<ReString>)>>,
     },
 
     WaitingRetry {
@@ -338,6 +343,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             should_notify_pinned_deployment: false,
             suspendable_mark: None,
             requested_eager_suspension: None,
+            parked_limit_key_permit: None,
         };
     }
 
@@ -618,6 +624,14 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             return OnTaskError::Pause;
         }
 
+        let has_parked_limit_key_permit = matches!(
+            &self.invocation_state,
+            AttemptState::InFlight {
+                parked_limit_key_permit: Some(_),
+                ..
+            }
+        );
+
         let journal_tracker = match self.invocation_state {
             AttemptState::InFlight {
                 ref journal_tracker,
@@ -657,11 +671,13 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             }
 
             // if Qid is present, vqueues are used so we switch into retrying via the scheduler
-            // when the retry interval is greater > (threshold) second.
-            if next_timer
-                >= Configuration::pinned()
-                    .invocation
-                    .invocation_yield_threshold()
+            // when the retry interval is greater > (threshold) second, or when this attempt had
+            // parked its user concurrency permit (so the retry must re-acquire via the scheduler).
+            if has_parked_limit_key_permit
+                || next_timer
+                    >= Configuration::pinned()
+                        .invocation
+                        .invocation_yield_threshold()
             {
                 trace!(
                     vqueue = %self.qid,
@@ -767,6 +783,110 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             return None;
         }
         Some(*suspendable_mark.get_or_insert(SuspendableMark { seq, since: now }))
+    }
+
+    /// Whether this in-flight attempt is eligible to park its per-scope/limit-key concurrency
+    /// permit while awaiting `awaiting_on` on an open bidirectional stream.
+    ///
+    /// Refuses to park if:
+    /// - this invocation does not hold a `LimitKeyConcurrency` permit (fast path for unscoped),
+    /// - any command ack is waiting to be propagated back to the SDK,
+    /// - any proposed run completion is still unacked by the partition processor, or
+    /// - any notification in `awaiting_on` was already forwarded to the SDK during this attempt
+    ///   (staleness fence preventing a late `AwaitingOn` from parking active code).
+    pub(super) fn can_park_limit_key_permit(&self, awaiting_on: &UnresolvedFuture) -> bool {
+        if self.permit.limit_key_permit().is_none() {
+            return false;
+        }
+        let AttemptState::InFlight {
+            notifications_tx: Some(notifications_tx),
+            journal_tracker,
+            command_acks_to_propagate,
+            parked_limit_key_permit: None,
+            ..
+        } = &self.invocation_state
+        else {
+            return false;
+        };
+        !notifications_tx.is_closed()
+            && command_acks_to_propagate.is_empty()
+            && !journal_tracker.has_unacked_notifications()
+            && !journal_tracker.acked_any_notification_in(awaiting_on)
+    }
+
+    /// Removes the `LimitKeyConcurrency` permit from [`ReservedResources`] and records it as
+    /// parked on this in-flight attempt. Caller must have checked [`Self::can_park_limit_key_permit`]
+    /// and must immediately release the returned permit in the scheduler's `UserLimiter`.
+    pub(super) fn park_limit_key_permit_unchecked(
+        &mut self,
+    ) -> Option<(Scope, LimitKey<ReString>)> {
+        let (scope, limit_key) = self.permit.take_limit_key_permit()?;
+        if let AttemptState::InFlight {
+            parked_limit_key_permit,
+            ..
+        } = &mut self.invocation_state
+        {
+            *parked_limit_key_permit = Some(Box::new((scope.clone(), limit_key.clone())));
+        }
+        Some((scope, limit_key))
+    }
+
+    /// The parked `LimitKeyConcurrency` permit, if this attempt currently has one parked
+    /// **and** its notification stream is still open. Once `notifications_tx` is closed
+    /// (suspension/pause already in progress), returns `None` so subsequent notifications
+    /// never re-acquire a wasted slot for a closing stream.
+    pub(super) fn parked_limit_key_permit(&self) -> Option<(&Scope, &LimitKey<ReString>)> {
+        match &self.invocation_state {
+            AttemptState::InFlight {
+                notifications_tx: Some(tx),
+                parked_limit_key_permit: Some(parked),
+                ..
+            } if !tx.is_closed() => Some((&parked.0, &parked.1)),
+            _ => None,
+        }
+    }
+
+    /// Restores a previously parked `LimitKeyConcurrency` permit onto [`ReservedResources`]
+    /// after the caller has successfully re-acquired it in the scheduler's `UserLimiter`.
+    pub(super) fn restore_parked_limit_key_permit(&mut self) {
+        if let AttemptState::InFlight {
+            parked_limit_key_permit,
+            ..
+        } = &mut self.invocation_state
+            && let Some(parked) = parked_limit_key_permit.take()
+        {
+            let (scope, limit_key) = *parked;
+            self.permit.restore_limit_key_permit(scope, limit_key);
+        }
+    }
+
+    /// Closes the notification channel so the invocation task suspends cleanly (for example,
+    /// when a parked invocation cannot re-acquire its user concurrency permit under contention).
+    /// Unlike [`Self::notify_eager_suspend`], this does not track a `SuspensionInProgress`.
+    pub(super) fn close_for_suspension(&mut self) -> bool {
+        if let AttemptState::InFlight {
+            notifications_tx,
+            suspendable_mark,
+            ..
+        } = &mut self.invocation_state
+            && notifications_tx.as_ref().is_some_and(|tx| !tx.is_closed())
+        {
+            *notifications_tx = None;
+            *suspendable_mark = None;
+            return true;
+        }
+        false
+    }
+
+    /// Whether `notify_stored_ack(command_index)` will forward a `CommandAck` to the SDK.
+    pub(super) fn needs_command_ack(&self, command_index: CommandIndex) -> bool {
+        matches!(
+            &self.invocation_state,
+            AttemptState::InFlight {
+                command_acks_to_propagate,
+                ..
+            } if command_acks_to_propagate.contains(&command_index)
+        )
     }
 
     /// The suspendable mark, if the attempt is marked.

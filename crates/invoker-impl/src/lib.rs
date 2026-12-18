@@ -19,6 +19,7 @@ mod status_store;
 
 use std::collections::HashSet;
 use std::ops::RangeBounds;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use std::{cmp, panic};
@@ -268,6 +269,17 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
         self.inner
             .invocation_state_machine_manager
             .suspension_demand()
+    }
+
+    /// Connects this invoker to the partition scheduler's `UserLimiter` so waiting invocations
+    /// can park their per-scope/limit-key concurrency permits while keeping their stream warm.
+    pub fn set_permit_parker(
+        &mut self,
+        permit_parker: Rc<dyn restate_worker_api::resources::UserPermitParker>,
+    ) {
+        self.inner
+            .invocation_state_machine_manager
+            .set_permit_parker(permit_parker);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -660,6 +672,13 @@ where
         command_index: CommandIndex,
     ) {
         trace!("Received a new stored command entry acknowledgement");
+        if self
+            .invocation_state_machine_manager
+            .needs_command_ack(&invocation_id, command_index)
+        {
+            self.invocation_state_machine_manager
+                .ensure_limit_key_permit_or_suspend(&invocation_id);
+        }
         self.handle_retry_event(options, invocation_id, |sm| {
             sm.notify_stored_ack(command_index)
         });
@@ -748,6 +767,14 @@ where
         // The SDK made progress, its last reported await point is outdated.
         self.invocation_state_machine_manager
             .clear_suspendable(&invocation_id);
+        if !self
+            .invocation_state_machine_manager
+            .ensure_limit_key_permit_or_suspend(&invocation_id)
+        {
+            warn!(
+                "Received notification proposal from parked invocation whose concurrency permit could not be re-acquired; suspending stream"
+            );
+        }
         if let Some((output_tx, ism)) = self
             .invocation_state_machine_manager
             .resolve_invocation(&invocation_id)
@@ -811,6 +838,14 @@ where
         // The SDK made progress, its last reported await point is outdated.
         self.invocation_state_machine_manager
             .clear_suspendable(&invocation_id);
+        if !self
+            .invocation_state_machine_manager
+            .ensure_limit_key_permit_or_suspend(&invocation_id)
+        {
+            warn!(
+                "Received new command from parked invocation whose concurrency permit could not be re-acquired; suspending stream"
+            );
+        }
         if let Some((output_tx, ism)) = self
             .invocation_state_machine_manager
             .resolve_invocation(&invocation_id)
@@ -864,6 +899,13 @@ where
         entry_index: EntryIndex,
         notification_id: NotificationId,
     ) {
+        // If this invocation parked its user concurrency permit while awaiting, attempt to
+        // synchronously re-acquire it before forwarding the notification to the warm stream.
+        // If the limit is currently saturated, `ensure_limit_key_permit_or_suspend` closes
+        // `notifications_tx` so the SDK suspends cleanly and re-enters the vqueue, while
+        // `notify_entry` still records the ack in `journal_tracker`.
+        self.invocation_state_machine_manager
+            .ensure_limit_key_permit_or_suspend(&invocation_id);
         self.handle_retry_event(options, invocation_id, |ism| {
             trace!(
                 restate.invocation.target = %ism.invocation_target,
@@ -891,6 +933,15 @@ where
     ) {
         // A report that the SDK is executing side effects also invalidates any earlier mark.
         if suspendable && !options.disable_eager_suspension {
+            // Park the per-scope/limit-key concurrency permit immediately while keeping the
+            // bidirectional stream warm: children and sibling invocations in the same scope can
+            // use the freed slot without waiting for `EAGER_SUSPENSION_MIN_IDLE` or forcing a
+            // replay. Node-wide `InvokerConcurrency` remains held and eligible for eager suspension.
+            // Gated on `!disable_eager_suspension` so the existing live-reloadable config remains
+            // a single emergency kill-switch for all `AwaitingOn`-driven actions.
+            self.invocation_state_machine_manager
+                .park_limit_key_permit(&invocation_id, &unresolved_future);
+
             // Suspensions that blocked queues still need are served now, or once the
             // invocation has been idle long enough.
             if self
@@ -903,6 +954,8 @@ where
         } else {
             self.invocation_state_machine_manager
                 .clear_suspendable(&invocation_id);
+            self.invocation_state_machine_manager
+                .ensure_limit_key_permit_or_suspend(&invocation_id);
         }
 
         self.invocation_state_machine_manager
@@ -1838,7 +1891,7 @@ mod tests {
         Schemas: InvocationTargetResolver,
     {
         #[allow(clippy::type_complexity)]
-        fn mock(
+        pub(super) fn mock(
             invocation_task_runner: ITR,
             schemas: Schemas,
             storage_reader: IR,
@@ -1914,14 +1967,14 @@ mod tests {
         }
 
         /// Helper for tests: checks if an invocation is marked suspendable.
-        fn is_suspendable(&mut self, invocation_id: &InvocationId) -> bool {
+        pub(super) fn is_suspendable(&mut self, invocation_id: &InvocationId) -> bool {
             self.invocation_state_machine_manager
                 .resolve_invocation(invocation_id)
                 .is_some_and(|(_, ism)| ism.suspendable_seq().is_some())
         }
 
         /// Helper for tests: checks if an invocation was told to suspend eagerly.
-        fn requested_eager_suspension(&self, invocation_id: &InvocationId) -> bool {
+        pub(super) fn requested_eager_suspension(&self, invocation_id: &InvocationId) -> bool {
             self.invocation_state_machine_manager
                 .requested_eager_suspension(invocation_id)
         }
@@ -2024,7 +2077,10 @@ mod tests {
     }
 
     #[derive(Debug, Clone, Default)]
-    pub(crate) struct MockSchemas(Option<RetryPolicy>, Option<OnMaxAttempts>);
+    pub(crate) struct MockSchemas(
+        pub(crate) Option<RetryPolicy>,
+        pub(crate) Option<OnMaxAttempts>,
+    );
 
     impl DeploymentResolver for MockSchemas {
         fn resolve_latest_deployment_for_service(&self, _: impl AsRef<str>) -> Option<Deployment> {
@@ -3430,3 +3486,6 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(50));
     }
 }
+
+#[cfg(test)]
+mod permit_parking_tests;

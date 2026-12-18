@@ -196,7 +196,13 @@ impl Usage {
 
     fn decrement(&mut self, limit_kind: LimitKind) {
         match limit_kind {
-            LimitKind::Concurrency => self.concurrency = self.concurrency.saturating_sub(1),
+            LimitKind::Concurrency => {
+                debug_assert!(
+                    self.concurrency > 0,
+                    "UserLimiter concurrency usage underflow (double-release)"
+                );
+                self.concurrency = self.concurrency.saturating_sub(1);
+            }
         }
     }
 
