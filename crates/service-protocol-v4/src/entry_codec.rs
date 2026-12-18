@@ -17,12 +17,11 @@ use bytes::{Buf, Bytes};
 use bytestring::ByteString;
 use prost::Message;
 
-use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::errors::{GenericError, IdDecodeError, InvocationError};
 use restate_types::identifiers::{
     AwakeableIdentifier, ExternalSignalIdentifier, IdempotencyId, InvocationId, ServiceId,
 };
-use restate_types::invocation::Header;
+use restate_types::invocation::{DeploymentAffinityPolicy, Header};
 use restate_types::journal_v2::encoding::DecodingError;
 use restate_types::journal_v2::lite::{
     AttachInvocationCommandLite, CallCommandLite, ClearAllStateCommandLite, ClearStateCommandLite,

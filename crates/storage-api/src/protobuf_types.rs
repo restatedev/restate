@@ -96,12 +96,14 @@ pub mod v1 {
         use bytestring::ByteString;
 
         use restate_types::blob::BlobId;
-        use restate_types::deployment::{DeploymentAffinityPolicy, PinnedDeployment};
+        use restate_types::deployment::PinnedDeployment;
         use restate_types::errors::InvocationError;
         use restate_types::identifiers::{
             PartitionProcessorRpcRequestId, WithInvocationId, WithPartitionKey,
         };
-        use restate_types::invocation::{InvocationTermination, TerminationFlavor};
+        use restate_types::invocation::{
+            DeploymentAffinityPolicy, InvocationTermination, TerminationFlavor,
+        };
         use restate_types::journal::enriched::AwakeableEnrichmentResult;
         use restate_types::journal_v2::raw::RawNotificationResultVariant;
         use restate_types::journal_v2::{
@@ -1520,8 +1522,8 @@ pub mod v1 {
         // Deployment affinity is best effort: a value this version can't read means no affinity.
         pub(super) fn deployment_affinity_from_pb(
             value: &DeploymentAffinity,
-        ) -> Option<restate_types::deployment::DeploymentAffinity> {
-            Some(restate_types::deployment::DeploymentAffinity {
+        ) -> Option<restate_types::invocation::DeploymentAffinity> {
+            Some(restate_types::invocation::DeploymentAffinity {
                 deployment_id: value.deployment_id.parse().ok()?,
                 policy: deployment_affinity_policy_from_pb(value.policy())?,
             })
@@ -1546,8 +1548,8 @@ pub mod v1 {
             }
         }
 
-        impl From<restate_types::deployment::DeploymentAffinity> for DeploymentAffinity {
-            fn from(value: restate_types::deployment::DeploymentAffinity) -> Self {
+        impl From<restate_types::invocation::DeploymentAffinity> for DeploymentAffinity {
+            fn from(value: restate_types::invocation::DeploymentAffinity) -> Self {
                 DeploymentAffinity {
                     deployment_id: value.deployment_id.to_string(),
                     policy: deployment_affinity::Policy::from(value.policy).into(),
@@ -4808,7 +4810,7 @@ pub mod v1 {
 
             pub fn deployment_affinity(
                 &self,
-            ) -> Option<restate_types::deployment::DeploymentAffinity> {
+            ) -> Option<restate_types::invocation::DeploymentAffinity> {
                 self.inner
                     .deployment_affinity
                     .as_ref()

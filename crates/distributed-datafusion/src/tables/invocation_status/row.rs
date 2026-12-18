@@ -16,7 +16,6 @@ use restate_storage_query_api::schema::index::lane::{self, Shows};
 use restate_storage_query_api::tables::invocation_status::{
     InvocationStatusBatchBuilder, InvocationStatusRowWriter,
 };
-use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::errors::ConversionError;
 use restate_types::identifiers::{BaseEntryId, InvocationId, WithPartitionKey};
 use restate_types::invocation::{ServiceType, TraceId};
@@ -168,10 +167,7 @@ pub(super) fn append_row(
             row.fmt_affinity_deployment_id(affinity.deployment_id);
         }
         if row.is_affinity_policy_defined() {
-            row.affinity_policy(match affinity.policy {
-                DeploymentAffinityPolicy::Preferred => "preferred",
-                DeploymentAffinityPolicy::Required => "required",
-            });
+            row.affinity_policy(<&'static str>::from(affinity.policy));
         }
     }
     if row.is_created_using_restate_version_defined() {

@@ -14,9 +14,10 @@ use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_storage_api::fsm_table::WriteFsmTable;
 use restate_storage_api::invocation_status_table::InvocationStatus;
 use restate_storage_api::outbox_table::WriteOutboxTable;
-use restate_types::deployment::DeploymentAffinity;
 use restate_types::identifiers::InvocationId;
-use restate_types::invocation::{ServiceInvocation, ServiceInvocationResponseSink, Source};
+use restate_types::invocation::{
+    DeploymentAffinity, ServiceInvocation, ServiceInvocationResponseSink, Source,
+};
 use restate_types::journal_v2::command::{CallCommand, CallRequest, OneWayCallCommand};
 use restate_types::journal_v2::raw::RawEntry;
 use restate_types::journal_v2::{CallInvocationIdCompletion, CompletionId, Entry};
@@ -172,13 +173,11 @@ mod tests {
     use bytes::Bytes;
     use googletest::prelude::{all, assert_that, contains, eq, none, pat};
     use googletest::{elements_are, property};
-    use restate_types::deployment::{
-        DeploymentAffinity, DeploymentAffinityPolicy, PinnedDeployment,
-    };
+    use restate_types::deployment::PinnedDeployment;
     use restate_types::identifiers::{DeploymentId, InvocationId, ServiceId};
     use restate_types::invocation::{
-        Header, InvocationResponse, InvocationTarget, JournalCompletionTarget, ResponseResult,
-        ServiceInvocationResponseSink,
+        DeploymentAffinity, DeploymentAffinityPolicy, Header, InvocationResponse, InvocationTarget,
+        JournalCompletionTarget, ResponseResult, ServiceInvocationResponseSink,
     };
     use restate_types::journal_v2::{
         CallCommand, CallCompletion, CallInvocationIdCompletion, CallRequest, CallResult,

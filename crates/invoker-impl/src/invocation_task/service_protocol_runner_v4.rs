@@ -40,12 +40,11 @@ use restate_service_protocol_v4::message_codec::{
 use restate_service_protocol_v4::proto_lite;
 use restate_tracing_instrumentation::ServiceSpan;
 use restate_types::Scope;
-use restate_types::deployment::DeploymentAffinityPolicy;
 use restate_types::errors::{GenericError, InvocationError};
 use restate_types::identifiers::{EntryIndex, InvocationId};
 use restate_types::invocation::{
-    Header, InvocationTarget, InvocationTargetType, ServiceInvocationSpanContext, ServiceType,
-    SpanRelation,
+    DeploymentAffinityPolicy, Header, InvocationTarget, InvocationTargetType,
+    ServiceInvocationSpanContext, ServiceType, SpanRelation,
 };
 use restate_types::journal;
 use restate_types::journal_v2::command::{CallRequest, InputCommand};

@@ -17,12 +17,12 @@ use bytes::Bytes;
 use bytestring::ByteString;
 
 use restate_types::blob::BlobId;
-use restate_types::deployment::{DeploymentAffinity, PinnedDeployment};
+use restate_types::deployment::PinnedDeployment;
 use restate_types::errors::{InvocationError, InvocationErrorCode};
 use restate_types::identifiers::InvocationId;
 use restate_types::invocation::{
-    Header, InvocationInput, InvocationTarget, ResponseResult, ServiceInvocation,
-    ServiceInvocationResponseSink, ServiceInvocationSpanContext, Source,
+    DeploymentAffinity, Header, InvocationInput, InvocationTarget, ResponseResult,
+    ServiceInvocation, ServiceInvocationResponseSink, ServiceInvocationSpanContext, Source,
 };
 use restate_types::journal_v2::UnresolvedFuture;
 use restate_types::sharding::KeyRange;

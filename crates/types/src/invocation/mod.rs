@@ -31,7 +31,6 @@ use restate_memory::ByteCount;
 use restate_util_string::ReString;
 
 use crate::Scope;
-use crate::deployment::DeploymentAffinity;
 use crate::errors::InvocationError;
 use crate::identifiers::{
     DeploymentId, EntryIndex, IdempotencyId, InvocationId, PartitionKey,
@@ -451,6 +450,33 @@ impl Default for InvocationRetention {
     fn default() -> Self {
         Self::none()
     }
+}
+
+/// How strictly a child invocation sticks to the deployment of its caller.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    bilrost::Enumeration,
+    strum::IntoStaticStr,
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum DeploymentAffinityPolicy {
+    /// Run on the caller's deployment if it can, otherwise on the latest deployment.
+    Preferred = 1,
+    /// Run only on the caller's deployment. If it can't, the invocation fails.
+    Required = 2,
+}
+
+/// Deployment an invocation should run on, if it isn't pinned to a deployment yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeploymentAffinity {
+    pub deployment_id: DeploymentId,
+    pub policy: DeploymentAffinityPolicy,
 }
 
 #[serde_as]

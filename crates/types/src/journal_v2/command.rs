@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 
 use restate_util_string::ReString;
 
-use crate::deployment::DeploymentAffinityPolicy;
 use crate::errors::IdDecodeError;
 use crate::identifiers::{
     AwakeableIdentifier, ExternalSignalIdentifier, IdempotencyId, InvocationId, ServiceId,
 };
-use crate::invocation::{Header, InvocationQuery, InvocationTarget, ServiceInvocationSpanContext};
+use crate::invocation::{
+    DeploymentAffinityPolicy, Header, InvocationQuery, InvocationTarget,
+    ServiceInvocationSpanContext,
+};
 use crate::journal_v2::raw::{TryFromEntry, TryFromEntryError};
 use crate::journal_v2::{
     CompletionId, Entry, EntryMetadata, EntryType, Failure, GetStateResult, SignalId, SignalResult,

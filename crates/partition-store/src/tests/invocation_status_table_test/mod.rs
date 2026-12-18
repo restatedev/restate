@@ -26,10 +26,10 @@ use restate_storage_api::invocation_status_table::{
     ScanInvocationStatusTable, StatusTimestamps, WriteInvocationStatusTable,
 };
 use restate_storage_api::{StorageError, Transaction};
-use restate_types::deployment::{DeploymentAffinity, DeploymentAffinityPolicy};
 use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId};
 use restate_types::invocation::{
-    InvocationTarget, ServiceInvocationSpanContext, Source, VirtualObjectHandlerType,
+    DeploymentAffinity, DeploymentAffinityPolicy, InvocationTarget, ServiceInvocationSpanContext,
+    Source, VirtualObjectHandlerType,
 };
 use restate_types::journal_v2::UnresolvedFuture;
 use restate_types::time::MillisSinceEpoch;

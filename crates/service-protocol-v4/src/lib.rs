@@ -46,8 +46,8 @@ pub mod proto {
 
     mod pb_conversion {
         use restate_types::{
-            deployment::DeploymentAffinityPolicy,
             errors::ConversionError,
+            invocation::DeploymentAffinityPolicy,
             journal_v2::{CombinatorType, NotificationId, SignalId, UnresolvedFuture},
         };
 

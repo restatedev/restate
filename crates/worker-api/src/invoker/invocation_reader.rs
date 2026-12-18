@@ -17,9 +17,9 @@ use futures::Stream;
 use restate_memory::{
     ClaimedMemoryPool, LocalMemoryLease, LocalMemoryPool, OutOfMemory, PinnableMemoryStream,
 };
-use restate_types::deployment::{DeploymentAffinity, PinnedDeployment};
+use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{EntryIndex, InvocationId, ServiceId};
-use restate_types::invocation::ServiceInvocationSpanContext;
+use restate_types::invocation::{DeploymentAffinity, ServiceInvocationSpanContext};
 use restate_types::journal::CompletionResult;
 use restate_types::journal::raw::PlainRawEntry;
 use restate_types::schema::invocation_target::StatePreloadPolicy;

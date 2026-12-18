@@ -36,9 +36,9 @@ use restate_memory::{
 };
 use restate_service_client::{ResponseBody, ServiceClient, ServiceClientError};
 use restate_types::LimitKey;
-use restate_types::deployment::{DeploymentAffinityPolicy, PinnedDeployment};
+use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::InvocationId;
-use restate_types::invocation::{FencingToken, InvocationTarget};
+use restate_types::invocation::{DeploymentAffinityPolicy, FencingToken, InvocationTarget};
 use restate_types::journal_v2::raw::RawNotification;
 use restate_types::journal_v2::{self, CommandIndex, NotificationId, UnresolvedFuture};
 use restate_types::live::Live;
@@ -826,9 +826,11 @@ mod tests {
         IgnorePinnableMemoryStream, LocalMemoryLease, LocalMemoryPool, NonZeroByteCount,
         OutOfMemory, OutOfMemoryKind,
     };
-    use restate_types::deployment::{DeploymentAddress, DeploymentAffinity, Headers};
+    use restate_types::deployment::{DeploymentAddress, Headers};
     use restate_types::identifiers::{DeploymentId, ServiceRevision};
-    use restate_types::invocation::{ServiceInvocationSpanContext, ServiceType};
+    use restate_types::invocation::{
+        DeploymentAffinity, ServiceInvocationSpanContext, ServiceType,
+    };
     use restate_types::retries::RetryIter;
     use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
     use restate_types::schema::invocation_target::{InvocationTargetMetadata, OnMaxAttempts};
