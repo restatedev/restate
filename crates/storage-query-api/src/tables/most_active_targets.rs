@@ -38,6 +38,8 @@ define_schema! {
             /// The partition key. Virtual objects and workflows with the same key, and services in
             /// the same scope, share a partition key.
             partition_key: PartitionKey => DataType::UInt64,
+            /// The partition the partition key belongs to.
+            partition_id: u32 => DataType::UInt32,
             /// The scope of the service, if scoped. NULL for unscoped services.
             scope: Option<ReString> => DataType::Utf8,
             /// The name of the service.

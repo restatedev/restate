@@ -65,6 +65,7 @@ impl SysMostActiveTargetsTable {
 fn append_row(builder: &mut MostActiveTargetsBatchBuilder, entry: &MostActiveTargetEntry) {
     let mut row = builder.row();
     row.partition_key(entry.partition_key);
+    row.partition_id(u32::from(entry.partition_id));
     if let Some(scope) = &entry.scope {
         row.scope(scope);
     }
@@ -110,6 +111,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(partition_key, target)| MostActiveTargetEntry {
+            partition_id: PartitionId::MIN,
             partition_key,
             partition_key_actions: 600,
             partition_actions: 1_000,

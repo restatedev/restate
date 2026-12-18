@@ -32,6 +32,9 @@ define_table!(
     /// same scope, share a partition key.
     partition_key: DataType::UInt64,
 
+    /// The partition the partition key belongs to.
+    partition_id: DataType::UInt32,
+
     /// The scope of the service, if scoped. NULL for unscoped services.
     scope: DataType::LargeUtf8,
 

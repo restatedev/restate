@@ -527,6 +527,7 @@ where
             let live_config = &mut node_ctx.config;
             let config = live_config.live_load();
             let leader_context = LeaderContext::new(
+                self.partition_id,
                 config
                     .worker
                     .quantized_action_size()

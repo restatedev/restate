@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use restate_types::identifiers::PartitionKey;
+use restate_types::identifiers::{PartitionId, PartitionKey};
 use restate_types::time::MillisSinceEpoch;
 use restate_util_string::ReString;
 
@@ -16,6 +16,7 @@ use restate_util_string::ReString;
 /// window of its partition's leader, exposed by the `sys_most_active_targets` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MostActiveTargetEntry {
+    pub partition_id: PartitionId,
     pub partition_key: PartitionKey,
     /// Actions the partition key received within the window, across all of its services and keys.
     pub partition_key_actions: u64,

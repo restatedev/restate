@@ -322,6 +322,7 @@ impl PartitionQueryAccess for MockSchedulerQueryAccess {
 async fn query_sys_most_active_targets() {
     let entry = |partition_key, partition_key_actions, target: InvocationTarget, num_actions| {
         MostActiveTargetEntry {
+            partition_id: PartitionId::MIN,
             partition_key,
             partition_key_actions,
             partition_actions: 2_000,
