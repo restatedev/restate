@@ -12,9 +12,21 @@ use serde::{Deserialize, Serialize};
 
 use restate_types::schema::service::HandlerMetadata;
 
+use crate::services::ConfigurationPatch;
+
 /// List of all the handlers of a service
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListServiceHandlersResponse {
     pub handlers: Vec<HandlerMetadata>,
 }
+
+/// Changes to the configuration of a handler.
+///
+/// Only the options that are set are changed. They override the ones set on the handler's service.
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModifyHandlerRequest(
+    #[cfg_attr(feature = "schema", schema(inline))] pub ConfigurationPatch,
+);

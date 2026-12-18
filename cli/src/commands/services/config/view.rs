@@ -26,12 +26,12 @@ use crate::ui::fmt::{Field, Formatter, IfEmpty, ListItem, OutputFormatter};
 
 // TODO we could infer this text from the OpenAPI docs!
 pub(super) const PUBLIC_DESCRIPTION: &str = indoc! {
-    "Whether the service is publicly available or not.
-    If true, the service can be invoked through the ingress.
-    If false, the service can be invoked only from another Restate service."
+    "Whether the service/handler is publicly available or not.
+    If true, the service/handler can be invoked through the ingress.
+    If false, the service/handler can be invoked only from another Restate service."
 };
 pub(super) const IDEMPOTENCY_RETENTION: &str = indoc! {
-    "The retention duration of idempotent requests for this service.
+    "The retention duration of idempotent requests.
     The retention period starts once the invocation completes (with either success or failure).
     After the retention period, the invocation response and the idempotency key will be forgotten."
 };

@@ -297,6 +297,25 @@ pub struct ModifyServiceRequest {
     pub abort_timeout: Option<Duration>,
 }
 
+impl ModifyServiceRequest {
+    pub fn is_empty(&self) -> bool {
+        let Self {
+            public,
+            idempotency_retention,
+            journal_retention,
+            workflow_completion_retention,
+            inactivity_timeout,
+            abort_timeout,
+        } = self;
+        public.is_none()
+            && idempotency_retention.is_none()
+            && journal_retention.is_none()
+            && workflow_completion_retention.is_none()
+            && inactivity_timeout.is_none()
+            && abort_timeout.is_none()
+    }
+}
+
 /// Responsible for updating the provided [`Schema`] with new
 /// schema information. It makes sure that the version of schema information
 /// is incremented on changes.
@@ -1240,6 +1259,69 @@ impl SchemaUpdater {
             }
             if let Some(new_abort_timeout) = modify_service_request.abort_timeout {
                 svc.abort_timeout = Some(new_abort_timeout);
+            }
+            Ok(())
+        })?;
+
+        self.mark_updated();
+
+        Ok(())
+    }
+
+    pub(in crate::schema) fn modify_handler(
+        &mut self,
+        service_name: &str,
+        handler_name: &str,
+        modify_handler_request: ModifyServiceRequest,
+    ) -> Result<(), SchemaError> {
+        self.apply_change_to_active_service_revision(service_name, |svc| {
+            let handler = svc.handlers.get_mut(handler_name).ok_or_else(|| {
+                SchemaError::NotFound(format!(
+                    "handler '{handler_name}' of service '{service_name}'"
+                ))
+            })?;
+            let is_workflow_run_handler =
+                handler.target_ty == InvocationTargetType::Workflow(WorkflowHandlerType::Workflow);
+            if let Some(new_public_value) = modify_handler_request.public {
+                if new_public_value && !svc.public {
+                    return Err(ServiceError::BadHandlerVisibility {
+                        service: service_name.to_owned(),
+                        handler: handler_name.to_owned(),
+                    }
+                    .into());
+                }
+                handler.public = Some(new_public_value);
+                // Cleanup generated OpenAPI
+                svc.service_openapi_cache = Default::default();
+            }
+            if let Some(new_idempotency_retention) = modify_handler_request.idempotency_retention {
+                if is_workflow_run_handler {
+                    return Err(ServiceError::UnexpectedIdempotencyRetention(
+                        handler_name.to_owned(),
+                    )
+                    .into());
+                }
+                handler.idempotency_retention = Some(new_idempotency_retention);
+            }
+            if let Some(new_workflow_completion_retention) =
+                modify_handler_request.workflow_completion_retention
+            {
+                if !is_workflow_run_handler {
+                    return Err(ServiceError::UnexpectedWorkflowCompletionRetention(
+                        handler_name.to_owned(),
+                    )
+                    .into());
+                }
+                handler.workflow_completion_retention = Some(new_workflow_completion_retention);
+            }
+            if let Some(new_journal_retention) = modify_handler_request.journal_retention {
+                handler.journal_retention = Some(new_journal_retention);
+            }
+            if let Some(new_inactivity_timeout) = modify_handler_request.inactivity_timeout {
+                handler.inactivity_timeout = Some(new_inactivity_timeout);
+            }
+            if let Some(new_abort_timeout) = modify_handler_request.abort_timeout {
+                handler.abort_timeout = Some(new_abort_timeout);
             }
             Ok(())
         })?;

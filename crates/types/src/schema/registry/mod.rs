@@ -686,6 +686,36 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         Ok(response)
     }
 
+    pub async fn modify_handler(
+        &self,
+        service_name: String,
+        handler_name: String,
+        request: ModifyServiceRequest,
+    ) -> Result<HandlerMetadata, SchemaRegistryError> {
+        let (_, schema) = self
+            .metadata_service
+            .update(|schema| {
+                if schema.resolve_latest_service(&service_name).is_some() {
+                    Ok((
+                        (),
+                        SchemaUpdater::update(schema, |updater| {
+                            updater.modify_handler(&service_name, &handler_name, request.clone())
+                        })?,
+                    ))
+                } else {
+                    Err(SchemaError::NotFound(format!("service with name '{service_name}'")).into())
+                }
+            })
+            .await?;
+
+        let response = schema
+            .resolve_latest_service(&service_name)
+            .and_then(|mut m| m.handlers.remove(&handler_name))
+            .expect("handler was just modified");
+
+        Ok(response)
+    }
+
     pub async fn delete_subscription(
         &self,
         subscription_id: SubscriptionId,

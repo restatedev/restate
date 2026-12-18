@@ -144,34 +144,13 @@ where
 pub async fn modify_service<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
-    Json(ModifyServiceRequest {
-        public,
-        idempotency_retention,
-        workflow_completion_retention,
-        journal_retention,
-        inactivity_timeout,
-        abort_timeout,
-    }): Json<ModifyServiceRequest>,
+    Json(ModifyServiceRequest(patch)): Json<ModifyServiceRequest>,
 ) -> Result<Json<ServiceMetadata>, MetaApiError>
 where
     Metadata: MetadataService,
 {
-    let modify_request = schema::registry::ModifyServiceRequest {
-        public,
-        idempotency_retention,
-        journal_retention,
-        workflow_completion_retention,
-        inactivity_timeout,
-        abort_timeout,
-    };
-
-    if modify_request.public.is_none()
-        && modify_request.idempotency_retention.is_none()
-        && modify_request.journal_retention.is_none()
-        && modify_request.workflow_completion_retention.is_none()
-        && modify_request.inactivity_timeout.is_none()
-        && modify_request.abort_timeout.is_none()
-    {
+    let modify_request = schema::registry::ModifyServiceRequest::from(patch);
+    if modify_request.is_empty() {
         // No need to do anything
         return get_service(State(state), Path(service_name)).await;
     }

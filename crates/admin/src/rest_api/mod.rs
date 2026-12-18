@@ -103,6 +103,7 @@ where
             // Handler endpoints
             .routes(routes!(handlers::list_service_handlers))
             .routes(routes!(handlers::get_service_handler))
+            .routes(routes!(handlers::modify_service_handler))
             // Invocation endpoints
             .routes(routes!(invocations::delete_invocation))
             .routes(routes!(invocations::kill_invocation))

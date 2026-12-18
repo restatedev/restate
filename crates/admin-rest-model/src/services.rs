@@ -24,19 +24,30 @@ pub struct ListServicesResponse {
     pub services: Vec<ServiceMetadata>,
 }
 
+/// Changes to the configuration of a service.
+///
+/// Only the options that are set are changed.
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ModifyServiceRequest {
+#[serde(transparent)]
+pub struct ModifyServiceRequest(
+    #[cfg_attr(feature = "schema", schema(inline))] pub ConfigurationPatch,
+);
+
+/// Options of a service or handler configuration to change.
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigurationPatch {
     /// # Public
     ///
-    /// If true, the service can be invoked through the ingress.
-    /// If false, the service can be invoked only from another Restate service.
+    /// If true, the service/handler can be invoked through the ingress.
+    /// If false, the service/handler can be invoked only from another Restate service.
     #[serde(default)]
     pub public: Option<bool>,
 
     /// # Idempotency retention
     ///
-    /// Modify the retention of idempotent requests for this service.
+    /// Modify the retention of idempotent requests. This cannot be set on the `run` handler of a workflow.
     ///
     /// Can be configured using the [`jiff::fmt::friendly`](https://docs.rs/jiff/latest/jiff/fmt/friendly/index.html) format or ISO8601, for example `5 hours`.
     #[serde(default, with = "serde_with::As::<Option<FriendlyDuration>>")]
@@ -44,7 +55,7 @@ pub struct ModifyServiceRequest {
 
     /// # Workflow completion retention
     ///
-    /// Modify the retention of the workflow completion. This can be modified only for workflow services!
+    /// Modify the retention of the workflow completion. This can be modified only for workflow services, or for their `run` handler!
     ///
     /// Can be configured using the [`jiff::fmt::friendly`](https://docs.rs/jiff/latest/jiff/fmt/friendly/index.html) format or ISO8601, for example `5 hours`.
     #[serde(default, with = "serde_with::As::<Option<FriendlyDuration>>")]
@@ -52,7 +63,7 @@ pub struct ModifyServiceRequest {
 
     /// # Journal retention
     ///
-    /// Modify the journal retention for this service. When set, this applies to all requests to all handlers of this service.
+    /// Modify the journal retention. When set on a service, this applies to all requests to all handlers of this service.
     ///
     /// In case the invocation has an idempotency key, the `idempotency_retention` caps the maximum `journal_retention` time.
     /// In case the invocation targets a workflow handler, the `workflow_completion_retention` caps the maximum `journal_retention` time.
@@ -91,6 +102,28 @@ pub struct ModifyServiceRequest {
     /// This overrides the default abort timeout set in invoker options.
     #[serde(default, with = "serde_with::As::<Option<FriendlyDuration>>")]
     pub abort_timeout: Option<Duration>,
+}
+
+impl From<ConfigurationPatch> for restate_types::schema::registry::ModifyServiceRequest {
+    fn from(
+        ConfigurationPatch {
+            public,
+            idempotency_retention,
+            workflow_completion_retention,
+            journal_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }: ConfigurationPatch,
+    ) -> Self {
+        Self {
+            public,
+            idempotency_retention,
+            journal_retention,
+            workflow_completion_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]

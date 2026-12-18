@@ -8,14 +8,17 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use super::error::*;
-
-use crate::state::AdminServiceState;
 use axum::Json;
 use axum::extract::{Path, State};
+
 use restate_admin_rest_model::handlers::*;
+use restate_errors::warn_it;
+use restate_types::schema;
 use restate_types::schema::registry::MetadataService;
 use restate_types::schema::service::HandlerMetadata;
+
+use super::error::*;
+use crate::state::AdminServiceState;
 
 /// List service handlers
 ///
@@ -80,4 +83,46 @@ where
             handler_name,
         }),
     }
+}
+
+/// Modify a service handler
+///
+/// Modify the configuration of a handler, overriding the configuration of its service.
+///
+/// Note: Service re-discovery will update these settings based on the service endpoint configuration.
+#[utoipa::path(
+    patch,
+    path = "/services/{service}/handlers/{handler}",
+    operation_id = "modify_service_handler",
+    tag = "service_handler",
+    params(
+        ("service" = String, Path, description = "Fully qualified service name."),
+        ("handler" = String, Path, description = "Handler name."),
+    ),
+    responses(
+        (status = 200, description = "Handler configuration updated successfully", body = HandlerMetadata),
+        MetaApiError
+    )
+)]
+pub async fn modify_service_handler<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Path((service_name, handler_name)): Path<(String, String)>,
+    Json(ModifyHandlerRequest(patch)): Json<ModifyHandlerRequest>,
+) -> Result<Json<HandlerMetadata>, MetaApiError>
+where
+    Metadata: MetadataService,
+{
+    let modify_request = schema::registry::ModifyServiceRequest::from(patch);
+    if modify_request.is_empty() {
+        // No need to do anything
+        return get_service_handler(State(state), Path((service_name, handler_name))).await;
+    }
+
+    let response = state
+        .schema_registry
+        .modify_handler(service_name, handler_name, modify_request)
+        .await
+        .inspect_err(|e| warn_it!(e))?;
+
+    Ok(response.into())
 }

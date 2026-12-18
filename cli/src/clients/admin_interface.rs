@@ -17,6 +17,7 @@ use futures::stream;
 use http::{StatusCode, Uri, Version};
 use indicatif::ProgressBar;
 use restate_admin_rest_model::deployments::*;
+use restate_admin_rest_model::handlers::ModifyHandlerRequest;
 use restate_admin_rest_model::invocations::RestartAsNewInvocationResponse;
 use restate_admin_rest_model::kafka_clusters::*;
 use restate_admin_rest_model::rules::*;
@@ -28,7 +29,7 @@ use restate_serde_util::SerdeableHeaderHashMap;
 use restate_types::SemanticRestateVersion;
 use restate_types::identifiers::{DeploymentId, LambdaARN};
 use restate_types::schema::deployment::ProtocolType;
-use restate_types::schema::service::ServiceMetadata;
+use restate_types::schema::service::{HandlerMetadata, ServiceMetadata};
 use std::collections::HashMap;
 
 const MAX_PARALLEL_REQUESTS: usize = 500;
@@ -48,6 +49,12 @@ pub trait AdminClientInterface {
         name: &str,
         modify_service_request: ModifyServiceRequest,
     ) -> impl Future<Output = reqwest::Result<Envelope<ServiceMetadata>>> + Send + 'static;
+    fn patch_service_handler(
+        &self,
+        service: &str,
+        handler: &str,
+        modify_handler_request: ModifyHandlerRequest,
+    ) -> impl Future<Output = Result<Envelope<HandlerMetadata>, ClientError>> + Send + 'static;
     fn get_deployments(
         &self,
     ) -> impl Future<Output = reqwest::Result<Envelope<ListDeploymentsResponse>>> + Send + 'static;
@@ -223,6 +230,33 @@ impl AdminClientInterface for AdminClient {
     ) -> impl Future<Output = reqwest::Result<Envelope<ServiceMetadata>>> + Send + 'static {
         let url = self.versioned_url(["services", name]);
         self.run_with_body(reqwest::Method::PATCH, url, modify_service_request)
+    }
+
+    fn patch_service_handler(
+        &self,
+        service: &str,
+        handler: &str,
+        modify_handler_request: ModifyHandlerRequest,
+    ) -> impl Future<Output = Result<Envelope<HandlerMetadata>, ClientError>> + Send + 'static {
+        let server_version = self.restate_server_version.clone();
+        let request = self.run_with_body(
+            reqwest::Method::PATCH,
+            self.versioned_url(["services", service, "handlers", handler]),
+            modify_handler_request,
+        );
+        async move {
+            let envelope = request.await?;
+            // Older servers only serve GET on this path. 404 is not checked: the endpoint
+            // returns it for unknown services and handlers.
+            if envelope.status_code() == StatusCode::METHOD_NOT_ALLOWED {
+                return Err(ClientError::UnsupportedServerVersion {
+                    feature: "Modifying a handler's configuration",
+                    min_version: "1.8.3",
+                    server_version,
+                });
+            }
+            Ok(envelope)
+        }
     }
 
     fn get_deployments(
