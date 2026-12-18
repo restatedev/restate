@@ -2682,6 +2682,258 @@ mod modify_service {
     }
 }
 
+mod modify_handler {
+    use super::*;
+
+    use crate::config::Configuration;
+    use crate::schema::invocation_target::{InvocationAttemptOptions, InvocationTargetMetadata};
+    use googletest::prelude::*;
+    use test_log::test;
+
+    const OTHER_HANDLER_NAME: &str = "other";
+
+    fn greeter_service_with_two_handlers() -> endpoint_manifest::Service {
+        endpoint_manifest::Service {
+            handlers: vec![
+                greeter_service_greet_handler(),
+                endpoint_manifest::Handler {
+                    name: OTHER_HANDLER_NAME.parse().unwrap(),
+                    ..greeter_service_greet_handler()
+                },
+            ],
+            ..greeter_service()
+        }
+    }
+
+    #[test]
+    fn modify_all_handler_config_options_then_register_second_version() {
+        crate::config::set_current_config(Configuration::default());
+
+        let ((_, deployment_id), schema) =
+            SchemaUpdater::update_and_return(Schema::default(), move |updater| {
+                updater.add_deployment(add_deployment_request(vec![
+                    greeter_service_with_two_handlers(),
+                ]))
+            })
+            .unwrap();
+
+        // Service level values, which the handler level values must override
+        let service_retention = Duration::from_secs(100);
+        let service_timeout = Duration::from_secs(10);
+        let schema = SchemaUpdater::update(schema, |updater| {
+            updater.modify_service(
+                GREETER_SERVICE_NAME,
+                ModifyServiceRequest {
+                    idempotency_retention: Some(service_retention),
+                    journal_retention: Some(service_retention),
+                    inactivity_timeout: Some(service_timeout),
+                    abort_timeout: Some(service_timeout),
+                    ..ModifyServiceRequest::default()
+                },
+            )
+        })
+        .unwrap();
+
+        let new_idempotency_retention = Duration::from_secs(120);
+        let new_journal_retention = Duration::from_secs(300);
+        let new_inactivity_timeout = Duration::from_secs(30);
+        let new_abort_timeout = Duration::from_secs(60);
+        let schema = SchemaUpdater::update(schema, |updater| {
+            updater.modify_handler(
+                GREETER_SERVICE_NAME,
+                GREET_HANDLER_NAME,
+                ModifyServiceRequest {
+                    public: Some(false),
+                    idempotency_retention: Some(new_idempotency_retention),
+                    journal_retention: Some(new_journal_retention),
+                    workflow_completion_retention: None,
+                    inactivity_timeout: Some(new_inactivity_timeout),
+                    abort_timeout: Some(new_abort_timeout),
+                },
+            )
+        })
+        .unwrap();
+
+        // The modified handler uses its own values
+        assert_that!(
+            schema.assert_invocation_target(GREETER_SERVICE_NAME, GREET_HANDLER_NAME),
+            pat!(InvocationTargetMetadata {
+                public: eq(false),
+                completion_retention: eq(new_idempotency_retention),
+                journal_retention: eq(new_journal_retention),
+            })
+        );
+        assert_that!(
+            schema.resolve_invocation_attempt_options(
+                &deployment_id,
+                GREETER_SERVICE_NAME,
+                GREET_HANDLER_NAME
+            ),
+            some(pat!(InvocationAttemptOptions {
+                inactivity_timeout: some(eq(new_inactivity_timeout)),
+                abort_timeout: some(eq(new_abort_timeout)),
+            }))
+        );
+
+        // The other handler still uses the service level values
+        assert_that!(
+            schema.assert_invocation_target(GREETER_SERVICE_NAME, OTHER_HANDLER_NAME),
+            pat!(InvocationTargetMetadata {
+                public: eq(true),
+                completion_retention: eq(service_retention),
+                journal_retention: eq(service_retention),
+            })
+        );
+        assert_that!(
+            schema.resolve_invocation_attempt_options(
+                &deployment_id,
+                GREETER_SERVICE_NAME,
+                OTHER_HANDLER_NAME
+            ),
+            some(pat!(InvocationAttemptOptions {
+                inactivity_timeout: some(eq(service_timeout)),
+                abort_timeout: some(eq(service_timeout)),
+            }))
+        );
+
+        // Registering a second version of the service resets the handler level values
+        let ((_, deployment_id_2), schema) =
+            SchemaUpdater::update_and_return(schema, move |updater| {
+                updater.add_deployment(AddDeploymentRequest {
+                    deployment_address: DeploymentAddress::mock_uri("http://localhost:9082"),
+                    ..add_deployment_request(vec![greeter_service_with_two_handlers()])
+                })
+            })
+            .unwrap();
+        assert_that!(
+            schema.assert_invocation_target(GREETER_SERVICE_NAME, GREET_HANDLER_NAME),
+            pat!(InvocationTargetMetadata {
+                public: eq(true),
+                completion_retention: eq(DEFAULT_IDEMPOTENCY_RETENTION),
+            })
+        );
+        assert_that!(
+            schema.resolve_invocation_attempt_options(
+                &deployment_id_2,
+                GREETER_SERVICE_NAME,
+                GREET_HANDLER_NAME
+            ),
+            some(pat!(InvocationAttemptOptions {
+                inactivity_timeout: none(),
+                abort_timeout: none(),
+            }))
+        );
+    }
+
+    #[test]
+    fn reject_invalid_handler_changes() {
+        crate::config::set_current_config(Configuration::default());
+
+        let modify_handler = |schema: &Schema, service: &str, request: ModifyServiceRequest| {
+            SchemaUpdater::update(schema.clone(), |updater| {
+                updater.modify_handler(service, GREET_HANDLER_NAME, request)
+            })
+        };
+
+        let (_, service_schema) =
+            SchemaUpdater::update_and_return(Schema::default(), move |updater| {
+                updater.add_deployment(add_deployment_request(vec![greeter_service()]))
+            })
+            .unwrap();
+        let (_, workflow_schema) =
+            SchemaUpdater::update_and_return(Schema::default(), move |updater| {
+                updater.add_deployment(add_deployment_request(vec![greeter_workflow()]))
+            })
+            .unwrap();
+        let retention = Duration::from_secs(60);
+
+        // Workflow completion retention only on the workflow run handler
+        assert_that!(
+            modify_handler(
+                &service_schema,
+                GREETER_SERVICE_NAME,
+                ModifyServiceRequest {
+                    workflow_completion_retention: Some(retention),
+                    ..ModifyServiceRequest::default()
+                }
+            ),
+            err(pat!(SchemaError::Service(pat!(
+                ServiceError::UnexpectedWorkflowCompletionRetention(_)
+            ))))
+        );
+        let schema = modify_handler(
+            &workflow_schema,
+            GREETER_SERVICE_NAME,
+            ModifyServiceRequest {
+                workflow_completion_retention: Some(retention),
+                ..ModifyServiceRequest::default()
+            },
+        )
+        .unwrap();
+        assert_that!(
+            schema.assert_invocation_target(GREETER_SERVICE_NAME, GREET_HANDLER_NAME),
+            pat!(InvocationTargetMetadata {
+                completion_retention: eq(retention),
+            })
+        );
+
+        // Idempotency retention not on the workflow run handler
+        assert_that!(
+            modify_handler(
+                &workflow_schema,
+                GREETER_SERVICE_NAME,
+                ModifyServiceRequest {
+                    idempotency_retention: Some(retention),
+                    ..ModifyServiceRequest::default()
+                }
+            ),
+            err(pat!(SchemaError::Service(pat!(
+                ServiceError::UnexpectedIdempotencyRetention(_)
+            ))))
+        );
+
+        // No public handler in a private service
+        let private_service_schema = SchemaUpdater::update(service_schema.clone(), |updater| {
+            updater.modify_service(
+                GREETER_SERVICE_NAME,
+                ModifyServiceRequest {
+                    public: Some(false),
+                    ..ModifyServiceRequest::default()
+                },
+            )
+        })
+        .unwrap();
+        assert_that!(
+            modify_handler(
+                &private_service_schema,
+                GREETER_SERVICE_NAME,
+                ModifyServiceRequest {
+                    public: Some(true),
+                    ..ModifyServiceRequest::default()
+                }
+            ),
+            err(pat!(SchemaError::Service(pat!(
+                ServiceError::BadHandlerVisibility { .. }
+            ))))
+        );
+
+        // Unknown handler
+        assert_that!(
+            SchemaUpdater::update(service_schema, |updater| {
+                updater.modify_handler(
+                    GREETER_SERVICE_NAME,
+                    "unknown",
+                    ModifyServiceRequest {
+                        public: Some(false),
+                        ..ModifyServiceRequest::default()
+                    },
+                )
+            }),
+            err(pat!(SchemaError::NotFound(_)))
+        );
+    }
+}
+
 mod kafka_cluster {
     use super::*;
 
