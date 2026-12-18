@@ -10,12 +10,14 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::hash::Hash;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ahash::RandomState;
-use indexmap::IndexMap;
+use indexmap::map::RawEntryApiV1;
+use indexmap::{Equivalent, IndexMap};
 use rand::RngExt;
 use rand::rngs::SmallRng;
 use smallvec::SmallVec;
@@ -43,26 +45,9 @@ const TOP_PARTITION_KEYS: usize = 25;
 const MIN_PARTITION_KEY_SHARE: f64 = 0.01;
 
 /// Finds the partition keys with the most actions within a window, and counts those reaching a
-/// threshold, using Filtered Space-Saving (Homem and Carvalho, 2010):
+/// threshold, with [`SpaceSaving`].
 ///
-/// - Up to `CAPACITY` partition keys are tracked in slots, each with a count and the part of that
-///   count it inherited when it took the slot, so its own actions are `count - inherited`.
-/// - Once all slots are taken, the actions of an untracked partition key go to one of
-///   `FILTER_BUCKETS` counters, picked by its hash. A bucket is an upper bound of the actions of
-///   every untracked partition key in it.
-/// - An untracked partition key takes the slot with the lowest count only once its bucket plus its
-///   actions exceed that count. It inherits its bucket, and the evicted partition key's count goes
-///   into the evicted key's bucket.
-///
-/// A partition key is only reported hot if its own actions reach the threshold, so every reported
-/// partition key is hot and no count is higher than the actual one. Unlike plain Space-Saving,
-/// most new partition keys only increment a bucket instead of evicting one, so tracking stays
-/// cheap when there are many more partition keys than slots (which is normally the case). In exchange,
-/// a partition key that is turned away loses the actions it had until it is admitted. This means
-/// that a partition key that became hot once all the slots are filled, would have made more actions
-/// than what we report (so we're undercounting).
-///
-/// Each tracked partition key also breaks its actions down by service and key, because several
+/// Each tracked partition key also samples its actions by service and key, because several
 /// services, keys and scopes can share a partition key. See [`record_target`].
 ///
 /// Invocations of services without key or scope only count towards the partition's actions.
@@ -73,21 +58,8 @@ pub(super) struct HotKeyTracker {
     threshold: Option<NonZeroU64>,
     /// Actions of the current window, across all partition keys.
     partition_actions: u64,
-    /// The tracked partition keys, allocated for all `CAPACITY` of them up front. A slot keeps its
-    /// index until it is evicted, so the heap can refer to it.
-    slots: IndexMap<PartitionKey, Slot, RandomState>,
-    /// One entry per slot with its (count, inherited) when last pushed. This is a lazy heap. The
-    /// values in it can be out of date and are only brought up to date when the lowest count is
-    /// needed.
-    heap: BinaryHeap<Reverse<(u64, Reverse<u64>, usize)>>,
-    /// Admission filter, allocated once all slots are taken. Buckets are `u32`, to keep it at
-    /// 64 KiB, and saturate: a bucket at `u32::MAX` no longer bounds the actions of its partition
-    /// keys, so it admits none of them for the rest of the window, which keeps every reported count
-    /// a lower bound. That takes about 4 billion actions in one bucket within a window.
-    filter: Box<[u32]>,
-    /// The lowest count when last looked up. It never decreases within a window, so a partition
-    /// key whose bucket plus actions don't exceed it can be turned away without a lookup.
-    lowest_hint: u64,
+    /// The partition keys, with their services and keys.
+    partition_keys: SpaceSaving<PartitionKey, SmallVec<[TargetCount; 1]>>,
     /// Picks the service and key that takes over a breakdown entry.
     rng: SmallRng,
     window_started_at: Instant,
@@ -98,24 +70,13 @@ pub(super) struct HotKeyTracker {
     last_window: Arc<[MostActiveTargetEntry]>,
 }
 
-#[derive(Debug)]
-struct Slot {
-    count: u64,
-    inherited: u64,
-    /// Most partition keys have a single service and key, so it is stored inline.
-    targets: SmallVec<[TargetCount; 1]>,
-}
-
 impl HotKeyTracker {
     pub(super) fn new(partition_id: PartitionId, threshold: Option<NonZeroU64>) -> Self {
         Self {
             partition_id,
             threshold,
             partition_actions: 0,
-            slots: IndexMap::with_capacity_and_hasher(CAPACITY, RandomState::new()),
-            heap: BinaryHeap::new(),
-            filter: Box::default(),
-            lowest_hint: 0,
+            partition_keys: SpaceSaving::default(),
             rng: rand::make_rng(),
             window_started_at: Instant::now(),
             window_started_at_ms: MillisSinceEpoch::now(),
@@ -135,71 +96,215 @@ impl HotKeyTracker {
         if target.key().is_none() && target.scope().is_none() {
             return;
         }
-        if let Some(slot) = self.slots.get_mut(&partition_key) {
+        if let Some((targets, admitted)) =
+            self.partition_keys
+                .record(&partition_key, actions, || partition_key)
+        {
+            if admitted {
+                targets.clear();
+            }
+            record_target(targets, target, actions, &mut self.rng);
+        }
+    }
+
+    /// Ends the current window if it has elapsed, keeping its `TOP_PARTITION_KEYS` partition keys
+    /// with the most own actions, and starts a new one. Returns the number of partition keys whose
+    /// own actions reached the threshold, if one is set. `now_ms` is the wall-clock time of `now`.
+    pub(super) fn maybe_rotate(&mut self, now: Instant, now_ms: MillisSinceEpoch) -> Option<usize> {
+        if now.duration_since(self.window_started_at) < WINDOW {
+            return None;
+        }
+
+        // (own actions, index) of the partition keys, most own actions first.
+        let mut ranked: Vec<_> = self
+            .partition_keys
+            .own_counts()
+            .map(|(index, own)| (own, index))
+            .collect();
+        let hot = self.threshold.map(|threshold| {
+            ranked
+                .iter()
+                .filter(|(own, _)| *own >= threshold.get())
+                .count()
+        });
+        let min_actions = self.partition_actions as f64 * MIN_PARTITION_KEY_SHARE;
+        ranked.retain(|&(own, _)| own as f64 >= min_actions);
+        ranked.sort_unstable_by_key(|&(own, _)| Reverse(own));
+        ranked.truncate(TOP_PARTITION_KEYS);
+
+        let mut entries = Vec::new();
+        for (partition_key_actions, index) in ranked {
+            let Some((&partition_key, slot)) = self.partition_keys.slots.get_index_mut(index)
+            else {
+                continue;
+            };
+            entries.extend(std::mem::take(&mut slot.value).into_iter().map(|target| {
+                MostActiveTargetEntry {
+                    partition_id: self.partition_id,
+                    partition_key,
+                    partition_key_actions,
+                    partition_actions: self.partition_actions,
+                    num_actions: target.count.saturating_sub(target.inherited),
+                    scope: target.scope,
+                    service_name: target.service_name,
+                    service_key: target.service_key,
+                    window_start: self.window_started_at_ms,
+                    window_end: now_ms,
+                }
+            }));
+        }
+        entries.sort_unstable_by_key(|entry| (entry.partition_key, Reverse(entry.num_actions)));
+        self.last_window = entries.into();
+
+        self.partition_keys.clear();
+        self.partition_actions = 0;
+        self.window_started_at = now;
+        self.window_started_at_ms = now_ms;
+        hot
+    }
+
+    /// Services and keys of the top partition keys of the last completed window, in ascending
+    /// order of partition key and then descending order of actions. `sys_most_active_partition_keys`
+    /// keeps the first row of each partition key, so it relies on this order.
+    pub(super) fn last_window(&self) -> &Arc<[MostActiveTargetEntry]> {
+        &self.last_window
+    }
+}
+
+/// Finds the keys with the most actions within a window using Filtered Space-Saving (Homem and
+/// Carvalho, 2010), with a value of type `V` per tracked key:
+///
+/// - Up to `CAPACITY` keys are tracked in slots, each with a count and the part of that count it
+///   inherited when it took the slot, so its own actions are `count - inherited`.
+/// - Once all slots are taken, the actions of an untracked key go to one of `FILTER_BUCKETS`
+///   counters, picked by its hash. A bucket is an upper bound of the actions of every untracked
+///   key in it.
+/// - An untracked key takes the slot with the lowest count only once its bucket plus its actions
+///   exceed that count. It inherits its bucket, and the evicted key's count goes into the evicted
+///   key's bucket.
+///
+/// No own count is higher than the actual one, and no count is lower. Unlike plain Space-Saving,
+/// most new keys only increment a bucket instead of evicting one, so tracking stays cheap when
+/// there are many more keys than slots (which is normally the case). In exchange, a key that is
+/// turned away loses the actions it had until it is admitted. This means that a key that became
+/// hot once all the slots are filled, would have made more actions than what we report (so we're
+/// undercounting).
+///
+/// Slots are allocated for all `CAPACITY` keys on the first one, and the filter once all slots are
+/// taken.
+#[derive(Debug)]
+struct SpaceSaving<K, V> {
+    /// A slot keeps its index until it is evicted, so the heap can refer to it.
+    slots: IndexMap<K, Slot<V>, RandomState>,
+    /// One entry per slot with its (count, inherited) when last pushed. This is a lazy heap. The
+    /// values in it can be out of date and are only brought up to date when the lowest count is
+    /// needed.
+    heap: BinaryHeap<Reverse<(u64, Reverse<u64>, usize)>>,
+    /// Admission filter. Buckets are `u32`, to keep it at 64 KiB, and saturate: a bucket at
+    /// `u32::MAX` no longer bounds the actions of its keys, so it admits none of them for the rest
+    /// of the window, which keeps every own count a lower bound. That takes about 4 billion
+    /// actions in one bucket within a window.
+    filter: Box<[u32]>,
+    /// The lowest count when last looked up. It never decreases within a window, so a key whose
+    /// bucket plus actions don't exceed it can be turned away without a lookup.
+    lowest_hint: u64,
+}
+
+#[derive(Debug)]
+struct Slot<V> {
+    count: u64,
+    inherited: u64,
+    value: V,
+}
+
+impl<K, V> Default for SpaceSaving<K, V> {
+    fn default() -> Self {
+        Self {
+            slots: IndexMap::with_hasher(RandomState::new()),
+            heap: BinaryHeap::new(),
+            filter: Box::default(),
+            lowest_hint: 0,
+        }
+    }
+}
+
+impl<K: Hash + Eq, V: Default> SpaceSaving<K, V> {
+    /// Adds the actions of a key. If the key is tracked afterwards, returns its value and whether
+    /// it was just admitted, in which case the value is either new or the evicted key's, for the
+    /// caller to reset. `to_owned` makes the key of a new slot.
+    fn record<Q>(
+        &mut self,
+        key: &Q,
+        actions: u64,
+        to_owned: impl FnOnce() -> K,
+    ) -> Option<(&mut V, bool)>
+    where
+        Q: ?Sized + Hash + Equivalent<K>,
+    {
+        // The key's hash finds its slot and picks its filter bucket, so it is computed once.
+        let hash = self.slots.hasher().hash_one(key);
+        if let Some(index) = self
+            .slots
+            .raw_entry_v1()
+            .index_from_hash(hash, |tracked| key.equivalent(tracked))
+        {
+            let slot = &mut self.slots[index];
             slot.count = slot.count.saturating_add(actions);
-            record_target(&mut slot.targets, target, actions, &mut self.rng);
-            return;
+            return Some((&mut slot.value, false));
         }
 
         if self.slots.len() < CAPACITY {
-            let mut targets = SmallVec::new();
-            record_target(&mut targets, target, actions, &mut self.rng);
-            let (slot, _) = self.slots.insert_full(
-                partition_key,
+            if self.slots.is_empty() {
+                self.slots.reserve_exact(CAPACITY);
+            }
+            let (index, _) = self.slots.insert_full(
+                to_owned(),
                 Slot {
                     count: actions,
                     inherited: 0,
-                    targets,
+                    value: V::default(),
                 },
             );
-            self.heap.push(Reverse((actions, Reverse(0), slot)));
-            return;
+            self.heap.push(Reverse((actions, Reverse(0), index)));
+            return Some((&mut self.slots[index].value, true));
         }
 
         if self.filter.is_empty() {
             self.filter = vec![0; FILTER_BUCKETS].into_boxed_slice();
         }
-        let bucket = self.filter_bucket(partition_key);
+        let bucket = filter_bucket(hash);
         let bound = self.filter[bucket];
         if bound == u32::MAX || u64::from(bound).saturating_add(actions) <= self.lowest_hint {
             self.add_to_bucket(bucket, actions);
-            return;
+            return None;
         }
-        let Some(lowest) = self.lowest() else {
-            return;
-        };
+        let lowest = self.lowest()?;
         let lowest_count = self.slots[lowest].count;
         self.lowest_hint = lowest_count;
         if u64::from(bound).saturating_add(actions) <= lowest_count {
             self.add_to_bucket(bucket, actions);
-            return;
+            return None;
         }
 
-        // Evict the partition key with the lowest count. It saw at most that many actions, which
-        // its bucket now bounds. Its key is replaced in place, so the slot keeps its index for the
-        // heap, and its value is then reset for the newcomer.
-        let Ok(evicted_key) = self.slots.replace_index(lowest, partition_key) else {
-            return;
+        // Evict the key with the lowest count. It saw at most that many actions, which its bucket
+        // now bounds. Its key is replaced in place, so the slot keeps its index for the heap, and
+        // its counts are then reset for the newcomer.
+        let Ok(evicted_key) = self.slots.replace_index(lowest, to_owned()) else {
+            return None;
         };
-        let evicted_bucket = self.filter_bucket(evicted_key);
+        let evicted_bucket = filter_bucket(self.slots.hasher().hash_one(&evicted_key));
         let evicted_bucket = &mut self.filter[evicted_bucket];
         *evicted_bucket = (*evicted_bucket).max(u32::try_from(lowest_count).unwrap_or(u32::MAX));
 
         let inherited = u64::from(bound);
-        let slot = &mut self.slots[lowest];
-        slot.count = inherited.saturating_add(actions);
-        slot.inherited = inherited;
-        slot.targets.clear();
-        record_target(&mut slot.targets, target, actions, &mut self.rng);
+        let count = inherited.saturating_add(actions);
         if let Some(mut top) = self.heap.peek_mut() {
-            *top = Reverse((slot.count, Reverse(inherited), lowest));
+            *top = Reverse((count, Reverse(inherited), lowest));
         }
-    }
-
-    /// Picks the filter bucket of a partition key from the bits of its hash that the map doesn't
-    /// use for its buckets.
-    fn filter_bucket(&self, partition_key: PartitionKey) -> usize {
-        (self.slots.hasher().hash_one(partition_key) >> 32) as usize % FILTER_BUCKETS
+        let slot = &mut self.slots[lowest];
+        slot.count = count;
+        slot.inherited = inherited;
+        Some((&mut slot.value, true))
     }
 
     fn add_to_bucket(&mut self, bucket: usize, actions: u64) {
@@ -222,73 +327,28 @@ impl HotKeyTracker {
         }
     }
 
-    /// Ends the current window if it has elapsed, keeping its `TOP_PARTITION_KEYS` partition keys
-    /// with the most own actions, and starts a new one. Returns the number of partition keys whose
-    /// own actions reached the threshold, if one is set. `now_ms` is the wall-clock time of `now`.
-    pub(super) fn maybe_rotate(&mut self, now: Instant, now_ms: MillisSinceEpoch) -> Option<usize> {
-        if now.duration_since(self.window_started_at) < WINDOW {
-            return None;
-        }
-
-        // (own actions, index) of the slots, most own actions first.
-        let mut ranked: Vec<_> = self
-            .slots
+    /// (index, own actions) of the slots with own actions.
+    fn own_counts(&self) -> impl Iterator<Item = (usize, u64)> {
+        self.slots
             .values()
             .map(|slot| slot.count.saturating_sub(slot.inherited))
             .enumerate()
             .filter(|&(_, own)| own > 0)
-            .map(|(index, own)| (own, index))
-            .collect();
-        let hot = self.threshold.map(|threshold| {
-            ranked
-                .iter()
-                .filter(|(own, _)| *own >= threshold.get())
-                .count()
-        });
-        let min_actions = self.partition_actions as f64 * MIN_PARTITION_KEY_SHARE;
-        ranked.retain(|&(own, _)| own as f64 >= min_actions);
-        ranked.sort_unstable_by_key(|&(own, _)| Reverse(own));
-        ranked.truncate(TOP_PARTITION_KEYS);
+    }
 
-        let mut entries = Vec::new();
-        for (partition_key_actions, index) in ranked {
-            let Some((&partition_key, slot)) = self.slots.get_index_mut(index) else {
-                continue;
-            };
-            entries.extend(std::mem::take(&mut slot.targets).into_iter().map(|target| {
-                MostActiveTargetEntry {
-                    partition_id: self.partition_id,
-                    partition_key,
-                    partition_key_actions,
-                    partition_actions: self.partition_actions,
-                    num_actions: target.count.saturating_sub(target.inherited),
-                    scope: target.scope,
-                    service_name: target.service_name,
-                    service_key: target.service_key,
-                    window_start: self.window_started_at_ms,
-                    window_end: now_ms,
-                }
-            }));
-        }
-        entries.sort_unstable_by_key(|entry| (entry.partition_key, Reverse(entry.num_actions)));
-        self.last_window = entries.into();
-
+    /// Empties the slots and the filter, keeping their memory for the next window.
+    fn clear(&mut self) {
         self.slots.clear();
         self.heap.clear();
         self.filter.fill(0);
         self.lowest_hint = 0;
-        self.partition_actions = 0;
-        self.window_started_at = now;
-        self.window_started_at_ms = now_ms;
-        hot
     }
+}
 
-    /// Services and keys of the top partition keys of the last completed window, in ascending
-    /// order of partition key and then descending order of actions. `sys_most_active_partition_keys`
-    /// keeps the first row of each partition key, so it relies on this order.
-    pub(super) fn last_window(&self) -> &Arc<[MostActiveTargetEntry]> {
-        &self.last_window
-    }
+/// Picks the filter bucket of a key from the bits of its hash that the map doesn't use for its
+/// buckets.
+fn filter_bucket(hash: u64) -> usize {
+    (hash >> 32) as usize % FILTER_BUCKETS
 }
 
 /// Counts the actions of a service and key within a tracked partition key. Once all
@@ -378,6 +438,7 @@ mod tests {
     /// Returns the (count, inherited count) of a partition key.
     fn count(tracker: &HotKeyTracker, partition_key: PartitionKey) -> Option<(u64, u64)> {
         tracker
+            .partition_keys
             .slots
             .get(&partition_key)
             .map(|slot| (slot.count, slot.inherited))
@@ -386,8 +447,8 @@ mod tests {
     /// Returns the ("service/key", count, inherited count) of the services and keys of a
     /// partition key.
     fn targets(tracker: &HotKeyTracker, partition_key: PartitionKey) -> Vec<(String, u64, u64)> {
-        tracker.slots[&partition_key]
-            .targets
+        tracker.partition_keys.slots[&partition_key]
+            .value
             .iter()
             .map(|target| {
                 (
@@ -540,7 +601,9 @@ mod tests {
         for cold in 0..CAPACITY as PartitionKey - 1 {
             tracker.record(cold, &object("Cold", "key", "add"), 50);
         }
-        assert_eq!(tracker.slots.len(), CAPACITY);
+        // The slots take no more memory than the ones in use.
+        assert_eq!(tracker.partition_keys.slots.len(), CAPACITY);
+        assert_eq!(tracker.partition_keys.slots.capacity(), CAPACITY);
         // Its heap entry still says 50, but key 0 no longer has the lowest count.
         tracker.record(0, &target, 150);
 
@@ -572,7 +635,7 @@ mod tests {
             tracker.record(cold, &target, 1);
         }
         tracker.record(hot, &target, 40);
-        assert_eq!(tracker.slots.len(), CAPACITY);
+        assert_eq!(tracker.partition_keys.slots.len(), CAPACITY);
         assert_eq!(count(&tracker, hot), Some((100, 0)));
         assert_eq!(count(&tracker, 0), Some((200, 0)));
 
