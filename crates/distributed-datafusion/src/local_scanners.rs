@@ -14,6 +14,7 @@ use restate_core::Metadata;
 use restate_limiter::rule_book::RuleBookObserver;
 use restate_metadata_store::MetadataStoreClient;
 use restate_partition_store::{PartitionStoreManager, QueryIoExecutor};
+use restate_types::Versioned;
 use restate_types::live::Live;
 use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::service::ServiceMetadataResolver;
@@ -70,7 +71,7 @@ pub fn register_live_scanners(sources: &SourceRegistry) {
 /// `sys_rules` reads it before falling back to the metadata store.
 pub fn register_metadata_scanners(
     schemas: Live<
-        impl DeploymentResolver + ServiceMetadataResolver + Clone + Send + Sync + 'static,
+        impl DeploymentResolver + ServiceMetadataResolver + Versioned + Clone + Send + Sync + 'static,
     >,
     metadata_store_client: MetadataStoreClient,
     rule_book_observer: Option<Arc<dyn RuleBookObserver>>,

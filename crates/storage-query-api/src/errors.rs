@@ -28,6 +28,17 @@ pub enum QueryExecutionError {
     DataFusion(#[from] DataFusionError),
 }
 
+/// The node's local schema has not been loaded yet, so schema-backed system tables
+/// (`sys_deployment`, `sys_service`) cannot answer conclusively.
+#[derive(thiserror::Error, Debug, Clone, Copy)]
+#[error("the schema has not been loaded yet")]
+pub struct SchemaNotLoaded;
+
+/// Returns whether `error` was caused by [`SchemaNotLoaded`].
+pub fn is_schema_not_loaded(error: &DataFusionError) -> bool {
+    matches!(error.find_root(), DataFusionError::External(err) if err.is::<SchemaNotLoaded>())
+}
+
 /// The error kind of a query that ended because its thread panicked.
 pub const PANIC_ERROR_KIND: &str = "panic";
 

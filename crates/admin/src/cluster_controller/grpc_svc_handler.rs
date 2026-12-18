@@ -41,7 +41,7 @@ use restate_core::protobuf::cluster_ctrl_svc::{
 };
 use restate_core::{Metadata, MetadataWriter};
 use restate_metadata_store::WriteError;
-use restate_storage_query_api::errors::{QueryExecutionError, SessionError};
+use restate_storage_query_api::errors::{QueryExecutionError, SessionError, is_schema_not_loaded};
 use restate_storage_query_api::{
     QueryDiagnostics, QueryEngine, QueryEngineVersion, QueryOptions, SessionOptions,
     WriteRecordBatchStream,
@@ -929,16 +929,14 @@ impl Stream for QueryWarningStream {
 
 fn query_error_to_status(err: QueryExecutionError) -> Status {
     match err {
-        QueryExecutionError::DataFusion(
-            DataFusionError::SQL(..)
-            | DataFusionError::Execution(..)
-            | DataFusionError::SchemaError(..),
-        ) => Status::invalid_argument(err.to_string()),
-        _ => Status::internal(err.to_string()),
+        QueryExecutionError::DataFusion(err) => df_error_to_status(err),
     }
 }
 
 fn df_error_to_status(err: DataFusionError) -> Status {
+    if is_schema_not_loaded(&err) {
+        return Status::unavailable(err.to_string());
+    }
     match err {
         DataFusionError::SQL(..)
         | DataFusionError::Execution(..)
@@ -1045,5 +1043,13 @@ mod query_engine_tests {
                 "{selection:?}"
             );
         }
+
+        let err =
+            DataFusionError::External(Box::new(restate_storage_query_api::errors::SchemaNotLoaded));
+        assert_eq!(df_error_to_status(err).code(), Code::Unavailable);
+        let exec_err = QueryExecutionError::DataFusion(DataFusionError::External(Box::new(
+            restate_storage_query_api::errors::SchemaNotLoaded,
+        )));
+        assert_eq!(query_error_to_status(exec_err).code(), Code::Unavailable);
     }
 }

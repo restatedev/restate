@@ -668,6 +668,7 @@ impl TableProvider for GenericTableProvider {
                 self.table_name
             );
         };
+        scanner.check_ready()?;
         Ok(Arc::new(GenericExecutionPlan::new(
             projected_schema,
             filters,
@@ -775,12 +776,12 @@ impl ExecutionPlan for GenericExecutionPlan {
     ) -> datafusion::common::Result<SendableRecordBatchStream> {
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
 
-        let inner = self.scanner.scan(
+        let inner = self.scanner.try_scan(
             self.projected_schema.clone(),
             &self.filters,
             context.session_config().batch_size(),
             self.limit,
-        );
+        )?;
 
         let metered = MeteredStream {
             inner,

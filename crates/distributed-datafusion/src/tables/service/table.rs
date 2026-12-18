@@ -13,12 +13,15 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
+use datafusion::common::DataFusionError;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::SendableRecordBatchStream;
-use datafusion::physical_plan::stream::RecordBatchReceiverStream;
+use datafusion::physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
 use tokio::sync::mpsc::Sender;
 
+use restate_storage_query_api::errors::SchemaNotLoaded;
 use restate_storage_query_api::tables::service::{Service, ServiceColumn};
+use restate_types::Versioned;
 use restate_types::live::Live;
 use restate_types::schema::service::{ServiceMetadata, ServiceMetadataResolver};
 
@@ -40,7 +43,7 @@ impl SysServiceTable {
     }
 
     pub(crate) fn create_local_scanner(
-        resolver: Live<impl ServiceMetadataResolver + Send + Sync + 'static>,
+        resolver: Live<impl ServiceMetadataResolver + Versioned + Send + Sync + 'static>,
     ) -> impl Scan {
         ServiceMetadataScanner(resolver)
     }
@@ -50,24 +53,54 @@ impl SysServiceTable {
 #[debug("ServiceMetadataScanner")]
 struct ServiceMetadataScanner<SMR>(Live<SMR>);
 
-impl<SMR: ServiceMetadataResolver + Sync + Send + 'static> Scan for ServiceMetadataScanner<SMR> {
+impl<SMR: ServiceMetadataResolver + Versioned + Sync + Send + 'static> Scan
+    for ServiceMetadataScanner<SMR>
+{
+    fn check_ready(&self) -> datafusion::common::Result<()> {
+        if !self.0.pinned().valid() {
+            return Err(DataFusionError::External(Box::new(SchemaNotLoaded)));
+        }
+        Ok(())
+    }
+
     fn scan(
+        &self,
+        projection: SchemaRef,
+        filters: &[Expr],
+        batch_size: usize,
+        limit: Option<usize>,
+    ) -> SendableRecordBatchStream {
+        match self.try_scan(projection.clone(), filters, batch_size, limit) {
+            Ok(stream) => stream,
+            Err(err) => Box::pin(RecordBatchStreamAdapter::new(
+                projection,
+                futures::stream::once(std::future::ready(Err(err))),
+            )),
+        }
+    }
+
+    fn try_scan(
         &self,
         projection: SchemaRef,
         _filters: &[Expr],
         batch_size: usize,
         limit: Option<usize>,
-    ) -> SendableRecordBatchStream {
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        let pinned = self.0.pinned();
+        if !pinned.valid() {
+            return Err(DataFusionError::External(Box::new(SchemaNotLoaded)));
+        }
+
         let schema = projection.clone();
         let mut stream_builder = RecordBatchReceiverStream::builder(projection, 16);
         let tx = stream_builder.tx();
 
-        let rows = self.0.pinned().list_services();
+        let rows = pinned.list_services();
         stream_builder.spawn(async move {
             for_each_state(schema, tx, rows, batch_size, limit).await;
             Ok(())
         });
-        stream_builder.build()
+        Ok(stream_builder.build())
     }
 }
 
