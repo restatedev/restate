@@ -329,6 +329,12 @@ impl PrimitiveValue<f64> for crate::selection::OrderedF64 {
     }
 }
 
+impl PrimitiveValue<f64> for Option<crate::selection::OrderedF64> {
+    fn primitive_value(&self) -> Option<f64> {
+        self.as_ref().and_then(PrimitiveValue::primitive_value)
+    }
+}
+
 impl PrimitiveValue<i64> for MillisSinceEpoch {
     fn primitive_value(&self) -> Option<i64> {
         Some(self.as_u64() as i64)
