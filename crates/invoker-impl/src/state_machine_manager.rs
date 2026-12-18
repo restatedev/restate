@@ -367,7 +367,7 @@ pub(super) struct SuspensionInProgress {
 }
 
 impl SuspensionInProgress {
-    fn start(demand: SuspensionDemand, resources: SuspensionResources) -> Self {
+    pub(super) fn start(demand: SuspensionDemand, resources: SuspensionResources) -> Self {
         for resource in resources.iter().flatten() {
             demand.suspension_started(resource);
         }
