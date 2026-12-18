@@ -3140,6 +3140,7 @@ mod tests {
     #[test(restate_core::test(flavor = "local"))]
     async fn eager_suspension_marks_and_suspends_waiting_invocations() {
         use restate_types::Scope;
+        use restate_types::journal_v2::{all_completed, unknown};
         use restate_worker_api::resources::{SystemPermit, UserPermitKind};
 
         let options = InvokerOptions::default();
@@ -3226,6 +3227,12 @@ mod tests {
         service_inner.handle_stored_command_ack(&options, unscoped, 1);
         assert!(service_inner.is_suspendable(&unscoped));
         service_inner.handle_notification(&options, unscoped, 2, NotificationId::CompletionId(2));
+        assert!(!service_inner.is_suspendable(&unscoped));
+
+        // Completion 2 overtook this queued AwaitingOn. Even though 1 is still pending,
+        // only a fresh report that drops 2 can mark the invocation again.
+        let stale = all_completed!(awaiting(1), unknown!(awaiting(2)));
+        service_inner.handle_awaiting_on(&options, unscoped, stale, true);
         assert!(!service_inner.is_suspendable(&unscoped));
         service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
         assert!(service_inner.is_suspendable(&unscoped));
