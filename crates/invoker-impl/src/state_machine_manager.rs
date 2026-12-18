@@ -19,6 +19,7 @@ use tracing::trace;
 use restate_platform::hash::HashMap;
 use restate_types::LimitKey;
 use restate_types::identifiers::InvocationId;
+use restate_types::journal_v2::UnresolvedFuture;
 use restate_types::sharding::KeyRange;
 use restate_worker_api::invoker::{
     FencedEffect, SuspensionDemand, SuspensionResource, invocation_reader::InvocationReader,
@@ -186,14 +187,16 @@ where
     pub(super) fn mark_suspendable(
         &mut self,
         invocation_id: &InvocationId,
+        awaiting_on: &UnresolvedFuture,
     ) -> MarkSuspendableOutcome {
         let Some(ism) = self.invocation_state_machines.get_mut(invocation_id) else {
             return MarkSuspendableOutcome::NotEligible;
         };
         let previous_seq = ism.suspendable_seq();
         let now = Instant::now();
-        let Some(mark) = ism.try_mark_suspendable(self.suspendable.next_seq, now) else {
-            // Not eligible (anymore), e.g. its task stopped reading notifications.
+        let Some(mark) = ism.try_mark_suspendable(self.suspendable.next_seq, now, awaiting_on)
+        else {
+            // The latest report supersedes any earlier mark, even if it is already outdated.
             if let Some(seq) = ism.clear_suspendable_mark() {
                 self.suspendable
                     .remove(&suspension_resources(ism), seq, *invocation_id);

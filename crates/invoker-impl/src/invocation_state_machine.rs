@@ -105,6 +105,26 @@ impl JournalTracker {
             .insert(id);
     }
 
+    /// A single matching notification makes the report outdated, even if the SDK
+    /// still needs other results to resolve the whole future.
+    fn acked_any_notification_in(&self, future: &UnresolvedFuture) -> bool {
+        let acked = &self.last_acked_notifications_from_partition_processor;
+        if acked.is_empty() {
+            return false;
+        }
+
+        match future {
+            UnresolvedFuture::Single(id) => acked.contains(id),
+            UnresolvedFuture::FirstCompleted(futures)
+            | UnresolvedFuture::AllCompleted(futures)
+            | UnresolvedFuture::FirstSucceededOrAllFailed(futures)
+            | UnresolvedFuture::AllSucceededOrFirstFailed(futures)
+            | UnresolvedFuture::Unknown(futures) => futures
+                .iter()
+                .any(|future| self.acked_any_notification_in(future)),
+        }
+    }
+
     fn notify_notification_proposed_to_partition_processor(&mut self, id: NotificationId) {
         self.last_notifications_proposed_to_partition_processor
             .insert(id);
@@ -147,8 +167,8 @@ impl JournalTracker {
 /// or the SDK sends a new command or run proposal, or reports that it now executes side
 /// effects. SDKs report again where they are blocked after every message they receive, so a
 /// mark cleared by a notification the SDK doesn't await (e.g. the invocation id of a call) is
-/// restored right away. The service protocol only considers notifications in the awaited tree
-/// to outdate the information, but tracking that tree costs memory for little gain.
+/// restored right away. We don't retain the tree with the mark. Instead, we check each
+/// incoming report against the notifications already forwarded in this attempt.
 ///
 /// Ephemeral state requests are the exception: the invocation task answers them without
 /// involving the invoker, so neither the request nor its reply clears the mark. A marked
@@ -707,16 +727,22 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     /// If already marked, the original mark is kept, so the age counts from the first report
     /// since the mark was last cleared. Returns the effective mark, or `None` if the attempt
     /// cannot be suspended eagerly: it's not in flight, its notification channel is closed
-    /// (pause or suspension in progress, request/response mode), or a run completion it
-    /// proposed is still waiting for its ack.
+    /// (pause or suspension in progress, request/response mode), a run completion it
+    /// proposed is still waiting for its ack, or the report is outdated.
+    ///
+    /// The invoker can forward a notification (or run completion ack) while the SDK's
+    /// `AwaitingOn` is still queued. Such a report must not restore the mark cleared by
+    /// [`Self::notify_entry`] if it still lists that notification.
     pub(super) fn try_mark_suspendable(
         &mut self,
         seq: u64,
         now: tokio::time::Instant,
+        awaiting_on: &UnresolvedFuture,
     ) -> Option<SuspendableMark> {
         let AttemptState::InFlight {
             notifications_tx: Some(notifications_tx),
             run_completion_proposals_to_ack,
+            journal_tracker,
             suspendable_mark,
             ..
         } = &mut self.invocation_state
@@ -724,7 +750,10 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             return None;
         };
         // The task closes its end of the channel when it stops reading notifications.
-        if notifications_tx.is_closed() || !run_completion_proposals_to_ack.is_empty() {
+        if notifications_tx.is_closed()
+            || !run_completion_proposals_to_ack.is_empty()
+            || journal_tracker.acked_any_notification_in(awaiting_on)
+        {
             return None;
         }
         Some(*suspendable_mark.get_or_insert(SuspendableMark { seq, since: now }))

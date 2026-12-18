@@ -889,6 +889,22 @@ where
         unresolved_future: UnresolvedFuture,
         suspendable: bool,
     ) {
+        // A report that the SDK is executing side effects also invalidates any earlier mark.
+        if suspendable && !options.disable_eager_suspension {
+            // Suspensions that blocked queues still need are served now, or once the
+            // invocation has been idle long enough.
+            if self
+                .invocation_state_machine_manager
+                .mark_suspendable(&invocation_id, &unresolved_future)
+                == MarkSuspendableOutcome::SuspensionRequested
+            {
+                self.on_eager_suspension(&invocation_id, EAGER_SUSPENSION_INVOCATION_AWAITING);
+            }
+        } else {
+            self.invocation_state_machine_manager
+                .clear_suspendable(&invocation_id);
+        }
+
         self.invocation_state_machine_manager
             .handle_for_invocation(&invocation_id, |_, ism| {
                 trace!(
@@ -901,25 +917,6 @@ where
                 self.status_store
                     .on_awaiting_on(&invocation_id, unresolved_future);
             });
-
-        // Trust the SDK's latest report: it is blocked on this await point and, unless it says
-        // otherwise, not executing side effects. Suspending it is then as safe as the
-        // inactivity timeout, unless the service or handler opted out of eager suspension.
-        // A report that says otherwise outdates an earlier one.
-        if suspendable && !options.disable_eager_suspension {
-            // Suspensions that blocked queues still need are served now, or once the
-            // invocation has been idle long enough.
-            if self
-                .invocation_state_machine_manager
-                .mark_suspendable(&invocation_id)
-                == MarkSuspendableOutcome::SuspensionRequested
-            {
-                self.on_eager_suspension(&invocation_id, EAGER_SUSPENSION_INVOCATION_AWAITING);
-            }
-        } else {
-            self.invocation_state_machine_manager
-                .clear_suspendable(&invocation_id);
-        }
     }
 
     /// For each suspension that the vqueues blocked on `resource` need, suspend the invocation
@@ -3143,6 +3140,7 @@ mod tests {
     #[test(restate_core::test(flavor = "local"))]
     async fn eager_suspension_marks_and_suspends_waiting_invocations() {
         use restate_types::Scope;
+        use restate_types::journal_v2::{all_completed, unknown};
         use restate_worker_api::resources::{SystemPermit, UserPermitKind};
 
         let options = InvokerOptions::default();
@@ -3229,6 +3227,12 @@ mod tests {
         service_inner.handle_stored_command_ack(&options, unscoped, 1);
         assert!(service_inner.is_suspendable(&unscoped));
         service_inner.handle_notification(&options, unscoped, 2, NotificationId::CompletionId(2));
+        assert!(!service_inner.is_suspendable(&unscoped));
+
+        // Completion 2 overtook this queued AwaitingOn. Even though 1 is still pending,
+        // only a fresh report that drops 2 can mark the invocation again.
+        let stale = all_completed!(awaiting(1), unknown!(awaiting(2)));
+        service_inner.handle_awaiting_on(&options, unscoped, stale, true);
         assert!(!service_inner.is_suspendable(&unscoped));
         service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
         assert!(service_inner.is_suspendable(&unscoped));
