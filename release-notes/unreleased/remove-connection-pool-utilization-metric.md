@@ -27,7 +27,7 @@ The new metrics are:
   when a request arrived, so it overrepresented busy moments.
 - The acquire duration histogram was only recorded once a request got its stream, so it went
   quiet while requests were stuck waiting, which is exactly when it is needed. It also missed
-  requests that gave up waiting, and rounded waits under a millisecond down to zero.
+  requests that gave up waiting, and did not track how many requests had to wait.
 - The new gauge moves as soon as requests start waiting, and the counters include waits that end
   in an error or a cancellation.
 
@@ -43,7 +43,8 @@ The new metrics are:
 
 - To see whether requests are waiting on the connection pool, use
   `restate_connection_pool_acquire_stream_waiters`. A value that stays above zero means
-  requests are queuing for streams to a deployment.
+  requests are queuing for streams to a deployment, or waiting for new connections to it to be
+  established.
 - `rate(restate_connection_pool_acquire_stream_waits_total[5m])` shows how often requests have to
   wait at all.
 - To track pool load in place of the utilization metric, use the existing counters:

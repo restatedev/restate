@@ -77,19 +77,19 @@ pub(crate) fn describe_metrics() {
     describe_gauge!(
         CONNECTION_POOL_ACQUIRE_STREAM_WAITERS,
         Unit::Count,
-        "Requests currently blocked waiting for a free h2 stream"
+        "Requests currently blocked waiting for a free h2 stream, including those waiting for a new connection to be established"
     );
 
     describe_counter!(
         CONNECTION_POOL_ACQUIRE_STREAM_WAITS,
         Unit::Count,
-        "Requests that had to wait for a free h2 stream, counted when the wait ends"
+        "Requests that had to wait for a free h2 stream (including time spent establishing a new connection), counted when the wait ends"
     );
 
     describe_counter!(
         CONNECTION_POOL_ACQUIRE_STREAM_WAIT,
         Unit::Milliseconds,
-        "Accumulated time requests spent blocked waiting for a free h2 stream, added when a wait ends"
+        "Accumulated time requests spent blocked waiting for a free h2 stream (including time spent establishing a new connection), added when a wait ends"
     );
 
     describe_histogram!(
