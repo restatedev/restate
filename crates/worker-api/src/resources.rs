@@ -21,8 +21,29 @@ use restate_util_string::ReString;
 // Re-export so consumers can keep importing from `restate_worker_api::resources`.
 pub use restate_limiter::{RuleUpdate, UserLimits};
 
+/// Synchronous handle shared between a partition's scheduler (`ResourceManager`)
+/// and its invoker (both run on the partition's single-threaded local runtime).
+///
+/// Allows an awaiting V7+ preemptable invocation to park (release) its
+/// `LimitKeyConcurrency` permit while keeping its HTTP/2 stream warm, and
+/// re-acquire a permit synchronously when notified—preventing parent-child
+/// hold-and-wait starvation without paying a replay when capacity is available.
+pub trait UserPermitParker {
+    /// Synchronously releases the `LimitKeyConcurrency` permit and schedules
+    /// any woken vqueues for re-polling.
+    fn park_limit_key_permit(&self, scope: &Scope, limit_key: &LimitKey<ReString>);
+
+    /// Synchronously checks capacity and re-acquires the `LimitKeyConcurrency`
+    /// permit if available. Returns `true` if re-acquired, `false` if at capacity.
+    fn try_reacquire_limit_key_permit(&self, scope: &Scope, limit_key: &LimitKey<ReString>)
+    -> bool;
+}
+
 pub enum ResourceManagerUpdate {
     PermitReleased(SmallVec<[UserPermitKind; 1]>),
+    /// Wakes the scheduler after a synchronous permit park popped waiters from
+    /// `UserLimiter` into `ResourceManager`'s pending wake list.
+    WakeParkedWaiters,
     /// A batch of rule mutations to apply in order. Carries `Vec` rather
     /// than a single `RuleUpdate` so initial seeding and bulk rule-book
     /// diffs can ship as one channel message.
@@ -120,6 +141,31 @@ impl ReservedResources {
                 UserPermitKind::LimitKeyConcurrency(scope, limit_key) => (scope, limit_key),
             })
             .next()
+    }
+
+    /// Removes and returns the `LimitKeyConcurrency` permit from this reservation
+    /// when parking it while awaiting. Because it is removed from `self.resources`,
+    /// dropping this [`ReservedResources`] will not double-release it.
+    pub fn take_limit_key_permit(&mut self) -> Option<(Scope, LimitKey<ReString>)> {
+        let pos = self
+            .resources
+            .iter()
+            .position(|r| matches!(r, UserPermitKind::LimitKeyConcurrency(..)))?;
+        match self.resources.remove(pos) {
+            UserPermitKind::LimitKeyConcurrency(scope, limit_key) => Some((scope, limit_key)),
+        }
+    }
+
+    /// Restores a previously parked `LimitKeyConcurrency` permit back into this
+    /// reservation after synchronous re-acquisition succeeds, so dropping this
+    /// [`ReservedResources`] will release it normally.
+    pub fn restore_limit_key_permit(&mut self, scope: Scope, limit_key: LimitKey<ReString>) {
+        debug_assert!(
+            self.limit_key_permit().is_none(),
+            "restoring LimitKeyConcurrency permit while one is already held"
+        );
+        self.resources
+            .push(UserPermitKind::LimitKeyConcurrency(scope, limit_key));
     }
 }
 

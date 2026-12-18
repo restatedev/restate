@@ -119,7 +119,7 @@ impl ProvisionalPermit {
         for resource in &self.resources {
             match resource {
                 UserPermitKind::LimitKeyConcurrency(scope, limit_key) => {
-                    resource_manager.user_limiter.increment_all(
+                    resource_manager.user_limiter.borrow_mut().increment_all(
                         scope,
                         limit_key,
                         super::user_limiter::LimitKind::Concurrency,

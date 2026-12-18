@@ -61,4 +61,15 @@ fi
 echo "==> 5. Canonical trace validation"
 quint test --max-samples=1 specs/scheduler/trace_validator.qnt
 
-echo "==> All Quint formal checks passed!"
+echo "==> 6. Direction 1 (Quint -> Rust MBT): replay ITF traces against real invoker-impl"
+cargo nextest run -p restate-invoker-impl permit_parking_tests
+
+echo "==> 7. Direction 2 (Rust -> Quint Trace Validation): live DRRScheduler trace"
+QUINT_TRACE_OUT="$ROOT/specs/scheduler/rust_live_trace.qnt" \
+  cargo nextest run -p restate-vqueues rust_scheduler_trace_matches_quint_spec
+quint test --max-samples=1 specs/scheduler/rust_live_trace.qnt
+
+echo "==> 8. Real DRRScheduler bistability repro vs Option 1 recovery"
+cargo nextest run -p restate-vqueues parent_child_shared_limit_bistability_repro_and_option_a_fix
+
+echo "==> All formal & Rust checks passed!"

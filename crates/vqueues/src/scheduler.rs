@@ -37,6 +37,8 @@ use self::vqueue_state::DetailedEligibility;
 mod clock;
 mod drr;
 mod eligible;
+#[cfg(test)]
+mod permit_parking_repro_tests;
 mod queue;
 mod resource_manager;
 mod vqueue_state;

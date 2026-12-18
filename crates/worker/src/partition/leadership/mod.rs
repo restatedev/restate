@@ -726,7 +726,7 @@ where
             let (invoker_tx, invoker_rx) = mpsc::channel(config.worker.internal_queue_length());
             let invoker_rx = ReceiverStream::new(invoker_rx);
 
-            let invoker: InvokerService<InvokerStorageReader, Schema> =
+            let mut invoker: InvokerService<InvokerStorageReader, Schema> =
                 InvokerService::from_options(
                     processor.partition_id(),
                     processor.key_range(),
@@ -772,18 +772,6 @@ where
                 self.leader_query_tx.clone(),
             );
 
-            let invoker_name = format_restring!("invoker-{}", processor.partition_id());
-            let invoker_config = Configuration::live().map(|c| &c.worker.invoker);
-            let invoker_task_guard = TaskCenter::spawn_unmanaged_local(
-                TaskKind::SystemService,
-                invoker_name,
-                async move {
-                    let _invoker_status_guard = invoker_status_guard;
-                    invoker.run(invoker_config).await
-                },
-            )?
-            .into_guard();
-
             let scheduler_service = if config.worker.disable_scheduler {
                 warn!(
                     leader_epoch = %leader_epoch,
@@ -818,6 +806,7 @@ where
                         let _ = invoker_handle.check_suspension_demand(resource);
                     }),
                 );
+                invoker.set_permit_parker(resource_manager.permit_parker());
                 SchedulerService::create(
                     resource_manager,
                     partition_store.partition_db().clone(),
@@ -826,6 +815,18 @@ where
                 )
                 .await?
             };
+
+            let invoker_name = format_restring!("invoker-{}", processor.partition_id());
+            let invoker_config = Configuration::live().map(|c| &c.worker.invoker);
+            let invoker_task_guard = TaskCenter::spawn_unmanaged_local(
+                TaskKind::SystemService,
+                invoker_name,
+                async move {
+                    let _invoker_status_guard = invoker_status_guard;
+                    invoker.run(invoker_config).await
+                },
+            )?
+            .into_guard();
 
             // Seed the scheduler's UserLimiter with whatever rules
             // have already been applied to this partition.
