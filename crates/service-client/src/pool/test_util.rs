@@ -33,6 +33,7 @@ pub struct ServerConfig {
 #[derive(Clone)]
 pub struct TestConnector {
     config: std::sync::Arc<ServerConfig>,
+    stalled: Arc<AtomicBool>,
 }
 
 impl TestConnector {
@@ -41,7 +42,14 @@ impl TestConnector {
             config: std::sync::Arc::new(ServerConfig {
                 max_concurrent_streams,
             }),
+            stalled: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Makes `poll_ready` of this connector (and all its clones) return
+    /// `Pending` forever, without registering a waker.
+    pub fn stall(&self) {
+        self.stalled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -51,6 +59,9 @@ impl Service<Uri> for TestConnector {
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.stalled.load(Ordering::Relaxed) {
+            return Poll::Pending;
+        }
         Poll::Ready(Ok(()))
     }
 
