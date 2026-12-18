@@ -13,7 +13,6 @@ use cling::prelude::*;
 use comfy_table::Table;
 use const_format::concatcp;
 
-use restate_admin_rest_model::handlers::ModifyHandlerRequest;
 use restate_admin_rest_model::services::ModifyServiceRequest;
 use restate_cli_util::ui::console::StyledTable;
 use restate_cli_util::{CliContext, c_println, c_success};
@@ -139,7 +138,7 @@ async fn patch(env: &CliEnv, opts: &Patch) -> Result<()> {
         abort_timeout: opts.abort_timeout.map(FriendlyDuration::to_std),
     };
 
-    apply_service_configuration_patch(
+    apply_configuration_patch(
         &opts.service,
         opts.handler.as_deref(),
         admin_client,
@@ -150,7 +149,7 @@ async fn patch(env: &CliEnv, opts: &Patch) -> Result<()> {
 }
 
 /// Applies `modify_request` to the service, or to one of its handlers if `handler_name` is set.
-pub(super) async fn apply_service_configuration_patch(
+pub(super) async fn apply_configuration_patch(
     service_name: &str,
     handler_name: Option<&str>,
     admin_client: AdminClient,
@@ -235,22 +234,6 @@ pub(super) async fn apply_service_configuration_patch(
     f.confirm(dry_run, "Are you sure you want to apply these changes?")?;
 
     if let Some(handler_name) = handler_name {
-        let ModifyServiceRequest {
-            public,
-            idempotency_retention,
-            workflow_completion_retention,
-            journal_retention,
-            inactivity_timeout,
-            abort_timeout,
-        } = modify_request;
-        let modify_request = ModifyHandlerRequest {
-            public,
-            idempotency_retention,
-            workflow_completion_retention,
-            journal_retention,
-            inactivity_timeout,
-            abort_timeout,
-        };
         let _ = admin_client
             .patch_service_handler(service_name, handler_name, modify_request)
             .await?

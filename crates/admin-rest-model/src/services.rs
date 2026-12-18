@@ -24,19 +24,22 @@ pub struct ListServicesResponse {
     pub services: Vec<ServiceMetadata>,
 }
 
+/// Changes to the configuration of a service, or of one of its handlers.
+///
+/// Only the options that are set are changed. Options set on a handler override the ones set on its service.
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModifyServiceRequest {
     /// # Public
     ///
-    /// If true, the service can be invoked through the ingress.
-    /// If false, the service can be invoked only from another Restate service.
+    /// If true, the service/handler can be invoked through the ingress.
+    /// If false, the service/handler can be invoked only from another Restate service.
     #[serde(default)]
     pub public: Option<bool>,
 
     /// # Idempotency retention
     ///
-    /// Modify the retention of idempotent requests for this service.
+    /// Modify the retention of idempotent requests. This cannot be set on the `run` handler of a workflow.
     ///
     /// Can be configured using the [`jiff::fmt::friendly`](https://docs.rs/jiff/latest/jiff/fmt/friendly/index.html) format or ISO8601, for example `5 hours`.
     #[serde(default, with = "serde_with::As::<Option<FriendlyDuration>>")]
@@ -44,7 +47,7 @@ pub struct ModifyServiceRequest {
 
     /// # Workflow completion retention
     ///
-    /// Modify the retention of the workflow completion. This can be modified only for workflow services!
+    /// Modify the retention of the workflow completion. This can be modified only for workflow services, or for their `run` handler!
     ///
     /// Can be configured using the [`jiff::fmt::friendly`](https://docs.rs/jiff/latest/jiff/fmt/friendly/index.html) format or ISO8601, for example `5 hours`.
     #[serde(default, with = "serde_with::As::<Option<FriendlyDuration>>")]
@@ -52,7 +55,7 @@ pub struct ModifyServiceRequest {
 
     /// # Journal retention
     ///
-    /// Modify the journal retention for this service. When set, this applies to all requests to all handlers of this service.
+    /// Modify the journal retention. When set on a service, this applies to all requests to all handlers of this service.
     ///
     /// In case the invocation has an idempotency key, the `idempotency_retention` caps the maximum `journal_retention` time.
     /// In case the invocation targets a workflow handler, the `workflow_completion_retention` caps the maximum `journal_retention` time.

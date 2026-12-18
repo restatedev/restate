@@ -297,16 +297,6 @@ pub struct ModifyServiceRequest {
     pub abort_timeout: Option<Duration>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ModifyHandlerRequest {
-    pub public: Option<bool>,
-    pub idempotency_retention: Option<Duration>,
-    pub journal_retention: Option<Duration>,
-    pub workflow_completion_retention: Option<Duration>,
-    pub inactivity_timeout: Option<Duration>,
-    pub abort_timeout: Option<Duration>,
-}
-
 /// Responsible for updating the provided [`Schema`] with new
 /// schema information. It makes sure that the version of schema information
 /// is incremented on changes.
@@ -1263,7 +1253,7 @@ impl SchemaUpdater {
         &mut self,
         service_name: &str,
         handler_name: &str,
-        modify_handler_request: ModifyHandlerRequest,
+        modify_handler_request: ModifyServiceRequest,
     ) -> Result<(), SchemaError> {
         self.apply_change_to_active_service_revision(service_name, |svc| {
             let handler = svc.handlers.get_mut(handler_name).ok_or_else(|| {

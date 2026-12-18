@@ -17,7 +17,6 @@ use futures::stream;
 use http::{StatusCode, Uri, Version};
 use indicatif::ProgressBar;
 use restate_admin_rest_model::deployments::*;
-use restate_admin_rest_model::handlers::ModifyHandlerRequest;
 use restate_admin_rest_model::invocations::RestartAsNewInvocationResponse;
 use restate_admin_rest_model::kafka_clusters::*;
 use restate_admin_rest_model::rules::*;
@@ -53,7 +52,7 @@ pub trait AdminClientInterface {
         &self,
         service: &str,
         handler: &str,
-        modify_handler_request: ModifyHandlerRequest,
+        modify_request: ModifyServiceRequest,
     ) -> impl Future<Output = Result<Envelope<HandlerMetadata>, ClientError>> + Send + 'static;
     fn get_deployments(
         &self,
@@ -236,13 +235,13 @@ impl AdminClientInterface for AdminClient {
         &self,
         service: &str,
         handler: &str,
-        modify_handler_request: ModifyHandlerRequest,
+        modify_request: ModifyServiceRequest,
     ) -> impl Future<Output = Result<Envelope<HandlerMetadata>, ClientError>> + Send + 'static {
         let server_version = self.restate_server_version.clone();
         let request = self.run_with_body(
             reqwest::Method::PATCH,
             self.versioned_url(["services", service, "handlers", handler]),
-            modify_handler_request,
+            modify_request,
         );
         async move {
             let envelope = request.await?;

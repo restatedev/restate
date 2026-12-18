@@ -42,7 +42,7 @@ use crate::schema::subscriptions::{ListSubscriptionFilter, Subscription, Subscri
 use crate::schema::Redaction;
 pub use crate::schema::metadata::updater::{
     AddDeploymentResult, AllowBreakingChanges, AllowOrphanSubscriptions, DeleteDeploymentsResult,
-    ModifyHandlerRequest, ModifyServiceRequest, Overwrite,
+    ModifyServiceRequest, Overwrite,
 };
 // -- Schema registry error and other types
 
@@ -690,7 +690,7 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         &self,
         service_name: String,
         handler_name: String,
-        request: ModifyHandlerRequest,
+        request: ModifyServiceRequest,
     ) -> Result<HandlerMetadata, SchemaRegistryError> {
         let (_, schema) = self
             .metadata_service
