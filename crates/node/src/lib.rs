@@ -46,6 +46,7 @@ use restate_service_client::initialize_gcp_federation_config;
 use restate_tracing_instrumentation::prometheus_metrics::Prometheus;
 use restate_types::cluster_marker::{ClusterMarker, ClusterValidationError};
 use restate_types::config::Configuration;
+use restate_types::config_loader::RuntimeOverridesHandle;
 use restate_types::errors::IntoMaybeRetryable;
 use restate_types::health::NodeStatus;
 use restate_types::live::Live;
@@ -164,13 +165,17 @@ pub struct Node {
     is_provisioned: bool,
     prometheus: Prometheus,
     address_book: AddressBook,
+    runtime_overrides: Option<RuntimeOverridesHandle>,
 }
 
 impl Node {
+    /// `runtime_overrides` enables applying runtime configuration overrides through the node
+    /// control service.
     pub async fn create(
         updateable_config: Live<Configuration>,
         prometheus: Prometheus,
         mut address_book: AddressBook,
+        runtime_overrides: Option<RuntimeOverridesHandle>,
     ) -> Result<Self, BuildError> {
         metric_definitions::describe_metrics();
         let mut server_builder = NetworkServerBuilder::new(&mut address_book);
@@ -495,6 +500,7 @@ impl Node {
             is_provisioned,
             prometheus,
             address_book,
+            runtime_overrides,
         })
     }
 
@@ -518,6 +524,7 @@ impl Node {
                     self.server_builder,
                     metadata_writer,
                     self.prometheus,
+                    self.runtime_overrides,
                 )
                 .await?;
                 Ok(())

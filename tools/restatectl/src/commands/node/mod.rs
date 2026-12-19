@@ -11,6 +11,7 @@
 mod check_safety;
 pub mod disable_node_checker;
 pub mod list_nodes;
+mod overrides;
 mod remove_nodes;
 mod storage_state;
 mod worker_state;
@@ -43,6 +44,10 @@ pub enum Nodes {
     /// Checks whether all logs and partitions are available and can tolerate losing a failure
     /// domain. Use --assume-dead to check whether it is safe to stop nodes.
     CheckSafety(check_safety::CheckSafetyOpts),
+    /// Runtime configuration overrides of nodes, kept in memory until the node restarts. Only
+    /// options that support live reloading take effect; overriding other options has no effect.
+    #[clap(subcommand)]
+    Overrides(overrides::Overrides),
 }
 
 /// Updates the state in the [`NodeConfig`] specified by `state_mut` to the target state

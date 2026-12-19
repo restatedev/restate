@@ -8,16 +8,20 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use figment::Figment;
 use figment::providers::{Env, Format, Serialized, Toml};
+use figment::value::Dict;
+use figment::{Figment, Metadata, Profile, Provider};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{
     DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache, new_debouncer,
 };
-use tracing::{debug, error, warn};
+use parking_lot::Mutex;
+use tracing::{debug, error, info, warn};
 
 use crate::config::{Configuration, InvalidConfigurationError};
 use crate::nodes_config::Role;
@@ -38,6 +42,125 @@ impl From<figment::Error> for ConfigLoadError {
     }
 }
 
+/// Runtime configuration overrides: dotted configuration keys (e.g.
+/// `worker.invoker.inactivity-timeout`) mapped to raw values, parsed like the values of
+/// `RESTATE_*` environment variables.
+pub type RuntimeOverrides = BTreeMap<String, String>;
+
+#[derive(thiserror::Error, Debug)]
+pub enum RuntimeOverrideError {
+    #[error(
+        "invalid configuration key '{0}': expected dot-separated names, e.g. \
+         'worker.invoker.inactivity-timeout'"
+    )]
+    InvalidKey(String),
+    #[error(transparent)]
+    Load(#[from] ConfigLoadError),
+}
+
+/// Handle to the runtime configuration overrides of a started [`ConfigLoader`]. Overrides form
+/// the topmost configuration layer, on top of defaults, the configuration file, environment
+/// variables and CLI options. They are kept in memory only and are lost when the process
+/// restarts.
+#[derive(Clone)]
+pub struct RuntimeOverridesHandle(Arc<ConfigLoader>);
+
+impl RuntimeOverridesHandle {
+    /// Returns the currently active runtime configuration overrides.
+    pub fn get(&self) -> RuntimeOverrides {
+        self.0.runtime_overrides.lock().clone()
+    }
+
+    /// Removes the `unset` overrides, then adds the `set` ones. Removing a key also removes the
+    /// overrides nested under it, e.g. removing `worker.invoker` removes
+    /// `worker.invoker.inactivity-timeout`. The resulting configuration is validated before it
+    /// is applied; on failure, neither the overrides nor the live configuration change. Returns
+    /// the overrides after the update.
+    pub fn update(
+        &self,
+        unset: Vec<String>,
+        set: RuntimeOverrides,
+    ) -> Result<RuntimeOverrides, RuntimeOverrideError> {
+        if let Some(key) = unset
+            .iter()
+            .chain(set.keys())
+            .find(|key| key.split('.').any(str::is_empty))
+        {
+            return Err(RuntimeOverrideError::InvalidKey(key.clone()));
+        }
+        self.apply(|overrides| {
+            for key in unset {
+                let nested_prefix = format!("{key}.");
+                overrides.retain(|k, _| *k != key && !k.starts_with(&nested_prefix));
+            }
+            overrides.extend(set);
+        })
+    }
+
+    /// Removes all runtime overrides, reverting to the configuration of the lower layers.
+    pub fn clear(&self) -> Result<(), RuntimeOverrideError> {
+        self.apply(BTreeMap::clear).map(|_| ())
+    }
+
+    fn apply(
+        &self,
+        f: impl FnOnce(&mut RuntimeOverrides),
+    ) -> Result<RuntimeOverrides, RuntimeOverrideError> {
+        // Holding the lock while loading and installing the configuration serializes us with
+        // the file watcher, so that neither can install a configuration built from stale layers.
+        let mut overrides = self.0.runtime_overrides.lock();
+        let mut candidate = overrides.clone();
+        f(&mut candidate);
+        let config = self.0.load_with_overrides(&candidate)?;
+        // Only the keys: values may hold secrets
+        info!(
+            "Applying runtime configuration overrides: {:?}",
+            candidate.keys().collect::<Vec<_>>()
+        );
+        *overrides = candidate;
+        crate::config::set_current_config(config);
+        Ok(overrides.clone())
+    }
+}
+
+/// Figment provider of the runtime overrides, named so that errors point at them.
+struct RuntimeOverridesProvider<'a>(&'a RuntimeOverrides);
+
+impl Provider for RuntimeOverridesProvider<'_> {
+    fn metadata(&self) -> Metadata {
+        Metadata::named("runtime configuration overrides")
+    }
+
+    fn data(&self) -> Result<figment::value::Map<Profile, Dict>, figment::Error> {
+        let mut dict = Dict::new();
+        for (key, value) in self.0 {
+            // Parse values the way figment parses environment variables
+            insert_nested(&mut dict, key, value.parse().expect("infallible"));
+        }
+        Ok(Profile::Default.collect(dict))
+    }
+}
+
+/// Inserts `value` at the location of the dotted `key`, creating the intermediate tables.
+fn insert_nested(dict: &mut Dict, key: &str, value: figment::value::Value) {
+    use figment::value::{Tag, Value};
+
+    let Some((head, rest)) = key.split_once('.') else {
+        dict.insert(key.to_owned(), value);
+        return;
+    };
+    let entry = dict
+        .entry(head.to_owned())
+        .or_insert_with(|| Value::Dict(Tag::Default, Dict::new()));
+    if !matches!(entry, Value::Dict(..)) {
+        *entry = Value::Dict(Tag::Default, Dict::new());
+    }
+    let Value::Dict(_, nested) = entry else {
+        unreachable!("entry is a table");
+    };
+    insert_nested(nested, rest, value);
+}
+
 #[derive(Debug, Default, derive_builder::Builder)]
 #[builder(default)]
 pub struct ConfigLoader {
@@ -52,10 +175,19 @@ pub struct ConfigLoader {
     #[cfg(test)]
     disable_apply_cascading_values: bool,
     metadata_migration_mode: bool,
+    #[builder(setter(skip))]
+    runtime_overrides: Mutex<RuntimeOverrides>,
 }
 
 impl ConfigLoader {
     pub fn load_once(&self) -> Result<Configuration, ConfigLoadError> {
+        self.load_with_overrides(&self.runtime_overrides.lock())
+    }
+
+    fn load_with_overrides(
+        &self,
+        runtime_overrides: &RuntimeOverrides,
+    ) -> Result<Configuration, ConfigLoadError> {
         let defaults = self.custom_default.clone().unwrap_or_default();
 
         let mut figment = Figment::from(Serialized::defaults(defaults));
@@ -73,6 +205,10 @@ impl ConfigLoader {
         // Merge with CLI overrides
         if let Some(cli_overrides) = self.cli_override.clone() {
             figment = figment.merge(Figment::from(Serialized::defaults(cli_overrides)))
+        }
+
+        if !runtime_overrides.is_empty() {
+            figment = figment.merge(RuntimeOverridesProvider(runtime_overrides));
         }
 
         let mut config: Configuration = figment.extract()?;
@@ -146,12 +282,19 @@ impl ConfigLoader {
         }
     }
 
-    pub fn start(self) {
-        if self.disable_watch || self.path.is_none() {
-            return;
+    /// Starts watching the configuration file for changes, unless disabled, and returns the
+    /// handle through which runtime overrides are applied.
+    pub fn start(self) -> RuntimeOverridesHandle {
+        let this = Arc::new(self);
+        if !this.disable_watch
+            && let Some(path) = this.path.clone()
+        {
+            Self::watch(Arc::clone(&this), path);
         }
+        RuntimeOverridesHandle(this)
+    }
 
-        let path = self.path.clone().unwrap();
+    fn watch(this: Arc<Self>, path: PathBuf) {
         let (tx, rx) = std::sync::mpsc::channel();
         // Automatically select the best implementation for watching files on
         // the current platform.
@@ -185,7 +328,7 @@ impl ConfigLoader {
                 while should_run {
                     match rx.recv() {
                         Ok(evs) => {
-                            self.handle_events(&mut debouncer, evs);
+                            this.handle_events(&mut debouncer, evs);
                         }
                         Err(e) => {
                             error!("Cannot continue watching configuration changes: '{}!", e);
@@ -237,7 +380,9 @@ impl ConfigLoader {
         }
 
         if should_update {
-            match self.load_once() {
+            // Hold the lock until the configuration is installed, see `RuntimeOverridesHandle::apply`
+            let overrides = self.runtime_overrides.lock();
+            match self.load_with_overrides(&overrides) {
                 Ok(config) => {
                     crate::config::set_current_config(config);
                 }
@@ -312,5 +457,116 @@ mod tests {
         wait_for_cluster_name("v2");
         install(dir.path(), "v3");
         wait_for_cluster_name("v3");
+    }
+}
+
+#[cfg(test)]
+mod runtime_overrides_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn overrides<const N: usize>(entries: [(&str, &str); N]) -> RuntimeOverrides {
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn runtime_overrides_layer() {
+        let loader = ConfigLoaderBuilder::default().build().unwrap();
+
+        // Values are parsed like environment variables: numbers, booleans and strings
+        let config = loader
+            .load_with_overrides(&overrides([
+                ("default-num-partitions", "4"),
+                ("auto-provision", "false"),
+                ("worker.invoker.inactivity-timeout", "7m"),
+                ("worker.invoker.abort-timeout", "1m"),
+            ]))
+            .unwrap();
+        assert_eq!(config.common.default_num_partitions, 4);
+        assert!(!config.common.auto_provision);
+        assert_eq!(
+            config.worker.invoker.inactivity_timeout.to_std(),
+            Duration::from_secs(7 * 60)
+        );
+        assert_eq!(
+            config.worker.invoker.abort_timeout.to_std(),
+            Duration::from_secs(60)
+        );
+
+        let err = loader
+            .load_with_overrides(&overrides([("worker.invoker.abort-timeout", "soon")]))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("runtime configuration overrides"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn runtime_overrides_handle() {
+        let loader = ConfigLoaderBuilder::default().build().unwrap();
+        let baseline = loader.load_once().unwrap();
+        let handle = loader.start();
+        let timeout = || {
+            crate::config::Configuration::pinned()
+                .worker
+                .invoker
+                .inactivity_timeout
+                .to_std()
+        };
+        let num_partitions = || {
+            crate::config::Configuration::pinned()
+                .common
+                .default_num_partitions
+        };
+
+        let applied = handle
+            .update(
+                Vec::new(),
+                overrides([
+                    ("worker.invoker.inactivity-timeout", "7m"),
+                    ("worker.invoker.abort-timeout", "1m"),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(timeout(), Duration::from_secs(7 * 60));
+
+        // Invalid keys and values are rejected without touching the active overrides
+        assert!(matches!(
+            handle.update(vec!["worker..invoker".to_owned()], RuntimeOverrides::new()),
+            Err(RuntimeOverrideError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            handle.update(
+                Vec::new(),
+                overrides([("worker.invoker.abort-timeout", "soon")])
+            ),
+            Err(RuntimeOverrideError::Load(_))
+        ));
+        assert_eq!(handle.get(), applied);
+        assert_eq!(timeout(), Duration::from_secs(7 * 60));
+
+        // Removing a key removes the overrides nested under it
+        handle
+            .update(vec!["worker.invoker".to_owned()], RuntimeOverrides::new())
+            .unwrap();
+        assert!(handle.get().is_empty());
+        assert_eq!(
+            timeout(),
+            baseline.worker.invoker.inactivity_timeout.to_std()
+        );
+
+        handle
+            .update(Vec::new(), overrides([("default-num-partitions", "4")]))
+            .unwrap();
+        assert_eq!(num_partitions(), 4);
+        handle.clear().unwrap();
+        assert!(handle.get().is_empty());
+        assert_eq!(num_partitions(), baseline.common.default_num_partitions);
     }
 }
