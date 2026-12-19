@@ -474,13 +474,20 @@ where
     }
 
     /// Create the driving future that performs the H2 handshake.
+    ///
+    /// The connect, the handshake and the connection driver run on TaskCenter's default runtime
+    /// (see [`super::spawn`]): sockets and timers bind to the runtime that polls them, so polling
+    /// the handshake on the caller's runtime would tie the connection to it.
     fn drive_handshake<B>(&mut self, request: &http::Request<B>) -> ResponseFutureState {
         let shared = Arc::clone(&self.shared);
         let connect = self.connector.call(request.uri().clone());
-        ResponseFutureState::drive(async move {
-            let stream = connect.await.map_err(Into::into).inspect_err(|_| {
-                counter!(CONNECTION_POOL_CONNECTION_OPEN_FAILED).increment(1);
-            })?;
+        let handshake = async move {
+            let stream = connect
+                .await
+                .map_err(Into::<Error>::into)
+                .inspect_err(|_| {
+                    counter!(CONNECTION_POOL_CONNECTION_OPEN_FAILED).increment(1);
+                })?;
 
             let stream_dbg = format!("{stream:?}");
             trace!(
@@ -504,49 +511,71 @@ where
                     counter!(CONNECTION_POOL_CONNECTION_OPEN_FAILED).increment(1);
                 })?;
 
-            counter!(CONNECTION_POOL_CONNECTION_OPENED).increment(1);
-
             let ping_pong = connection.ping_pong().expect("to succeed on first call");
             let cancel = CancellationToken::new();
             let cancellation = cancel.clone().drop_guard();
 
-            tokio::task::Builder::new()
-                .name("h2:connection")
-                .spawn(async move {
-                    let mut connection = std::pin::pin!(connection);
-                    let mut keep_alive = std::pin::pin!(Self::keep_alive(ping_pong, shared.config));
+            super::spawn("h2:connection", async move {
+                let mut connection = std::pin::pin!(connection);
+                let mut keep_alive = std::pin::pin!(Self::keep_alive(ping_pong, shared.config));
 
-                    let shared_weak = Arc::downgrade(&shared);
-                    drop(shared);
+                let shared_weak = Arc::downgrade(&shared);
+                drop(shared);
 
-                    tokio::select! {
-                        result = &mut connection => match result {
-                            Ok(_) => {
-                                debug!("h2 connection shutdown");
-                            },
-                            Err(err) => {
-                                debug!("h2 connection ({stream_dbg}) shutdown with error: {err}");
-                            }
+                tokio::select! {
+                    result = &mut connection => match result {
+                        Ok(_) => {
+                            debug!("h2 connection shutdown");
                         },
-                        Err(err) = &mut keep_alive => {
-                            debug!("h2 connection ({stream_dbg}) keep-alive error: {err}");
+                        Err(err) => {
+                            debug!("h2 connection ({stream_dbg}) shutdown with error: {err}");
                         }
-                        _ = cancel.cancelled() => {
-                            debug!("h2 connection cancelled");
-                        }
-                    };
-
-                    counter!(CONNECTION_POOL_CONNECTION_CLOSED).increment(1);
-
-                    // set state to closed
-                    if let Some(shared) = shared_weak.upgrade() {
-                        shared.close();
+                    },
+                    Err(err) = &mut keep_alive => {
+                        debug!("h2 connection ({stream_dbg}) keep-alive error: {err}");
                     }
-                })
-                .unwrap();
+                    _ = cancel.cancelled() => {
+                        debug!("h2 connection cancelled");
+                    }
+                };
+
+                counter!(CONNECTION_POOL_CONNECTION_CLOSED).increment(1);
+
+                // set state to closed
+                if let Some(shared) = shared_weak.upgrade() {
+                    shared.close();
+                }
+            })
+            .map_err(|_| Error::Closed)?;
+
+            counter!(CONNECTION_POOL_CONNECTION_OPENED).increment(1);
 
             Ok((send_request, cancellation))
-        })
+        };
+
+        let (mut tx, rx) = oneshot::channel();
+        let spawned = super::spawn("h2:handshake", async move {
+            // Stop connecting once the driving request is dropped.
+            let result = tokio::select! {
+                result = handshake => Some(result),
+                _ = tx.cancellation() => None,
+            };
+            if let Some(result) = result {
+                let _ = tx.send(result);
+            }
+        });
+
+        match spawned {
+            Ok(()) => {
+                ResponseFutureState::drive(async move { rx.await.unwrap_or(Err(Error::Closed)) })
+            }
+            Err(_) => {
+                // Close right away: the returned future may be dropped without being polled,
+                // and waiters must not wait on a handshake that never started.
+                self.shared.close();
+                ResponseFutureState::error(Error::Closed)
+            }
+        }
     }
 
     async fn keep_alive(
@@ -821,6 +850,9 @@ where
 
                     let request_pump_guard = (!end_stream).then(|| {
                         let response_dropped = CancellationToken::new();
+                        // Runs on the caller's runtime, unlike the connection: the request
+                        // body comes from the caller, and if that runtime goes away, so does the
+                        // request. Dropping the stream's last handle then resets it.
                         tokio::task::Builder::new()
                             .name("h2:request-pump")
                             .spawn(
@@ -1664,5 +1696,58 @@ mod test {
             );
         }
         assert!(connection.is_retired());
+
+        // The handshake task stops too, releasing its reference to the connection, although
+        // the connector never completes.
+        drop(driver);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&connection.shared) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("handshake task must stop when the driving request is dropped");
+    }
+
+    /// The connection must outlive the runtime of the request that opened it, e.g. a
+    /// partition processor's, since it is driven on task center's default runtime.
+    #[test]
+    fn connection_survives_caller_runtime() {
+        use restate_core::TaskCenterFutureExt as _;
+
+        let default_runtime = tokio::runtime::Runtime::new().unwrap();
+        let task_center = restate_core::TaskCenterBuilder::default()
+            .default_runtime_handle(default_runtime.handle().clone())
+            .build()
+            .unwrap()
+            .into_handle();
+
+        let mut conn = Connection::new(
+            TestConnector::new(10),
+            ConnectionConfigBuilder::default().build().unwrap(),
+        );
+
+        {
+            let caller_runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            caller_runtime.block_on(
+                async {
+                    let mut body = send_request(&mut conn).await;
+                    while body.frame().await.is_some() {}
+                }
+                .in_tc(&task_center),
+            );
+        }
+
+        task_center.block_on(async {
+            let mut body = send_request(&mut conn).await;
+            while body.frame().await.is_some() {}
+        });
+        assert_eq!(
+            conn.shared.state.load(std::sync::atomic::Ordering::Acquire),
+            super::STATE_CONNECTED
+        );
     }
 }
