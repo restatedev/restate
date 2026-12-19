@@ -15,7 +15,13 @@
 //! errors to these codes; a plain `anyhow` failure stays [`GENERIC_ERROR`].
 
 use std::error::Error;
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::process::ExitCode;
+
+use cling::{CliError, ClingFinished, Run};
+
+use crate::context::CliContext;
+use crate::ui::stylesheet::Style;
 
 /// The command succeeded.
 pub const SUCCESS: u8 = 0;
@@ -114,3 +120,80 @@ impl fmt::Display for AlreadyReported {
 }
 
 impl Error for AlreadyReported {}
+
+/// Convert a finished `cling` invocation into an [`ExitCode`], rendering errors
+/// using [`CliContext::stderr_colors_enabled`].
+pub fn finish<T: Run + clap::Parser>(finished: ClingFinished<T>) -> ExitCode {
+    match finished.result() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => report_cli_error(err),
+    }
+}
+
+/// Render a [`CliError`] to stderr honoring [`CliContext::stderr_colors_enabled`]
+/// and return its [`ExitCode`].
+pub fn report_cli_error(err: CliError) -> ExitCode {
+    if let CliError::ClapError(clap_err) = &err {
+        let _ = clap_err.print();
+        return ExitCode::from(err.exit_code());
+    }
+
+    let rendered = format_cli_error(&err, CliContext::get().stderr_colors_enabled());
+    crate::c_eprintln!("{rendered}");
+    ExitCode::from(err.exit_code())
+}
+
+fn format_cli_error(err: &CliError, use_color: bool) -> String {
+    let style = |s: Style, text: &'static str| {
+        dialoguer::console::Style::from(s)
+            .force_styling(use_color)
+            .apply_to(text)
+    };
+
+    match err {
+        CliError::Other(source) | CliError::OtherWithCode(source, _) => {
+            let mut out = format!("{}{source}", style(Style::Danger, "Error: "));
+            let causes: Vec<_> = source.chain().skip(1).collect();
+            if !causes.is_empty() {
+                let _ = write!(out, "\n\n{}", style(Style::Warn, "Caused by:"));
+                let last = causes.len() - 1;
+                for (i, cause) in causes.iter().enumerate() {
+                    let symbol = if i == last { "└─" } else { "├─" };
+                    let _ = write!(out, "\n  {symbol} {cause}");
+                }
+            }
+            out
+        }
+        CliError::Failed => style(Style::Danger, "Aborted!").to_string(),
+        CliError::FailedWithMessage(msg) | CliError::FailedWithMessageAndCode(msg, _) => {
+            msg.clone()
+        }
+        CliError::ClapError(_) | CliError::InputString | CliError::InvalidHandler(_) => {
+            err.to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_cli_error_respects_color_flag() {
+        let err = CliError::Other(anyhow::anyhow!("root cause").context("top-level failure"));
+
+        let plain = format_cli_error(&err, false);
+        assert!(!plain.contains('\x1b'), "unexpected ANSI escape: {plain:?}");
+        assert_eq!(
+            plain,
+            "Error: top-level failure\n\nCaused by:\n  └─ root cause"
+        );
+
+        let colored = format_cli_error(&err, true);
+        assert!(
+            colored.contains("\x1b["),
+            "expected ANSI escape: {colored:?}"
+        );
+        assert!(colored.contains("top-level failure") && colored.contains("└─ root cause"));
+    }
+}

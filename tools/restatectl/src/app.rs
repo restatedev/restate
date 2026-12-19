@@ -109,7 +109,7 @@ fn init(
     connection: &ConnectionInfo,
     render: &RenderOpts,
 ) -> anyhow::Result<()> {
-    let ctx = CliContext::new(common_opts.clone());
+    CliContext::new(common_opts.clone()).set_as_global();
     if render.plain {
         crate::tui::force_plain();
     }
@@ -130,6 +130,5 @@ fn init(
         .set_global();
     }
 
-    ctx.set_as_global();
     Ok(())
 }
