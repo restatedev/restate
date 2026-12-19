@@ -234,6 +234,8 @@ fn add_deployment_request(services: Vec<endpoint_manifest::Service>) -> AddDeplo
         },
         allow_breaking_changes: AllowBreakingChanges::No,
         overwrite: Overwrite::No,
+        version_id: None,
+        latest: true,
     }
 }
 
@@ -1286,9 +1288,10 @@ fn update_draining_deployment_add_service() {
         .assert_service_revision(ANOTHER_GREETER_SERVICE_NAME, 1);
 }
 
-/// A deployment that starts serving a service registered elsewhere gets a new revision of it.
-/// Schemas written by older versions can hold the same revision in two deployments; the latest
-/// deployment must then be the same for every decoded copy of the schema.
+/// A deployment that starts serving a service registered elsewhere gets a new revision of it, but
+/// doesn't become its latest deployment. Schemas written by older versions can hold the same
+/// revision in two deployments; the latest deployment must then be the same for every decoded copy
+/// of the schema.
 #[test]
 fn update_deployment_add_service_registered_in_other_deployment() {
     use bytes::BytesMut;
@@ -1313,7 +1316,7 @@ fn update_deployment_add_service_registered_in_other_deployment() {
         .unwrap()
         .1;
 
-    // Deployment 2 starts serving the greeter service as well and becomes its latest deployment.
+    // Deployment 2 starts serving the greeter service as well, deployment 1 stays its latest.
     updater
         .update_deployment(UpdateDeploymentRequest {
             deployment_address: DeploymentAddress::mock_uri("http://localhost:9081"),
@@ -1326,15 +1329,17 @@ fn update_deployment_add_service_registered_in_other_deployment() {
         .unwrap();
     let mut schema = updater.into_inner();
 
-    schema.assert_service_deployment(GREETER_SERVICE_NAME, deployment_2_id);
-    schema.assert_service_revision(GREETER_SERVICE_NAME, 2);
+    schema.assert_service_deployment(GREETER_SERVICE_NAME, deployment_1_id);
+    schema.assert_service_revision(GREETER_SERVICE_NAME, 1);
     schema.assert_service_revision(ANOTHER_GREETER_SERVICE_NAME, 1);
-    let (_, deployment_1_services) = schema
-        .get_deployment_and_services(&deployment_1_id)
-        .unwrap();
-    assert_eq!(deployment_1_services[0].revision, 1);
+    assert_eq!(
+        schema.unindexed.deployments[&deployment_2_id].services[GREETER_SERVICE_NAME].revision,
+        2
+    );
 
-    // Older versions assigned revision 1 in deployment 2, which deployment 1 already holds.
+    // Older versions assigned revision 1 in deployment 2, which deployment 1 already holds, and
+    // didn't store which deployment is the latest.
+    schema.unindexed.override_active_service_revisions.clear();
     let greeter = schema
         .unindexed
         .deployments
@@ -2390,6 +2395,8 @@ mod endpoint_manifest_options_propagation {
                     },
                     allow_breaking_changes: AllowBreakingChanges::No,
                     overwrite: Overwrite::No,
+                    version_id: None,
+                    latest: true,
                 })
             })
             .unwrap();
@@ -3887,5 +3894,359 @@ fn uncompressed_size_is_tracked_on_decode_and_cleared_on_update() {
         .unwrap();
         assert!(updated.version() > version);
         assert_eq!(updated.uncompressed_size(), None);
+    }
+}
+
+mod deployment_versions {
+    use super::*;
+
+    use bytes::BytesMut;
+    use googletest::prelude::{anything, assert_that, eq, err, ok, pat, some};
+    use test_log::test;
+
+    use restate_platform::storage::StorageCodecKind;
+
+    use crate::schema::SchemaUnindexedLite;
+    use crate::schema::deployment::DeploymentIdOrVersionId;
+    use crate::storage::StorageCodec;
+
+    const V1: &str = "greeter-v1";
+    const V2: &str = "greeter-v2";
+
+    fn version_id(version_id: &str) -> DeploymentIdOrVersionId {
+        DeploymentIdOrVersionId::VersionId(version_id.to_owned())
+    }
+
+    fn request(uri: &str, version_id: &str, latest: bool) -> AddDeploymentRequest {
+        AddDeploymentRequest {
+            deployment_address: DeploymentAddress::mock_uri(uri),
+            version_id: Some(version_id.to_owned()),
+            latest,
+            ..add_deployment_request(vec![greeter_service()])
+        }
+    }
+
+    /// Registers V1, then V2 at another endpoint, making V2 the latest or not.
+    fn register_v1_and_v2(v2_latest: bool) -> (Schema, DeploymentId, DeploymentId) {
+        let mut updater = SchemaUpdater::default();
+        let (_, v1) = updater
+            .add_deployment(request("http://localhost:9081", V1, true))
+            .unwrap();
+        let (_, v2) = updater
+            .add_deployment(request("http://localhost:9082", V2, v2_latest))
+            .unwrap();
+        (updater.into_inner(), v1, v2)
+    }
+
+    fn latest_greeter_deployment(schema: &Schema) -> DeploymentId {
+        schema
+            .resolve_latest_service(GREETER_SERVICE_NAME)
+            .unwrap()
+            .deployment_id
+    }
+
+    fn promote(schema: Schema, deployment_id: DeploymentId) -> Schema {
+        SchemaUpdater::update(schema, |updater| {
+            updater.promote_deployment(deployment_id).map(|_| ())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn version_id_resolves_to_its_deployment() {
+        let (schema, _, v2) = register_v1_and_v2(true);
+
+        assert_that!(schema.resolve_deployment_id(&version_id(V2)), some(eq(v2)));
+    }
+
+    #[test]
+    fn deployment_id_resolves_to_itself() {
+        let (schema, v1, _) = register_v1_and_v2(true);
+
+        assert_that!(schema.resolve_deployment_id(&v1.into()), some(eq(v1)));
+    }
+
+    #[test]
+    fn version_id_with_deployment_id_prefix_is_rejected() {
+        let result = SchemaUpdater::default().add_deployment(request(
+            "http://localhost:9081",
+            "dp_greeter",
+            true,
+        ));
+
+        assert_that!(
+            result,
+            err(pat!(SchemaError::Deployment(pat!(
+                DeploymentError::InvalidVersionId(anything())
+            ))))
+        );
+    }
+
+    #[test]
+    fn version_id_used_by_another_deployment_is_rejected() {
+        let (schema, _, _) = register_v1_and_v2(true);
+
+        let result =
+            SchemaUpdater::new(schema).add_deployment(request("http://localhost:9083", V1, true));
+
+        assert_that!(
+            result,
+            err(pat!(SchemaError::Deployment(pat!(
+                DeploymentError::VersionIdInUse { .. }
+            ))))
+        );
+    }
+
+    #[test]
+    fn version_id_used_by_another_deployment_is_rejected_with_force() {
+        let (schema, _, _) = register_v1_and_v2(true);
+
+        let result = SchemaUpdater::new(schema).add_deployment(AddDeploymentRequest {
+            overwrite: Overwrite::Yes,
+            ..request("http://localhost:9083", V1, true)
+        });
+
+        assert_that!(
+            result,
+            err(pat!(SchemaError::Deployment(pat!(
+                DeploymentError::VersionIdInUse { .. }
+            ))))
+        );
+    }
+
+    #[test]
+    fn same_endpoint_with_another_version_id_conflicts() {
+        let (schema, _, _) = register_v1_and_v2(true);
+
+        let result = SchemaUpdater::new(schema).add_deployment(request(
+            "http://localhost:9081",
+            "greeter-v1-bis",
+            true,
+        ));
+
+        assert_that!(
+            result,
+            err(pat!(SchemaError::Deployment(pat!(
+                DeploymentError::DifferentVersionId { .. }
+            ))))
+        );
+    }
+
+    #[test]
+    fn same_endpoint_with_another_version_id_is_overwritten_with_force() {
+        let (schema, v1, _) = register_v1_and_v2(true);
+
+        let schema = SchemaUpdater::update(schema, |updater| {
+            updater
+                .add_deployment(AddDeploymentRequest {
+                    overwrite: Overwrite::Yes,
+                    ..request("http://localhost:9081", "greeter-v1-bis", true)
+                })
+                .map(|_| ())
+        })
+        .unwrap();
+
+        assert_that!(
+            schema.resolve_deployment_id(&version_id("greeter-v1-bis")),
+            some(eq(v1))
+        );
+    }
+
+    #[test]
+    fn same_endpoint_with_same_version_id_is_unchanged() {
+        let (schema, _, _) = register_v1_and_v2(true);
+
+        let result =
+            SchemaUpdater::new(schema).add_deployment(request("http://localhost:9081", V1, true));
+
+        assert_that!(result, ok((eq(AddDeploymentResult::Unchanged), anything())));
+    }
+
+    #[test]
+    fn no_latest_keeps_the_previous_latest_deployment() {
+        let (schema, v1, _) = register_v1_and_v2(false);
+
+        assert_that!(latest_greeter_deployment(&schema), eq(v1));
+    }
+
+    #[test]
+    fn no_latest_deployment_is_latest_for_services_only_it_serves() {
+        let (schema, _, _) = register_v1_and_v2(true);
+
+        let ((_, v3), schema) = SchemaUpdater::update_and_return(schema, |updater| {
+            updater.add_deployment(AddDeploymentRequest {
+                deployment_address: DeploymentAddress::mock_uri("http://localhost:9083"),
+                latest: false,
+                ..add_deployment_request(vec![greeter_service(), another_greeter_service()])
+            })
+        })
+        .unwrap();
+
+        assert_that!(
+            schema
+                .resolve_latest_service(ANOTHER_GREETER_SERVICE_NAME)
+                .unwrap()
+                .deployment_id,
+            eq(v3)
+        );
+    }
+
+    #[test]
+    fn promote_makes_the_deployment_latest() {
+        let (schema, _, v2) = register_v1_and_v2(false);
+
+        let schema = promote(schema, v2);
+
+        assert_that!(latest_greeter_deployment(&schema), eq(v2));
+    }
+
+    #[test]
+    fn promote_of_an_older_deployment_rolls_back() {
+        let (schema, v1, _) = register_v1_and_v2(true);
+
+        let schema = promote(schema, v1);
+
+        assert_that!(latest_greeter_deployment(&schema), eq(v1));
+    }
+
+    #[test]
+    fn promote_of_the_latest_deployment_changes_nothing() {
+        let (schema, _, v2) = register_v1_and_v2(true);
+
+        let result = SchemaUpdater::new(schema).promote_deployment(v2);
+
+        assert_that!(result, ok(eq(false)));
+    }
+
+    #[test]
+    fn registering_a_latest_deployment_clears_the_override() {
+        let (schema, _, _) = register_v1_and_v2(false);
+
+        let ((_, v3), schema) = SchemaUpdater::update_and_return(schema, |updater| {
+            updater.add_deployment(request("http://localhost:9083", "greeter-v3", true))
+        })
+        .unwrap();
+
+        assert_that!(latest_greeter_deployment(&schema), eq(v3));
+    }
+
+    #[test]
+    fn removing_the_promoted_deployment_falls_back_to_the_highest_revision() {
+        let (schema, v1, v2) = register_v1_and_v2(true);
+        let schema = promote(schema, v1);
+
+        let schema = SchemaUpdater::update(schema, |updater| {
+            updater.remove_deployments([v1]);
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+
+        assert_that!(latest_greeter_deployment(&schema), eq(v2));
+    }
+
+    #[test]
+    fn removing_the_no_latest_deployment_leaves_nothing_to_promote() {
+        let (schema, v1, v2) = register_v1_and_v2(false);
+        let schema = SchemaUpdater::update(schema, |updater| {
+            updater.remove_deployments([v2]);
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+
+        let result = SchemaUpdater::new(schema).promote_deployment(v1);
+
+        assert_that!(result, ok(eq(false)));
+    }
+
+    #[test]
+    fn update_serving_a_new_service_keeps_its_latest_deployment() {
+        let mut updater = SchemaUpdater::default();
+        let (_, v1) = updater
+            .add_deployment(request("http://localhost:9081", V1, true))
+            .unwrap();
+        let (_, v2) = updater
+            .add_deployment(AddDeploymentRequest {
+                deployment_address: DeploymentAddress::mock_uri("http://localhost:9082"),
+                ..add_deployment_request(vec![another_greeter_service()])
+            })
+            .unwrap();
+
+        updater
+            .update_deployment(UpdateDeploymentRequest {
+                deployment_address: DeploymentAddress::mock_uri("http://localhost:9082"),
+                overwrite: Overwrite::Yes,
+                ..update_deployment_request(v2, vec![greeter_service(), another_greeter_service()])
+            })
+            .unwrap();
+
+        assert_that!(latest_greeter_deployment(&updater.into_inner()), eq(v1));
+    }
+
+    #[test]
+    fn new_revisions_follow_the_highest_revision_under_an_override() {
+        // V1 is latest with revision 1, V2 holds revision 2
+        let (schema, _, _) = register_v1_and_v2(false);
+
+        let ((_, v3), schema) = SchemaUpdater::update_and_return(schema, |updater| {
+            updater.add_deployment(request("http://localhost:9083", "greeter-v3", false))
+        })
+        .unwrap();
+
+        assert_that!(
+            schema.deployments[&v3].services[GREETER_SERVICE_NAME].revision,
+            eq(3)
+        );
+    }
+
+    fn storage_round_trip(mut schema: Schema, codec: StorageCodecKind) -> Schema {
+        schema.set_bilrost_encoded(codec == StorageCodecKind::ZstdBilrostDefault);
+        let mut buf = BytesMut::new();
+        StorageCodec::encode(&schema, &mut buf).unwrap();
+        StorageCodec::decode::<Schema, _>(&mut buf).unwrap()
+    }
+
+    #[test]
+    fn overrides_and_version_ids_survive_bilrost() {
+        let (schema, v1, v2) = register_v1_and_v2(false);
+
+        let decoded = storage_round_trip(schema, StorageCodecKind::ZstdBilrostDefault);
+
+        assert_that!(
+            (
+                latest_greeter_deployment(&decoded),
+                decoded.resolve_deployment_id(&version_id(V2))
+            ),
+            eq((v1, Some(v2)))
+        );
+    }
+
+    #[test]
+    fn overrides_and_version_ids_survive_serde() {
+        let (schema, v1, v2) = register_v1_and_v2(false);
+
+        let decoded = storage_round_trip(schema, StorageCodecKind::FlexbuffersSerde);
+
+        assert_that!(
+            (
+                latest_greeter_deployment(&decoded),
+                decoded.resolve_deployment_id(&version_id(V2))
+            ),
+            eq((v1, Some(v2)))
+        );
+    }
+
+    #[test]
+    fn overrides_and_version_ids_survive_the_lite_schema() {
+        let (schema, v1, v2) = register_v1_and_v2(false);
+
+        let lite = Schema::from(SchemaUnindexedLite::clone_from_schema(&schema));
+
+        assert_that!(
+            (
+                latest_greeter_deployment(&lite),
+                lite.resolve_deployment_id(&version_id(V2))
+            ),
+            eq((v1, Some(v2)))
+        );
     }
 }

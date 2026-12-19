@@ -34,11 +34,12 @@ use crate::ui::service_handlers::handler_description;
 #[command(after_help = after_help!(
     examples: [
         "restate deployments describe dp_14LsPzBd7Uuvbx8wA3wtKoD --extra",
+        "restate deployments describe greeter-v2   # by deployment version id",
     ],
     learn_more: "https://docs.restate.dev/foundations/services#deployments-endpoints-and-versions",
 ))]
 pub struct Describe {
-    /// Deployment id (`dp_...`)
+    /// Deployment id (`dp_...`) or deployment version id
     deployment_id: String,
 
     #[clap(flatten)]
@@ -82,10 +83,13 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
     };
 
     // Deployment header fields.
-    let mut deployment_fields: Vec<(String, Field)> = vec![(
-        "deployment_id".to_owned(),
-        Field::new(deployment_id.to_string()),
-    )];
+    let mut deployment_fields: Vec<(String, Field)> = vec![
+        (
+            "deployment_id".to_owned(),
+            Field::new(deployment_id.to_string()),
+        ),
+        ("version_id".to_owned(), Field::new(deployment.version_id())),
+    ];
     deployment_fields.extend(deployment_info_fields(&deployment));
 
     if opts.extra {

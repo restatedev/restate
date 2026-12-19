@@ -41,6 +41,7 @@ use restate_types::identifiers::{IdempotencyId, ServiceId};
 use restate_types::invocation::InvocationQuery;
 use restate_types::live::Live;
 use restate_types::nodes_config::ClusterFeature;
+use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::invocation_target::InvocationTargetResolver;
 use restate_types::schema::service::ServiceMetadataResolver;
 use restate_types::{Scope, Versioned};
@@ -108,6 +109,7 @@ impl<Schemas, Dispatcher, Body> tower::Service<Request<Body>> for Handler<Schema
 where
     Schemas: ServiceMetadataResolver
         + InvocationTargetResolver
+        + DeploymentResolver
         + Versioned
         + Clone
         + Send

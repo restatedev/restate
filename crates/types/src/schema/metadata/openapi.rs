@@ -54,6 +54,7 @@ impl ServiceOpenAPI {
         if service_type != ServiceType::Workflow {
             call_parameters.push(parameters_ref(IDEMPOTENCY_KEY_HEADER_PARAMETER_REF_NAME).into());
         }
+        call_parameters.push(parameters_ref(DEPLOYMENT_VERSION_HEADER_PARAMETER_REF_NAME).into());
 
         // Scoped call/send carry the scope key from the path plus an optional limit key.
         let mut scoped_call_parameters: Vec<RefOr<Parameter>> =
@@ -615,6 +616,10 @@ fn restate_components() -> Components {
             LIMIT_KEY_HEADER_PARAMETER_REF_NAME,
             limit_key_header_parameter(),
         )
+        .parameter(
+            DEPLOYMENT_VERSION_HEADER_PARAMETER_REF_NAME,
+            deployment_version_header_parameter(),
+        )
         .response(GENERIC_ERROR_RESPONSE_REF_NAME, generic_error_response())
         .response(
             INVOCATION_NOT_FOUND_ERROR_RESPONSE_REF_NAME,
@@ -725,6 +730,18 @@ fn limit_key_header_parameter() -> Parameter {
         .schema(Some(string_json_schema()))
         .required(Required::False)
         .description(Some("Limit key applied within the concurrency scope, for more details checkout the [flow control documentation](https://docs.restate.dev/services/flow-control)."))
+        .build()
+}
+
+const DEPLOYMENT_VERSION_HEADER_PARAMETER_REF_NAME: &str = "deploymentVersionHeader";
+
+fn deployment_version_header_parameter() -> Parameter {
+    Parameter::builder()
+        .name("x-restate-deployment-version")
+        .parameter_in(ParameterIn::Header)
+        .schema(Some(string_json_schema()))
+        .required(Required::False)
+        .description(Some("Deployment version id, or deployment id, of the deployment that must run the invocation. The request is validated against the handler as served by that deployment, which doesn't need to be the latest one."))
         .build()
 }
 

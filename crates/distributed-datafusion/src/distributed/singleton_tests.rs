@@ -16,7 +16,7 @@ use restate_types::cluster_state::NodeState;
 use restate_types::deployment::{DeploymentAddress, Headers};
 use restate_types::identifiers::{DeploymentId, ServiceRevision};
 use restate_types::net::address::{AdvertisedAddress, HttpIngressPort};
-use restate_types::schema::deployment::{Deployment, DeploymentResolver};
+use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId, DeploymentResolver};
 use restate_types::schema::service::test_util::MockServiceMetadataResolver;
 use restate_types::schema::service::{ServiceMetadata, ServiceMetadataResolver};
 
@@ -109,6 +109,9 @@ impl DeploymentResolver for ServiceCatalog {
 
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         ().get_deployments()
+    }
+    fn resolve_deployment_id(&self, deployment: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+        ().resolve_deployment_id(deployment)
     }
 }
 

@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use codederror::{BoxedCodedError, CodedError};
 use http::{StatusCode, Uri};
 use itertools::Itertools;
+use parking_lot::Mutex;
 use tracing::subscriber::NoSubscriber;
 
 use crate::deployment;
@@ -30,11 +31,14 @@ use crate::deployment::{
 };
 use crate::identifiers::{DeploymentId, LambdaARN, ServiceRevision, SubscriptionId};
 use crate::net::address::{AdvertisedAddress, HttpIngressPort};
-use crate::schema::deployment::{Deployment, DeploymentResolver, DeploymentType};
+use crate::schema::deployment::{
+    Deployment, DeploymentIdOrVersionId, DeploymentResolver, DeploymentType,
+    is_valid_deployment_version_id,
+};
 use crate::schema::kafka::{KafkaCluster, KafkaClusterName, KafkaClusterResolver};
 use crate::schema::metadata::updater;
 use crate::schema::metadata::updater::{
-    KafkaClusterError, SchemaError, SchemaUpdater, ServiceError, SubscriptionError,
+    DeploymentError, KafkaClusterError, SchemaError, SchemaUpdater, ServiceError, SubscriptionError,
 };
 use crate::schema::service::{HandlerMetadata, ServiceMetadata, ServiceMetadataResolver};
 use crate::schema::subscriptions::{ListSubscriptionFilter, Subscription, SubscriptionResolver};
@@ -64,6 +68,10 @@ impl SchemaRegistryError {
             SchemaRegistryErrorInner::Schema(schema_error) => match schema_error {
                 SchemaError::NotFound(_) => StatusCode::NOT_FOUND,
                 SchemaError::Service(ServiceError::DifferentType { .. })
+                | SchemaError::Deployment(
+                    DeploymentError::VersionIdInUse { .. }
+                    | DeploymentError::DifferentVersionId { .. },
+                )
                 | SchemaError::Subscription(SubscriptionError::Override(_))
                 | SchemaError::KafkaCluster(KafkaClusterError::AlreadyExists { .. })
                 | SchemaError::KafkaCluster(
@@ -265,6 +273,9 @@ pub struct RegisterDeploymentRequest {
     pub allow_breaking: AllowBreakingChanges,
     pub overwrite: Overwrite,
     pub apply_mode: ApplyMode,
+    pub version_id: Option<String>,
+    /// Whether the deployment becomes the latest for the services it serves.
+    pub latest: bool,
 }
 
 pub struct UpdateDeploymentRequest {
@@ -320,6 +331,8 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry: Telemetry
             allow_breaking,
             overwrite,
             apply_mode,
+            version_id,
+            latest,
         }: RegisterDeploymentRequest,
     ) -> Result<(AddDeploymentResult, Deployment, Vec<ServiceMetadata>), SchemaRegistryError> {
         // The wire-to-persisted conversion at the REST boundary has already materialised any
@@ -334,6 +347,23 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry: Telemetry
                 .get()
                 .find_deployment(&deployment_address, &additional_headers)
             {
+                // Same checks as SchemaUpdater::add_deployment, which we skip here
+                if let Some(requested) = &version_id
+                    && deployment.version_id.as_ref() != Some(requested)
+                {
+                    return Err(SchemaError::Deployment(
+                        if is_valid_deployment_version_id(requested) {
+                            DeploymentError::DifferentVersionId {
+                                deployment_id: deployment.id,
+                                existing: deployment.version_id,
+                                requested: requested.clone(),
+                            }
+                        } else {
+                            DeploymentError::InvalidVersionId(requested.clone())
+                        },
+                    )
+                    .into());
+                }
                 return Ok((AddDeploymentResult::Unchanged, deployment, services));
             }
         }
@@ -365,6 +395,8 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry: Telemetry
             discovery_response,
             allow_breaking_changes: allow_breaking,
             overwrite,
+            version_id,
+            latest,
         };
 
         let (register_deployment_result, deployment, services) = if !apply_mode.should_apply() {
@@ -416,7 +448,7 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry>
 {
     pub async fn update_deployment(
         &self,
-        deployment_id: DeploymentId,
+        deployment: &DeploymentIdOrVersionId,
         UpdateDeploymentRequest {
             update_deployment_address,
             additional_headers,
@@ -424,10 +456,10 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry>
             apply_mode,
         }: UpdateDeploymentRequest,
     ) -> Result<(Deployment, Vec<ServiceMetadata>), SchemaRegistryError> {
-        let Some(existing_deployment) = self.metadata_service.get().get_deployment(&deployment_id)
-        else {
-            return Err(SchemaError::NotFound(deployment_id.to_string()).into());
+        let Some(existing_deployment) = self.get_deployment(deployment) else {
+            return Err(SchemaError::NotFound(format!("deployment '{deployment}'")).into());
         };
+        let deployment_id = existing_deployment.id;
 
         let existing_http_auth = match &existing_deployment.ty {
             DeploymentType::Http { auth, .. } => auth.clone(),
@@ -607,14 +639,22 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
 {
     pub async fn delete_deployment(
         &self,
-        deployment_id: DeploymentId,
+        deployment: &DeploymentIdOrVersionId,
     ) -> Result<(), SchemaRegistryError> {
-        let result = self.delete_deployments([deployment_id]).await?;
-        if result.not_found.is_empty() {
-            Ok(())
-        } else {
-            Err(SchemaError::NotFound(format!("deployment with id '{deployment_id}'")).into())
-        }
+        self.metadata_service
+            .update(|schema| {
+                // Resolved in the schema being updated, as this node's copy can be older.
+                let deployment_id = schema
+                    .resolve_deployment_id(deployment)
+                    .ok_or_else(|| SchemaError::NotFound(format!("deployment '{deployment}'")))?;
+                SchemaUpdater::update_and_return(schema, |updater| {
+                    updater.remove_deployments([deployment_id]);
+                    Ok::<_, SchemaError>(())
+                })
+                .map_err(Into::into)
+            })
+            .await?;
+        Ok(())
     }
 
     /// Deletes the given deployments with a single schema update (one schema version bump).
@@ -655,6 +695,63 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
                 not_found: deployment_ids,
             }),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Makes the deployment the latest for all the services it serves. A dry run only checks that
+    /// it could.
+    pub async fn promote_deployment(
+        &self,
+        deployment: &DeploymentIdOrVersionId,
+        apply_mode: ApplyMode,
+    ) -> Result<(Deployment, Vec<ServiceMetadata>), SchemaRegistryError> {
+        let not_found = || -> SchemaRegistryError {
+            SchemaError::NotFound(format!("deployment '{deployment}'")).into()
+        };
+
+        if !apply_mode.should_apply() {
+            // --- Dry run
+            let schema = self.metadata_service.get().clone();
+            let deployment_id = schema
+                .resolve_deployment_id(deployment)
+                .ok_or_else(not_found)?;
+            // Suppress logging output in case of a dry run
+            let schema = tracing::subscriber::with_default(NoSubscriber::new(), || {
+                SchemaUpdater::update(schema, |updater| {
+                    updater.promote_deployment(deployment_id).map(|_| ())
+                })
+            })?;
+            return schema
+                .get_deployment_and_services(&deployment_id)
+                .ok_or_else(not_found);
+        }
+
+        // Set when the deployment already is the latest, as the update is then aborted.
+        let unchanged = Mutex::new(None);
+        let result = self
+            .metadata_service
+            .update(|schema| {
+                // Resolved in the schema being updated, as this node's copy can be older.
+                let deployment_id = schema
+                    .resolve_deployment_id(deployment)
+                    .ok_or_else(not_found)?;
+                let (changed, schema) = SchemaUpdater::update_and_return(schema, |updater| {
+                    updater.promote_deployment(deployment_id)
+                })?;
+                if !changed {
+                    *unchanged.lock() = schema.get_deployment_and_services(&deployment_id);
+                    // Abort the update, so that the unchanged schema isn't written.
+                    return Err(not_found());
+                }
+                Ok((deployment_id, schema))
+            })
+            .await;
+
+        match result {
+            Ok((deployment_id, schema)) => schema
+                .get_deployment_and_services(&deployment_id)
+                .ok_or_else(not_found),
+            Err(err) => unchanged.into_inner().ok_or(err),
         }
     }
 
@@ -762,15 +859,15 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
 
     pub fn get_deployment_and_services(
         &self,
-        deployment_id: DeploymentId,
+        deployment: &DeploymentIdOrVersionId,
     ) -> Option<(Deployment, Vec<ServiceMetadata>)> {
-        self.metadata_service
-            .get()
-            .get_deployment_and_services(&deployment_id)
+        let schema = self.metadata_service.get();
+        schema.get_deployment_and_services(&schema.resolve_deployment_id(deployment)?)
     }
 
-    pub fn get_deployment(&self, deployment_id: DeploymentId) -> Option<Deployment> {
-        self.metadata_service.get().get_deployment(&deployment_id)
+    pub fn get_deployment(&self, deployment: &DeploymentIdOrVersionId) -> Option<Deployment> {
+        let schema = self.metadata_service.get();
+        schema.get_deployment(&schema.resolve_deployment_id(deployment)?)
     }
 
     pub fn resolve_latest_deployment_for_service(

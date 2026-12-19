@@ -1850,7 +1850,7 @@ mod tests {
     use restate_types::journal_v2::{Command, Encoder, Entry, OutputCommand, OutputResult};
     use restate_types::live::Constant;
     use restate_types::retries::{RetryIter, RetryPolicy};
-    use restate_types::schema::deployment::Deployment;
+    use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId};
     use restate_types::schema::invocation_target::{
         InvocationAttemptOptions, InvocationTargetMetadata, OnMaxAttempts,
     };
@@ -2101,6 +2101,10 @@ mod tests {
         fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
             vec![]
         }
+
+        fn resolve_deployment_id(&self, _: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+            None
+        }
     }
 
     impl InvocationTargetResolver for MockSchemas {
@@ -2108,6 +2112,15 @@ mod tests {
             &self,
             _service_name: impl AsRef<str>,
             _handler_name: impl AsRef<str>,
+        ) -> Option<InvocationTargetMetadata> {
+            None
+        }
+
+        fn resolve_invocation_target_for_deployment(
+            &self,
+            _: &DeploymentId,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
         ) -> Option<InvocationTargetMetadata> {
             None
         }
@@ -2752,6 +2765,14 @@ mod tests {
         impl InvocationTargetResolver for SwitchingResolver {
             fn resolve_latest_invocation_target(
                 &self,
+                _service_name: impl AsRef<str>,
+                _handler_name: impl AsRef<str>,
+            ) -> Option<InvocationTargetMetadata> {
+                None
+            }
+            fn resolve_invocation_target_for_deployment(
+                &self,
+                _deployment_id: &DeploymentId,
                 _service_name: impl AsRef<str>,
                 _handler_name: impl AsRef<str>,
             ) -> Option<InvocationTargetMetadata> {

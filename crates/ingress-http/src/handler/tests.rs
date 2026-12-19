@@ -36,17 +36,21 @@ use crate::handler::responses::X_RESTATE_ID;
 use restate_core::TestCoreEnv;
 use restate_test_util::{assert, assert_eq};
 use restate_types::errors::InvocationError;
-use restate_types::identifiers::{IdempotencyId, InvocationId, ServiceId, WithInvocationId};
+use restate_types::identifiers::{
+    DeploymentId, IdempotencyId, InvocationId, ServiceId, WithInvocationId,
+};
 use restate_types::invocation::client::{
     AttachInvocationResponse, GetInvocationOutputResponse, InvocationOutput,
     InvocationOutputResponse, SubmittedInvocationNotification,
 };
 use restate_types::invocation::{
-    InvocationQuery, InvocationTarget, InvocationTargetType, VirtualObjectHandlerType,
+    DeploymentAffinity, DeploymentAffinityPolicy, InvocationQuery, InvocationRequest,
+    InvocationTarget, InvocationTargetType, ServiceType, VirtualObjectHandlerType,
     WorkflowHandlerType,
 };
 use restate_types::live::Live;
 use restate_types::net::address::SocketAddress;
+use restate_types::schema::deployment::Deployment;
 use restate_types::schema::invocation_target::{
     InputContentType, InputRules, InputValidationRule, InvocationTargetMetadata,
     OutputContentTypeRule, OutputRules,
@@ -1315,6 +1319,112 @@ fn expect_invocation_and_reply_with_non_empty() -> MockRequestDispatcher {
         });
 
     mock_dispatcher
+}
+
+const DEPLOYMENT_VERSION_ID: &str = "greeter-v2";
+
+/// Mock schemas where the deployment with version id [`DEPLOYMENT_VERSION_ID`] serves
+/// `greeter.Greeter/greet` and `greeter.Greeter/greetV2`, which the latest revision doesn't have.
+fn mock_schemas_with_versioned_deployment() -> (MockSchemas, DeploymentId) {
+    let mut deployment = Deployment::mock();
+    deployment.version_id = Some(DEPLOYMENT_VERSION_ID.to_owned());
+    let deployment_id = deployment.id;
+
+    let mut schemas = mock_schemas();
+    schemas.2.mock_deployment(deployment);
+    schemas.1.add_for_deployment(
+        deployment_id,
+        "greeter.Greeter",
+        ServiceType::Service,
+        ["greet", "greetV2"].map(|handler| {
+            (
+                handler,
+                InvocationTargetMetadata::mock(InvocationTargetType::Service),
+            )
+        }),
+    );
+    (schemas, deployment_id)
+}
+
+fn send_with_deployment_version(handler: &str, deployment_version: &str) -> Request<Empty<Bytes>> {
+    hyper::Request::post(format!("http://localhost/greeter.Greeter/{handler}/send"))
+        .header("x-restate-deployment-version", deployment_version)
+        .body(Empty::<Bytes>::default())
+        .unwrap()
+}
+
+fn accept_send(
+    dispatcher: &mut MockRequestDispatcher,
+    check: impl FnOnce(&InvocationRequest) + Send + 'static,
+) {
+    dispatcher
+        .expect_send()
+        .return_once(move |invocation_request| {
+            check(&invocation_request);
+            ready(Ok(SubmittedInvocationNotification {
+                request_id: Default::default(),
+                execution_time: None,
+                is_new_invocation: true,
+            }))
+            .boxed()
+        });
+}
+
+#[restate_core::test]
+#[traced_test]
+async fn deployment_version_header_requires_that_deployment() {
+    let (schemas, deployment_id) = mock_schemas_with_versioned_deployment();
+    let mut mock_dispatcher = MockRequestDispatcher::default();
+    accept_send(&mut mock_dispatcher, move |invocation_request| {
+        assert_eq!(
+            invocation_request.header.deployment_affinity,
+            Some(DeploymentAffinity {
+                deployment_id,
+                policy: DeploymentAffinityPolicy::Required,
+            })
+        );
+    });
+
+    let response = handle_with_schemas_and_dispatcher(
+        send_with_deployment_version("greet", DEPLOYMENT_VERSION_ID),
+        schemas,
+        mock_dispatcher,
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[restate_core::test]
+#[traced_test]
+async fn deployment_version_header_reaches_handler_missing_in_latest() {
+    let (schemas, _) = mock_schemas_with_versioned_deployment();
+    let mut mock_dispatcher = MockRequestDispatcher::default();
+    accept_send(&mut mock_dispatcher, |_| {});
+
+    let response = handle_with_schemas_and_dispatcher(
+        send_with_deployment_version("greetV2", DEPLOYMENT_VERSION_ID),
+        schemas,
+        mock_dispatcher,
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[restate_core::test]
+#[traced_test]
+async fn unknown_deployment_version_is_not_found() {
+    let (schemas, _) = mock_schemas_with_versioned_deployment();
+
+    let response = handle_with_schemas_and_dispatcher(
+        send_with_deployment_version("greet", "greeter-v3"),
+        schemas,
+        MockRequestDispatcher::default(),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 pub async fn handle_with_schemas_and_dispatcher<B: http_body::Body + Send + 'static>(

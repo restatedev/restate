@@ -39,7 +39,7 @@ pub(crate) const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Min/max supported admin API versions
 pub const MIN_ADMIN_API_VERSION: AdminApiVersion = AdminApiVersion::V2;
-pub const MAX_ADMIN_API_VERSION: AdminApiVersion = AdminApiVersion::V5;
+pub const MAX_ADMIN_API_VERSION: AdminApiVersion = AdminApiVersion::V6;
 
 /// A lazy wrapper around a reqwest response that deserializes the body on
 /// demand and decodes our custom error body on non-2xx responses.
@@ -219,6 +219,7 @@ impl AdminClient {
                 AdminApiVersion::V3 => segments.push("v3").extend(path),
                 AdminApiVersion::V4 => segments.push("v4").extend(path),
                 AdminApiVersion::V5 => segments.push("v5").extend(path),
+                AdminApiVersion::V6 => segments.push("v6").extend(path),
             };
         }
 

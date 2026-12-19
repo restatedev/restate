@@ -42,7 +42,9 @@ use crate::metadata::GlobalMetadata;
 use crate::net::address::{AdvertisedAddress, HttpIngressPort};
 use crate::net::metadata::{MetadataContainer, MetadataKind};
 use crate::retries::{RetryIter, RetryPolicy};
-use crate::schema::deployment::{DeploymentResolver, DeploymentType, ProtocolType};
+use crate::schema::deployment::{
+    DeploymentIdOrVersionId, DeploymentResolver, DeploymentType, ProtocolType,
+};
 use crate::schema::info::SchemaInfo;
 use crate::schema::invocation_target::{
     DeploymentStatus, InputRules, InvocationAttemptOptions, InvocationTargetMetadata,
@@ -82,6 +84,12 @@ pub struct SchemaUnindexed {
     #[bilrost(tag(4))]
     kafka_clusters: HashMap<String, KafkaCluster>,
 
+    /// Service name -> deployment that serves the active revision of that service, overriding
+    /// the default rule (highest revision wins). Only filled when deployments are registered
+    /// without becoming latest, or promoted.
+    #[bilrost(tag(6))]
+    override_active_service_revisions: HashMap<String, DeploymentId>,
+
     // Temporary mixed-version coordination marker. In v1.8, once a schema is written or decoded
     // with Bilrost, this remains true so nodes without the experimental option also keep using
     // Bilrost for that schema.
@@ -106,8 +114,12 @@ pub struct SchemaUnindexed {
 pub struct Schema {
     #[deref]
     unindexed: SchemaUnindexed,
-    /// Derived from `unindexed.deployments`, never persisted.
+    /// Derived from `unindexed.deployments` and `unindexed.override_active_service_revisions`,
+    /// never persisted.
     active_service_revisions: HashMap<String, ActiveServiceRevision>,
+    /// Derived from `unindexed.deployments`, never persisted.
+    version_id_to_deployment: HashMap<String, DeploymentId>,
+
     /// Uncompressed size in bytes of the encoded value this schema was decoded from, never
     /// persisted. Cleared whenever the schema is modified in memory.
     ///
@@ -126,6 +138,7 @@ impl Default for SchemaUnindexed {
             deployments: HashMap::default(),
             subscriptions: HashMap::default(),
             kafka_clusters: HashMap::default(),
+            override_active_service_revisions: HashMap::default(),
             // TODO(v1.9): Change this to `true` to make Bilrost the default for new schemas. Do not
             // remove the field until v1.10; v1.9 still needs it to coordinate with v1.8 nodes.
             bilrost_encoded: false,
@@ -150,13 +163,14 @@ impl SchemaUnindexed {
 
 impl From<SchemaUnindexed> for Schema {
     fn from(unindexed: SchemaUnindexed) -> Self {
-        Self {
-            active_service_revisions: ActiveServiceRevision::create_index(
-                unindexed.deployments.values(),
-            ),
+        let mut schema = Self {
             unindexed,
+            active_service_revisions: HashMap::default(),
+            version_id_to_deployment: HashMap::default(),
             uncompressed_size: None,
-        }
+        };
+        schema.rebuild_indexes();
+        schema
     }
 }
 
@@ -197,6 +211,56 @@ impl Schema {
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_bilrost_encoded(&mut self, enabled: bool) {
         self.unindexed.bilrost_encoded = enabled;
+    }
+
+    /// The deployment registered at the given endpoint. There are few situations where there can
+    /// be several:
+    /// * If there is some different configuration of the Configuration.admin.deployment_routing_headers between nodes,
+    ///   and some registration was previously accepted.
+    /// * If update_deployment was used on at least one deployment, pointing to the same address of another deployment,
+    ///   resulting in having two deployments pointing at the same address.
+    ///
+    /// We pick the newest one, because with force the user wants to override the last deployment
+    /// version, and not old ones. The deployment id breaks ties, so that every node picks the same.
+    fn deployment_at(
+        &self,
+        deployment_address: &DeploymentAddress,
+        additional_headers: &Headers,
+    ) -> Option<&Deployment> {
+        self.unindexed
+            .deployments
+            .values()
+            .filter(|deployment| {
+                deployment
+                    .semantic_eq_with_address_and_headers(deployment_address, additional_headers)
+            })
+            .max_by(|x, y| x.created_at.cmp(&y.created_at).then(x.id.cmp(&y.id)))
+    }
+
+    /// Rebuilds the derived indexes. Must be called after every change to `unindexed`.
+    fn rebuild_indexes(&mut self) {
+        let deployments = &self.unindexed.deployments;
+        let mut active_service_revisions =
+            ActiveServiceRevision::create_index(deployments.values());
+        for (service_name, deployment_id) in &self.unindexed.override_active_service_revisions {
+            if let Some(service_revision) = deployments
+                .get(deployment_id)
+                .and_then(|deployment| deployment.services.get(service_name))
+            {
+                active_service_revisions.insert(
+                    service_name.clone(),
+                    ActiveServiceRevision {
+                        deployment_id: *deployment_id,
+                        service_revision: Arc::clone(service_revision),
+                    },
+                );
+            }
+        }
+        self.active_service_revisions = active_service_revisions;
+        self.version_id_to_deployment = deployments
+            .values()
+            .filter_map(|deployment| Some((deployment.version_id.clone()?, deployment.id)))
+            .collect();
     }
 }
 
@@ -425,6 +489,11 @@ struct Deployment {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 10)]
     limits: Option<DeploymentLimits>,
+
+    /// User provided version id, unique across deployments. Since v1.9.0
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(tag = 11)]
+    version_id: Option<String>,
 }
 
 impl MapAsVecItem for Deployment {
@@ -453,6 +522,7 @@ impl Deployment {
             created_at: self.created_at,
             metadata: self.metadata.clone(),
             additional_headers: self.delivery_options.additional_headers.clone(),
+            version_id: self.version_id.clone(),
             info: vec![],
         }
     }
@@ -983,19 +1053,15 @@ impl DeploymentResolver for Schema {
         deployment_address: &DeploymentAddress,
         additional_headers: &Headers,
     ) -> Option<(deployment::Deployment, Vec<service::ServiceMetadata>)> {
-        self.deployments
-            .iter()
-            .find(|(_, d)| {
-                d.semantic_eq_with_address_and_headers(deployment_address, additional_headers)
-            })
-            .map(|(dp_id, dp)| {
+        self.deployment_at(deployment_address, additional_headers)
+            .map(|dp| {
                 (
                     dp.to_deployment(),
                     dp.services
                         .values()
                         .map(|s| {
                             s.to_service_metadata(
-                                *dp_id,
+                                dp.id,
                                 dp.ty.as_ref().map(|ty| ty.protocol_type()),
                             )
                         })
@@ -1065,24 +1131,26 @@ impl DeploymentResolver for Schema {
             })
             .collect()
     }
+
+    fn resolve_deployment_id(&self, deployment: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+        match deployment {
+            DeploymentIdOrVersionId::Id(id) => self.deployments.contains_key(id).then_some(*id),
+            DeploymentIdOrVersionId::VersionId(version_id) => {
+                self.version_id_to_deployment.get(version_id).copied()
+            }
+        }
+    }
 }
 
-impl InvocationTargetResolver for Schema {
-    fn resolve_latest_invocation_target(
+impl Schema {
+    fn invocation_target_metadata(
         &self,
-        service_name: impl AsRef<str>,
-        handler_name: impl AsRef<str>,
+        deployment_id: &DeploymentId,
+        service_revision: &ServiceRevision,
+        handler_name: &str,
     ) -> Option<InvocationTargetMetadata> {
-        let configuration = Configuration::pinned();
-
-        let service_name = service_name.as_ref();
-        let handler_name = handler_name.as_ref();
-
-        let ActiveServiceRevision {
-            service_revision,
-            deployment_id,
-        } = self.active_service_revisions.get(service_name)?;
         let handler = service_revision.handlers.get(handler_name)?;
+        let configuration = Configuration::pinned();
 
         let completion_retention =
             if handler.target_ty == InvocationTargetType::Workflow(WorkflowHandlerType::Workflow) {
@@ -1158,6 +1226,34 @@ impl InvocationTargetResolver for Schema {
             output_rules: Arc::clone(&handler.output_rules),
             deployment_status,
         })
+    }
+}
+
+impl InvocationTargetResolver for Schema {
+    fn resolve_latest_invocation_target(
+        &self,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<InvocationTargetMetadata> {
+        let ActiveServiceRevision {
+            service_revision,
+            deployment_id,
+        } = self.active_service_revisions.get(service_name.as_ref())?;
+        self.invocation_target_metadata(deployment_id, service_revision, handler_name.as_ref())
+    }
+
+    fn resolve_invocation_target_for_deployment(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+        handler_name: impl AsRef<str>,
+    ) -> Option<InvocationTargetMetadata> {
+        let service_revision = self
+            .deployments
+            .get(deployment_id)?
+            .services
+            .get(service_name.as_ref())?;
+        self.invocation_target_metadata(deployment_id, service_revision, handler_name.as_ref())
     }
 
     fn resolve_invocation_attempt_options(

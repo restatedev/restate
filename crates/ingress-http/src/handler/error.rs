@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use restate_types::errors::{GenericError, IdDecodeError, InvocationError};
 use restate_types::identifiers::DeploymentId;
+use restate_types::schema::deployment::InvalidDeploymentIdOrVersionId;
 use restate_types::schema::invocation_target::InputValidationError;
 use restate_util_string::RestrictedValueError;
 
@@ -32,6 +33,10 @@ pub(crate) enum HandlerError {
         "the service '{0}' exists, but the handler '{1}' was not found, check that the handler exists in the latest registered service version."
     )]
     ServiceHandlerNotFound(String, String),
+    #[error("deployment '{0}' not found, use a registered deployment version id or deployment id.")]
+    DeploymentVersionNotFound(String),
+    #[error("the handler '{0}/{1}' is not served by the deployment '{2}'.")]
+    ServiceHandlerNotInDeployment(String, String, String),
     #[error(
         "the service {0} is exposed by the deprecated deployment {1}. Upgrade the SDK used by {0}."
     )]
@@ -68,6 +73,8 @@ pub(crate) enum HandlerError {
     InvalidLimitKey(String),
     #[error("bad header {0}: {1:?}")]
     BadHeader(header::HeaderName, #[source] header::ToStrError),
+    #[error("bad header x-restate-deployment-version: {0}")]
+    BadDeploymentVersion(#[source] InvalidDeploymentIdOrVersionId),
     #[error("bad delay query parameter, must be a ISO8601 duration: {0}")]
     BadDelayDuration(String),
     #[error("bad path, cannot decode key: {0:?}")]
@@ -176,6 +183,8 @@ impl HandlerError {
             HandlerError::NotFound
             | HandlerError::ServiceNotFound(_)
             | HandlerError::ServiceHandlerNotFound(_, _)
+            | HandlerError::DeploymentVersionNotFound(_)
+            | HandlerError::ServiceHandlerNotInDeployment(_, _, _)
             | HandlerError::InvocationNotFound => StatusCode::NOT_FOUND,
             HandlerError::BadServicePath
             | HandlerError::PrivateService
@@ -184,6 +193,7 @@ impl HandlerError {
             | HandlerError::BadAwakeablesPath
             | HandlerError::UnsupportedDelay
             | HandlerError::BadHeader(_, _)
+            | HandlerError::BadDeploymentVersion(_)
             | HandlerError::BadAwakeableId(_, _)
             | HandlerError::BadInvocationPath
             | HandlerError::BadInvocationId(_, _)

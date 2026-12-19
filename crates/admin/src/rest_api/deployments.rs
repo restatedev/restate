@@ -27,7 +27,7 @@ use restate_types::config::Configuration;
 use restate_types::deployment::{HttpDeploymentAddress, LambdaDeploymentAddress};
 use restate_types::identifiers::{DeploymentId, InvalidLambdaARN, ServiceRevision};
 use restate_types::schema;
-use restate_types::schema::deployment::{Deployment, DeploymentType};
+use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId, DeploymentType};
 use restate_types::schema::registry::{
     AddDeploymentResult, AllowBreakingChanges, ApplyMode, DeleteDeploymentsResult, DiscoveryClient,
     MetadataService, Overwrite, TelemetryClient, effective_http_patch_inputs, validate_http_auth,
@@ -69,20 +69,25 @@ where
     Telemetry: TelemetryClient,
 {
     // -- Bunch of data structures mapping back and forth
-    let (force, breaking, dry_run) = match &payload {
+    let (force, breaking, dry_run, version_id, latest) = match &payload {
         RegisterDeploymentRequest::Http {
             breaking,
             dry_run,
             force,
+            version_id,
+            latest,
             ..
-        } => (*force, *breaking, *dry_run),
-        RegisterDeploymentRequest::Lambda {
+        }
+        | RegisterDeploymentRequest::Lambda {
             breaking,
             dry_run,
             force,
+            version_id,
+            latest,
             ..
-        } => (*force, *breaking, *dry_run),
+        } => (*force, *breaking, *dry_run, version_id.clone(), *latest),
     };
+    let latest = latest.unwrap_or(true);
     let (allow_breaking, overwrite) =
         // Force defaults to true only in admin api version 1 or 2
         if force.unwrap_or(version == AdminApiVersion::V1 || version == AdminApiVersion::V2) {
@@ -142,6 +147,8 @@ where
                 allow_breaking,
                 overwrite,
                 apply_mode,
+                version_id,
+                latest,
             }
         }
         RegisterDeploymentRequest::Lambda {
@@ -164,6 +171,8 @@ where
             allow_breaking,
             overwrite,
             apply_mode,
+            version_id,
+            latest,
         },
     };
 
@@ -212,7 +221,7 @@ where
     operation_id = "get_deployment",
     tag = "deployment",
     params(
-        ("deployment" = String, Path, description = "Deployment identifier"),
+        ("deployment" = String, Path, description = "Deployment id or deployment version id"),
     ),
     responses(
         (status = 200, description = "Deployment details including services and configuration", body = DetailedDeploymentResponse),
@@ -221,15 +230,15 @@ where
 )]
 pub async fn get_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-    Path(deployment_id): Path<DeploymentId>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
 ) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
 where
     Metadata: MetadataService,
 {
     let (deployment, services) = state
         .schema_registry
-        .get_deployment_and_services(deployment_id)
-        .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id))?;
+        .get_deployment_and_services(&deployment)
+        .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
     Ok(to_detailed_deployment_response(deployment, services).into())
 }
@@ -278,7 +287,7 @@ pub struct DeleteDeploymentParams {
     operation_id = "delete_deployment",
     tag = "deployment",
     params(
-        ("deployment" = String, Path, description = "Deployment identifier"),
+        ("deployment" = String, Path, description = "Deployment id or deployment version id"),
         DeleteDeploymentParams
     ),
     responses(
@@ -288,7 +297,7 @@ pub struct DeleteDeploymentParams {
 )]
 pub async fn delete_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-    Path(deployment_id): Path<DeploymentId>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
     Query(DeleteDeploymentParams { force }): Query<DeleteDeploymentParams>,
 ) -> Result<StatusCode, DeleteDeploymentError>
 where
@@ -299,7 +308,7 @@ where
     }
     state
         .schema_registry
-        .delete_deployment(deployment_id)
+        .delete_deployment(&deployment)
         .await
         .inspect_err(|e| warn_it!(e))
         .map_err(MetaApiError::from)?;
@@ -358,7 +367,7 @@ where
             .map(|deployment_id| FailedDeploymentDeletion {
                 deployment_id,
                 reason: DeploymentDeletionFailureReason::NotFound,
-                error: MetaApiError::DeploymentNotFound(deployment_id).to_string(),
+                error: MetaApiError::DeploymentNotFound(deployment_id.to_string()).to_string(),
             })
             .collect(),
     }))
@@ -391,7 +400,7 @@ fn validate_bulk_delete(
     operation_id = "update_deployment",
     tag = "deployment",
     params(
-        ("deployment" = String, Path, description = "Deployment identifier"),
+        ("deployment" = String, Path, description = "Deployment id or deployment version id"),
     ),
     responses(
         (status = 200, description = "Deployment updated successfully. Address and invocation options are updated. Service schemas are only updated if overwrite was set to true.", body = DetailedDeploymentResponse),
@@ -402,7 +411,7 @@ pub async fn update_deployment<Metadata, Discovery, Telemetry, Invocations, Tran
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
     Extension(version): Extension<AdminApiVersion>,
     method: Method,
-    Path(deployment_id): Path<DeploymentId>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
     Json(payload): Json<UpdateDeploymentRequest>,
 ) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
 where
@@ -414,7 +423,6 @@ where
     {
         return Err(MetaApiError::DeprecatedPutDeployment);
     }
-
     // -- Bunch of data structures mapping back and forth
     let (overwrite, dry_run) = match &payload {
         UpdateDeploymentRequest::Http {
@@ -445,8 +453,8 @@ where
                 // No changes to do, just return 200
                 let (deployment, services) = state
                     .schema_registry
-                    .get_deployment_and_services(deployment_id)
-                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id))?;
+                    .get_deployment_and_services(&deployment)
+                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
                 return Ok(to_detailed_deployment_response(deployment, services).into());
             }
@@ -464,8 +472,8 @@ where
             // register call would be.
             let existing_deployment = state
                 .schema_registry
-                .get_deployment(deployment_id)
-                .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id))?;
+                .get_deployment(&deployment)
+                .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
             if let DeploymentType::Http {
                 address: existing_uri,
                 auth: Some(restate_types::deployment::HttpAuth::GoogleIdToken(existing_auth)),
@@ -506,8 +514,8 @@ where
                 // No changes to do, just return 200
                 let (deployment, services) = state
                     .schema_registry
-                    .get_deployment_and_services(deployment_id)
-                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id))?;
+                    .get_deployment_and_services(&deployment)
+                    .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
                 return Ok(to_detailed_deployment_response(deployment, services).into());
             }
@@ -535,7 +543,7 @@ where
     let (deployment, services) = state
         .schema_registry
         .update_deployment(
-            deployment_id,
+            &deployment,
             schema::registry::UpdateDeploymentRequest {
                 update_deployment_address,
                 additional_headers: additional_headers.map(Into::into),
@@ -549,11 +557,53 @@ where
     Ok(Json(to_detailed_deployment_response(deployment, services)))
 }
 
+/// Promote deployment
+///
+/// Makes the deployment the latest for all the services it serves, so that new invocations of
+/// those services run on it. Promote an older deployment to roll back. Promoting a deployment
+/// that already is the latest has no effect.
+#[utoipa::path(
+    post,
+    path = "/deployments/{deployment}/promote",
+    operation_id = "promote_deployment",
+    tag = "deployment",
+    params(
+        ("deployment" = String, Path, description = "Deployment id or deployment version id"),
+    ),
+    request_body = Option<PromoteDeploymentRequest>,
+    responses(
+        (status = 200, description = "The deployment is the latest for all the services it serves, or would be with `dry_run`", body = DetailedDeploymentResponse),
+        MetaApiError
+    )
+)]
+pub async fn promote_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+    Path(deployment): Path<DeploymentIdOrVersionId>,
+    payload: Option<Json<PromoteDeploymentRequest>>,
+) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
+where
+    Metadata: MetadataService,
+{
+    let apply_mode = if payload.is_some_and(|Json(request)| request.dry_run) {
+        ApplyMode::DryRun
+    } else {
+        ApplyMode::Apply
+    };
+    let (deployment, services) = state
+        .schema_registry
+        .promote_deployment(&deployment, apply_mode)
+        .await
+        .inspect_err(|e| warn_it!(e))?;
+
+    Ok(to_detailed_deployment_response(deployment, services).into())
+}
+
 fn to_register_response(
     Deployment {
         id,
         supported_protocol_versions,
         sdk_version,
+        version_id,
         info,
         ..
     }: Deployment,
@@ -561,6 +611,7 @@ fn to_register_response(
 ) -> RegisterDeploymentResponse {
     RegisterDeploymentResponse {
         id,
+        version_id,
         services,
         min_protocol_version: *supported_protocol_versions.start(),
         max_protocol_version: *supported_protocol_versions.end(),
@@ -578,6 +629,7 @@ fn to_deployment_response(
         sdk_version,
         created_at,
         metadata,
+        version_id,
         info,
         ..
     }: Deployment,
@@ -592,6 +644,7 @@ fn to_deployment_response(
         } => DeploymentResponse::Http(HttpDeploymentResponse {
             ty: HttpDeploymentType::Http,
             id,
+            version_id,
             uri: address,
             protocol_type,
             http_version,
@@ -615,6 +668,7 @@ fn to_deployment_response(
         } => DeploymentResponse::Lambda(LambdaDeploymentResponse {
             ty: LambdaDeploymentType::Lambda,
             id,
+            version_id,
             arn,
             assume_role_arn: assume_role_arn.map(Into::into),
             compression,
@@ -642,6 +696,7 @@ fn to_detailed_deployment_response(
         sdk_version,
         created_at,
         metadata,
+        version_id,
         info,
         ..
     }: Deployment,
@@ -656,6 +711,7 @@ fn to_detailed_deployment_response(
         } => DetailedDeploymentResponse::Http(HttpDetailedDeploymentResponse {
             ty: HttpDeploymentType::Http,
             id,
+            version_id,
             uri: address,
             protocol_type,
             http_version,
@@ -676,6 +732,7 @@ fn to_detailed_deployment_response(
         } => DetailedDeploymentResponse::Lambda(LambdaDetailedDeploymentResponse {
             ty: LambdaDeploymentType::Lambda,
             id,
+            version_id,
             arn,
             assume_role_arn: assume_role_arn.map(Into::into),
             compression,
