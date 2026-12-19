@@ -59,6 +59,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr, split_conjunction};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{
@@ -128,6 +129,51 @@ impl JoinInputs {
     }
 
     /// Whether `scan`, a table scan of the plan, feeds a JOIN.
+    pub(crate) fn contains(&self, scan: &dyn ExecutionPlan) -> bool {
+        self.0.contains(&address(scan))
+    }
+}
+
+/// The table scans of a plan whose rows reach a row bound above them: a LIMIT,
+/// an OFFSET, or a sort's or any other node's fetch. The bound passes through
+/// every node but a JOIN or an aggregation, which reads all of its inputs for
+/// any of its rows, so a page of their output bounds no scan beneath them:
+///
+/// ```text
+/// SortExec: TopK(fetch=3), expr=[t DESC]          ← bound
+///   ProjectionExec: created_at + 1s AS t, id, …
+///     TableScanExec: sys_invocation_status        ← reaches it
+/// ```
+///
+/// Whether or not the bound is a [`Demand`] on the scan, which it isn't for an
+/// order on a computed column, an OFFSET alone or a union's input, the plan
+/// keeps some of the scan's rows by their position, which depends on how the
+/// scan reads them. A read compared with a pinned key's rows reads them in
+/// another way (rule G0).
+pub(crate) struct RowBounds(HashSet<*const ()>);
+
+impl RowBounds {
+    pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>) -> Self {
+        fn visit(plan: &Arc<dyn ExecutionPlan>, bounded: bool, found: &mut HashSet<*const ()>) {
+            let bounded = !(joins(plan.as_ref()) || plan.is::<AggregateExec>())
+                && (bounded
+                    || plan.fetch().is_some()
+                    || plan
+                        .downcast_ref::<GlobalLimitExec>()
+                        .is_some_and(|limit| limit.skip() > 0));
+            if bounded && plan.downcast_ref::<TableScanExec>().is_some() {
+                found.insert(address(plan.as_ref()));
+            }
+            for child in plan.children() {
+                visit(child, bounded, found);
+            }
+        }
+        let mut found = HashSet::new();
+        visit(plan, false, &mut found);
+        Self(found)
+    }
+
+    /// Whether `scan`, a table scan of the plan, reaches a row bound.
     pub(crate) fn contains(&self, scan: &dyn ExecutionPlan) -> bool {
         self.0.contains(&address(scan))
     }

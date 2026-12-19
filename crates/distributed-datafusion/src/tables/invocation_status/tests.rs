@@ -2560,3 +2560,321 @@ async fn idempotent_invocations_are_read_by_their_derived_ids() {
         .unwrap_or_else(|| panic!("looks_statuses_up: {view}\n{plan}"));
     assert_eq!(metric(statuses, "keys"), Some(3), "{view}\n{plan}");
 }
+
+/// One object's invocations since a time, joined with their journals: each
+/// partition compares the creation index with the object's statuses (rule G0)
+/// and reads the index for a short window, the statuses for a long one, with
+/// the same rows and plan either way, also under a page of the aggregation.
+/// A window wider than the default share scans before estimating the object's
+/// statuses. Where the plan keeps some of the statuses by their position, the
+/// statuses are scanned. With key-pinned scans off,
+/// every window reads the index as any other query's (G7), and estimates
+/// nothing of the object's.
+#[restate_core::test]
+async fn a_pinned_keys_recent_invocations_read_the_index_where_it_is_sparser() {
+    use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
+    use restate_storage_api::journal_table_v2::WriteJournalTable;
+    use restate_types::journal_v2::{Entry, SleepCommand};
+    use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
+
+    RocksDbManager::init();
+    let manager = PartitionStoreManager::create(true).await.unwrap();
+    let partition = Partition::new(PartitionId::MIN, KeyRange::FULL);
+    let mut store = manager.open(&partition, None).await.unwrap();
+    let mut config = Configuration::default();
+    config.common.experimental.set_indexes(true);
+    store.mark_fully_migrated_to_vqueues().await;
+    store
+        .verify_and_run_migrations(CancellationToken::new(), &config)
+        .await
+        .unwrap();
+    Configuration::set(config);
+
+    // 21 hours of 1,500 invocations each, flushed, as the entry index's own
+    // tests have them: an hour takes about a 21st of the index, under the
+    // default share a read may span. The object `hot` holds 1,000 of the
+    // newest hour's and 100 of each older one's, a tenth of the statuses,
+    // alternately of its handlers `add` and `get`; the others are of four
+    // services, under keys of their own. Every fifth of hot's invocations has
+    // a journal of three entries.
+    const HOUR: u64 = 3_600_000;
+    const FIRST: u64 = 1_744_009_200_000;
+    const HOURS: u64 = 21;
+    const NEWEST: u64 = FIRST + (HOURS - 1) * HOUR;
+    let hot = ServiceId::new(None, "Counter", "hot").partition_key();
+    let services = ["A", "B", "C", "D"];
+    // (id, handler, created, journal entries) of hot's invocations.
+    let mut hots = Vec::new();
+    let mut tx = store.transaction();
+    let mut n = 0u64;
+    for hour in 0..HOURS {
+        let count = if hour == HOURS - 1 { 1_000 } else { 100 };
+        for i in 0..1_500 {
+            n += 1;
+            let created = FIRST + hour * HOUR + (i * 7919 % 1_500) * (HOUR / 1_500);
+            let (key, target) = if i < count {
+                let handler = if n.is_multiple_of(2) { "add" } else { "get" };
+                let target = InvocationTarget::virtual_object(
+                    "Counter",
+                    "hot",
+                    handler,
+                    VirtualObjectHandlerType::Exclusive,
+                );
+                (hot, target)
+            } else {
+                let key = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 1;
+                (
+                    key,
+                    InvocationTarget::service(services[(n % 4) as usize], "h"),
+                )
+            };
+            let id = InvocationId::from_parts(key, InvocationUuid::from_u128(n.into()));
+            if key == hot {
+                let entries = if n.is_multiple_of(5) { 3 } else { 0 };
+                for index in 0..entries {
+                    let entry = StoredRawEntry::new(
+                        StoredRawEntryHeader::new(MillisSinceEpoch::new(created)),
+                        Entry::from(SleepCommand {
+                            wake_up_time: 1.into(),
+                            completion_id: index,
+                            name: id.to_string().into(),
+                        })
+                        .encode::<ServiceProtocolV4Codec>(),
+                    );
+                    WriteJournalTable::put_journal_entry(&mut tx, &id, index, &entry, &[], None)
+                        .unwrap();
+                }
+                hots.push((id, target.handler_name().to_string(), created, entries));
+            }
+            let created = MillisSinceEpoch::new(created);
+            let mut completed = CompletedInvocation::mock_neo();
+            completed.invocation_target = target.clone();
+            completed.timestamps = StatusTimestamps::init(created);
+            completed.creation_seq = Some(Seq::new(n));
+            let status = InvocationStatus::Completed(completed);
+            tx.put_invocation_status(&id, &status).unwrap();
+            let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+            let entry_key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+            tx.create_vqueue_entry_status(
+                &EntryContext {
+                    qid: &VQueueId::custom(id.partition_key(), "q"),
+                    target: &target.entry_target_ref(),
+                    origin: status.entry_origin(),
+                },
+                EntryStateRef {
+                    stage: Stage::Finished,
+                    status: Status::Succeeded,
+                    entry_key: &entry_key,
+                    metadata: &EntryMetadata::default(),
+                    stats: &EntryStatistics::new(created, entry_key.run_at()),
+                },
+            );
+        }
+    }
+    tx.put_state_machine_features(&PersistedFeatures {
+        vqueues: true,
+        ..Default::default()
+    })
+    .unwrap();
+    tx.commit().await.unwrap();
+    store.partition_db().flush_memtables(true).await.unwrap();
+    let session = v2_session(&manager, vec![(PartitionId::MIN, partition)], 1).await;
+
+    // hot's invocations since `since`, with their journals' entries, by
+    // handler, the most first.
+    let page = |since: u64| {
+        format!(
+            "WITH inv AS (SELECT id, target_handler_name, journal_size \
+             FROM sys_invocation_status WHERE partition_key = {hot} \
+             AND created_at >= to_timestamp_millis({since})), \
+             j AS (SELECT id, count(*) AS entries FROM sys_journal \
+             WHERE partition_key = {hot} GROUP BY id) \
+             SELECT inv.target_handler_name, count(*) AS invocations, \
+             sum(inv.journal_size) AS journal_size, sum(j.entries) AS entries \
+             FROM inv LEFT JOIN j ON j.id = inv.id \
+             GROUP BY inv.target_handler_name ORDER BY invocations DESC, 1 LIMIT 5"
+        )
+    };
+    let expected = |since: u64| {
+        let mut groups: Vec<(String, u32, u32)> = Vec::new();
+        for (_, handler, _, entries) in hots.iter().filter(|hot| hot.2 >= since) {
+            match groups.iter_mut().find(|group| group.0 == *handler) {
+                Some(group) => (group.1, group.2) = (group.1 + 1, group.2 + entries),
+                None => groups.push((handler.clone(), 1, *entries)),
+            }
+        }
+        groups.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        groups
+            .into_iter()
+            .map(|(handler, invocations, entries)| {
+                vec![
+                    handler,
+                    invocations.to_string(),
+                    "0".to_owned(),
+                    if entries == 0 {
+                        String::new()
+                    } else {
+                        entries.to_string()
+                    },
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    let analyzed = async |sql: &str| {
+        rows(session.as_ref(), &format!("EXPLAIN ANALYZE {sql}"))
+            .await
+            .concat()
+            .join("\n")
+    };
+    let line = |plan: &str, needle: &str| {
+        plan.lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {plan}"))
+            .to_owned()
+    };
+    let minute = NEWEST + HOUR - 60_000;
+    let in_minute = hots.iter().filter(|hot| hot.2 >= minute).count() as u64;
+    // (since, the path the read takes, statuses it fetches), and every other
+    // path scans all 3,000 of the object's statuses.
+    for (since, path, fetched) in [
+        (minute, "entry_index_reads", in_minute),
+        (NEWEST, "entry_index_scans_dense_key", 0),
+        (NEWEST - 3 * HOUR, "entry_index_scans_wide_range", 0),
+    ] {
+        let sql = page(since);
+        let expected = expected(since);
+        assert!(!expected.is_empty(), "{sql}");
+        assert_eq!(rows(session.as_ref(), &sql).await, expected, "{sql}");
+        let plan = analyzed(&sql).await;
+        assert!(plan.contains("mode=CollectLeft"), "{plan}");
+        let statuses = line(&plan, "IndexScanExec");
+        assert!(
+            statuses.contains("index=entry_by_created/1")
+                && statuses.contains("scan_dense_key=true"),
+            "{statuses}"
+        );
+        assert_eq!(metric(&statuses, path), Some(1), "{statuses}");
+        assert_eq!(
+            metric(&statuses, "entry_index_statuses"),
+            Some(fetched),
+            "{statuses}"
+        );
+        assert_eq!(
+            statuses.contains("read_rows=3.00 K"),
+            fetched == 0,
+            "{statuses}"
+        );
+        // The object's statuses are estimated only within the share.
+        assert_eq!(
+            statuses.contains("entry_index_pinned_bytes_files="),
+            since >= NEWEST,
+            "{statuses}"
+        );
+    }
+    // Where the plan keeps some of the object's statuses by their position, they
+    // are scanned as before, whether or not the bound reaches the read as a
+    // demand: the first rows in an order on a computed column or of a union,
+    // or those after an OFFSET, at any depth short of a join or an aggregation,
+    // whose page bounds none of them. The window alone compares.
+    let base = format!(
+        "SELECT id, journal_size, created_at FROM sys_invocation_status \
+         WHERE partition_key = {hot} AND created_at >= to_timestamp_millis({minute})"
+    );
+    let alias = base.replace(
+        "SELECT id,",
+        "SELECT created_at + INTERVAL '1' SECOND AS t, id,",
+    );
+    let computed = base.replace("SELECT id,", "SELECT length(id) AS n, id,");
+    let first = hots.iter().find(|hot| hot.2 >= minute).unwrap().0;
+    // (query, its rows' count where the query fixes it, whether it compares)
+    for (sql, count, compares) in [
+        (base.clone(), Some(in_minute), true),
+        (
+            format!(
+                "SELECT length(id) AS n, count(*), sum(journal_size) FROM ({base}) \
+                 GROUP BY n ORDER BY n LIMIT 1"
+            ),
+            Some(1),
+            true,
+        ),
+        (
+            format!(
+                "SELECT s.id, s.journal_size FROM (VALUES ('{first}')) AS v(x) \
+                 JOIN ({base}) s ON s.id = v.x LIMIT 1"
+            ),
+            Some(1),
+            true,
+        ),
+        (
+            format!("SELECT id, journal_size FROM ({alias} ORDER BY t DESC LIMIT 3)"),
+            Some(3),
+            false,
+        ),
+        (
+            format!("SELECT * FROM ({computed}) ORDER BY n, id LIMIT 3"),
+            Some(3),
+            false,
+        ),
+        (
+            format!("{base} UNION ALL {base} ORDER BY id LIMIT 3"),
+            Some(3),
+            false,
+        ),
+        (format!("{base} OFFSET 1"), Some(in_minute - 1), false),
+        (
+            format!("{base} ORDER BY created_at DESC OFFSET 1"),
+            Some(in_minute - 1),
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id FROM (VALUES ('{first}')) AS v(x) \
+                 JOIN ({base} OFFSET 1) s ON s.id = v.x"
+            ),
+            None,
+            false,
+        ),
+    ] {
+        let plan = rows(session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .concat()
+            .join("\n");
+        let statuses: Vec<_> = plan
+            .lines()
+            .filter(|line| line.contains("table=sys_invocation_status"))
+            .collect();
+        assert!(
+            !statuses.is_empty()
+                && statuses
+                    .iter()
+                    .all(|line| line.contains("scan_dense_key=true") == compares),
+            "{sql}\n{plan}"
+        );
+        if let Some(count) = count {
+            assert_eq!(
+                rows(session.as_ref(), &sql).await.len() as u64,
+                count,
+                "{sql}"
+            );
+        }
+    }
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.admin.query_engine.disable_key_pinned_scans = true;
+    Configuration::set(config.clone());
+    for since in [minute, NEWEST] {
+        let sql = page(since);
+        assert_eq!(rows(session.as_ref(), &sql).await, expected(since), "{sql}");
+        let statuses = line(&analyzed(&sql).await, "IndexScanExec");
+        assert!(
+            !statuses.contains("scan_dense_key") && !statuses.contains("entry_index_pinned_bytes"),
+            "{statuses}"
+        );
+        assert_eq!(
+            metric(&statuses, "entry_index_reads"),
+            Some(1),
+            "{statuses}"
+        );
+    }
+    config.admin.query_engine.disable_key_pinned_scans = false;
+    Configuration::set(config);
+}

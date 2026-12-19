@@ -641,8 +641,9 @@ impl EntryStatusRead {
                                         not_complete.add(1)
                                     }
                                     ScanReason::TooManyRuns => too_many_runs.add(1),
-                                    // Only invocation-status reads check their range.
-                                    ScanReason::WideRange => {}
+                                    // Only invocation-status reads check their
+                                    // range, or compare a pinned key's statuses.
+                                    ScanReason::WideRange | ScanReason::DenseKey => {}
                                 }
                             }
                         }
