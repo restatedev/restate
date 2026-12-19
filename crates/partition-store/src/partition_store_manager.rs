@@ -39,7 +39,8 @@ use crate::partition_db::{
     RocksConfigurator, State,
 };
 use crate::snapshots::{
-    CommitFenceRequest, LocalPartitionSnapshot, PartitionSnapshotStatus, Snapshots,
+    CommitFenceRequest, GetSnapshotError, LocalPartitionSnapshot, PartitionSnapshotStatus,
+    RestoreSnapshot, Snapshots,
 };
 use crate::{BuildError, OpenError, PartitionStore, SnapshotErrorKind};
 
@@ -129,6 +130,49 @@ struct CachedDb {
     tracked: DbRef,
     rocksdb: Weak<RocksDb>,
     notifications: Arc<DurableLsnSenders>,
+}
+
+/// Restores a downloaded snapshot by importing it into the partition's database.
+struct ImportSnapshot<'a, 'g> {
+    cell: &'a PartitionCell,
+    state: &'a mut tokio::sync::RwLockWriteGuard<'g, State>,
+    database: PartitionStoreDb,
+    target_lsn: Option<Lsn>,
+    cancellation: &'a CancellationToken,
+}
+
+impl RestoreSnapshot for ImportSnapshot<'_, '_> {
+    type Output = PartitionDb;
+
+    fn restore<'a>(
+        &'a mut self,
+        snapshot: LocalPartitionSnapshot,
+    ) -> futures::future::BoxFuture<'a, Result<PartitionDb, GetSnapshotError>> {
+        Box::pin(async move {
+            let snapshot_lsn = snapshot.min_applied_lsn;
+            match self.target_lsn {
+                None => info!("Found partition snapshot, restoring it"),
+                Some(fast_forward_lsn) => {
+                    // The snapshot meets the target LSN requirement (filtered by candidate LSN
+                    // and re-verified against the downloaded metadata in `download_and_restore`).
+                    info!(
+                        snapshot_lsn = %snapshot_lsn,
+                        %fast_forward_lsn,
+                        "Found snapshot with LSN >= target LSN, dropping local partition store state",
+                    );
+                }
+            }
+            self.cell
+                .import_cf(
+                    self.state,
+                    snapshot,
+                    self.database.clone(),
+                    Some(self.cancellation),
+                )
+                .await
+                .map_err(GetSnapshotError::from_import)
+        })
+    }
 }
 
 pub struct PartitionStoreManager {
@@ -403,23 +447,33 @@ impl PartitionStoreManager {
         // or our local state lacks required features.
         // **
 
-        // Attempt to get a suitable snapshot from the repository. Only a snapshot that has the
-        // required features is worth replacing a usable local store with. Without one, any
-        // snapshot that meets the target LSN is better than no store.
+        // Attempt to get a suitable snapshot from the repository and restore it. Only a snapshot
+        // that has the required features is worth replacing a usable local store with. Without
+        // one, any snapshot that meets the target LSN is better than no store. A snapshot whose
+        // data RocksDB rejects as corrupt is skipped in favour of an older retained one.
         let snapshot_features = if local_store.is_some() {
             required_features
         } else {
             &[]
         };
-        let snapshot_result = self
-            .snapshots
-            .download_snapshot(
-                partition.partition_id,
+        let snapshot_result = {
+            let mut restore = ImportSnapshot {
+                cell: &cell,
+                state: &mut state_guard,
+                database: database.clone(),
                 target_lsn,
-                snapshot_features,
                 cancellation,
-            )
-            .await;
+            };
+            self.snapshots
+                .download_and_restore(
+                    partition.partition_id,
+                    target_lsn,
+                    snapshot_features,
+                    cancellation,
+                    &mut restore,
+                )
+                .await
+        };
         if snapshot_result.is_err() && cancellation.is_cancelled() {
             return Err(OpenError::Cancelled);
         }
@@ -436,23 +490,7 @@ impl PartitionStoreManager {
         }
 
         match (snapshot_result, target_lsn) {
-            (Ok(Some(snapshot)), None) => {
-                info!("Found partition snapshot, restoring it");
-                let db = cell.import_cf(&mut state_guard, snapshot, database).await?;
-                Ok(PartitionStore::from(db))
-            }
-
-            (Ok(Some(snapshot)), Some(fast_forward_lsn)) => {
-                // Got a snapshot that meets the target LSN requirement (filtered by candidate LSN
-                // and re-verified against the downloaded metadata in `download_snapshot`).
-                info!(
-                    snapshot_lsn = %snapshot.min_applied_lsn,
-                    %fast_forward_lsn,
-                    "Found snapshot with LSN >= target LSN, dropping local partition store state",
-                );
-                let db = cell.import_cf(&mut state_guard, snapshot, database).await?;
-                Ok(PartitionStore::from(db))
-            }
+            (Ok(Some(db)), _) => Ok(PartitionStore::from(db)),
 
             (Ok(None), None) => {
                 debug!("No snapshot found for partition, creating new partition store");
@@ -461,9 +499,10 @@ impl PartitionStoreManager {
             }
 
             (Err(err), _) => {
-                // A snapshot may well exist but we failed to fetch it (transient repository error,
-                // or every retained candidate failed to download). Do NOT provision an empty store
-                // and silently discard data; fail the open so the processor retries later.
+                // A snapshot may well exist but we failed to fetch or import it (transient
+                // repository error, or every retained candidate failed). Do NOT provision an
+                // empty store and silently discard data; fail the open so the processor retries
+                // later.
                 Err(OpenError::Snapshot(err))
             }
 
@@ -658,7 +697,9 @@ impl PartitionStoreManager {
         let database = self.open_rocksdb(partition).await?;
         let cell = self.state.get_or_default(partition);
         let mut state_guard = cell.inner.write().await;
-        let db = cell.import_cf(&mut state_guard, snapshot, database).await?;
+        let db = cell
+            .import_cf(&mut state_guard, snapshot, database, None)
+            .await?;
         Ok(PartitionStore::from(db))
     }
 
@@ -707,7 +748,7 @@ mod tests {
     use super::PartitionStoreManager;
     use crate::faults::FaultPoint;
     use crate::keys::KeyKind;
-    use crate::partition_db::{PartitionCell, State};
+    use crate::partition_db::{PartitionCell, State, import_marker_path};
     use crate::snapshots::{CaptureGuard, CommitFenceRequest};
     use crate::{
         DroppedPartitionStore, PartitionStore, PartitionStoreTransaction, SnapshotErrorKind,
@@ -1154,7 +1195,7 @@ mod tests {
             drop(opening);
             let cell = manager.state.get(partition.partition_id).unwrap();
             let mut result = match &*cell.inner.read().await {
-                State::Opening { result } => result.clone(),
+                State::Opening { result, .. } => result.clone(),
                 _ => panic!("accepted provision must remain reachable"),
             };
             let mut closing = Box::pin(manager.close(partition.partition_id));
@@ -1257,7 +1298,7 @@ mod tests {
                 );
                 let cell = manager.state.get(partition.partition_id).unwrap();
                 let mut result = match &*cell.inner.read().await {
-                    State::Opening { result } => result.clone(),
+                    State::Opening { result, .. } => result.clone(),
                     _ => panic!("accepted import must remain reachable"),
                 };
                 let mut reopening = Box::pin(manager.open(&partition, None));
@@ -1286,17 +1327,20 @@ mod tests {
                 }
                 drop(result);
                 // A failed import belonged to the cancelled caller, so the next open
-                // creates a fresh store instead of failing with that import's error.
+                // creates a fresh store instead of failing with that import's error. A
+                // successful one was never verified, so it is discarded the same way.
                 let mut adopted = timeout(DEADLINE, manager.open(&partition, None)).await??;
-                assert_eq!(
-                    adopted.get_applied_lsn().await?,
-                    (!invalid).then_some(Lsn::new(50))
+                assert_eq!(adopted.get_applied_lsn().await?, None);
+                assert_eq!(*adopted.get_durable_lsn().await?.borrow(), Lsn::INVALID);
+                assert!(
+                    !import_marker_path(&database.rocksdb, &partition.cf_name()).exists(),
+                    "the fresh store is not mistaken for an unverified import"
                 );
-                let expected = if invalid { Lsn::INVALID } else { Lsn::new(50) };
-                assert_eq!(*adopted.get_durable_lsn().await?.borrow(), expected);
                 if !invalid {
-                    // Simulate a failed durable-LSN read during the import by resetting
-                    // the LSN to unknown. get_durable_lsn() must then load it from disk
+                    write_applied_lsn(&mut adopted, 50).await?;
+                    adopted.partition_db().flush_memtables(true).await?;
+                    // Simulate a failed durable-LSN read by resetting the LSN to unknown.
+                    // get_durable_lsn() must then load it from disk
                     // (50), not from newer unflushed writes (60), and update the existing
                     // watch instead of creating a new one.
                     let watch = adopted.get_durable_lsn().await?;
