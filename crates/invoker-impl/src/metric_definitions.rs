@@ -8,11 +8,13 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use metrics::{Unit, describe_counter, describe_histogram};
+use metrics::{Unit, describe_counter, describe_gauge, describe_histogram};
 
 pub const INVOKER_ENQUEUE: &str = "restate.invoker.enqueue.total";
 pub const INVOKER_INVOCATION_TASKS: &str = "restate.invoker.invocation_tasks.total";
 pub const INVOKER_TASK_DURATION: &str = "restate.invoker.task_duration.seconds";
+pub const INVOKER_INPUT_QUEUE_WAIT: &str = "restate.invoker.input_queue_wait.seconds";
+pub const INVOKER_INPUT_QUEUE_LENGTH: &str = "restate.invoker.input_queue.length";
 pub const INVOKER_EAGER_STATE_TRUNCATED: &str = "restate.invoker.eager_state_truncated.total";
 pub const INVOKER_EAGER_SUSPENSION: &str = "restate.invoker.eager_suspension.total";
 
@@ -46,6 +48,18 @@ pub(crate) fn describe_metrics() {
         INVOKER_TASK_DURATION,
         Unit::Seconds,
         "Time taken to complete an invoker task"
+    );
+
+    describe_histogram!(
+        INVOKER_INPUT_QUEUE_WAIT,
+        Unit::Seconds,
+        "Time from the partition processor sending a command to the invoker, such as starting an invocation or acknowledging a stored command, until the invoker handles it"
+    );
+
+    describe_gauge!(
+        INVOKER_INPUT_QUEUE_LENGTH,
+        Unit::Count,
+        "Commands from the partition processor waiting in the invoker's input queue"
     );
 
     describe_counter!(
