@@ -80,9 +80,8 @@ impl SchemaRegistryError {
                 _ => StatusCode::BAD_REQUEST,
             },
             SchemaRegistryErrorInner::UpdateDeployment { .. } => StatusCode::BAD_REQUEST,
-            SchemaRegistryErrorInner::Discovery(_) | SchemaRegistryErrorInner::Internal(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            SchemaRegistryErrorInner::Discovery { status_code, .. } => *status_code,
+            SchemaRegistryErrorInner::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
@@ -109,12 +108,13 @@ enum SchemaRegistryErrorInner {
         actual_deployment_type: &'static str,
         expected_deployment_type: &'static str,
     },
-    #[error("{0}")]
-    Discovery(
+    #[error("{error}")]
+    Discovery {
         #[source]
         #[code]
-        BoxedCodedError,
-    ),
+        error: BoxedCodedError,
+        status_code: StatusCode,
+    },
     #[error("internal error: {0}")]
     #[code(unknown)]
     Internal(String),
@@ -352,8 +352,10 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry: Telemetry
             .discovery_client
             .discover(discovery_request)
             .await
-            .map_err(|e| e.into_boxed())
-            .map_err(SchemaRegistryErrorInner::Discovery)
+            .map_err(|e| SchemaRegistryErrorInner::Discovery {
+                status_code: Discovery::status_code(&e),
+                error: e.into_boxed(),
+            })
             .map_err(SchemaRegistryError::from)?;
 
         let sdk_version = discovery_response.sdk_version.clone();
@@ -556,8 +558,10 @@ impl<Metadata: MetadataService, Discovery: DiscoveryClient, Telemetry>
             .discovery_client
             .discover(discovery_request)
             .await
-            .map_err(|e| e.into_boxed())
-            .map_err(SchemaRegistryErrorInner::Discovery)
+            .map_err(|e| SchemaRegistryErrorInner::Discovery {
+                status_code: Discovery::status_code(&e),
+                error: e.into_boxed(),
+            })
             .map_err(SchemaRegistryError::from)?;
 
         let update_deployment_request = updater::UpdateDeploymentRequest {

@@ -201,6 +201,27 @@ impl ServiceDiscovery {
 impl DiscoveryClient for ServiceDiscovery {
     type Error = DiscoveryError;
 
+    fn status_code(err: &Self::Error) -> StatusCode {
+        match err {
+            DiscoveryError::BadResponse(_)
+            | DiscoveryError::Decode(_, _)
+            | DiscoveryError::UnsupportedServiceProtocol { .. }
+            | DiscoveryError::BidirectionalNotSupported => StatusCode::BAD_REQUEST,
+            DiscoveryError::Client(ServiceClientError::Http(error))
+                if matches!(
+                    error.source,
+                    restate_service_client::HttpError::PossibleHTTP11Only
+                ) =>
+            {
+                StatusCode::BAD_REQUEST
+            }
+            DiscoveryError::NotFound(_, _)
+            | DiscoveryError::BadStatusCode(_, _, _)
+            | DiscoveryError::Client(_)
+            | DiscoveryError::BodyError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
     async fn discover(
         &self,
         DiscoveryRequest {
@@ -520,12 +541,14 @@ mod tests {
         parse_service_discovery_protocol_version_from_content_type,
     };
     use googletest::prelude::*;
-    use http::{Uri, Version};
-    use restate_service_client::Endpoint;
+    use http::{HeaderMap, StatusCode, Uri, Version};
+    use restate_service_client::{Endpoint, ServiceClientError};
     use restate_types::endpoint_manifest;
+    use restate_types::schema::registry::DiscoveryClient;
     use restate_types::service_discovery::ServiceDiscoveryProtocolVersion;
     use restate_types::service_protocol::MAX_DISCOVERABLE_SERVICE_PROTOCOL_VERSION;
     use std::num::NonZeroU64;
+    use bytes::Bytes;
 
     #[test]
     fn fail_on_invalid_min_protocol_version_with_bad_response() {
@@ -660,6 +683,58 @@ mod tests {
         assert_eq!(
             parse_service_discovery_protocol_version_from_content_type("foobar"),
             None
+        );
+    }
+
+    #[test]
+    fn discovery_error_status_codes() {
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::BadResponse("bad".into())),
+            StatusCode::BAD_REQUEST
+        );
+        let decode_err = serde_json::from_slice::<serde_json::Value>(b"{").unwrap_err();
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::Decode(
+                decode_err,
+                Bytes::from_static(b"{")
+            )),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::UnsupportedServiceProtocol {
+                min_version: 8,
+                max_version: 8,
+            }),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::BidirectionalNotSupported),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::Client(ServiceClientError::Http(
+                Box::new(restate_service_client::HttpCallError {
+                    uri: Uri::from_static("http://127.0.0.1:8080"),
+                    source: restate_service_client::HttpError::PossibleHTTP11Only,
+                })
+            ))),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::NotFound(HeaderMap::new(), "".into())),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::BadStatusCode(
+                StatusCode::BAD_GATEWAY,
+                HeaderMap::new(),
+                "".into()
+            )),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            ServiceDiscovery::status_code(&DiscoveryError::BodyError("eof".into())),
+            StatusCode::INTERNAL_SERVER_ERROR
         );
     }
 }
