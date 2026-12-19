@@ -183,7 +183,7 @@ pub(crate) enum InvokerError {
         retry_after: Option<Duration>,
     },
     #[error("{0}")]
-    #[code(restate_errors::RT0001)]
+    #[code(restate_errors::RT0026)]
     OutOfMemory(InvocationMemoryExhausted),
     #[error("maximum awaited future depth limit of {limit} has been reached.")]
     #[code(restate_errors::RT0025)]
