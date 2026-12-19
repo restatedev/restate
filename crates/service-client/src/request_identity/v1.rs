@@ -98,14 +98,14 @@ pub struct Signer<'key, 'aud> {
 /// where the relative part starts. `target` closes that gap for HTTP deployments.
 #[derive(Serialize)]
 pub(crate) struct Claims<'aud> {
-    aud: &'aud str,
-    exp: u64,
-    iat: u64,
-    nbf: u64,
+    pub(super) aud: &'aud str,
+    pub(super) exp: u64,
+    pub(super) iat: u64,
+    pub(super) nbf: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sub: Option<&'aud str>,
+    pub(super) sub: Option<&'aud str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    target: Option<RequestTarget<'aud>>,
+    pub(super) target: Option<RequestTarget<'aud>>,
 }
 
 /// The `target` claim: the request exactly as restate-server sends it.

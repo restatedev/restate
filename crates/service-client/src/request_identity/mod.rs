@@ -13,6 +13,7 @@ use hyper::header::HeaderName;
 use hyper::HeaderMap;
 
 pub(crate) mod v1;
+pub(crate) mod v2;
 
 const SCHEME_HEADER: HeaderName = HeaderName::from_static("x-restate-signature-scheme");
 

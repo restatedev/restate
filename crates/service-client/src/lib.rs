@@ -76,6 +76,7 @@ struct ServiceClientInner {
     lambda: LambdaClient,
     // this can be changed to re-read periodically if necessary
     request_identity_key: Arc<ArcSwapOption<request_identity::v1::SigningKey>>,
+    request_identity_ml_dsa_key: Option<request_identity::v2::SigningKey>,
     additional_request_headers: HashMap<HeaderName, HeaderValue>,
 }
 
@@ -84,6 +85,7 @@ impl ServiceClient {
         http: HttpClient,
         lambda: LambdaClient,
         request_identity_key: Arc<ArcSwapOption<request_identity::v1::SigningKey>>,
+        request_identity_ml_dsa_key: Option<request_identity::v2::SigningKey>,
         additional_request_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Self {
         Self {
@@ -91,6 +93,7 @@ impl ServiceClient {
                 http,
                 lambda,
                 request_identity_key,
+                request_identity_ml_dsa_key,
                 additional_request_headers,
             }),
         }
@@ -112,6 +115,16 @@ impl ServiceClient {
         } else {
             Arc::new(ArcSwapOption::empty())
         };
+        let request_identity_ml_dsa_key = options
+            .request_identity_ml_dsa_private_key_pem_file
+            .clone()
+            .map(|path| {
+                request_identity::v2::SigningKey::from_pem_file(
+                    path,
+                    options.request_identity_expiration().to_std(),
+                )
+            })
+            .transpose()?;
 
         Ok(Self::new(
             HttpClient::from_options(&options.http),
@@ -121,6 +134,7 @@ impl ServiceClient {
                 assume_role_cache_mode,
             ),
             request_identity_key,
+            request_identity_ml_dsa_key,
             options
                 .additional_request_headers
                 .clone()
@@ -134,6 +148,8 @@ impl ServiceClient {
 pub enum BuildError {
     #[error("Failed to read request identity private key: {0}")]
     SigningPrivateKeyReadError(#[from] request_identity::v1::SigningPrivateKeyReadError),
+    #[error("Failed to read request identity ML-DSA-65 private key: {0}")]
+    MlDsaSigningPrivateKeyReadError(#[from] request_identity::v2::SigningPrivateKeyReadError),
 }
 
 impl ServiceClient {
@@ -178,10 +194,26 @@ impl ServiceClient {
         } else {
             None // will use null signing scheme
         };
+        // Added after the v1 token, which then keeps the signature scheme at v1
+        let ml_dsa_signer = self.inner.request_identity_ml_dsa_key.as_ref().map(|key| {
+            request_identity::v2::Signer::new(
+                parts.path.path(),
+                Some(request_identity::v1::RequestTarget::new(
+                    parts.method.as_str(),
+                    http_path_and_query.as_ref().unwrap_or(&parts.path).as_str(),
+                )),
+                parts.request_identity_sub_field.as_deref(),
+                key,
+            )
+        });
 
-        parts.headers = match signer.insert_identity(parts.headers) {
+        parts.headers = match signer
+            .insert_identity(parts.headers)
+            .map_err(ServiceClientError::from)
+            .and_then(|headers| Ok(ml_dsa_signer.insert_identity(headers)?))
+        {
             Ok(headers) => headers,
-            Err(err) => return future::ready(Err(err.into())).right_future(),
+            Err(err) => return future::ready(Err(err)).right_future(),
         };
 
         parts.headers.extend(
@@ -278,6 +310,8 @@ pub enum ServiceClientError {
     GcpAuth(Box<GcpAuthCallError>),
     #[error(transparent)]
     IdentityV1(#[from] <request_identity::v1::Signer<'static, 'static> as SignRequest>::Error),
+    #[error(transparent)]
+    IdentityV2(#[from] request_identity::v2::SignError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -321,6 +355,7 @@ impl ServiceClientError {
                 }
             }
             ServiceClientError::IdentityV1(_) => false, // this really should never happen
+            ServiceClientError::IdentityV2(_) => false, // nor should this
         }
     }
 }
