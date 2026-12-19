@@ -1259,6 +1259,9 @@ impl State {
 // -- How to configure partition-db column families? --
 
 pub struct RocksConfigurator<T> {
+    /// The node directory lock, held until every database opened with this configurator
+    /// has closed. `None` when the caller holds the lock itself, and in tests.
+    layout_lock: Option<Arc<std::fs::File>>,
     memory_budget: Arc<MemoryBudget>,
     durable_lsn_notifications: Arc<DurableLsnSenders>,
     use_multi_db_layout: bool,
@@ -1270,6 +1273,7 @@ pub struct RocksConfigurator<T> {
 impl<T> Clone for RocksConfigurator<T> {
     fn clone(&self) -> Self {
         Self {
+            layout_lock: self.layout_lock.clone(),
             memory_budget: self.memory_budget.clone(),
             durable_lsn_notifications: self.durable_lsn_notifications.clone(),
             use_multi_db_layout: self.use_multi_db_layout,
@@ -1287,12 +1291,19 @@ impl<T> RocksConfigurator<T> {
         compaction: RocksDbCompaction,
     ) -> Self {
         Self {
+            layout_lock: None,
             memory_budget,
             durable_lsn_notifications: notifications.clone(),
             use_multi_db_layout,
             compaction,
             _marker: PhantomData,
         }
+    }
+
+    /// Keeps `lock` held until every database opened with this configurator has closed.
+    pub(crate) fn with_layout_lock(mut self, lock: Option<Arc<std::fs::File>>) -> Self {
+        self.layout_lock = lock;
+        self
     }
 }
 

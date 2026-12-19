@@ -34,6 +34,61 @@ use crate::{
 const DEADLINE: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn shutdown_drains_unowned_lifecycle_work_after_its_waiter_is_dropped() -> anyhow::Result<()>
+{
+    struct Captured(Arc<AtomicBool>);
+    impl Drop for Captured {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let task_center = TaskCenterBuilder::default()
+        .default_runtime_handle(tokio::runtime::Handle::current())
+        .build()?
+        .into_handle();
+    let global = task_center.run_sync(RocksDbManager::init);
+    for queued in [true, false] {
+        let manager = owned_manager(global);
+        let paused_pool = if queued {
+            Some(pause_lifecycle(&manager).await)
+        } else {
+            None
+        };
+        let released = Arc::new(AtomicBool::new(false));
+        let captured = Captured(released.clone());
+        let (started, reached) = oneshot::channel();
+        let (resume, paused) = mpsc::channel::<()>();
+        let result = manager.spawn_lifecycle("startup-conversion", move || {
+            let _captured = captured;
+            let _ = started.send(());
+            let _ = paused.recv();
+        })?;
+        if !queued {
+            timeout(DEADLINE, reached).await??;
+        }
+        drop(result);
+        let mut shutdown = Box::pin(manager.shutdown());
+        assert!(
+            shutdown
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(!released.load(Ordering::Acquire));
+        assert!(matches!(
+            manager.spawn_lifecycle("too-late", || ()),
+            Err(RocksError::Shutdown(_))
+        ));
+        drop((paused_pool, resume));
+        timeout(DEADLINE, shutdown).await?;
+        assert!(released.load(Ordering::Acquire));
+    }
+    global.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn child_gates_are_sealed_and_drained_with_the_database() -> anyhow::Result<()> {
     let task_center = TaskCenterBuilder::default()
         .default_runtime_handle(tokio::runtime::Handle::current())

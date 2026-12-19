@@ -8679,6 +8679,7 @@ dependencies = [
  "restate-limiter",
  "restate-memory",
  "restate-object-store-util",
+ "restate-partition-store",
  "restate-platform",
  "restate-rocksdb",
  "restate-service-protocol-v4",
