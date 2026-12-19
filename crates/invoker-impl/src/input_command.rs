@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use restate_errors::NotRunningError;
 use restate_types::LimitKey;
@@ -67,9 +68,27 @@ pub(crate) enum InputCommand {
 
 // -- Handles implementations. This is just glue code between the Input<Command> and the interfaces
 
+/// An [`InputCommand`] with the time it was sent to the invoker.
+#[derive(Debug)]
+pub(crate) struct TimedInputCommand {
+    pub(super) sent_at: Instant,
+    pub(super) command: InputCommand,
+}
+
 #[derive(Debug, Clone)]
 pub struct InvokerHandle {
-    pub(super) input: mpsc::UnboundedSender<InputCommand>,
+    pub(super) input: mpsc::UnboundedSender<TimedInputCommand>,
+}
+
+impl InvokerHandle {
+    fn send(&self, command: InputCommand) -> Result<(), NotRunningError> {
+        self.input
+            .send(TimedInputCommand {
+                sent_at: Instant::now(),
+                command,
+            })
+            .map_err(|_| NotRunningError)
+    }
 }
 
 impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
@@ -83,17 +102,15 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
         limit_key: LimitKey<ReString>,
         idempotency_key: Option<ReString>,
     ) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::VQInvoke(Box::new(VQueueInvokeCommand {
-                qid,
-                permit,
-                invocation_id,
-                fencing_token,
-                invocation_target,
-                limit_key,
-                idempotency_key,
-            })))
-            .map_err(|_| NotRunningError)
+        self.send(InputCommand::VQInvoke(Box::new(VQueueInvokeCommand {
+            qid,
+            permit,
+            invocation_id,
+            fencing_token,
+            invocation_target,
+            limit_key,
+            idempotency_key,
+        })))
     }
 
     fn notify_notification(
@@ -102,13 +119,11 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
         entry_index: EntryIndex,
         notification_id: NotificationId,
     ) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::Notification {
-                invocation_id,
-                entry_index,
-                notification_id,
-            })
-            .map_err(|_| NotRunningError)
+        self.send(InputCommand::Notification {
+            invocation_id,
+            entry_index,
+            notification_id,
+        })
     }
 
     fn notify_stored_command_ack(
@@ -116,39 +131,29 @@ impl restate_worker_api::invoker::InvokerHandle for InvokerHandle {
         invocation_id: InvocationId,
         command_index: CommandIndex,
     ) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::StoredCommandAck {
-                invocation_id,
-                command_index,
-            })
-            .map_err(|_| NotRunningError)
+        self.send(InputCommand::StoredCommandAck {
+            invocation_id,
+            command_index,
+        })
     }
 
     fn abort_all(&mut self) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::AbortAll)
-            .map_err(|_| NotRunningError)
+        self.send(InputCommand::AbortAll)
     }
 
     fn abort_invocation(&mut self, invocation_id: InvocationId) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::Abort { invocation_id })
-            .map_err(|_| NotRunningError)
+        self.send(InputCommand::Abort { invocation_id })
     }
 
     fn pause_invocation(&mut self, invocation_id: InvocationId) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::Pause { invocation_id })
-            .map_err(|_| NotRunningError)
+        self.send(InputCommand::Pause { invocation_id })
     }
 
     fn check_suspension_demand(
         &mut self,
         resource: SuspensionResource,
     ) -> Result<(), NotRunningError> {
-        self.input
-            .send(InputCommand::CheckSuspensionDemand(resource))
-            .map_err(|_| NotRunningError)
+        self.send(InputCommand::CheckSuspensionDemand(resource))
     }
 }
 

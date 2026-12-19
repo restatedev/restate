@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{cmp, panic};
 
 use futures::StreamExt;
-use metrics::counter;
+use metrics::{Gauge, Histogram, counter, gauge, histogram};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_util::time::DelayQueue;
@@ -68,7 +68,7 @@ use restate_worker_api::invoker::{
 use crate::error::InvocationMemoryExhausted;
 use crate::error::InvokerError;
 use crate::error::SdkInvocationErrorV2;
-use crate::input_command::InputCommand;
+use crate::input_command::{InputCommand, TimedInputCommand};
 use crate::invocation_state_machine::InvocationStateMachine;
 use crate::invocation_state_machine::OnTaskError;
 use crate::invocation_task::InvocationTask;
@@ -76,8 +76,8 @@ use crate::invocation_task::{InvocationTaskOutput, InvocationTaskOutputInner};
 use crate::metric_definitions::{
     EAGER_SUSPENSION_INVOCATION_AWAITING, EAGER_SUSPENSION_PREVIOUS_FAILED,
     EAGER_SUSPENSION_QUEUE_BLOCKED, INVOKER_EAGER_SUSPENSION, INVOKER_ENQUEUE,
-    INVOKER_INVOCATION_TASKS, TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED,
-    TASK_OP_SUSPENDED,
+    INVOKER_INPUT_QUEUE_LENGTH, INVOKER_INPUT_QUEUE_WAIT, INVOKER_INVOCATION_TASKS,
+    TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED, TASK_OP_SUSPENDED,
 };
 use crate::status_store::InvocationStatusStore;
 
@@ -254,7 +254,7 @@ impl From<InvokerId> for u16 {
 // -- Service implementation
 pub struct Service<StorageReader, Schemas> {
     // Used for constructing the invoker sender and status reader
-    input_tx: mpsc::UnboundedSender<InputCommand>,
+    input_tx: mpsc::UnboundedSender<TimedInputCommand>,
     status_tx: mpsc::UnboundedSender<
         restate_futures_util::command::Command<KeyRange, Vec<InvocationStatusReport>>,
     >,
@@ -299,6 +299,14 @@ impl<StorageReader, Schemas> Service<StorageReader, Schemas> {
             status_tx,
             inner: ServiceInner {
                 input_rx,
+                input_queue_wait: histogram!(
+                    INVOKER_INPUT_QUEUE_WAIT,
+                    "partition_id" => invoker_id_label.clone()
+                ),
+                input_queue_length: gauge!(
+                    INVOKER_INPUT_QUEUE_LENGTH,
+                    "partition_id" => invoker_id_label.clone()
+                ),
                 status_rx,
                 task_outputs: Default::default(),
                 invocation_task_runner: DefaultInvocationTaskRunner {
@@ -402,7 +410,9 @@ where
 }
 
 struct ServiceInner<InvocationTaskRunner, Schemas, StorageReader> {
-    input_rx: mpsc::UnboundedReceiver<InputCommand>,
+    input_rx: mpsc::UnboundedReceiver<TimedInputCommand>,
+    input_queue_wait: Histogram,
+    input_queue_length: Gauge,
     status_rx: mpsc::UnboundedReceiver<
         restate_futures_util::command::Command<KeyRange, Vec<InvocationStatusReport>>,
     >,
@@ -433,6 +443,7 @@ where
 {
     // Returns true if we should execute another step, false if we should stop executing steps
     async fn step(&mut self, options: &InvokerOptions) {
+        self.input_queue_length.set(self.input_rx.len() as f64);
         tokio::select! {
             Some(cmd) = self.status_rx.recv() => {
                 let keys = *cmd.payload();
@@ -444,8 +455,9 @@ where
                 let _ = cmd.reply(statuses);
             },
 
-            Some(input_message) = self.input_rx.recv() => {
-                match input_message {
+            Some(TimedInputCommand { sent_at, command }) = self.input_rx.recv() => {
+                self.input_queue_wait.record(sent_at.elapsed());
+                match command {
                     InputCommand::VQInvoke(command) => {
                         counter!(
                             INVOKER_ENQUEUE,
@@ -1868,7 +1880,7 @@ mod tests {
             schemas: Schemas,
             storage_reader: IR,
         ) -> (
-            mpsc::UnboundedSender<InputCommand>,
+            mpsc::UnboundedSender<TimedInputCommand>,
             mpsc::UnboundedSender<
                 restate_futures_util::command::Command<KeyRange, Vec<InvocationStatusReport>>,
             >,
@@ -1881,6 +1893,8 @@ mod tests {
 
             let mut service_inner = Self {
                 input_rx,
+                input_queue_wait: Histogram::noop(),
+                input_queue_length: Gauge::noop(),
                 status_rx,
                 task_outputs: Default::default(),
                 invocation_task_runner,
