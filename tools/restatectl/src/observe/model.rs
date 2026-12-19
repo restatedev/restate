@@ -321,7 +321,7 @@ pub enum PartitionHealth {
     Healthy,
     /// healthy, while its replica set changes
     Reconfiguring,
-    /// led, with replicas missing or not running normally
+    /// led, with replicas missing, reporting stale status or not running normally
     Degraded,
     /// without an active leader, or with a log that can't take appends
     Unavailable,
@@ -417,6 +417,13 @@ pub struct ReplicaView {
 }
 
 impl ReplicaView {
+    /// Age of a stale report, relative to the sample even when reading a saved snapshot.
+    pub(super) fn stale_report_age_secs(&self, captured_at: DateTime<Utc>) -> Option<i64> {
+        const STALE_REPORT_SECS: i64 = 30;
+        let age = (captured_at - self.updated_at?).num_seconds();
+        (age > STALE_REPORT_SECS).then_some(age)
+    }
+
     /// Runs normally: leads or follows, active, in the newest epoch. How far it is behind the
     /// log tail doesn't count: lag comes and goes with load and has no threshold that fits
     /// every cluster.
@@ -812,7 +819,7 @@ impl ClusterView {
                 log_tail_lsn: None,
             };
             if has_cluster_state {
-                view.health = classify(&view, desired_copies);
+                view.health = classify(&view, desired_copies, captured_at);
             } else {
                 view.missing.clear();
             }
@@ -1186,7 +1193,11 @@ pub struct MetadataMembers {
     pub reported: bool,
 }
 
-fn classify(partition: &PartitionView, desired_copies: Option<u8>) -> PartitionHealth {
+fn classify(
+    partition: &PartitionView,
+    desired_copies: Option<u8>,
+    captured_at: DateTime<Utc>,
+) -> PartitionHealth {
     if !partition.is_led() {
         return PartitionHealth::Unavailable;
     }
@@ -1197,10 +1208,10 @@ fn classify(partition: &PartitionView, desired_copies: Option<u8>) -> PartitionH
     if under_replicated
         || !partition.missing.is_empty()
         || !partition.rival_leaders().is_empty()
-        || partition
-            .replicas
-            .iter()
-            .any(|r| partition.counts(r) && !r.is_healthy())
+        || partition.replicas.iter().any(|r| {
+            partition.counts(r)
+                && (!r.is_healthy() || r.stale_report_age_secs(captured_at).is_some())
+        })
     {
         return PartitionHealth::Degraded;
     }

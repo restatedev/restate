@@ -268,6 +268,38 @@ fn snapshot_of_a_cluster_that_lost_a_node() -> Snapshot {
 }
 
 #[test]
+fn stale_report_degrades_a_led_partition() {
+    for node in [1, 2] {
+        // leader and follower of partition 0
+        for (age, expected) in [
+            (None, PartitionHealth::Healthy),
+            (Some(30), PartitionHealth::Healthy),
+            (Some(31), PartitionHealth::Degraded),
+        ] {
+            let mut snapshot = snapshot_of_a_cluster_that_lost_a_node();
+            let sample = &mut snapshot.sample;
+            let nodes = &mut sample.cluster_state.as_mut().unwrap().nodes;
+            let Some(State::Alive(alive)) = nodes.get_mut(&node).unwrap().state.as_mut() else {
+                unreachable!()
+            };
+            alive.partitions.get_mut(&0).unwrap().updated_at = age.map(|seconds| {
+                std::time::SystemTime::from(sample.captured_at - chrono::Duration::seconds(seconds))
+                    .into()
+            });
+            let view = ClusterView::build(snapshot);
+            assert!(view.partitions[0].is_led());
+            assert_eq!(
+                analyze(&view)
+                    .iter()
+                    .any(|f| f.subject == Subject::Partition(0) && f.code == "stale-report"),
+                expected == PartitionHealth::Degraded
+            );
+            assert_eq!(view.partitions[0].health, expected);
+        }
+    }
+}
+
+#[test]
 fn health_of_a_cluster_that_lost_a_node() {
     let view = cluster_that_lost_a_node();
     let health: Vec<_> = view.partitions.iter().map(|p| p.health).collect();
