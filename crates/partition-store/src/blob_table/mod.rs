@@ -27,9 +27,11 @@ use crate::offloaded_reads::OffloadedRead;
 use crate::{PartitionStore, PartitionStoreTransaction, ReadSnapshot, StorageAccess, StorageRead};
 
 mod binding;
+mod collector;
 mod header;
 mod reader;
 pub use binding::{BlobBinding, BlobTable};
+pub(crate) use collector::BlobReleaseCollectorFactory;
 pub use header::*;
 pub use reader::{BlobCursor, BlobReader, WithBlobs};
 
