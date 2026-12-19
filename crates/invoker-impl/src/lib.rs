@@ -88,6 +88,10 @@ pub use input_command::InvokerHandle;
 use restate_types::LimitKey;
 use restate_util_string::ReString;
 
+/// The most task outputs the invoker handles in one step, once `select!` picks the task-output
+/// branch.
+const MAX_TASK_OUTPUTS_PER_STEP: usize = 16;
+
 /// Tags an [`Effect`] with the fencing token of the attempt that produced it (`ism.fencing_token`).
 ///
 /// The partition processor checks the token against its in-memory `fencing_tokens` map before
@@ -472,81 +476,16 @@ where
                     }
                 }
             },
-            invocation_task_msg = self.task_outputs.recv() => {
-                let InvocationTaskOutput {
-                    invocation_id,
-                    fencing_token,
-                    inner,
-                    received_at,
-                } = invocation_task_msg;
-                // Fence stale task output: if the invocation was aborted and restarted, the
-                // in-flight state machine has moved to a newer epoch. Output from the old task
-                // still queued in the output channel must be dropped so it neither mutates the new
-                // attempt's state machine nor gets emitted as an effect stamped with the new epoch.
-                if self.invocation_state_machine_manager.is_stale_fencing_token(&invocation_id, fencing_token) {
-                    trace!(restate.invocation.id = %invocation_id, "Dropping stale invoker task output from a previous attempt");
-                } else {
-                match inner {
-                    InvocationTaskOutputInner::PinnedDeployment(deployment_metadata, has_changed) => {
-                        self.handle_pinned_deployment(
-                            invocation_id,
-                            deployment_metadata,
-                            has_changed,
-                        )
-                    }
-                    InvocationTaskOutputInner::ServerHeaderReceived(x_restate_server_header) => {
-                        self.handle_server_header_received(
-                            invocation_id,
-                            x_restate_server_header
-                        )
-                    }
-                    InvocationTaskOutputInner::NewNotificationProposal { notification, requested_ack } => {
-                        self.handle_new_notification_proposal(
-                            invocation_id,
-                            notification,
-                            requested_ack,
-                            received_at,
-                        ).await
-                    },
-                    InvocationTaskOutputInner::AwaitingOn { unresolved_future, suspendable, .. } => {
-                        self.handle_awaiting_on(
-                            options,
-                            invocation_id,
-                            unresolved_future,
-                            suspendable,
-                        )
-                    },
-                    InvocationTaskOutputInner::Closed => {
-                        self.handle_invocation_task_closed(invocation_id, received_at).await
-                    },
-                    InvocationTaskOutputInner::Failed(e, returned_budget) => {
-                        let requested_eager_suspension = self
-                            .invocation_state_machine_manager
-                            .requested_eager_suspension(&invocation_id);
-                        self.handle_invocation_task_failed(invocation_id, e, returned_budget, received_at).await;
-                        if requested_eager_suspension {
-                            self.handle_failed_eager_suspension(options, &invocation_id);
-                        }
-                    },
-                    InvocationTaskOutputInner::NewCommand { command, command_index, requested_ack } => {
-                        self.handle_new_command(
-                            invocation_id,
-                            command_index,
-                            command,
-                            requested_ack,
-                            received_at,
-                        ).await
-                    }
-                    InvocationTaskOutputInner::SuspendedV2(future) => {
-                        self.handle_invocation_task_suspended_v2(invocation_id, future, received_at).await
-                    }
-                    InvocationTaskOutputInner::SuspendedV3(future) => {
-                        self.handle_invocation_task_suspended_v3(invocation_id, future, received_at).await
-                    }
-                    InvocationTaskOutputInner::ShouldYield { oom, budget } => {
-                        self.handle_invocation_task_should_yield(invocation_id, oom, budget, received_at).await
-                    }
-                };
+            output = self.task_outputs.recv() => {
+                self.handle_task_output(options, output).await;
+                // Drain more ready outputs in the same step, so that task outputs keep up with input
+                // commands even though `select!` picks the input branch more often when both are
+                // ready.
+                for _ in 1..MAX_TASK_OUTPUTS_PER_STEP {
+                    let Some(output) = self.task_outputs.try_recv() else {
+                        break;
+                    };
+                    self.handle_task_output(options, output).await;
                 }
             },
             () = self.invocation_state_machine_manager.eager_suspension_timer_fired() => {
@@ -573,6 +512,91 @@ where
         if self.last_retry_timer_compact.elapsed() >= Duration::from_secs(10) {
             self.retry_timers.compact();
             self.last_retry_timer_compact = Instant::now();
+        }
+    }
+
+    async fn handle_task_output(&mut self, options: &InvokerOptions, output: InvocationTaskOutput) {
+        let InvocationTaskOutput {
+            invocation_id,
+            fencing_token,
+            inner,
+            received_at,
+        } = output;
+        // Fence stale task output: if the invocation was aborted and restarted, the
+        // in-flight state machine has moved to a newer epoch. Output from the old task
+        // still queued in the output channel must be dropped so it neither mutates the new
+        // attempt's state machine nor gets emitted as an effect stamped with the new epoch.
+        if self
+            .invocation_state_machine_manager
+            .is_stale_fencing_token(&invocation_id, fencing_token)
+        {
+            trace!(restate.invocation.id = %invocation_id, "Dropping stale invoker task output from a previous attempt");
+            return;
+        }
+        match inner {
+            InvocationTaskOutputInner::PinnedDeployment(deployment_metadata, has_changed) => {
+                self.handle_pinned_deployment(invocation_id, deployment_metadata, has_changed)
+            }
+            InvocationTaskOutputInner::ServerHeaderReceived(x_restate_server_header) => {
+                self.handle_server_header_received(invocation_id, x_restate_server_header)
+            }
+            InvocationTaskOutputInner::NewNotificationProposal {
+                notification,
+                requested_ack,
+            } => {
+                self.handle_new_notification_proposal(
+                    invocation_id,
+                    notification,
+                    requested_ack,
+                    received_at,
+                )
+                .await
+            }
+            InvocationTaskOutputInner::AwaitingOn {
+                unresolved_future,
+                suspendable,
+                ..
+            } => self.handle_awaiting_on(options, invocation_id, unresolved_future, suspendable),
+            InvocationTaskOutputInner::Closed => {
+                self.handle_invocation_task_closed(invocation_id, received_at)
+                    .await
+            }
+            InvocationTaskOutputInner::Failed(e, returned_budget) => {
+                let requested_eager_suspension = self
+                    .invocation_state_machine_manager
+                    .requested_eager_suspension(&invocation_id);
+                self.handle_invocation_task_failed(invocation_id, e, returned_budget, received_at)
+                    .await;
+                if requested_eager_suspension {
+                    self.handle_failed_eager_suspension(options, &invocation_id);
+                }
+            }
+            InvocationTaskOutputInner::NewCommand {
+                command,
+                command_index,
+                requested_ack,
+            } => {
+                self.handle_new_command(
+                    invocation_id,
+                    command_index,
+                    command,
+                    requested_ack,
+                    received_at,
+                )
+                .await
+            }
+            InvocationTaskOutputInner::SuspendedV2(future) => {
+                self.handle_invocation_task_suspended_v2(invocation_id, future, received_at)
+                    .await
+            }
+            InvocationTaskOutputInner::SuspendedV3(future) => {
+                self.handle_invocation_task_suspended_v3(invocation_id, future, received_at)
+                    .await
+            }
+            InvocationTaskOutputInner::ShouldYield { oom, budget } => {
+                self.handle_invocation_task_should_yield(invocation_id, oom, budget, received_at)
+                    .await
+            }
         }
     }
 

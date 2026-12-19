@@ -87,11 +87,18 @@ impl<T: Weight> Receiver<T> {
         // Like tokio's channels, consume task budget so that draining many queued messages
         // yields to the other tasks on this thread.
         let coop = ready!(coop::poll_proceed(cx));
-        let Some(queue) = self.ready.queues.borrow_mut().pop_front() else {
+        let Some(message) = self.try_recv() else {
             register(&self.ready.waker, cx.waker());
             return Poll::Pending;
         };
         coop.made_progress();
+        Poll::Ready(message)
+    }
+
+    /// Receives the next message if there is one, round-robin across the senders. Unlike
+    /// [`Self::recv`], doesn't consume task budget.
+    pub(crate) fn try_recv(&self) -> Option<T> {
+        let queue = self.ready.queues.borrow_mut().pop_front()?;
         let (message, remaining) = {
             let mut messages = queue.messages.borrow_mut();
             let message = messages.pop_front().expect("ready queues aren't empty");
@@ -112,7 +119,7 @@ impl<T: Weight> Receiver<T> {
         if let Some(waker) = waker {
             waker.wake();
         }
-        Poll::Ready(message)
+        Some(message)
     }
 
     /// Receives the next message, round-robin across the senders. Cancel safe.
