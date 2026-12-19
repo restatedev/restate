@@ -89,7 +89,7 @@ use restate_util_string::ReString;
 
 /// The most task outputs the invoker handles in one step, once `select!` picks the task-output
 /// branch.
-const MAX_TASK_OUTPUTS_PER_STEP: usize = 32;
+const MAX_TASK_OUTPUTS_PER_STEP: usize = 16;
 
 /// Tags an [`Effect`] with the fencing token of the attempt that produced it (`ism.fencing_token`).
 ///
