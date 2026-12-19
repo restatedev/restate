@@ -246,10 +246,10 @@ pub fn sys_inbox_table_docs() -> TableDocs {
     };
     TableDocs {
         name: "sys_inbox",
-        description:
-            "Invocations queued for a Virtual Object or Workflow key. Only one invocation \
-                      runs at a time per key; the others wait here, ordered by `sequence_number`."
-                .to_owned(),
+        description: "Deprecated: the legacy inbox, empty since v1.8.0. Invocations queued for a \
+                      Virtual Object or Workflow key are in `sys_vqueues` with \
+                      `stage = 'inbox'`, counted per vqueue by `num_inbox` in `sys_vqueue_meta`."
+            .to_owned(),
         columns: vec![
             column(
                 "partition_key",

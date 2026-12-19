@@ -32,7 +32,7 @@ pub static SQL_TABLES: &[SqlTableDoc] = &[
         SqlColumnDoc { name: "max_service_protocol_version", ty: "UInt32", description: "Maximum supported protocol version." },
         SqlColumnDoc { name: "services", ty: "Utf8 List", description: "List of service names registered by this deployment." },
     ] },
-    SqlTableDoc { name: "sys_inbox", description: "Invocations queued for a Virtual Object or Workflow key. Only one invocation runs at a time per key; the others wait here, ordered by `sequence_number`.", columns: &[
+    SqlTableDoc { name: "sys_inbox", description: "Deprecated: the legacy inbox, empty since v1.8.0. Invocations queued for a Virtual Object or Workflow key are in `sys_vqueues` with `stage = 'inbox'`, counted per vqueue by `num_inbox` in `sys_vqueue_meta`.", columns: &[
         SqlColumnDoc { name: "partition_key", ty: "UInt64", description: "Internal column that is used for partitioning the services invocations. Can be ignored." },
         SqlColumnDoc { name: "service_name", ty: "Utf8", description: "The name of the invoked virtual object/workflow." },
         SqlColumnDoc { name: "service_key", ty: "Utf8", description: "The key of the virtual object/workflow." },
