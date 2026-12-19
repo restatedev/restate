@@ -296,12 +296,19 @@ impl<S: VQueueStore> DRRScheduler<S> {
                         continue;
                     };
 
+                    counter!(VQUEUE_ENQUEUE).increment(1);
+
+                    // A paused vqueue is dormant, but its inbox may still hold entries from
+                    // before the pause. Starting it from this entry alone would let it run
+                    // ahead of them. Resuming loads the whole inbox from storage.
+                    if slot.meta().queue_is_paused() && !self.q.contains_key(event.queue) {
+                        continue;
+                    }
+
                     let qstate = self.q.entry(event.queue).unwrap().or_insert_with(|| {
                         trace!("VQueue {} is added to the scheduler", slot.vqueue_id());
                         VQueueState::new_empty()
                     });
-
-                    counter!(VQUEUE_ENQUEUE).increment(1);
 
                     if let Some(permit_builder) = qstate.notify_enqueued(key, value) {
                         // The newly enqueued item became the head of the queue.
@@ -982,6 +989,66 @@ mod tests {
             poll_scheduler(Pin::new(&mut scheduler), cache.view()),
             Poll::Ready(Ok(decision)) if decision.num_run() == 1
         ));
+    }
+
+    #[restate_core::test]
+    async fn enqueue_into_paused_queue_waits_for_resume() {
+        let mut rocksdb = storage_test_environment().await;
+        let mut cache = VQueuesMetaCache::new_empty(TEST_VQUEUES_CAPACITY);
+        let qid = test_qid(2_030);
+
+        let mut txn = rocksdb.transaction();
+        let first = enqueue_entry(&mut txn, &mut cache, &qid, 1, 0, None).await;
+        txn.commit().await.unwrap();
+        drop(txn);
+
+        let mut scheduler = create_scheduler(rocksdb.partition_db(), &cache).await;
+        let handle = cache.view().handle_for(&qid).unwrap();
+
+        let mut events = Vec::new();
+        let mut txn = rocksdb.transaction();
+        VQueue::get(&qid, &mut txn, &mut cache, Some(&mut events))
+            .await
+            .unwrap()
+            .unwrap()
+            .pause_queue(UniqueTimestamp::try_from(1_200u64).unwrap());
+        txn.commit().await.unwrap();
+        drop(txn);
+        for event in events.drain(..) {
+            scheduler.on_inbox_event(cache.view(), event);
+        }
+        assert!(!scheduler.contains_vqueue(handle));
+
+        // The entry enqueued during the pause must neither run nor overtake the
+        // entry that was already waiting.
+        let mut txn = rocksdb.transaction();
+        let second = enqueue_entry(&mut txn, &mut cache, &qid, 2, 1, Some(&mut events)).await;
+        txn.commit().await.unwrap();
+        drop(txn);
+        for event in events.drain(..) {
+            scheduler.on_inbox_event(cache.view(), event);
+        }
+        assert!(matches!(
+            poll_scheduler(Pin::new(&mut scheduler), cache.view()),
+            Poll::Pending
+        ));
+
+        let mut txn = rocksdb.transaction();
+        VQueue::get(&qid, &mut txn, &mut cache, Some(&mut events))
+            .await
+            .unwrap()
+            .unwrap()
+            .resume_queue(UniqueTimestamp::try_from(1_300u64).unwrap());
+        txn.commit().await.unwrap();
+        drop(txn);
+        for event in events {
+            scheduler.on_inbox_event(cache.view(), event);
+        }
+        let Poll::Ready(Ok(decision)) = poll_scheduler(Pin::new(&mut scheduler), cache.view())
+        else {
+            panic!("expected a run decision");
+        };
+        assert_eq!(run_keys(&decision), vec![first, second]);
     }
 
     #[restate_core::test]
