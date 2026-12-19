@@ -42,7 +42,7 @@ use super::widgets::{
     partitions_table, replicas_table, show_node_cards,
 };
 use crate::connection::ConnectionInfo;
-use crate::observe::migrations::{DefinitionGroup, JobGroup, JobState};
+use crate::observe::migrations::{DefinitionGroup, JobGroup, JobState, Rates};
 use crate::observe::sql;
 use crate::observe::{
     ClusterView, Finding, LocatedAddress, LogPlacement, LogView, NodeView, PartitionHealth,
@@ -623,6 +623,8 @@ struct App {
     updated_at: Option<Instant>,
     error: Option<(Instant, String)>,
     history: History,
+    /// the rows the migration jobs walked at each update, for their rates
+    rates: Rates,
     selected_partition: Option<u32>,
     selected_log: Option<u32>,
     selected_node: Option<PlainNodeId>,
@@ -682,6 +684,7 @@ impl App {
             updated_at: None,
             error: None,
             history: History::default(),
+            rates: Rates::default(),
             selected_partition: None,
             selected_log: None,
             selected_node: None,
@@ -720,8 +723,12 @@ impl App {
 
     fn update_at(&mut self, update: Update, at: Instant) {
         match update {
-            Ok((view, findings)) => {
+            Ok((mut view, findings)) => {
                 self.history.record(&view, at);
+                if let Some(migrations) = &mut view.migrations {
+                    self.rates.record(migrations, view.captured_at);
+                    migrations.estimate(view.captured_at, Some(&self.rates));
+                }
                 self.view = Some(view);
                 self.findings = findings;
                 self.updated_at = Some(at);
@@ -1990,7 +1997,7 @@ impl App {
         let block = panel(mig::jobs_title(&all));
         let inner = pad(block.inner(overall));
         frame.render_widget(block, overall);
-        let pct = mig::percent(all.percent());
+        let pct = mig::approx_percent(all.percent(), all.is_approximate());
         let mut line = mig::group_bar(&all, inner.width.saturating_sub(pct.len() as u16 + 2));
         line.spans.push(Span::raw("  "));
         line.spans
@@ -2006,7 +2013,10 @@ impl App {
                 theme::fg(GREEN),
             )),
             (None, Some((job, at))) => {
-                eta.push(Span::styled(mig::eta_text(Some(at), now), theme::bold()));
+                eta.push(Span::styled(
+                    mig::approx_eta(Some(at), now, all.is_approximate()),
+                    theme::bold(),
+                ));
                 eta.push(Span::styled(
                     format!(
                         "  last to finish: {} on partition {} {}",
@@ -2050,7 +2060,10 @@ impl App {
             nodes.push(Span::raw(" "));
             nodes.extend(mig::group_bar(&group, 12).spans);
             nodes.push(Span::styled(
-                format!(" {:<6}", mig::percent(group.percent())),
+                format!(
+                    " {:<6}",
+                    mig::approx_percent(group.percent(), group.is_approximate())
+                ),
                 theme::bold(),
             ));
         }
@@ -2113,7 +2126,7 @@ impl App {
         frame.render_widget(block, text_area);
         let label = |name: &str| Span::styled(format!("{name:<14}"), theme::muted());
         let mut text = Detail::new(pad(inner).width);
-        let pct = mig::percent(group.percent());
+        let pct = mig::approx_percent(group.percent(), group.is_approximate());
         let mut progress = mig::group_bar(group, 24);
         progress
             .spans
@@ -2141,7 +2154,7 @@ impl App {
                 label("eta"),
                 format!(
                     "{} · last: partition {} {}",
-                    mig::eta_text(Some(at), now),
+                    mig::approx_eta(Some(at), now, group.is_approximate()),
                     job.partition_id,
                     job.plain_node_id
                 ),
@@ -2735,7 +2748,10 @@ fn migrations_title(view: &ClusterView) -> Line<'static> {
                 Span::styled(format!(" {blocked}▲/{unfinished}"), theme::fg(AMBER))
             } else if unfinished > 0 {
                 Span::styled(
-                    format!(" {unfinished} {}", mig::percent(all.percent())),
+                    format!(
+                        " {unfinished} {}",
+                        mig::approx_percent(all.percent(), all.is_approximate())
+                    ),
                     theme::fg(BLUE),
                 )
             } else {
