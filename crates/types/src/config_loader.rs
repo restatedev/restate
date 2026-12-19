@@ -125,13 +125,17 @@ impl ConfigLoader {
             .merge(
                 Env::raw()
                     .only(&["HTTP_PROXY"])
-                    .map(|_| "http-proxy".into()),
+                    .map(|_| "worker.invoker.http-proxy".into()),
             )
-            .merge(Env::raw().only(&["NO_PROXY"]).map(|_| "no-proxy".into()))
+            .merge(
+                Env::raw()
+                    .only(&["NO_PROXY"])
+                    .map(|_| "worker.invoker.no-proxy".into()),
+            )
             .merge(
                 Env::raw()
                     .only(&["AWS_EXTERNAL_ID"])
-                    .map(|_| "aws-assume-role-external-id".into()),
+                    .map(|_| "worker.invoker.aws-assume-role-external-id".into()),
             )
             .merge(
                 Env::raw()
@@ -312,5 +316,43 @@ mod tests {
         wait_for_cluster_name("v2");
         install(dir.path(), "v3");
         wait_for_cluster_name("v3");
+    }
+}
+
+#[cfg(test)]
+mod env_override_tests {
+    use super::*;
+
+    // The proxy and AWS profile env vars are the documented way to override the service client
+    // options, which are only read from `worker.invoker` now. nextest runs each test in its own
+    // process, so mutating the environment here cannot affect other tests.
+    #[test]
+    fn proxy_and_aws_env_vars_land_on_worker_invoker() {
+        unsafe {
+            std::env::set_var("HTTP_PROXY", "http://proxy:3128");
+            std::env::set_var("NO_PROXY", "localhost");
+            std::env::set_var("AWS_EXTERNAL_ID", "external-id");
+        }
+
+        let config = ConfigLoaderBuilder::default()
+            .load_env(true)
+            .build()
+            .unwrap()
+            .load_once()
+            .unwrap();
+
+        let service_client = &config.worker.invoker.service_client;
+        assert_eq!(
+            service_client.http.http_proxy.as_deref(),
+            Some("http://proxy:3128")
+        );
+        assert!(matches!(
+            service_client.http.no_proxy,
+            Some(crate::config::NoProxy::CommaSeparated(ref v)) if v == "localhost"
+        ));
+        assert_eq!(
+            service_client.lambda.aws_assume_role_external_id.as_deref(),
+            Some("external-id")
+        );
     }
 }
