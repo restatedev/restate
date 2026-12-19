@@ -18,6 +18,9 @@ RUN just chef-prepare
 FROM --platform=$BUILDPLATFORM ghcr.io/restatedev/dev-tools:1.20.0 AS base
 COPY --from=planner /restate/recipe.json recipe.json
 COPY justfile justfile
+# Embeds the crate list in the binaries, so that SBOM scanners such as syft see the Rust dependencies.
+# Not in dev-tools yet; installed once per build platform, before RUSTC_WRAPPER is set.
+RUN cargo install --locked cargo-auditable@0.7.7
 
 # avoid sharing sccache port between multiplatform builds - they share a network but not a filesystem, so it won't work
 FROM base AS base-amd64
@@ -70,11 +73,11 @@ COPY . .
 FROM builder AS upload-false
 RUN --mount=type=cache,target=/var/cache/sccache \
     if [ "$BUILD_INDIVIDUALLY" = "true" ]; then \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restate-cli && \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restate-server && \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restatectl; \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restate-cli && \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restate-server && \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restatectl; \
     else \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restate-cli -p restate-server -p restatectl; \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restate-cli -p restate-server -p restatectl; \
     fi && \
     just notice-file && \
     case "$CARGO_PROFILE" in dev|test) profile_dir=debug ;; release|bench) profile_dir=release ;; *) profile_dir="$CARGO_PROFILE" ;; esac && \
@@ -91,11 +94,11 @@ RUN --mount=type=secret,id=parca --mount=type=cache,target=/var/cache/sccache \
     profile_env=$(printf '%s' "$CARGO_PROFILE" | tr '[:lower:]-' '[:upper:]_') && \
     export "CARGO_PROFILE_${profile_env}_DEBUG=true" && \
     if [ "$BUILD_INDIVIDUALLY" = "true" ]; then \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restate-cli && \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restate-server && \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restatectl; \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restate-cli && \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restate-server && \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restatectl; \
     else \
-    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" build --profile="$CARGO_PROFILE" -p restate-cli -p restate-server -p restatectl; \
+    just arch="$TARGETARCH" libc=gnu features="$RESTATE_FEATURES" auditable=true build --profile="$CARGO_PROFILE" -p restate-cli -p restate-server -p restatectl; \
     fi && \
     just notice-file && \
     case "$CARGO_PROFILE" in dev|test) profile_dir=debug ;; release|bench) profile_dir=release ;; *) profile_dir="$CARGO_PROFILE" ;; esac && \
