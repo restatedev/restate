@@ -54,6 +54,12 @@ pub const USAGE_LEADER_ACTION_COUNT: &str = "restate.usage.leader_action_count.t
 
 pub const USAGE_LEADER_JOURNAL_ENTRY_COUNT: &str = "restate.usage.leader_journal_entry_count.total";
 pub const USAGE_LEADER_JOURNAL_ENTRY_BYTES: &str = "restate.usage.leader_journal_entry_bytes.total";
+// contains `partition` label
+pub const USAGE_LEADER_PARTITION_JOURNAL_ENTRY_COUNT: &str =
+    "restate.usage.leader_partition_journal_entry_count.total";
+// contains `partition` label
+pub const USAGE_LEADER_PARTITION_JOURNAL_ENTRY_BYTES: &str =
+    "restate.usage.leader_partition_journal_entry_bytes.total";
 pub const USAGE_LEADER_QUANTIZED_ACTION_COUNT: &str =
     "restate.usage.leader_quantized_action_count.total";
 pub const USAGE_LEADER_HOT_KEY_COUNT: &str = "restate.usage.leader_hot_key_count.total";
@@ -164,6 +170,18 @@ pub(crate) fn describe_metrics() {
         USAGE_LEADER_JOURNAL_ENTRY_BYTES,
         Unit::Bytes,
         "Total number of bytes of journal entries processed by partition leaders"
+    );
+
+    describe_counter!(
+        USAGE_LEADER_PARTITION_JOURNAL_ENTRY_COUNT,
+        Unit::Count,
+        "Count of journal entries processed by the leader of each partition, of all entry types"
+    );
+
+    describe_counter!(
+        USAGE_LEADER_PARTITION_JOURNAL_ENTRY_BYTES,
+        Unit::Bytes,
+        "Total number of bytes of journal entries processed by the leader of each partition, of all entry types"
     );
 
     describe_counter!(
