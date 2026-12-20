@@ -32,6 +32,10 @@ pub enum ScopeCounter {
     Killed = 4,
     /// The entry was cancelled.
     Cancelled = 5,
+    /// A journal entry of the invocation was processed.
+    JournalEntries = 6,
+    /// The bytes of the invocation's processed journal entries.
+    JournalBytes = 7,
 }
 
 impl ScopeCounter {
@@ -61,6 +65,8 @@ pub struct ScopeCounts {
     pub failed: u64,
     pub killed: u64,
     pub cancelled: u64,
+    pub journal_entries: u64,
+    pub journal_bytes: u64,
 }
 
 impl ScopeCounts {
@@ -71,6 +77,8 @@ impl ScopeCounts {
             ScopeCounter::Failed => self.failed,
             ScopeCounter::Killed => self.killed,
             ScopeCounter::Cancelled => self.cancelled,
+            ScopeCounter::JournalEntries => self.journal_entries,
+            ScopeCounter::JournalBytes => self.journal_bytes,
         }
     }
 
@@ -81,6 +89,8 @@ impl ScopeCounts {
             ScopeCounter::Failed => &mut self.failed,
             ScopeCounter::Killed => &mut self.killed,
             ScopeCounter::Cancelled => &mut self.cancelled,
+            ScopeCounter::JournalEntries => &mut self.journal_entries,
+            ScopeCounter::JournalBytes => &mut self.journal_bytes,
         }
     }
 

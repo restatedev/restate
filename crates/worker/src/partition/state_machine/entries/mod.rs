@@ -191,16 +191,24 @@ where
             // We need this information to store the journal entry!
             let mut related_completion_ids = vec![];
 
+            let target = self
+                .invocation_status
+                .invocation_target()
+                .expect("An invocation with a journal must have a target");
             if let Some(leader) = ctx.leader.as_deref_mut() {
                 leader.record_journal_entry_usage(
                     self.invocation_id.partition_key(),
-                    self.invocation_status
-                        .invocation_target()
-                        .expect("An invocation with a journal must have a target"),
+                    target,
                     entry.ty().prometheus_label(),
                     entry.serialized_length(),
                 );
             }
+            ctx.count_scope_journal_entry(
+                self.invocation_id.partition_key(),
+                target,
+                self.invocation_status.entry_origin(),
+                entry.serialized_length(),
+            );
 
             // --- Process entry effect
             match entry.ty() {

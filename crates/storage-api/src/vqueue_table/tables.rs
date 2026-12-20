@@ -8,13 +8,13 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use restate_types::identifiers::BaseEntryId;
-use restate_types::vqueues::{CanonicalEntryId, Seq, Stage, VQueueId};
+use restate_types::identifiers::{BaseEntryId, PartitionKey};
+use restate_types::vqueues::{CanonicalEntryId, EntryTargetRef, Seq, Stage, VQueueId};
 
 use super::metadata::VQueueMeta;
 use super::{
-    EntryContext, EntryId, EntryKey, EntryKind, EntryStateRef, EntryStatusHeader, EntryValue,
-    ScopeCounter, StoredEntryRef,
+    EntryContext, EntryId, EntryKey, EntryKind, EntryOrigin, EntryStateRef, EntryStatusHeader,
+    EntryValue, ScopeCounter, StoredEntryRef,
 };
 use crate::Result;
 
@@ -129,6 +129,17 @@ pub trait WriteVQueueTable {
         context: &EntryContext<'_>,
         kind: EntryKind,
         counter: ScopeCounter,
+    );
+
+    /// Adds one journal entry of `bytes` bytes to the journal counters of a scoped invocation,
+    /// under its partition key, scope, limit key and target. An unscoped invocation is not
+    /// counted. This operation does not read storage.
+    fn count_scope_journal_entry(
+        &mut self,
+        partition_key: PartitionKey,
+        target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
+        bytes: u64,
     );
 }
 

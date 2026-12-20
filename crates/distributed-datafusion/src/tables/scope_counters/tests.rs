@@ -98,12 +98,26 @@ async fn scope_counters_match_v1() {
             tx.count_scope_entry(&context, kind, *counter);
         }
     }
+    for bytes in [100, 4096] {
+        tx.count_scope_journal_entry(
+            HashPartitioner::compute_partition_key("tenant-1"),
+            &EntryTargetRef::VirtualObject {
+                scope: Some("tenant-1"),
+                service: "Greeter",
+                key: "k",
+                handler: HandlerRef::UserHandler("greet"),
+            },
+            EntryOrigin::default(),
+            bytes,
+        );
+    }
     tx.commit().await.unwrap();
     drop(tx);
 
     let [old, new] = differential_sessions(&manager).await;
     let columns = "scope, l1, l2, service_name, handler, kind, num_admitted_total, \
-                   num_succeeded_total, num_failed_total, num_killed_total, num_cancelled_total";
+                   num_succeeded_total, num_failed_total, num_killed_total, num_cancelled_total, \
+                   num_journal_entries_total, journal_entry_bytes_total";
     for sql in [
         format!("SELECT {columns} FROM sys_scope_counters ORDER BY scope, l1, kind"),
         format!("SELECT {columns} FROM sys_scope_counters WHERE scope = 'tenant-1' ORDER BY l1"),
@@ -138,6 +152,8 @@ async fn scope_counters_match_v1() {
                 "0",
                 "0",
                 "1",
+                "0",
+                "0",
                 "0"
             ],
             [
@@ -151,7 +167,9 @@ async fn scope_counters_match_v1() {
                 "1",
                 "0",
                 "0",
-                "0"
+                "0",
+                "2",
+                "4196"
             ],
             [
                 "tenant-2",
@@ -163,6 +181,8 @@ async fn scope_counters_match_v1() {
                 "1",
                 "0",
                 "1",
+                "0",
+                "0",
                 "0",
                 "0"
             ],

@@ -17,8 +17,9 @@ use restate_util_string::ReString;
 use crate::{ShardingScheme, define_schema};
 
 define_schema! {
-    /// Counts of the scoped invocations and state mutations that entered the partitions and of
-    /// those that ended, by scope, limit key, service, handler and entry kind. Unscoped entries
+    /// Counts of the scoped invocations and state mutations that entered the partitions, of
+    /// those that ended, and of the invocations' journal entries and their bytes, by scope, limit
+    /// key, service, handler and entry kind. Unscoped entries
     /// are not counted. The counts never decrease: rates follow from the difference between two
     /// reads. Counting starts when a partition enables the `scope-counters` feature; entries that
     /// were already in the partition then end without having been counted as admitted. The scope
@@ -56,6 +57,13 @@ define_schema! {
             num_killed_total: u64 => DataType::UInt64,
             /// Entries that were cancelled.
             num_cancelled_total: u64 => DataType::UInt64,
+            /// Journal entries of the invocations, as counted in
+            /// `restate_usage_leader_journal_entry_count_total`, also while they are running.
+            /// Zero for state mutations.
+            num_journal_entries_total: u64 => DataType::UInt64,
+            /// Bytes of the invocations' journal entries, as counted in
+            /// `restate_usage_leader_journal_entry_bytes_total`.
+            journal_entry_bytes_total: u64 => DataType::UInt64,
         }
     }
 }

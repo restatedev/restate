@@ -85,14 +85,14 @@ use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::filters::ScanEntryIdFilter;
 use restate_storage_api::vqueue_table::metadata::{VQueueMeta, VQueueMetaRef};
 use restate_storage_api::vqueue_table::{
-    EntryChange, EntryContext, EntryKey, EntryStateRef, EntryStatusHeader, EntryValue,
+    EntryChange, EntryContext, EntryKey, EntryOrigin, EntryStateRef, EntryStatusHeader, EntryValue,
     ReadVQueueTable, ScanVQueueTable, ScopeCounter, Stage, StoredEntryRef, VQueueDisposition,
     WriteVQueueTable,
 };
 use restate_storage_api::vqueue_table::{RawStatusHeader, RawStatusHeaderRef};
 use restate_types::config::Configuration;
-use restate_types::identifiers::BaseEntryId;
-use restate_types::vqueues::{CanonicalEntryId, EntryId, EntryKind, Seq, VQueueId};
+use restate_types::identifiers::{BaseEntryId, PartitionKey};
+use restate_types::vqueues::{CanonicalEntryId, EntryId, EntryKind, EntryTargetRef, Seq, VQueueId};
 
 use self::entry::entry_status_header_from_raw;
 use self::inbox::InboxKeyRef;
@@ -295,6 +295,22 @@ impl WriteVQueueTable for PartitionStoreTransaction<'_> {
         counter: ScopeCounter,
     ) {
         crate::scope_counters_table::count(self, context, kind, counter);
+    }
+
+    fn count_scope_journal_entry(
+        &mut self,
+        partition_key: PartitionKey,
+        target: &EntryTargetRef<'_>,
+        origin: EntryOrigin<'_>,
+        bytes: u64,
+    ) {
+        crate::scope_counters_table::count_journal_entry(
+            self,
+            partition_key,
+            target,
+            origin,
+            bytes,
+        );
     }
 
     fn create_vqueue(&mut self, qid: &VQueueId, meta: &VQueueMeta) {

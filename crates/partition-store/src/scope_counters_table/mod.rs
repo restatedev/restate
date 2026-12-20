@@ -36,9 +36,12 @@ use smallvec::SmallVec;
 use tracing::error;
 
 use restate_storage_api::StorageError;
-use restate_storage_api::vqueue_table::{EntryContext, EntryKind, ScopeCounter, ScopeCounts};
+use restate_storage_api::vqueue_table::{
+    EntryContext, EntryKind, EntryOrigin, ScopeCounter, ScopeCounts,
+};
 use restate_types::ServiceName;
 use restate_types::identifiers::PartitionKey;
+use restate_types::vqueues::EntryTargetRef;
 use restate_util_string::ReString;
 
 use crate::TableKind::ScopeCounters;
@@ -118,13 +121,51 @@ pub(crate) fn count(
     kind: EntryKind,
     counter: ScopeCounter,
 ) {
-    let target = context.target;
+    add(
+        storage,
+        context.qid.partition_key(),
+        context.target,
+        context.origin,
+        kind,
+        &[(counter, 1)],
+    );
+}
+
+pub(crate) fn count_journal_entry(
+    storage: &mut PartitionStoreTransaction<'_>,
+    partition_key: PartitionKey,
+    target: &EntryTargetRef<'_>,
+    origin: EntryOrigin<'_>,
+    bytes: u64,
+) {
+    add(
+        storage,
+        partition_key,
+        target,
+        origin,
+        EntryKind::Invocation,
+        &[
+            (ScopeCounter::JournalEntries, 1),
+            (ScopeCounter::JournalBytes, bytes),
+        ],
+    );
+}
+
+/// Merges one operand that adds each count to its counter, if the target is scoped.
+fn add(
+    storage: &mut PartitionStoreTransaction<'_>,
+    partition_key: PartitionKey,
+    target: &EntryTargetRef<'_>,
+    origin: EntryOrigin<'_>,
+    kind: EntryKind,
+    counts: &[(ScopeCounter, u64)],
+) {
     let Some(scope) = target.scope() else {
         return;
     };
-    let limit_key = context.origin.limit_key;
+    let limit_key = origin.limit_key;
     let key = KeyRef {
-        partition_key: context.qid.partition_key(),
+        partition_key,
         scope,
         l1: limit_key.level1().map(|l1| l1.as_str()),
         l2: limit_key.level2().map(|l2| l2.as_str()),
@@ -137,10 +178,14 @@ pub(crate) fn count(
         key.serialize_to(buffer);
         buffer.split()
     };
-    let mut operand = [0; RECORD_LEN];
-    (&mut operand[..]).put_u8(counter as u8);
-    (&mut operand[1..]).put_u64(1);
-    storage.raw_merge_cf(KeyKind::ScopeCounters, key, operand);
+    let mut operand = [0; 2 * RECORD_LEN];
+    let mut writer = &mut operand[..];
+    for &(counter, count) in counts {
+        writer.put_u8(counter as u8);
+        writer.put_u64(count);
+    }
+    let len = counts.len() * RECORD_LEN;
+    storage.raw_merge_cf(KeyKind::ScopeCounters, key, &operand[..len]);
 }
 
 impl crate::PartitionStore {
@@ -156,7 +201,7 @@ impl crate::PartitionStore {
 const RECORD_LEN: usize = size_of::<u8>() + size_of::<u64>();
 
 /// The counts of a value, by tag, in increasing tag order.
-type Records = SmallVec<[(u8, u64); 5]>;
+type Records = SmallVec<[(u8, u64); 7]>;
 
 /// Decodes a value or an operand: whole records, any order, repeated tags.
 fn decode_records(mut bytes: &[u8], into: &mut Records) -> Result<()> {

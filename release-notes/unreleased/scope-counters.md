@@ -10,6 +10,8 @@ A new experimental `sys_scope_counters` table counts, for each scope, the invoca
 - It counts once more when it ends, by outcome. Purging it afterwards changes nothing.
 - Unscoped invocations are not counted.
 
+Two more columns count the invocations' journal entries and their bytes: `num_journal_entries_total` and `journal_entry_bytes_total`. They count the same entries as the `restate_usage_leader_journal_entry_count_total` and `restate_usage_leader_journal_entry_bytes_total` metrics, while invocations run, so a scope that sends a few large payloads shows up as well as one that runs many small steps.
+
 The counts never decrease. They are kept across restarts, leader changes and snapshots, and don't shrink when finished invocations are cleaned up, so an arrival or completion rate is the difference between two reads divided by the time between them:
 
 ```sql
@@ -20,7 +22,7 @@ FROM sys_scope_counters GROUP BY scope;
 
 ### Why This Matters
 
-`sys_scope_stats` shows how many entries of a scope are in each state right now. It can't tell how many arrived or completed over time: entries leave it when they are cleaned up. The counters answer "how fast is work arriving and finishing in this scope?" without adding scopes as metric labels.
+`sys_scope_stats` shows how many entries of a scope are in each state right now. It can't tell how many arrived or completed over time: entries leave it when they are cleaned up. The counters answer "how fast is work arriving and finishing in this scope, and how many journal entries and bytes is it writing?" without adding scopes as metric labels.
 
 ### Impact on Users
 

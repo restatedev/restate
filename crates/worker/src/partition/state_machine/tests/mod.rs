@@ -94,6 +94,8 @@ pub struct TestEnv {
     /// enabled, everything it stores went through vqueues or their migration.
     /// Enabling vqueues on stored invocations without migrating them isn't.
     migrated: bool,
+    /// Applies commands as a follower, without a leader context.
+    pub follower: bool,
 }
 
 impl TestEnv {
@@ -165,6 +167,7 @@ impl TestEnv {
             processor,
             storage: rocksdb_storage,
             migrated: true,
+            follower: false,
         }
     }
 
@@ -184,16 +187,13 @@ impl TestEnv {
         let mut transaction = self.storage.transaction();
         let mut action_collector = ActionCollector::default();
         let mut arena = BytesMut::new();
+        let mut leader = LeaderContext::new(PartitionId::MIN, NonZeroUsize::new(64 * 1024), None);
         StateMachine::apply(
             &mut self.processor,
             &mut transaction,
             DataRecord::new(created_at.into(), Keys::None, lsn, envelope),
             &mut action_collector,
-            Some(&mut LeaderContext::new(
-                PartitionId::MIN,
-                NonZeroUsize::new(64 * 1024),
-                None,
-            )),
+            (!self.follower).then_some(&mut leader),
             &mut arena,
         )
         .await
@@ -2513,13 +2513,7 @@ async fn scope_counters_count_arrivals_and_outcomes() -> TestResult {
             ))
             .await;
     }
-    assert_eq!(
-        test_env.storage.get_scope_counts(&counter_key)?,
-        ScopeCounts {
-            admitted: 4,
-            ..Default::default()
-        }
-    );
+    assert_eq!(test_env.storage.get_scope_counts(&counter_key)?.admitted, 4);
 
     for (invocation_id, result) in [
         (succeeded, OutputResult::Success(Default::default())),
@@ -2556,14 +2550,94 @@ async fn scope_counters_count_arrivals_and_outcomes() -> TestResult {
         test_env.storage.get_invocation_status(&succeeded).await?,
         pat!(InvocationStatus::Free)
     );
+    let counts = test_env.storage.get_scope_counts(&counter_key)?;
     assert_eq!(
-        test_env.storage.get_scope_counts(&counter_key)?,
+        ScopeCounts {
+            journal_entries: 0,
+            journal_bytes: 0,
+            ..counts
+        },
         ScopeCounts {
             admitted: 4,
             succeeded: 1,
             failed: 1,
             killed: 1,
             cancelled: 1,
+            ..Default::default()
+        }
+    );
+    test_env.shutdown().await;
+    Ok(())
+}
+
+/// Every replica, not only the leader, adds each journal entry of a scoped invocation, with its
+/// bytes, to the counters of the invocation's scope: its input when it arrives and the entries it
+/// writes while it runs.
+#[test(restate_core::test)]
+async fn scope_counters_count_journal_entries_and_bytes() -> TestResult {
+    use restate_partition_store::scope_counters_table::ScopeCountersKey;
+    use restate_storage_api::vqueue_table::ScopeCounts;
+    use restate_types::vqueues::EntryKind;
+    use restate_types::{Scope, ServiceName};
+
+    let mut test_env = TestEnv::create_with_features(vqueue_features()).await;
+    test_env.enable_feature(PartitionFeatureChange::EnableScopeCounters);
+    test_env.follower = true;
+    let target = InvocationTarget::scoped_service(
+        "Greeter",
+        "greet",
+        Scope::try_non_interned("tenant-a").unwrap(),
+    );
+    let invocation_id = InvocationId::mock_generate(&target);
+    let input = InputCommand {
+        headers: vec![],
+        payload: Bytes::from(vec![b'i'; 1000]),
+        name: Default::default(),
+    };
+    let output = OutputCommand {
+        result: OutputResult::Success(Bytes::from(vec![b'o'; 5000])),
+        name: Default::default(),
+    };
+    let size =
+        |entry: journal_v2::Entry| entry.encode::<ServiceProtocolV4Codec>().serialized_length();
+    let expected_bytes = (size(input.clone().into()) + size(output.clone().into())) as u64;
+
+    test_env
+        .apply(commands::InvokeCommand::test_envelope(ServiceInvocation {
+            invocation_id,
+            invocation_target: target,
+            argument: input.payload,
+            headers: input.headers,
+            ..ServiceInvocation::mock()
+        }))
+        .await;
+    let (_, qid, key) = invocation_entry(&mut test_env, &invocation_id).await;
+    test_env
+        .apply_multiple([
+            run_decision(&qid, key),
+            fixtures::pinned_deployment(invocation_id, ServiceProtocolVersion::V6),
+            fixtures::invoker_entry_effect(invocation_id, output),
+            fixtures::invoker_end_effect(invocation_id),
+        ])
+        .await;
+
+    let counts = test_env.storage.get_scope_counts(&ScopeCountersKey {
+        partition_key: invocation_id.partition_key(),
+        scope: "tenant-a".into(),
+        l1: None,
+        l2: None,
+        service_name: ServiceName::new("Greeter"),
+        handler: Some("greet".into()),
+        kind: EntryKind::Invocation as u8,
+    })?;
+    assert_eq!(
+        counts,
+        ScopeCounts {
+            admitted: 1,
+            succeeded: 1,
+            journal_entries: 2,
+            journal_bytes: expected_bytes,
+            ..Default::default()
         }
     );
     test_env.shutdown().await;

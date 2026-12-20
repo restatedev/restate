@@ -158,6 +158,8 @@ impl SchemaBinding for ScopeCountersBinding {
             num_failed_total: counts.failed,
             num_killed_total: counts.killed,
             num_cancelled_total: counts.cancelled,
+            num_journal_entries_total: counts.journal_entries,
+            journal_entry_bytes_total: counts.journal_bytes,
         })
     }
 }

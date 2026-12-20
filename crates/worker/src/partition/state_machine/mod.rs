@@ -336,6 +336,25 @@ impl<S: WriteVQueueTable, P: HasFsm> StateMachineApplyContext<'_, S, P> {
             );
         }
     }
+
+    /// Adds a journal entry of `bytes` to the journal counters of a scoped invocation, once the
+    /// partition counts its scopes.
+    fn count_scope_journal_entry(
+        &mut self,
+        partition_key: PartitionKey,
+        target: &InvocationTarget,
+        origin: EntryOrigin<'_>,
+        bytes: usize,
+    ) {
+        if self.processor.fsm().features().is_scope_counters_enabled() {
+            self.storage.count_scope_journal_entry(
+                partition_key,
+                &target.entry_target_ref(),
+                origin,
+                bytes as u64,
+            );
+        }
+    }
 }
 
 trait CommandHandler<CTX> {
@@ -971,6 +990,15 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     new_raw_entry.serialized_length(),
                 );
             }
+            self.count_scope_journal_entry(
+                invocation_id.partition_key(),
+                &pre_flight_invocation_metadata.invocation_target,
+                EntryOrigin::of(
+                    &pre_flight_invocation_metadata.source,
+                    &pre_flight_invocation_metadata.limit_key,
+                ),
+                new_raw_entry.serialized_length(),
+            );
 
             // Now write the entry in the new table
             let blob = self.journal_blob_origin(pre_flight_invocation_metadata.creation_seq);
