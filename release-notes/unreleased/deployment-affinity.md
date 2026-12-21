@@ -12,9 +12,14 @@ service. You choose it per call or send in the SDK, with one of these values:
 - `PREFERRED`: run it on the caller's deployment if that deployment serves the called handler with
   a compatible service protocol version. Otherwise, run it on the latest deployment.
 - `REQUIRED`: run it only on the caller's deployment. If that deployment doesn't serve the called
-  handler, or doesn't support a compatible service protocol version, the called invocation fails
-  right away with error `RT0011`, without retrying. A caller waiting for its result receives that
-  failure.
+  handler, the call or send itself is rejected with error `RT0018`, and the caller's attempt is
+  retried like for any other unknown handler. If that deployment doesn't support a compatible
+  service protocol version, the called invocation fails right away with error `RT0011`, without
+  retrying. A caller waiting for its result receives that failure.
+
+With `PREFERRED` or `REQUIRED`, the call or send is checked against the called service as the
+caller's deployment defines it (for example whether a handler is shared or exclusive), so it
+matches the deployment that runs it.
 
 With `PREFERRED` or `REQUIRED`, if the caller's deployment was removed, the called invocation keeps
 retrying until you kill it, like an invocation running on a removed deployment.

@@ -585,7 +585,7 @@ where
         let service_protocol_runner = service_protocol_runner_v4::ServiceProtocolRunner::new(
             self,
             chosen_service_protocol_version,
-            &deployment.ty,
+            &deployment,
             self.max_awaited_future_depth,
         );
         service_protocol_runner
