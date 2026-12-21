@@ -71,6 +71,7 @@ use crate::error::SdkInvocationErrorV2;
 use crate::input_command::{InputCommand, TimedInputCommand};
 use crate::invocation_state_machine::InvocationStateMachine;
 use crate::invocation_state_machine::OnTaskError;
+use crate::invocation_state_machine::UnackedProposals;
 use crate::invocation_task::InvocationTask;
 use crate::invocation_task::{InvocationTaskOutput, InvocationTaskOutputInner};
 use crate::metric_definitions::{
@@ -137,6 +138,7 @@ trait InvocationTaskRunner<SR> {
         storage_reader: SR,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
+        unacked_proposals: UnackedProposals,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle;
@@ -187,6 +189,7 @@ where
         storage_reader: IR,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
+        unacked_proposals: UnackedProposals,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle {
@@ -208,6 +211,7 @@ where
                 self.schemas.clone(),
                 invoker_tx,
                 invoker_rx,
+                unacked_proposals,
                 self.action_token_bucket.clone(),
                 limit_key,
                 idempotency_key,
@@ -1743,6 +1747,7 @@ where
 
         // Start the InvocationTask
         let (completions_tx, completions_rx) = mpsc::unbounded_channel();
+        let unacked_proposals = UnackedProposals::default();
         let abort_handle = self.invocation_task_runner.start_invocation_task(
             options,
             invocation_id,
@@ -1755,13 +1760,14 @@ where
             self.task_outputs
                 .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
             completions_rx,
+            unacked_proposals.clone(),
             &mut self.invocation_tasks,
             budget,
         );
 
         // Transition the state machine, and store it
         self.status_store.on_start(invocation_id);
-        ism.start(abort_handle, completions_tx);
+        ism.start(abort_handle, completions_tx, unacked_proposals);
         trace!(
             restate.invocation.target = %ism.invocation_target,
             "Invocation task started state. Invocation state: {:?}",
@@ -1997,6 +2003,7 @@ mod tests {
             storage_reader: IR,
             invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             invoker_rx: mpsc::UnboundedReceiver<Notification>,
+            _unacked_proposals: UnackedProposals,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2031,6 +2038,7 @@ mod tests {
             _storage_reader: SR,
             _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             _invoker_rx: mpsc::UnboundedReceiver<Notification>,
+            _unacked_proposals: UnackedProposals,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2054,6 +2062,7 @@ mod tests {
             _storage_reader: SR,
             _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             _invoker_rx: mpsc::UnboundedReceiver<Notification>,
+            _unacked_proposals: UnackedProposals,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2292,7 +2301,11 @@ mod tests {
             OnMaxAttempts::Kill,
         );
         let (tx, _rx) = mpsc::unbounded_channel();
-        ism.start(tokio::spawn(async {}).abort_handle(), tx);
+        ism.start(
+            tokio::spawn(async {}).abort_handle(),
+            tx,
+            Default::default(),
+        );
 
         // Add a notification proposal
         ism.notify_new_notification_proposal(

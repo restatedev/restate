@@ -155,6 +155,11 @@ impl<T: Weight> Sender<T> {
         self.queue.weight.get() < self.queue.capacity
     }
 
+    /// Whether the receiver has received all messages of this queue.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.messages.borrow().is_empty()
+    }
+
     /// Waits until the queue has capacity. Cancel safe.
     pub(crate) async fn capacity(&self) {
         poll_fn(|cx| {
