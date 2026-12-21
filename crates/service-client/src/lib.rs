@@ -179,17 +179,14 @@ impl ServiceClient {
             None // will use null signing scheme
         };
 
+        for (k, v) in &self.inner.additional_request_headers {
+            parts.headers.insert(k.clone(), v.clone());
+        }
+
         parts.headers = match signer.insert_identity(parts.headers) {
             Ok(headers) => headers,
             Err(err) => return future::ready(Err(err.into())).right_future(),
         };
-
-        parts.headers.extend(
-            self.inner
-                .additional_request_headers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
 
         match parts.address {
             Endpoint::Http(uri, version, auth) => {
@@ -346,6 +343,10 @@ impl<B> Request<B> {
     pub fn path(&self) -> &PathAndQuery {
         &self.head.path
     }
+
+    pub fn headers(&self) -> &HeaderMap<HeaderValue> {
+        &self.head.headers
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -426,7 +427,10 @@ impl Parts {
             } => Endpoint::Http(address, Some(http_version), auth),
         };
 
-        headers.extend(deployment.additional_headers);
+        headers.reserve(deployment.additional_headers.len());
+        for (k, v) in deployment.additional_headers {
+            headers.entry(k).or_insert(v);
+        }
 
         Self::new(method, address, path, headers)
     }
