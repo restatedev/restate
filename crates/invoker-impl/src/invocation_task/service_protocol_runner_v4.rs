@@ -41,7 +41,7 @@ use restate_service_protocol_v4::proto_lite;
 use restate_tracing_instrumentation::ServiceSpan;
 use restate_types::Scope;
 use restate_types::errors::{GenericError, InvocationError};
-use restate_types::identifiers::{EntryIndex, InvocationId};
+use restate_types::identifiers::{DeploymentId, EntryIndex, InvocationId};
 use restate_types::invocation::{
     DeploymentAffinityPolicy, Header, InvocationTarget, InvocationTargetType,
     ServiceInvocationSpanContext, ServiceType, SpanRelation,
@@ -107,6 +107,8 @@ pub struct ServiceProtocolRunner<'a, Schemas> {
     // task state
     command_index: CommandIndex,
 
+    /// Deployment running this attempt, used to resolve calls with a deployment affinity.
+    deployment_id: DeploymentId,
     deployment_type_str: &'static str,
 
     max_awaited_future_depth: usize,
@@ -119,7 +121,7 @@ where
     pub fn new(
         invocation_task: &'a mut InvocationTask<Schemas>,
         service_protocol_version: ServiceProtocolVersion,
-        deployment_type: &DeploymentType,
+        deployment: &Deployment,
         max_awaited_future_depth: usize,
     ) -> Self {
         let encoder = Encoder::new(service_protocol_version);
@@ -129,7 +131,8 @@ where
             service_protocol_version,
             encoder,
             command_index: 0,
-            deployment_type_str: deployment_type.as_static_str(),
+            deployment_id: deployment.id,
+            deployment_type_str: deployment.ty.as_static_str(),
             max_awaited_future_depth,
         }
     }
@@ -1242,6 +1245,7 @@ where
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
+                        &self.deployment_id,
                         InvokeRequest {
                             service_name: cmd.service_name.into(),
                             handler_name: cmd.handler_name.into(),
@@ -1293,6 +1297,7 @@ where
                 let request = shortcircuit!(
                     resolve_call_request(
                         self.invocation_task.schemas.live_load(),
+                        &self.deployment_id,
                         InvokeRequest {
                             service_name: cmd.service_name.into(),
                             handler_name: cmd.handler_name.into(),
@@ -1710,16 +1715,37 @@ pub struct InvokeRequest {
 
 fn resolve_call_request(
     invocation_target_resolver: &impl InvocationTargetResolver,
+    caller_deployment_id: &DeploymentId,
     request: InvokeRequest,
 ) -> Result<CallRequest, CommandPreconditionError> {
-    let meta = invocation_target_resolver
-        .resolve_latest_invocation_target(&request.service_name, &request.handler_name)
-        .ok_or_else(|| {
-            CommandPreconditionError::ServiceHandlerNotFound(
+    // With a deployment affinity, the callee runs on the caller's deployment when it serves the
+    // handler, so validate the call against that revision. Same fallback rules as when picking the
+    // deployment to run the callee on.
+    let affine_meta = request.deployment_affinity_policy.and_then(|_| {
+        invocation_target_resolver.resolve_invocation_target_for_deployment(
+            caller_deployment_id,
+            &request.service_name,
+            &request.handler_name,
+        )
+    });
+    let meta = match (affine_meta, request.deployment_affinity_policy) {
+        (Some(meta), _) => meta,
+        (None, Some(DeploymentAffinityPolicy::Required)) => {
+            return Err(CommandPreconditionError::ServiceHandlerNotInDeployment(
                 request.service_name.to_string(),
                 request.handler_name.to_string(),
-            )
-        })?;
+                *caller_deployment_id,
+            ));
+        }
+        (None, _) => invocation_target_resolver
+            .resolve_latest_invocation_target(&request.service_name, &request.handler_name)
+            .ok_or_else(|| {
+                CommandPreconditionError::ServiceHandlerNotFound(
+                    request.service_name.to_string(),
+                    request.handler_name.to_string(),
+                )
+            })?,
+    };
 
     if let DeploymentStatus::Deprecated(dp_id) = meta.deployment_status {
         return Err(CommandPreconditionError::DeploymentDeprecated(
@@ -1932,8 +1958,10 @@ mod tests {
     use restate_service_client::{AssumeRoleCacheMode, ServiceClient};
     use restate_types::config::ServiceClientOptions;
     use restate_types::identifiers::ServiceId;
-    use restate_types::invocation::FencingToken;
+    use restate_types::invocation::{FencingToken, VirtualObjectHandlerType};
     use restate_types::live::Live;
+    use restate_types::schema::invocation_target::InvocationTargetMetadata;
+    use restate_types::schema::invocation_target::test_util::MockInvocationTargetResolver;
     use restate_types::time::MillisSinceEpoch;
 
     use super::*;
@@ -2017,16 +2045,10 @@ mod tests {
             1000,
             restate_types::service_protocol::ServiceProtocolVersion::V7,
         );
-        let deployment_type = DeploymentType::Http {
-            address: "http://localhost:9080".parse().unwrap(),
-            protocol_type: ProtocolType::BidiStream,
-            http_version: http::Version::HTTP_2,
-            auth: None,
-        };
         let mut runner = ServiceProtocolRunner::new(
             &mut invocation_task,
             ServiceProtocolVersion::V5,
-            &deployment_type,
+            &Deployment::mock(),
             1000,
         );
 
@@ -2068,5 +2090,102 @@ mod tests {
             "the attempt should fail with the replay timeout"
         );
         assert_eq!(started.elapsed(), replay_timeout);
+    }
+
+    #[test]
+    fn call_with_deployment_affinity_resolves_target_on_caller_deployment() {
+        let caller_deployment_id = DeploymentId::new();
+        let mut resolver = MockInvocationTargetResolver::default();
+        // Latest revision: `handler` is exclusive, `old_handler` was removed.
+        resolver.add(
+            "Greeter",
+            ServiceType::VirtualObject,
+            [(
+                "handler",
+                InvocationTargetMetadata::mock(InvocationTargetType::VirtualObject(
+                    VirtualObjectHandlerType::Exclusive,
+                )),
+            )],
+        );
+        // Caller's revision: `handler` is shared, `old_handler` still exists.
+        let shared = InvocationTargetMetadata::mock(InvocationTargetType::VirtualObject(
+            VirtualObjectHandlerType::Shared,
+        ));
+        resolver.add_for_deployment(
+            caller_deployment_id,
+            "Greeter",
+            ServiceType::VirtualObject,
+            [("handler", shared.clone()), ("old_handler", shared)],
+        );
+
+        let other_deployment_id = DeploymentId::new();
+        let resolve = |deployment_id: &DeploymentId, handler: &str, policy| {
+            resolve_call_request(
+                &resolver,
+                deployment_id,
+                InvokeRequest {
+                    service_name: "Greeter".into(),
+                    handler_name: handler.to_owned().into(),
+                    headers: vec![],
+                    key: "key".into(),
+                    idempotency_key: None,
+                    scope: None,
+                    limit_key: None,
+                    deployment_affinity_policy: policy,
+                    span_relation: SpanRelation::None,
+                    parameter: Bytes::new(),
+                },
+            )
+        };
+        let target_ty = |deployment_id, handler, policy| {
+            resolve(deployment_id, handler, policy)
+                .unwrap()
+                .invocation_target
+                .invocation_target_ty()
+        };
+        let exclusive = InvocationTargetType::VirtualObject(VirtualObjectHandlerType::Exclusive);
+        let shared = InvocationTargetType::VirtualObject(VirtualObjectHandlerType::Shared);
+
+        // Without affinity, the latest revision is used.
+        assert_eq!(target_ty(&caller_deployment_id, "handler", None), exclusive);
+        assert!(matches!(
+            resolve(&caller_deployment_id, "old_handler", None),
+            Err(CommandPreconditionError::ServiceHandlerNotFound(..))
+        ));
+
+        // With affinity, the caller's revision is used.
+        for policy in [
+            DeploymentAffinityPolicy::Preferred,
+            DeploymentAffinityPolicy::Required,
+        ] {
+            assert_eq!(
+                target_ty(&caller_deployment_id, "handler", Some(policy)),
+                shared
+            );
+            assert_eq!(
+                target_ty(&caller_deployment_id, "old_handler", Some(policy)),
+                shared
+            );
+        }
+
+        // When the caller's deployment doesn't serve the handler, `Preferred` falls back to the
+        // latest revision and `Required` rejects the call.
+        assert_eq!(
+            target_ty(
+                &other_deployment_id,
+                "handler",
+                Some(DeploymentAffinityPolicy::Preferred)
+            ),
+            exclusive
+        );
+        assert!(matches!(
+            resolve(
+                &other_deployment_id,
+                "handler",
+                Some(DeploymentAffinityPolicy::Required)
+            ),
+            Err(CommandPreconditionError::ServiceHandlerNotInDeployment(_, _, id))
+                if id == other_deployment_id
+        ));
     }
 }

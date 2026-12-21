@@ -353,6 +353,11 @@ pub(crate) enum CommandPreconditionError {
     #[error("the service handler {0}/{1} was not found")]
     #[code(restate_errors::RT0018)]
     ServiceHandlerNotFound(String, String),
+    #[error(
+        "the service handler {0}/{1} was not found in the caller's deployment {2}, which the call requires with its deployment affinity"
+    )]
+    #[code(restate_errors::RT0018)]
+    ServiceHandlerNotInDeployment(String, String, DeploymentId),
     #[error("the request key is not a valid UTF-8 string: {0}")]
     BadRequestKey(#[from] std::str::Utf8Error),
     #[error(
