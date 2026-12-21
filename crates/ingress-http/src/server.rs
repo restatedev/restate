@@ -43,6 +43,7 @@ use restate_types::live::{BoxLiveLoad, Live, LiveLoad};
 use restate_types::net::address::{HttpIngressPort, ListenerPort, SocketAddress};
 use restate_types::net::listener::Listeners;
 use restate_types::protobuf::common::IngressStatus;
+use restate_types::schema::deployment::DeploymentResolver;
 use restate_types::schema::invocation_target::InvocationTargetResolver;
 use restate_types::schema::service::ServiceMetadataResolver;
 use restate_util_time::DurationExt;
@@ -75,6 +76,7 @@ where
     T: TransportConnect,
     Schemas: ServiceMetadataResolver
         + InvocationTargetResolver
+        + DeploymentResolver
         + Versioned
         + Clone
         + Send
@@ -107,6 +109,7 @@ where
     T: TransportConnect,
     Schemas: ServiceMetadataResolver
         + InvocationTargetResolver
+        + DeploymentResolver
         + Versioned
         + Clone
         + Send

@@ -8,13 +8,18 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use super::HandlerError;
-use super::{Handler, RequestType};
-use http::Uri;
-use restate_types::identifiers::InvocationId;
+use http::{HeaderMap, Uri};
+
+use restate_types::identifiers::{DeploymentId, InvocationId};
+use restate_types::invocation::ServiceType;
+use restate_types::schema::deployment::{DeploymentIdOrVersionId, DeploymentResolver};
 use restate_types::schema::invocation_target::InvocationTargetResolver;
 use restate_types::{ServiceName, Versioned};
 use restate_util_string::{ReString, ToReString};
+
+use super::HandlerError;
+use super::{Handler, RequestType};
+use crate::handler::service_handler::parse_deployment_version;
 
 pub(crate) enum WorkflowRequestType {
     /// (name, key)
@@ -180,6 +185,7 @@ pub(crate) struct ServiceRequestType {
     pub(crate) invoke_ty: InvokeType,
     /// Scope from the `/restate/scope/{scopeKey}/...` path prefix.
     pub(crate) scope: Option<ReString>,
+    pub(crate) deployment: Option<(DeploymentIdOrVersionId, DeploymentId)>,
 }
 
 impl ServiceRequestType {
@@ -191,13 +197,13 @@ impl ServiceRequestType {
         mut path_parts: impl Iterator<Item = &'a str>,
         service_name: &str,
         schemas: &Schemas,
+        deployment: Option<(DeploymentIdOrVersionId, DeploymentId)>,
     ) -> Result<Self, HandlerError>
     where
         Schemas: InvocationTargetResolver + Clone + Send + Sync + 'static,
     {
         // We need to query the service type before continuing to parse
-        let service_type = schemas
-            .resolve_latest_service_type(service_name)
+        let service_type = resolve_service_type(schemas, deployment.as_ref(), service_name)
             .ok_or_else(|| HandlerError::ServiceNotFound(service_name.to_owned()))?;
 
         let target_type = if service_type.is_keyed() {
@@ -233,7 +239,21 @@ impl ServiceRequestType {
             target: target_type,
             invoke_ty,
             scope: None,
+            deployment,
         })
+    }
+}
+
+fn resolve_service_type(
+    schemas: &impl InvocationTargetResolver,
+    deployment: Option<&(DeploymentIdOrVersionId, DeploymentId)>,
+    service_name: &str,
+) -> Option<ServiceType> {
+    match deployment {
+        Some((_, deployment_id)) => {
+            schemas.resolve_service_type_for_deployment(deployment_id, service_name)
+        }
+        None => schemas.resolve_latest_service_type(service_name),
     }
 }
 
@@ -250,19 +270,20 @@ fn parse_restate_api_verb<'a, Schemas>(
     verb: &str,
     mut path_parts: impl Iterator<Item = &'a str>,
     schemas: &Schemas,
+    headers: &HeaderMap,
 ) -> Result<RequestType, HandlerError>
 where
-    Schemas: InvocationTargetResolver + Clone + Send + Sync + 'static,
+    Schemas: InvocationTargetResolver + DeploymentResolver + Clone + Send + Sync + 'static,
 {
     match verb {
-        "call" | "send" => parse_call_or_send(verb, None, path_parts, schemas),
+        "call" | "send" => parse_call_or_send(verb, None, path_parts, schemas, headers),
         "scope" => {
             let scope_key =
                 urlencoding::decode(path_parts.next().ok_or(HandlerError::BadRestateApiPath)?)
                     .map_err(HandlerError::UrlDecodingError)?
                     .to_restring();
             let inner_verb = path_parts.next().ok_or(HandlerError::BadRestateApiPath)?;
-            parse_call_or_send(inner_verb, Some(scope_key), path_parts, schemas)
+            parse_call_or_send(inner_verb, Some(scope_key), path_parts, schemas, headers)
         }
         "attach" | "output" | "status" => match path_parts.next() {
             None => Ok(if verb == "attach" {
@@ -304,9 +325,10 @@ fn parse_call_or_send<'a, Schemas>(
     scope: Option<ReString>,
     mut path_parts: impl Iterator<Item = &'a str>,
     schemas: &Schemas,
+    headers: &HeaderMap,
 ) -> Result<RequestType, HandlerError>
 where
-    Schemas: InvocationTargetResolver + Clone + Send + Sync + 'static,
+    Schemas: InvocationTargetResolver + DeploymentResolver + Clone + Send + Sync + 'static,
 {
     let invoke_ty = match verb {
         "call" => InvokeType::Call,
@@ -316,8 +338,8 @@ where
 
     let service_name = path_parts.next().ok_or(HandlerError::BadRestateApiPath)?;
 
-    let service_type = schemas
-        .resolve_latest_service_type(service_name)
+    let deployment = parse_deployment_version(headers, schemas)?;
+    let service_type = resolve_service_type(schemas, deployment.as_ref(), service_name)
         .ok_or_else(|| HandlerError::ServiceNotFound(service_name.to_owned()))?;
 
     let target = if service_type.is_keyed() {
@@ -345,15 +367,21 @@ where
         target,
         invoke_ty,
         scope,
+        deployment,
     }))
 }
 
 impl<Schemas, Dispatcher> Handler<Schemas, Dispatcher>
 where
-    Schemas: InvocationTargetResolver + Versioned + Clone + Send + Sync + 'static,
+    Schemas:
+        InvocationTargetResolver + DeploymentResolver + Versioned + Clone + Send + Sync + 'static,
 {
     /// This function takes care of parsing the path of the request, inferring the correct request type
-    pub(super) fn parse_path(&mut self, uri: &Uri) -> Result<RequestType, HandlerError> {
+    pub(super) fn parse_path(
+        &mut self,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Result<RequestType, HandlerError> {
         let num_segments = uri.path().bytes().filter(|&b| b == b'/').count();
 
         // The minimum number of segments are 2 when calling /service/handler through the old ingress API.
@@ -378,20 +406,24 @@ where
                             .map(RequestType::Invocation),
                         "workflow" => WorkflowRequestType::from_path_chunks(segments)
                             .map(RequestType::Workflow),
-                        _ => parse_restate_api_verb(verb, segments, schema),
+                        _ => parse_restate_api_verb(verb, segments, schema, headers),
                     }
                 }
                 "openapi" => Ok(RequestType::OpenAPI),
                 segment => {
                     // Old unversioned ingress API: /service/handler or /service/key/handler
-                    ServiceRequestType::from_path_chunks(segments, segment, schema)
-                        .map(RequestType::Service)
+                    parse_deployment_version(headers, schema).and_then(|deployment| {
+                        ServiceRequestType::from_path_chunks(segments, segment, schema, deployment)
+                            .map(RequestType::Service)
+                    })
                 }
             };
 
         match request_type {
             // A lookup miss is only conclusive once the schema has been loaded.
-            Err(HandlerError::ServiceNotFound(_)) if !schema.valid() => {
+            Err(HandlerError::ServiceNotFound(_) | HandlerError::DeploymentVersionNotFound(_))
+                if !schema.valid() =>
+            {
                 Err(HandlerError::SchemaNotReady)
             }
             request_type => request_type,

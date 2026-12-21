@@ -832,6 +832,7 @@ mod tests {
         DeploymentAffinity, ServiceInvocationSpanContext, ServiceType,
     };
     use restate_types::retries::RetryIter;
+    use restate_types::schema::deployment::DeploymentIdOrVersionId;
     use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
     use restate_types::schema::invocation_target::{InvocationTargetMetadata, OnMaxAttempts};
     use restate_types::schema::service::ServiceMetadata;
@@ -1067,11 +1068,27 @@ mod tests {
         fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
             self.registry.get_deployments()
         }
+
+        fn resolve_deployment_id(
+            &self,
+            deployment: &DeploymentIdOrVersionId,
+        ) -> Option<DeploymentId> {
+            self.registry.resolve_deployment_id(deployment)
+        }
     }
 
     impl InvocationTargetResolver for MockSchemas {
         fn resolve_latest_invocation_target(
             &self,
+            _: impl AsRef<str>,
+            _: impl AsRef<str>,
+        ) -> Option<InvocationTargetMetadata> {
+            None
+        }
+
+        fn resolve_invocation_target_for_deployment(
+            &self,
+            _: &DeploymentId,
             _: impl AsRef<str>,
             _: impl AsRef<str>,
         ) -> Option<InvocationTargetMetadata> {
@@ -1095,6 +1112,14 @@ mod tests {
         }
 
         fn resolve_latest_service_type(&self, _: impl AsRef<str>) -> Option<ServiceType> {
+            None
+        }
+
+        fn resolve_service_type_for_deployment(
+            &self,
+            _: &DeploymentId,
+            _: impl AsRef<str>,
+        ) -> Option<ServiceType> {
             None
         }
 

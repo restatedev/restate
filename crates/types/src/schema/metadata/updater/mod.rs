@@ -10,7 +10,7 @@
 
 use super::{
     ActiveServiceRevision, DeliveryOptions, Deployment, Handler, KafkaCluster, Schema,
-    ServiceRevision,
+    SchemaUnindexed, ServiceRevision,
 };
 
 use crate::config::Configuration;
@@ -22,7 +22,10 @@ use crate::invocation::{
     InvocationTargetType, ServiceType, VirtualObjectHandlerType, WorkflowHandlerType,
 };
 use crate::schema::Redaction;
-use crate::schema::deployment::DeploymentType;
+use crate::schema::deployment::{
+    DEPLOYMENT_ID_PREFIX, DeploymentType, MAX_DEPLOYMENT_VERSION_ID_LEN,
+    is_valid_deployment_version_id,
+};
 use crate::schema::invocation_target::{
     BadInputContentType, InputRules, InputValidationRule, OnMaxAttempts, OutputContentTypeRule,
     OutputRules, StatePreloadPolicy,
@@ -226,6 +229,38 @@ pub(in crate::schema) enum DeploymentError {
     )]
     #[code(restate_errors::META0016)]
     DifferentSupportedProtocolVersions(RangeInclusive<i32>, RangeInclusive<i32>),
+    #[error(
+        "invalid deployment version id '{0}': it must be 1 to {max} ASCII letters, digits, '.', '_' or '-', with at least one letter or digit, and must not start with '{prefix}'",
+        max = MAX_DEPLOYMENT_VERSION_ID_LEN,
+        prefix = DEPLOYMENT_ID_PREFIX
+    )]
+    #[code(restate_errors::META0018)]
+    InvalidVersionId(String),
+    #[error(
+        "the deployment version id '{version_id}' is already used by deployment {deployment_id}. Remove that deployment first to reuse the version id"
+    )]
+    #[code(restate_errors::META0019)]
+    VersionIdInUse {
+        version_id: String,
+        deployment_id: DeploymentId,
+    },
+    #[error(
+        "the endpoint is already registered as deployment {deployment_id} with {}, while the requested version id is '{requested}'. Use force to overwrite it",
+        describe_version_id(.existing)
+    )]
+    #[code(restate_errors::META0019)]
+    DifferentVersionId {
+        deployment_id: DeploymentId,
+        existing: Option<String>,
+        requested: String,
+    },
+}
+
+fn describe_version_id(version_id: &Option<String>) -> String {
+    match version_id {
+        Some(version_id) => format!("version id '{version_id}'"),
+        None => "no version id".to_owned(),
+    }
 }
 
 /// Behavior when service type changes during update
@@ -260,6 +295,9 @@ pub(in crate::schema) struct AddDeploymentRequest {
     pub(in crate::schema) discovery_response: DiscoveryResponse,
     pub(in crate::schema) allow_breaking_changes: AllowBreakingChanges,
     pub(in crate::schema) overwrite: Overwrite,
+    pub(in crate::schema) version_id: Option<String>,
+    /// Whether the new deployment becomes the latest for the services it serves.
+    pub(in crate::schema) latest: bool,
 }
 
 /// Outcome of removing deployments.
@@ -368,9 +406,36 @@ impl SchemaUpdater {
     }
 
     fn mark_updated(&mut self) {
-        self.schema.active_service_revisions =
-            ActiveServiceRevision::create_index(self.schema.deployments.values());
+        // Keep only the overrides that change the latest deployment: their deployment still serves
+        // the service, and isn't the one with the highest revision, which is the latest anyway.
+        // Removing the overridden deployment makes the highest revision the latest again.
+        let SchemaUnindexed {
+            deployments,
+            override_active_service_revisions,
+            ..
+        } = &mut self.schema.unindexed;
+        let highest_revisions = ActiveServiceRevision::create_index(deployments.values());
+        override_active_service_revisions.retain(|service_name, deployment_id| {
+            deployments
+                .get(deployment_id)
+                .is_some_and(|deployment| deployment.services.contains_key(service_name))
+                && highest_revisions
+                    .get(service_name)
+                    .is_some_and(|highest| highest.deployment_id != *deployment_id)
+        });
+        self.schema.rebuild_indexes();
         self.modified = true;
+    }
+
+    /// Highest revision of the service across all deployments. With overrides, the active
+    /// revision isn't necessarily the highest one.
+    fn max_service_revision(&self, service_name: &str) -> Option<identifiers::ServiceRevision> {
+        self.schema
+            .deployments
+            .values()
+            .filter_map(|deployment| deployment.services.get(service_name))
+            .map(|service| service.revision)
+            .max()
     }
 
     pub(in crate::schema) fn add_deployment(
@@ -382,9 +447,17 @@ impl SchemaUpdater {
             discovery_response,
             allow_breaking_changes,
             overwrite,
+            version_id,
+            latest,
         }: AddDeploymentRequest,
     ) -> Result<(AddDeploymentResult, DeploymentId), SchemaError> {
         let mut add_deployment_result = AddDeploymentResult::Created;
+
+        if let Some(version_id) = &version_id
+            && !is_valid_deployment_version_id(version_id)
+        {
+            return Err(DeploymentError::InvalidVersionId(version_id.clone()).into());
+        }
 
         let proposed_services: HashMap<_, _> = discovery_response
             .services
@@ -397,26 +470,26 @@ impl SchemaUpdater {
             .collect::<Result<HashMap<_, _>, _>>()?;
 
         // Did we find an existing deployment with a conflicting endpoint url?
+        // The registry checks the same deployment before discovery.
         let existing_deployment = self
             .schema
-            .deployments
-            .iter()
-            .filter(|(_, deployment)| {
-                deployment
-                    .semantic_eq_with_address_and_headers(&deployment_address, &additional_headers)
-            })
-            // There are few situations where we might have multiple deployments for the same endpoint:
-            // * If there is some different configuration of the Configuration.admin.deployment_routing_headers between nodes,
-            //   and some registration was previously accepted.
-            // * If update_deployment was used on at least one deployment, pointing to the same address of another deployment,
-            //   resulting in having two deployments pointing at the same address.
-            //
-            // We pick max_by created_at, because with force the user wants to override the last deployment version, and not old ones.
-            .max_by(|(_, x), (_, y)| x.created_at.cmp(&y.created_at));
+            .deployment_at(&deployment_address, &additional_headers);
 
-        let deployment_id = if let Some((existing_deployment_id, existing_deployment)) =
-            existing_deployment
-        {
+        let (deployment_id, version_id) = if let Some(existing_deployment) = existing_deployment {
+            let existing_deployment_id = &existing_deployment.id;
+            let existing_version_id = &existing_deployment.version_id;
+            if overwrite == Overwrite::No
+                && let Some(requested) = &version_id
+                && existing_version_id.as_ref() != Some(requested)
+            {
+                return Err(DeploymentError::DifferentVersionId {
+                    deployment_id: *existing_deployment_id,
+                    existing: existing_version_id.clone(),
+                    requested: requested.clone(),
+                }
+                .into());
+            }
+
             if overwrite == Overwrite::Yes {
                 for service in existing_deployment.services.values() {
                     // If a service is not available anymore in the new deployment, we need to remove it
@@ -431,14 +504,29 @@ impl SchemaUpdater {
                 }
 
                 add_deployment_result = AddDeploymentResult::Overwritten;
-                *existing_deployment_id
+                // Overwriting without a version id keeps the existing one
+                (
+                    *existing_deployment_id,
+                    version_id.or_else(|| existing_version_id.clone()),
+                )
             } else {
                 // Not going to perform any action here
                 return Ok((AddDeploymentResult::Unchanged, *existing_deployment_id));
             }
         } else {
-            DeploymentId::new()
+            (DeploymentId::new(), version_id)
         };
+
+        if let Some(version_id) = &version_id
+            && let Some(holder) = self.schema.version_id_to_deployment.get(version_id)
+            && *holder != deployment_id
+        {
+            return Err(DeploymentError::VersionIdInUse {
+                version_id: version_id.clone(),
+                deployment_id: *holder,
+            }
+            .into());
+        }
 
         let mut computed_services = HashMap::with_capacity(proposed_services.len());
 
@@ -466,9 +554,9 @@ impl SchemaUpdater {
                 )?;
             }
 
-            let new_revision = previous_service_revision
-                .map(|old_svc| old_svc.revision.wrapping_add(1))
-                .unwrap_or(1);
+            let new_revision = self
+                .max_service_revision(&service_name)
+                .map_or(1, |revision| revision.wrapping_add(1));
             let new_service_revision = self.create_service_revision(
                 &service_name,
                 new_service,
@@ -494,8 +582,28 @@ impl SchemaUpdater {
                 metadata,
                 services: computed_services,
                 limits: None,
+                version_id,
             },
         );
+
+        // The new deployment has the highest revision of its services, so it's the latest unless
+        // an override says otherwise.
+        let served_services: Vec<String> = self.schema.deployments[&deployment_id]
+            .services
+            .keys()
+            .cloned()
+            .collect();
+        let overrides = &mut self.schema.unindexed.override_active_service_revisions;
+        for service_name in served_services {
+            if latest {
+                overrides.remove(&service_name);
+            } else if let Some(active) = self.schema.active_service_revisions.get(&service_name)
+                && active.deployment_id != deployment_id
+            {
+                // Keep the previous latest, the index isn't rebuilt yet.
+                overrides.insert(service_name, active.deployment_id);
+            }
+        }
 
         self.mark_updated();
 
@@ -766,6 +874,7 @@ impl SchemaUpdater {
                         .clone(),
                     created_at: existing_deployment.created_at,
                     metadata: existing_deployment.metadata.clone(),
+                    version_id: existing_deployment.version_id.clone(),
                     services: existing_deployment.services.clone(),
                     // todo: limits should respect new values from
                     // discovery_response once it has it, for now
@@ -802,6 +911,9 @@ impl SchemaUpdater {
 
             // Compute service schemas
             let mut computed_services = HashMap::with_capacity(proposed_services.len());
+            // Services this deployment starts serving keep their latest deployment, if they have
+            // one: only registering or promoting a deployment makes it the latest.
+            let mut kept_latest = Vec::new();
             for (service_name, new_service) in proposed_services {
                 let existing_service_revision = existing_deployment
                     .services
@@ -828,10 +940,11 @@ impl SchemaUpdater {
                     )?;
                 }
 
-                let new_revision = match (existing_service_revision, previous_service_revision) {
-                    (Some(existing), _) => existing.revision,
-                    (None, Some(active)) => active.revision.wrapping_add(1),
-                    (None, None) => 1,
+                let new_revision = match existing_service_revision {
+                    Some(existing) => existing.revision,
+                    None => self
+                        .max_service_revision(&service_name)
+                        .map_or(1, |revision| revision.wrapping_add(1)),
                 };
                 let service_revision = self.create_service_revision(
                     &service_name,
@@ -840,6 +953,12 @@ impl SchemaUpdater {
                     previous_service_revision,
                     ServiceLevelSettingsBehavior::UseDefaults,
                 )?;
+
+                if existing_service_revision.is_none()
+                    && let Some(active) = active_service_revision
+                {
+                    kept_latest.push((service_name.clone(), active.deployment_id));
+                }
 
                 // We let mark_updated do the index update
                 match active_service_revision {
@@ -878,12 +997,17 @@ impl SchemaUpdater {
                     id: deployment_id,
                     created_at: existing_deployment.created_at,
                     metadata: existing_deployment.metadata.clone(),
+                    version_id: existing_deployment.version_id.clone(),
                     // todo: limits should respect new values from
                     // discovery_response once it has it, for now
                     // we keep original value.
                     limits: existing_deployment.limits,
                 },
             );
+            self.schema
+                .unindexed
+                .override_active_service_revisions
+                .extend(kept_latest);
 
             self.mark_updated();
 
@@ -915,6 +1039,41 @@ impl SchemaUpdater {
             self.mark_updated();
         }
         result
+    }
+
+    /// Makes the deployment the latest for all the services it serves. Returns false if it
+    /// already was.
+    pub(in crate::schema) fn promote_deployment(
+        &mut self,
+        deployment_id: DeploymentId,
+    ) -> Result<bool, SchemaError> {
+        let Some(deployment) = self.schema.deployments.get(&deployment_id) else {
+            return Err(SchemaError::NotFound(format!(
+                "deployment with id '{deployment_id}'"
+            )));
+        };
+
+        let served_services: Vec<String> = deployment.services.keys().cloned().collect();
+        // Without overrides, the deployment with the highest revision is the latest.
+        let natural_active_revisions =
+            ActiveServiceRevision::create_index(self.schema.deployments.values());
+        let overrides = &mut self.schema.unindexed.override_active_service_revisions;
+        let mut changed = false;
+        for service_name in served_services {
+            if natural_active_revisions
+                .get(&service_name)
+                .is_some_and(|active| active.deployment_id == deployment_id)
+            {
+                changed |= overrides.remove(&service_name).is_some();
+            } else {
+                changed |= overrides.insert(service_name, deployment_id) != Some(deployment_id);
+            }
+        }
+
+        if changed {
+            self.mark_updated();
+        }
+        Ok(changed)
     }
 
     pub(in crate::schema) fn add_subscription(

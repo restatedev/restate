@@ -119,12 +119,17 @@ pub trait RequestDispatcher {
 mod mocks {
     use super::*;
     use restate_types::config::{DEFAULT_ABORT_TIMEOUT, DEFAULT_INACTIVITY_TIMEOUT};
-    use restate_types::identifiers::DeploymentId;
+    use restate_types::deployment::Headers;
+    use restate_types::identifiers::{DeploymentId, ServiceRevision};
     use restate_types::invocation::{
         InvocationQuery, InvocationTargetType, ServiceType, VirtualObjectHandlerType,
     };
     use restate_types::net::address::{AdvertisedAddress, HttpIngressPort};
     use restate_types::retries::RetryIter;
+    use restate_types::schema::deployment::test_util::MockDeploymentMetadataRegistry;
+    use restate_types::schema::deployment::{
+        Deployment, DeploymentIdOrVersionId, DeploymentResolver,
+    };
     use restate_types::schema::invocation_target::test_util::MockInvocationTargetResolver;
     use restate_types::schema::invocation_target::{
         DEFAULT_IDEMPOTENCY_RETENTION, InvocationAttemptOptions, InvocationTargetMetadata,
@@ -150,13 +155,30 @@ mod mocks {
         pub greeting: String,
     }
 
-    #[derive(Debug, Clone, Default)]
+    #[derive(Debug, Clone)]
     pub(crate) struct MockSchemas(
         pub(crate) MockServiceMetadataResolver,
         pub(crate) MockInvocationTargetResolver,
+        pub(crate) MockDeploymentMetadataRegistry,
+        Version,
     );
 
+    impl Default for MockSchemas {
+        fn default() -> Self {
+            Self(
+                MockServiceMetadataResolver::default(),
+                MockInvocationTargetResolver::default(),
+                MockDeploymentMetadataRegistry::default(),
+                Version::MIN,
+            )
+        }
+    }
+
     impl MockSchemas {
+        pub(crate) fn mark_not_ready(&mut self) {
+            self.3 = Version::INVALID;
+        }
+
         pub fn add_service_and_target(
             &mut self,
             service_name: &str,
@@ -248,7 +270,7 @@ mod mocks {
 
     impl Versioned for MockSchemas {
         fn version(&self) -> Version {
-            Version::MIN
+            self.3
         }
     }
 
@@ -260,6 +282,19 @@ mod mocks {
         ) -> Option<InvocationTargetMetadata> {
             self.1
                 .resolve_latest_invocation_target(service_name, handler_name)
+        }
+
+        fn resolve_invocation_target_for_deployment(
+            &self,
+            deployment_id: &DeploymentId,
+            service_name: impl AsRef<str>,
+            handler_name: impl AsRef<str>,
+        ) -> Option<InvocationTargetMetadata> {
+            self.1.resolve_invocation_target_for_deployment(
+                deployment_id,
+                service_name,
+                handler_name,
+            )
         }
 
         fn resolve_invocation_attempt_options(
@@ -279,6 +314,15 @@ mod mocks {
             self.1.resolve_latest_service_type(service_name)
         }
 
+        fn resolve_service_type_for_deployment(
+            &self,
+            deployment_id: &DeploymentId,
+            service_name: impl AsRef<str>,
+        ) -> Option<ServiceType> {
+            self.1
+                .resolve_service_type_for_deployment(deployment_id, service_name)
+        }
+
         fn resolve_invocation_retry_policy(
             &self,
             deployment_id: Option<&DeploymentId>,
@@ -287,6 +331,56 @@ mod mocks {
         ) -> (RetryIter<'static>, OnMaxAttempts) {
             self.1
                 .resolve_invocation_retry_policy(deployment_id, service_name, handler_name)
+        }
+    }
+
+    impl DeploymentResolver for MockSchemas {
+        fn resolve_latest_deployment_for_service(
+            &self,
+            service_name: impl AsRef<str>,
+        ) -> Option<Deployment> {
+            self.2.resolve_latest_deployment_for_service(service_name)
+        }
+
+        fn find_deployment(
+            &self,
+            deployment_address: &restate_types::deployment::DeploymentAddress,
+            additional_headers: &Headers,
+        ) -> Option<(Deployment, Vec<ServiceMetadata>)> {
+            self.2
+                .find_deployment(deployment_address, additional_headers)
+        }
+
+        fn get_deployment(&self, deployment_id: &DeploymentId) -> Option<Deployment> {
+            self.2.get_deployment(deployment_id)
+        }
+
+        fn get_deployment_if_has_handler(
+            &self,
+            deployment_id: &DeploymentId,
+            service_name: impl AsRef<str>,
+            handler_name: impl AsRef<str>,
+        ) -> Option<Deployment> {
+            self.2
+                .get_deployment_if_has_handler(deployment_id, service_name, handler_name)
+        }
+
+        fn get_deployment_and_services(
+            &self,
+            deployment_id: &DeploymentId,
+        ) -> Option<(Deployment, Vec<ServiceMetadata>)> {
+            self.2.get_deployment_and_services(deployment_id)
+        }
+
+        fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
+            self.2.get_deployments()
+        }
+
+        fn resolve_deployment_id(
+            &self,
+            deployment: &DeploymentIdOrVersionId,
+        ) -> Option<DeploymentId> {
+            self.2.resolve_deployment_id(deployment)
         }
     }
 

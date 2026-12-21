@@ -17,12 +17,14 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::ops::RangeInclusive;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::config::Configuration;
 use crate::deployment::{
     DeploymentAddress, Headers, HttpDeploymentAddress, LambdaDeploymentAddress,
 };
+use crate::errors::IdDecodeError;
 use crate::identifiers::{DeploymentId, LambdaARN, ServiceRevision};
 use crate::schema::info::SchemaInfo;
 use crate::schema::service::ServiceMetadata;
@@ -66,6 +68,8 @@ pub struct Deployment {
     pub created_at: MillisSinceEpoch,
     /// User provided metadata during registration
     pub metadata: HashMap<String, String>,
+    /// User provided version id, unique across deployments.
+    pub version_id: Option<String>,
     /// # Info
     ///
     /// List of configuration/deprecation information related to this deployment.
@@ -245,6 +249,81 @@ impl DeploymentType {
     }
 }
 
+/// Prefix of the string form of a [`DeploymentId`]. Deployment version ids can't start with it,
+/// so that a string always identifies a deployment unambiguously.
+pub const DEPLOYMENT_ID_PREFIX: &str = "dp_";
+
+/// Maximum length of a deployment version id.
+pub const MAX_DEPLOYMENT_VERSION_ID_LEN: usize = 100;
+
+/// Checks a user provided deployment version id: 1 to [`MAX_DEPLOYMENT_VERSION_ID_LEN`] ASCII
+/// letters, digits, `.`, `_` or `-`, with at least one letter or digit, not starting with
+/// [`DEPLOYMENT_ID_PREFIX`].
+///
+/// These are URL unreserved characters, so a version id is the same in a URL path or query
+/// without escaping. Requiring a letter or digit excludes `.` and `..`, which clients drop from
+/// URL paths.
+pub fn is_valid_deployment_version_id(version_id: &str) -> bool {
+    (1..=MAX_DEPLOYMENT_VERSION_ID_LEN).contains(&version_id.len())
+        && !version_id.starts_with(DEPLOYMENT_ID_PREFIX)
+        && version_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && version_id.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+/// A deployment, by deployment id or by deployment version id. Parsing tells them apart by the
+/// [`DEPLOYMENT_ID_PREFIX`], which version ids can't start with.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, serde_with::SerializeDisplay, serde_with::DeserializeFromStr,
+)]
+pub enum DeploymentIdOrVersionId {
+    Id(DeploymentId),
+    /// A version id, valid as per [`is_valid_deployment_version_id`].
+    VersionId(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum InvalidDeploymentIdOrVersionId {
+    #[error("invalid deployment id: {0}")]
+    Id(#[from] IdDecodeError),
+    #[error(
+        "invalid deployment version id '{0}': it must be 1 to {max} ASCII letters, digits, '.', '_' \
+         or '-', with at least one letter or digit",
+        max = MAX_DEPLOYMENT_VERSION_ID_LEN
+    )]
+    VersionId(String),
+}
+
+impl FromStr for DeploymentIdOrVersionId {
+    type Err = InvalidDeploymentIdOrVersionId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.starts_with(DEPLOYMENT_ID_PREFIX) {
+            Ok(Self::Id(s.parse()?))
+        } else if is_valid_deployment_version_id(s) {
+            Ok(Self::VersionId(s.to_owned()))
+        } else {
+            Err(InvalidDeploymentIdOrVersionId::VersionId(s.to_owned()))
+        }
+    }
+}
+
+impl Display for DeploymentIdOrVersionId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(id) => Display::fmt(id, f),
+            Self::VersionId(version_id) => f.write_str(version_id),
+        }
+    }
+}
+
+impl From<DeploymentId> for DeploymentIdOrVersionId {
+    fn from(id: DeploymentId) -> Self {
+        Self::Id(id)
+    }
+}
+
 pub trait DeploymentResolver {
     fn resolve_latest_deployment_for_service(
         &self,
@@ -272,6 +351,9 @@ pub trait DeploymentResolver {
     ) -> Option<(Deployment, Vec<ServiceMetadata>)>;
 
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)>;
+
+    /// Resolves a deployment id or a deployment version id to the id of an existing deployment.
+    fn resolve_deployment_id(&self, deployment: &DeploymentIdOrVersionId) -> Option<DeploymentId>;
 }
 
 impl<T: DeploymentResolver> DeploymentResolver for &T {
@@ -313,6 +395,10 @@ impl<T: DeploymentResolver> DeploymentResolver for &T {
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         (**self).get_deployments()
     }
+
+    fn resolve_deployment_id(&self, deployment: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+        (**self).resolve_deployment_id(deployment)
+    }
 }
 
 impl<T: DeploymentResolver> DeploymentResolver for Arc<T> {
@@ -353,6 +439,10 @@ impl<T: DeploymentResolver> DeploymentResolver for Arc<T> {
 
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         (**self).get_deployments()
+    }
+
+    fn resolve_deployment_id(&self, deployment: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+        (**self).resolve_deployment_id(deployment)
     }
 }
 
@@ -411,6 +501,76 @@ mod serde_hacks {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod deployment_id_or_version_id_tests {
+    use googletest::prelude::{anything, assert_that, eq, err, ok};
+
+    use super::*;
+
+    #[test]
+    fn deployment_id_parses_as_id() {
+        let id = DeploymentId::new();
+
+        assert_that!(
+            id.to_string().parse::<DeploymentIdOrVersionId>(),
+            ok(eq(DeploymentIdOrVersionId::Id(id)))
+        );
+    }
+
+    #[test]
+    fn version_id_parses_as_version_id() {
+        assert_that!(
+            "greeter-1.2.3".parse::<DeploymentIdOrVersionId>(),
+            ok(eq(DeploymentIdOrVersionId::VersionId(
+                "greeter-1.2.3".to_owned()
+            )))
+        );
+    }
+
+    #[test]
+    fn version_id_length_is_limited() {
+        assert_that!(
+            "a".repeat(MAX_DEPLOYMENT_VERSION_ID_LEN)
+                .parse::<DeploymentIdOrVersionId>(),
+            ok(anything())
+        );
+        assert_that!(
+            "a".repeat(MAX_DEPLOYMENT_VERSION_ID_LEN + 1)
+                .parse::<DeploymentIdOrVersionId>(),
+            err(anything())
+        );
+    }
+
+    #[test]
+    fn invalid_version_id_is_rejected() {
+        assert_that!(
+            "greeter v1".parse::<DeploymentIdOrVersionId>(),
+            err(anything())
+        );
+    }
+
+    #[test]
+    fn dot_segment_version_id_is_rejected() {
+        assert_that!("..".parse::<DeploymentIdOrVersionId>(), err(anything()));
+    }
+
+    #[test]
+    fn version_id_that_is_not_url_safe_is_rejected() {
+        assert_that!(
+            "greeter+build1".parse::<DeploymentIdOrVersionId>(),
+            err(anything())
+        );
+    }
+
+    #[test]
+    fn invalid_deployment_id_is_rejected() {
+        assert_that!(
+            "dp_greeter".parse::<DeploymentIdOrVersionId>(),
+            err(anything())
+        );
     }
 }
 
@@ -577,6 +737,7 @@ pub mod test_util {
                 created_at: MillisSinceEpoch::now(),
                 metadata: Default::default(),
                 additional_headers: Default::default(),
+                version_id: None,
                 info: vec![],
             }
         }
@@ -598,6 +759,7 @@ pub mod test_util {
                 created_at: MillisSinceEpoch::now(),
                 metadata: Default::default(),
                 additional_headers: Default::default(),
+                version_id: None,
                 info: vec![],
             }
         }
@@ -672,6 +834,20 @@ pub mod test_util {
                 .map(|deployment| (deployment.clone(), vec![]))
                 .collect()
         }
+
+        fn resolve_deployment_id(
+            &self,
+            deployment: &DeploymentIdOrVersionId,
+        ) -> Option<DeploymentId> {
+            match deployment {
+                DeploymentIdOrVersionId::Id(id) => self.deployments.contains_key(id).then_some(*id),
+                DeploymentIdOrVersionId::VersionId(version_id) => self
+                    .deployments
+                    .values()
+                    .find(|deployment| deployment.version_id.as_ref() == Some(version_id))
+                    .map(|deployment| deployment.id),
+            }
+        }
     }
 
     impl DeploymentResolver for () {
@@ -709,6 +885,10 @@ pub mod test_util {
 
         fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
             vec![]
+        }
+
+        fn resolve_deployment_id(&self, _: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+            None
         }
     }
 }

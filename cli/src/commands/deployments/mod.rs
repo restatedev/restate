@@ -10,6 +10,7 @@
 
 mod describe;
 mod list;
+mod promote;
 mod register;
 mod remove;
 
@@ -26,5 +27,6 @@ pub enum Deployments {
     List(list::List),
     Register(register::Register),
     Describe(describe::Describe),
+    Promote(promote::Promote),
     Remove(remove::Remove),
 }

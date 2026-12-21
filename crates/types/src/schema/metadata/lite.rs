@@ -37,6 +37,8 @@ pub struct SchemaUnindexedLite {
     pub(super) subscriptions: HashMap<SubscriptionId, Subscription>,
     #[bilrost(tag(4))]
     pub(super) kafka_clusters: HashMap<String, KafkaCluster>,
+    #[bilrost(tag(6))]
+    pub(super) override_active_service_revisions: HashMap<String, DeploymentId>,
     // See `SchemaUnindexed::bilrost_encoded`.
     // TODO(v1.10): Remove together with `SchemaUnindexed::bilrost_encoded`.
     #[bilrost(tag(5))]
@@ -65,6 +67,7 @@ impl SchemaUnindexedLite {
             deployments,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
             bilrost_encoded,
         }: &SchemaUnindexed,
     ) -> Self {
@@ -76,6 +79,7 @@ impl SchemaUnindexedLite {
                 .collect(),
             subscriptions: subscriptions.clone(),
             kafka_clusters: kafka_clusters.clone(),
+            override_active_service_revisions: override_active_service_revisions.clone(),
             bilrost_encoded: *bilrost_encoded,
         }
     }
@@ -98,6 +102,7 @@ impl From<SchemaUnindexedLite> for SchemaUnindexed {
             deployments,
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
             bilrost_encoded,
         }: SchemaUnindexedLite,
     ) -> Self {
@@ -109,6 +114,7 @@ impl From<SchemaUnindexedLite> for SchemaUnindexed {
                 .collect(),
             subscriptions,
             kafka_clusters,
+            override_active_service_revisions,
             bilrost_encoded,
         }
     }
@@ -145,6 +151,9 @@ pub(super) struct DeploymentLite {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 10)]
     limits: Option<DeploymentLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bilrost(tag = 11)]
+    version_id: Option<String>,
 }
 
 impl DeploymentLite {
@@ -159,6 +168,7 @@ impl DeploymentLite {
             metadata,
             services,
             limits,
+            version_id,
         }: &Deployment,
     ) -> Self {
         Self {
@@ -179,6 +189,7 @@ impl DeploymentLite {
                 })
                 .collect(),
             limits: *limits,
+            version_id: version_id.clone(),
         }
     }
 }
@@ -195,6 +206,7 @@ impl From<DeploymentLite> for Deployment {
             metadata,
             services,
             limits,
+            version_id,
         }: DeploymentLite,
     ) -> Self {
         Self {
@@ -210,6 +222,7 @@ impl From<DeploymentLite> for Deployment {
                 .map(|(name, service)| (name, Arc::new(Arc::unwrap_or_clone(service).into())))
                 .collect(),
             limits,
+            version_id,
         }
     }
 }

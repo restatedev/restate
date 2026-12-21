@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use codederror::{Code, CodedError};
 
 use restate_core::ShutdownError;
-use restate_types::identifiers::{DeploymentId, SubscriptionId};
+use restate_types::identifiers::SubscriptionId;
 use restate_types::invocation::ServiceType;
 use restate_types::schema::registry::{HttpAuthValidationError, SchemaRegistryError};
 use restate_util_string::RestrictedValueError;
@@ -311,8 +311,9 @@ impl_meta_api_error!(RestartAsNewInvocationIncompatibleDeploymentIdError: BAD_RE
 pub enum MetaApiError {
     #[error("The request field '{0}' is invalid. Reason: {1}")]
     InvalidField(&'static str, String),
+    /// Carries the deployment id or deployment version id from the request.
     #[error("The requested deployment '{0}' does not exist")]
-    DeploymentNotFound(DeploymentId),
+    DeploymentNotFound(String),
     #[error("The requested service '{0}' does not exist")]
     ServiceNotFound(String),
     #[error("The requested handler '{handler_name}' on service '{service_name}' does not exist")]

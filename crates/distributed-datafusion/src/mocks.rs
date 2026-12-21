@@ -47,7 +47,7 @@ use restate_types::live::Live;
 use restate_types::logs::Lsn;
 use restate_types::net::address::{AdvertisedAddress, HttpIngressPort};
 use restate_types::partition_table::Partition;
-use restate_types::schema::deployment::{Deployment, DeploymentResolver};
+use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId, DeploymentResolver};
 use restate_types::schema::service::test_util::MockServiceMetadataResolver;
 use restate_types::schema::service::{ServiceMetadata, ServiceMetadataResolver};
 use restate_types::sharding::KeyRange;
@@ -240,6 +240,9 @@ impl DeploymentResolver for MockSchemas {
 
     fn get_deployments(&self) -> Vec<(Deployment, Vec<(String, ServiceRevision)>)> {
         self.deployments.clone()
+    }
+    fn resolve_deployment_id(&self, _: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
+        unimplemented!("query tables only list deployments")
     }
 }
 
