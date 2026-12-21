@@ -517,7 +517,10 @@ where
             } => Endpoint::Http(address, Some(http_version), auth),
         };
 
-        headers.extend(deployment_metadata.additional_headers);
+        headers.reserve(deployment_metadata.additional_headers.len());
+        for (k, v) in deployment_metadata.additional_headers {
+            headers.entry(k).or_insert(v);
+        }
 
         let mut request_parts = Parts::new(Method::Post, address, path, headers);
         if let Some(service_key) = service_key {
@@ -2187,5 +2190,155 @@ mod tests {
             Err(CommandPreconditionError::ServiceHandlerNotInDeployment(_, _, id))
                 if id == other_deployment_id
         ));
+    }
+
+    #[test]
+    fn prepare_request_preserves_server_managed_headers() {
+        let mut deployment = Deployment::mock();
+        deployment.additional_headers = std::collections::HashMap::from([
+            (
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                http::header::ACCEPT,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                INVOCATION_ID_HEADER_NAME,
+                HeaderValue::from_static("inv_forged"),
+            ),
+            (SERVICE_KEY_HEADER_NAME, HeaderValue::from_static("forged")),
+            (
+                http::HeaderName::from_static("traceparent"),
+                HeaderValue::from_static("00-00000000000000000000000000000000-0000000000000000-00"),
+            ),
+            (
+                http::HeaderName::from_static("tracestate"),
+                HeaderValue::from_static("forged=1"),
+            ),
+            (
+                http::HeaderName::from_static("x-custom"),
+                HeaderValue::from_static("value"),
+            ),
+        ]);
+
+        let invocation_id = InvocationId::mock_random();
+        let span_context = SpanContext::new(
+            opentelemetry::trace::TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+            opentelemetry::trace::SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            opentelemetry::trace::TraceState::from_key_value([("vendor", "restate")]).unwrap(),
+        );
+        let service_key = ByteString::from_static("alpha");
+        let protocol_value = service_protocol_version_to_header_value(ServiceProtocolVersion::V5);
+
+        let (_tx, request) = ServiceProtocolRunner::<MockSchemas>::prepare_request(
+            PathAndQuery::from_static("/invoke/Counter/key"),
+            deployment,
+            ServiceProtocolVersion::V5,
+            &invocation_id,
+            &span_context,
+            Some(&service_key),
+        );
+
+        let headers = request.headers();
+        assert_eq!(
+            headers
+                .get_all(http::header::CONTENT_TYPE)
+                .iter()
+                .collect::<Vec<_>>(),
+            [&protocol_value]
+        );
+        assert_eq!(
+            headers
+                .get_all(http::header::ACCEPT)
+                .iter()
+                .collect::<Vec<_>>(),
+            [&protocol_value]
+        );
+        assert_eq!(
+            headers
+                .get_all(INVOCATION_ID_HEADER_NAME)
+                .iter()
+                .collect::<Vec<_>>(),
+            [&invocation_id_to_header_value(&invocation_id)]
+        );
+        assert_eq!(
+            headers
+                .get_all(SERVICE_KEY_HEADER_NAME)
+                .iter()
+                .collect::<Vec<_>>(),
+            [&HeaderValue::from_static("alpha")]
+        );
+        assert_eq!(
+            headers.get_all("traceparent").iter().collect::<Vec<_>>(),
+            [&HeaderValue::from_static(
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            )]
+        );
+        assert_eq!(
+            headers.get_all("tracestate").iter().collect::<Vec<_>>(),
+            [&HeaderValue::from_static("vendor=restate")]
+        );
+        assert_eq!(
+            headers.get("x-custom"),
+            Some(&HeaderValue::from_static("value"))
+        );
+
+        let mut serdes_deployment = Deployment::mock();
+        serdes_deployment.additional_headers = std::collections::HashMap::from([
+            (
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain"),
+            ),
+            (
+                http::HeaderName::from_static("x-restate-serdes-protocol"),
+                HeaderValue::from_static("forged"),
+            ),
+            (
+                http::HeaderName::from_static("x-custom"),
+                HeaderValue::from_static("kept"),
+            ),
+        ]);
+        let serdes_req = Request::new(
+            Parts::from_deployment(
+                serdes_deployment,
+                Method::Post,
+                PathAndQuery::from_static("/serdes/S/encode/E"),
+                HeaderMap::from_iter([
+                    (
+                        http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    ),
+                    (
+                        http::HeaderName::from_static("x-restate-serdes-protocol"),
+                        HeaderValue::from_static("v1"),
+                    ),
+                ]),
+            ),
+            new_invoker_body(mpsc::unbounded_channel().1),
+        );
+        assert_eq!(
+            serdes_req
+                .headers()
+                .get_all(http::header::CONTENT_TYPE)
+                .iter()
+                .collect::<Vec<_>>(),
+            [&HeaderValue::from_static("application/json")]
+        );
+        assert_eq!(
+            serdes_req
+                .headers()
+                .get_all("x-restate-serdes-protocol")
+                .iter()
+                .collect::<Vec<_>>(),
+            [&HeaderValue::from_static("v1")]
+        );
+        assert_eq!(
+            serdes_req.headers().get("x-custom"),
+            Some(&HeaderValue::from_static("kept"))
+        );
     }
 }
