@@ -254,7 +254,7 @@ impl DeploymentType {
 pub const DEPLOYMENT_ID_PREFIX: &str = "dp_";
 
 /// Maximum length of a deployment version id.
-pub const MAX_DEPLOYMENT_VERSION_ID_LEN: usize = 256;
+pub const MAX_DEPLOYMENT_VERSION_ID_LEN: usize = 100;
 
 /// Checks a user provided deployment version id: 1 to [`MAX_DEPLOYMENT_VERSION_ID_LEN`] ASCII
 /// letters, digits, `.`, `_` or `-`, with at least one letter or digit, not starting with
@@ -527,6 +527,20 @@ mod deployment_id_or_version_id_tests {
             ok(eq(DeploymentIdOrVersionId::VersionId(
                 "greeter-1.2.3".to_owned()
             )))
+        );
+    }
+
+    #[test]
+    fn version_id_length_is_limited() {
+        assert_that!(
+            "a".repeat(MAX_DEPLOYMENT_VERSION_ID_LEN)
+                .parse::<DeploymentIdOrVersionId>(),
+            ok(anything())
+        );
+        assert_that!(
+            "a".repeat(MAX_DEPLOYMENT_VERSION_ID_LEN + 1)
+                .parse::<DeploymentIdOrVersionId>(),
+            err(anything())
         );
     }
 

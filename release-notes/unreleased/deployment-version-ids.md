@@ -24,7 +24,7 @@ you can:
   `remove` and `promote`, and in the admin API's `/deployments/{deployment}` routes.
   `restate deployments list` shows a `version_id` column.
 
-A version id has 1 to 256 characters: letters, digits, `.`, `_` and `-`, with at least one letter
+A version id has 1 to 100 characters: letters, digits, `.`, `_` and `-`, with at least one letter
 or digit, so it can be used in URLs as is. It can't start with `dp_`, which deployment ids start
 with. It must be unique: registering a version id that another deployment has fails, even with
 `--force`; remove the other deployment first to reuse it. Registering an already registered

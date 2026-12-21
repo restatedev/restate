@@ -203,7 +203,7 @@ pub enum RegisterDeploymentRequest {
         /// # Deployment version id
         ///
         /// User provided version id of this deployment. It must be unique across deployments,
-        /// 1 to 256 ASCII letters, digits, `.`, `_` or `-`, with at least one letter or digit, and
+        /// 1 to 100 ASCII letters, digits, `.`, `_` or `-`, with at least one letter or digit, and
         /// must not start with `dp_`.
         ///
         /// The version id can be used wherever a deployment id is accepted, and in the
@@ -289,7 +289,7 @@ pub enum RegisterDeploymentRequest {
         /// # Deployment version id
         ///
         /// User provided version id of this deployment. It must be unique across deployments,
-        /// 1 to 256 ASCII letters, digits, `.`, `_` or `-`, with at least one letter or digit, and
+        /// 1 to 100 ASCII letters, digits, `.`, `_` or `-`, with at least one letter or digit, and
         /// must not start with `dp_`.
         ///
         /// The version id can be used wherever a deployment id is accepted, and in the
