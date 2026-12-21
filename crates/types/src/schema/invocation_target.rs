@@ -54,6 +54,13 @@ pub trait InvocationTargetResolver {
     /// Resolve latest service type, for the given service name
     fn resolve_latest_service_type(&self, service_name: impl AsRef<str>) -> Option<ServiceType>;
 
+    /// Resolve the service type for the revision served by the given deployment.
+    fn resolve_service_type_for_deployment(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+    ) -> Option<ServiceType>;
+
     /// Resolve attempt options
     fn resolve_invocation_attempt_options(
         &self,
@@ -667,6 +674,17 @@ pub mod test_util {
             service_name: impl AsRef<str>,
         ) -> Option<ServiceType> {
             self.latest.get(service_name.as_ref()).map(|s| s.0)
+        }
+
+        fn resolve_service_type_for_deployment(
+            &self,
+            deployment_id: &DeploymentId,
+            service_name: impl AsRef<str>,
+        ) -> Option<ServiceType> {
+            self.by_deployment
+                .get(deployment_id)?
+                .get(service_name.as_ref())
+                .map(|s| s.0)
         }
 
         fn resolve_invocation_attempt_options(

@@ -2100,6 +2100,14 @@ mod tests {
             None
         }
 
+        fn resolve_service_type_for_deployment(
+            &self,
+            _: &DeploymentId,
+            _: impl AsRef<str>,
+        ) -> Option<ServiceType> {
+            None
+        }
+
         fn resolve_invocation_retry_policy(
             &self,
             _: Option<&DeploymentId>,
@@ -2742,6 +2750,13 @@ mod tests {
             }
             fn resolve_latest_service_type(
                 &self,
+                _service_name: impl AsRef<str>,
+            ) -> Option<ServiceType> {
+                None
+            }
+            fn resolve_service_type_for_deployment(
+                &self,
+                _deployment_id: &DeploymentId,
                 _service_name: impl AsRef<str>,
             ) -> Option<ServiceType> {
                 None

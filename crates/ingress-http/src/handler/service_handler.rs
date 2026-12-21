@@ -162,13 +162,14 @@ where
             target,
             invoke_ty,
             scope,
+            deployment,
         } = service_request;
 
         // With the deployment version header, the request is validated against the revision of
         // the service served by that deployment, and the invocation runs on it.
         let (deployment_id, invocation_target_meta) = {
             let schemas = self.schemas.pinned();
-            match parse_deployment_version(req.headers(), &*schemas)? {
+            match deployment {
                 Some((deployment_version, deployment_id)) => (
                     Some(deployment_id),
                     schemas
@@ -469,7 +470,7 @@ fn parse_delay(query: Option<&str>) -> Result<Option<Duration>, HandlerError> {
 
 /// Resolves the deployment version header, a deployment version id or deployment id, to the
 /// deployment it identifies.
-fn parse_deployment_version(
+pub(super) fn parse_deployment_version(
     headers: &HeaderMap,
     schemas: &impl DeploymentResolver,
 ) -> Result<Option<(DeploymentIdOrVersionId, DeploymentId)>, HandlerError> {

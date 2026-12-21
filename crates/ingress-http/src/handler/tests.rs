@@ -1414,6 +1414,76 @@ async fn deployment_version_header_reaches_handler_missing_in_latest() {
 
 #[restate_core::test]
 #[traced_test]
+async fn deployment_version_header_parses_keyed_revision() {
+    let (mut schemas, deployment_id) = mock_schemas_with_versioned_deployment();
+    schemas.1.add_for_deployment(
+        deployment_id,
+        "greeter.Greeter",
+        ServiceType::VirtualObject,
+        [(
+            "greet",
+            InvocationTargetMetadata::mock(InvocationTargetType::VirtualObject(
+                VirtualObjectHandlerType::Exclusive,
+            )),
+        )],
+    );
+
+    let mut mock_dispatcher = MockRequestDispatcher::default();
+    accept_send(&mut mock_dispatcher, |invocation_request| {
+        assert_eq!(
+            invocation_request.header.target,
+            InvocationTarget::virtual_object(
+                "greeter.Greeter",
+                "my-key",
+                "greet",
+                VirtualObjectHandlerType::Exclusive,
+            )
+        );
+    });
+
+    let request = hyper::Request::post("http://localhost/greeter.Greeter/my-key/greet/send")
+        .header("x-restate-deployment-version", DEPLOYMENT_VERSION_ID)
+        .body(Empty::<Bytes>::default())
+        .unwrap();
+    let response = handle_with_schemas_and_dispatcher(request, schemas, mock_dispatcher).await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[restate_core::test]
+#[traced_test]
+async fn deployment_version_header_parses_unkeyed_revision() {
+    let (mut schemas, _) = mock_schemas_with_versioned_deployment();
+    schemas.1.add(
+        "greeter.Greeter",
+        ServiceType::VirtualObject,
+        [(
+            "greet",
+            InvocationTargetMetadata::mock(InvocationTargetType::VirtualObject(
+                VirtualObjectHandlerType::Exclusive,
+            )),
+        )],
+    );
+
+    let mut mock_dispatcher = MockRequestDispatcher::default();
+    accept_send(&mut mock_dispatcher, |invocation_request| {
+        assert_eq!(
+            invocation_request.header.target,
+            InvocationTarget::service("greeter.Greeter", "greet")
+        );
+    });
+
+    let request = hyper::Request::post("http://localhost/restate/send/greeter.Greeter/greet")
+        .header("x-restate-deployment-version", DEPLOYMENT_VERSION_ID)
+        .body(Empty::<Bytes>::default())
+        .unwrap();
+    let response = handle_with_schemas_and_dispatcher(request, schemas, mock_dispatcher).await;
+
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+#[restate_core::test]
+#[traced_test]
 async fn unknown_deployment_version_is_not_found() {
     let (schemas, _) = mock_schemas_with_versioned_deployment();
 

@@ -298,6 +298,15 @@ mod mocks {
             self.1.resolve_latest_service_type(service_name)
         }
 
+        fn resolve_service_type_for_deployment(
+            &self,
+            deployment_id: &DeploymentId,
+            service_name: impl AsRef<str>,
+        ) -> Option<ServiceType> {
+            self.1
+                .resolve_service_type_for_deployment(deployment_id, service_name)
+        }
+
         fn resolve_invocation_retry_policy(
             &self,
             deployment_id: Option<&DeploymentId>,

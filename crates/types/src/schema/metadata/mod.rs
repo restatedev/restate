@@ -1310,6 +1310,18 @@ impl InvocationTargetResolver for Schema {
             .map(|revision| revision.service_revision.ty)
     }
 
+    fn resolve_service_type_for_deployment(
+        &self,
+        deployment_id: &DeploymentId,
+        service_name: impl AsRef<str>,
+    ) -> Option<ServiceType> {
+        self.deployments
+            .get(deployment_id)?
+            .services
+            .get(service_name.as_ref())
+            .map(|revision| revision.ty)
+    }
+
     fn resolve_invocation_retry_policy(
         &self,
         deployment_id: Option<&DeploymentId>,

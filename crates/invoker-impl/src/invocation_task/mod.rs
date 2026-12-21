@@ -1115,6 +1115,14 @@ mod tests {
             None
         }
 
+        fn resolve_service_type_for_deployment(
+            &self,
+            _: &DeploymentId,
+            _: impl AsRef<str>,
+        ) -> Option<ServiceType> {
+            None
+        }
+
         fn resolve_invocation_retry_policy(
             &self,
             _: Option<&DeploymentId>,
