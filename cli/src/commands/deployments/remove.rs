@@ -36,9 +36,7 @@ use crate::ui::deployments::{
     DeploymentStatus, active_invocations_field, calculate_deployment_status,
     deployment_info_fields, deployment_status_field, latest_service, service_item,
 };
-use crate::ui::fmt::{
-    DryRun, Field, Formatter, IfEmpty, IncludeFormatting, Outcome, OutputFormatter,
-};
+use crate::ui::fmt::{DryRun, Field, Formatter, IncludeFormatting, Outcome, OutputFormatter};
 
 /// Remove drained deployments
 ///
@@ -273,12 +271,8 @@ pub async fn run_remove(State(env): State<CliEnv>, opts: &Remove) -> Result<()> 
                 Field::new(failure.error.as_deref()),
             ],
         });
-    f.table(
-        "results",
-        &["deployment_id", "outcome", "error"],
-        rows,
-        IfEmpty::Nothing,
-    );
+    let removed = deployments.len() - failed.len();
+    f.batch_results(removed, &["deployment_id", "outcome", "error"], rows);
 
     if failed.is_empty() {
         f.outcome(
@@ -299,10 +293,13 @@ pub async fn run_remove(State(env): State<CliEnv>, opts: &Remove) -> Result<()> 
     f.outcome(
         "result",
         Field::with_display(
-            "partially_removed",
+            if removed == 0 {
+                "failed"
+            } else {
+                "partially_removed"
+            },
             format!(
-                "Deployments removed: {} of {}, see the errors above",
-                deployments.len() - failed.len(),
+                "Deployments removed: {removed} of {}, see the errors above",
                 deployments.len()
             ),
         ),
