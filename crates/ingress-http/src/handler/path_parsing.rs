@@ -412,15 +412,18 @@ where
                 "openapi" => Ok(RequestType::OpenAPI),
                 segment => {
                     // Old unversioned ingress API: /service/handler or /service/key/handler
-                    let deployment = parse_deployment_version(headers, schema)?;
-                    ServiceRequestType::from_path_chunks(segments, segment, schema, deployment)
-                        .map(RequestType::Service)
+                    parse_deployment_version(headers, schema).and_then(|deployment| {
+                        ServiceRequestType::from_path_chunks(segments, segment, schema, deployment)
+                            .map(RequestType::Service)
+                    })
                 }
             };
 
         match request_type {
             // A lookup miss is only conclusive once the schema has been loaded.
-            Err(HandlerError::ServiceNotFound(_)) if !schema.valid() => {
+            Err(HandlerError::ServiceNotFound(_) | HandlerError::DeploymentVersionNotFound(_))
+                if !schema.valid() =>
+            {
                 Err(HandlerError::SchemaNotReady)
             }
             request_type => request_type,

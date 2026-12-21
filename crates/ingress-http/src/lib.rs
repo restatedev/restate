@@ -155,14 +155,30 @@ mod mocks {
         pub greeting: String,
     }
 
-    #[derive(Debug, Clone, Default)]
+    #[derive(Debug, Clone)]
     pub(crate) struct MockSchemas(
         pub(crate) MockServiceMetadataResolver,
         pub(crate) MockInvocationTargetResolver,
         pub(crate) MockDeploymentMetadataRegistry,
+        Version,
     );
 
+    impl Default for MockSchemas {
+        fn default() -> Self {
+            Self(
+                MockServiceMetadataResolver::default(),
+                MockInvocationTargetResolver::default(),
+                MockDeploymentMetadataRegistry::default(),
+                Version::MIN,
+            )
+        }
+    }
+
     impl MockSchemas {
+        pub(crate) fn mark_not_ready(&mut self) {
+            self.3 = Version::INVALID;
+        }
+
         pub fn add_service_and_target(
             &mut self,
             service_name: &str,
@@ -254,7 +270,7 @@ mod mocks {
 
     impl Versioned for MockSchemas {
         fn version(&self) -> Version {
-            Version::MIN
+            self.3
         }
     }
 

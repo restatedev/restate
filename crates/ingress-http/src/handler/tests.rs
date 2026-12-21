@@ -1497,6 +1497,28 @@ async fn unknown_deployment_version_is_not_found() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+#[restate_core::test]
+#[traced_test]
+async fn unknown_deployment_version_is_unavailable_while_schema_is_loading() {
+    for uri in [
+        "http://localhost/greeter.Greeter/greet/send",
+        "http://localhost/restate/send/greeter.Greeter/greet",
+    ] {
+        let mut schemas = mock_schemas();
+        schemas.mark_not_ready();
+        let request = hyper::Request::post(uri)
+            .header("x-restate-deployment-version", "greeter-v3")
+            .body(Empty::<Bytes>::default())
+            .unwrap();
+
+        let response =
+            handle_with_schemas_and_dispatcher(request, schemas, MockRequestDispatcher::default())
+                .await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
 pub async fn handle_with_schemas_and_dispatcher<B: http_body::Body + Send + 'static>(
     mut req: Request<B>,
     schemas: MockSchemas,
