@@ -691,9 +691,11 @@ where
                 //
                 // Note that between us self proposing and transitioning to a full leader, we may
                 // get preempted by a newer leader. Therefore, we don't perform any migration until
-                // we actually observe the VersionBarrier command back from the log. But we also
-                // don't expect any other commands other than AnnounceLeader (from preemptions) or
-                // VersionBarrier (our own self-proposal) to be next in the log.
+                // we actually observe the VersionBarrier command back from the log. Other records
+                // can still land before it: our own self-proposals are fenced by the leader epoch,
+                // but records appended for the ingestion client (e.g. outbox messages forwarded by
+                // other partitions' shuffles, or ingress commands that only wait for the append)
+                // aren't. The barrier drops the actions they collected before making us leader.
                 info!(
                     partition_id = %processor.partition_id(),
                     leader_epoch = %leader_epoch,

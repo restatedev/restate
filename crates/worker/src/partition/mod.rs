@@ -1366,6 +1366,7 @@ where
                     node_ctx: &mut self.node_ctx,
                     partition_db,
                     processor: &mut self.ctx,
+                    action_collector,
                     leadership: &mut leadership,
                 }
                 .apply(record.map(v2::Envelope::into_typed))

@@ -317,3 +317,135 @@ async fn send_with_delay_and_idempotency_key() {
     );
     test_env.shutdown().await;
 }
+
+/// When the stale timer of a scheduled invocation fires, relative to its vqueue entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StaleTimer {
+    BeforeRun,
+    AfterRun,
+    AfterCompletion,
+}
+
+/// A timer of a scheduled invocation that fires after the invocation moved to a vqueue, as a
+/// leader can register it before the barrier that enables vqueues, changes nothing: the vqueue
+/// entry starts the invocation, whether the timer fires before it runs, while it runs or after
+/// it completed.
+#[rstest::rstest]
+#[case::before_run(StaleTimer::BeforeRun)]
+#[case::after_run(StaleTimer::AfterRun)]
+#[case::after_completion(StaleTimer::AfterCompletion)]
+#[restate_core::test]
+async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer) {
+    use restate_partition_store::migrations::MigrationContext;
+    use restate_storage_api::vqueue_table::{EntryStatusHeader, ReadVQueueTable};
+    use restate_types::identifiers::BaseEntryId;
+    use restate_vqueues::context::HasVQueuesMut;
+
+    use crate::partition::processor::{FsmMut, HasFsmMut};
+
+    let mut env = TestEnv::create_with_features(
+        [PartitionFeatureChange::EnableJournalV2]
+            .into_iter()
+            .collect(),
+    )
+    .await;
+    let invocation_target = InvocationTarget::mock_virtual_object();
+    let invocation_id = InvocationId::generate(&invocation_target, None);
+    let wake_up_time = MillisSinceEpoch::from(SystemTime::now() + Duration::from_secs(60));
+
+    // The delayed send, applied before vqueues are enabled.
+    let stale_timer = env
+        .apply(commands::InvokeCommand::test_envelope(ServiceInvocation {
+            invocation_id,
+            invocation_target,
+            execution_time: Some(wake_up_time),
+            // Keeps the completed invocation around for the stale timer to find it.
+            completion_retention_duration: Duration::from_secs(60),
+            ..ServiceInvocation::mock()
+        }))
+        .await
+        .into_iter()
+        .find_map(|action| match action {
+            Action::RegisterTimer { timer_value } => Some(timer_value),
+            _ => None,
+        })
+        .expect("RegisterTimer action");
+
+    // The migration that the barrier enabling vqueues runs. It deletes the stored timer.
+    let db = env.storage.partition_db().clone();
+    let config = Configuration::pinned().as_ref().clone();
+    let mut ctx = MigrationContext::new(&config, &db, KeyRange::FULL, Default::default());
+    restate_vqueues::migrations::migrate_to_vqueues(
+        &mut ctx,
+        env.processor.vqueues_mut(),
+        restate_clock::UniqueTimestamp::from_unix_millis_unchecked(MillisSinceEpoch::now()),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut txn = env.storage.transaction();
+    env.processor.fsm_mut().set_enabled_features(
+        &mut txn,
+        [
+            PartitionFeatureChange::EnableJournalV2,
+            PartitionFeatureChange::EnableVqueues,
+        ]
+        .into_iter()
+        .collect(),
+    );
+    txn.commit().await.unwrap();
+    drop(txn);
+
+    let mut stale_timer = Some(commands::TimerCommand::test_envelope(stale_timer));
+    let mut fire_stale_timer_at = async |env: &mut TestEnv, at: StaleTimer| {
+        if at == stale_timer_at {
+            let actions = env.apply(stale_timer.take().unwrap()).await;
+            assert_that!(actions, each(pat!(Action::DeleteTimer { .. })));
+        }
+    };
+
+    fire_stale_timer_at(&mut env, StaleTimer::BeforeRun).await;
+    env.run_invocation(invocation_id).await;
+    fire_stale_timer_at(&mut env, StaleTimer::AfterRun).await;
+    let entry = env
+        .storage
+        .transaction()
+        .get_vqueue_entry_status(&BaseEntryId::from(invocation_id))
+        .await
+        .unwrap()
+        .expect("vqueue entry");
+    assert_that!(entry.stats().num_attempts, eq(1));
+    assert_that!(
+        env.storage
+            .get_invocation_status(&invocation_id)
+            .await
+            .unwrap(),
+        pat!(InvocationStatus::Invoked(pat!(
+            InFlightInvocationMetadata {
+                vqueue_id: some(anything()),
+            }
+        )))
+    );
+
+    env.apply_multiple([
+        fixtures::pinned_deployment(invocation_id, ServiceProtocolVersion::V6),
+        fixtures::invoker_entry_effect(
+            invocation_id,
+            OutputCommand {
+                result: OutputResult::Success(Default::default()),
+                name: Default::default(),
+            },
+        ),
+        fixtures::invoker_end_effect(invocation_id),
+    ])
+    .await;
+    fire_stale_timer_at(&mut env, StaleTimer::AfterCompletion).await;
+    assert_that!(
+        env.storage
+            .get_invocation_status(&invocation_id)
+            .await
+            .unwrap(),
+        pat!(InvocationStatus::Completed(_))
+    );
+    env.shutdown().await;
+}

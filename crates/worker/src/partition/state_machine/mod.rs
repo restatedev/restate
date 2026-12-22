@@ -2578,6 +2578,15 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             self.is_leader(),
             "Handle scheduled invocation timer with invocation id {invocation_id}"
         );
+        // With vqueues, the scheduler starts scheduled invocations. The migration to vqueues
+        // deleted their timers, but a leader may still fire one it registered before.
+        if self.processor.fsm().features().is_vqueues_enabled() {
+            warn!(
+                "Ignoring a stale timer of the scheduled invocation {invocation_id}: its vqueue entry starts it."
+            );
+            return Ok(());
+        }
+
         let invocation_status = self.get_invocation_status(invocation_id).await?;
 
         if let InvocationStatus::Free = &invocation_status {

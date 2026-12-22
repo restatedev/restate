@@ -31,7 +31,7 @@ use crate::partition::processor::leadership::LeaderPromotion;
 use crate::partition::processor::{
     FsmAccess, FsmMut, HasFsm, HasFsmMut, Processor, ProcessorRawContext,
 };
-use crate::partition::state_machine::StateMachine;
+use crate::partition::state_machine::{ActionCollector, StateMachine};
 use crate::partition::{NodeContext, ProcessorError};
 
 pub struct VersionBarrierContext<'a, 'b, L> {
@@ -39,6 +39,7 @@ pub struct VersionBarrierContext<'a, 'b, L> {
     pub node_ctx: &'a mut NodeContext,
     pub partition_db: PartitionDb,
     pub processor: &'a mut ProcessorRawContext,
+    pub action_collector: &'a mut ActionCollector,
     pub leadership: &'a mut L,
 }
 
@@ -291,6 +292,12 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
             self.leadership.current_mode(),
             DetailedRunMode::BecomingLeader
         ) {
+            // Like on `AnnounceLeader`, drop the actions collected so far in this batch: the new
+            // leader instructs the actuators afresh from storage. Records between `AnnounceLeader`
+            // and this barrier (e.g. forwarded outbox messages or ingress appends, which aren't
+            // fenced by the leader epoch) may have collected actions that the barrier's
+            // migrations made stale, such as a timer the vqueues migration deleted.
+            self.action_collector.clear();
             self.leadership
                 .on_barrier_applied(self.node_ctx, &mut self.processor)
                 .await?;
@@ -341,6 +348,7 @@ mod tests {
     use restate_types::{GenerationalNodeId, SemanticRestateVersion};
     use restate_vqueues::context::HasVQueuesMut;
     use restate_wal_protocol::control::VersionBarrierCommand;
+    use restate_wal_protocol::timer::TimerKeyValue;
     use restate_wal_protocol::v2::{self, Command, CommandScope};
     use restate_worker_api::invoker::capacity::InvokerCapacity;
     use restate_worker_api::processor::Processor;
@@ -351,25 +359,26 @@ mod tests {
     use crate::partition::processor::ProcessorRawContext;
     use crate::partition::processor::commands::NextStep;
     use crate::partition::processor::leadership::LeaderPromotion;
+    use crate::partition::state_machine::{Action, ActionCollector};
     use crate::partition::{NodeContext, ProcessorError};
     use crate::partition_processor_manager::PartitionLeaderHandlesRegistry;
 
-    /// No-op [`LeaderPromotion`]: the version-barrier command logic under test never
-    /// depends on a real leadership transition. Reporting `Follower` keeps `apply` from
-    /// attempting the become-leader step, so `on_barrier_applied` is never reached.
-    struct NoLeadershipPromotion;
+    /// [`LeaderPromotion`] that only tracks the mode: `on_barrier_applied` turns a
+    /// `BecomingLeader` into a `Leader` without starting any leader tasks.
+    struct TestLeadership(DetailedRunMode);
 
-    impl LeaderPromotion for NoLeadershipPromotion {
+    impl LeaderPromotion for TestLeadership {
         async fn on_barrier_applied(
             &mut self,
             _node_ctx: &mut NodeContext,
             _processor: impl Processor + HasTrimQueue + HasVQueuesMut,
         ) -> std::result::Result<(), ProcessorError> {
+            self.0 = DetailedRunMode::Leader;
             Ok(())
         }
 
         fn current_mode(&self) -> DetailedRunMode {
-            DetailedRunMode::Follower
+            self.0
         }
     }
 
@@ -422,19 +431,41 @@ mod tests {
         command: VersionBarrierCommand,
         lsn: Lsn,
     ) -> std::result::Result<(), ProcessorError> {
+        apply_barrier_with(
+            node_ctx,
+            processor,
+            storage,
+            command,
+            lsn,
+            &mut ActionCollector::default(),
+            &mut TestLeadership(DetailedRunMode::Follower),
+        )
+        .await
+    }
+
+    /// Like [`apply_barrier_at`], with the batch's actions collected so far and the leadership.
+    async fn apply_barrier_with(
+        node_ctx: &mut NodeContext,
+        processor: &mut ProcessorRawContext,
+        storage: &mut PartitionStore,
+        command: VersionBarrierCommand,
+        lsn: Lsn,
+        action_collector: &mut ActionCollector,
+        leadership: &mut TestLeadership,
+    ) -> std::result::Result<(), ProcessorError> {
         let envelope = VersionBarrierCommand::test_envelope(command);
         let record = DataRecord::new(NanosSinceEpoch::RESTATE_EPOCH, Keys::None, lsn, envelope);
 
         let partition_db = storage.partition_db().clone();
         let mut txn = storage.transaction();
         txn.set_fsm_position(processor.fsm_position());
-        let mut leadership = NoLeadershipPromotion;
         let next_step = VersionBarrierContext {
             txn: &mut txn,
             partition_db,
             node_ctx,
             processor,
-            leadership: &mut leadership,
+            action_collector,
+            leadership,
         }
         .apply(record.map(v2::Envelope::into_typed))
         .await?;
@@ -706,6 +737,79 @@ mod tests {
             processor.fsm_position().byte_offsets_base_lsn,
             eq(Lsn::OLDEST)
         );
+    }
+
+    /// A delayed send that lands between `AnnounceLeader` and the barrier that enables vqueues
+    /// collects a `RegisterTimer` action. The migration deletes that timer, so the barrier that
+    /// makes the node leader drops the action instead of passing it on to the new leader. A
+    /// barrier applied by a node that is already leader keeps the actions of its batch.
+    #[restate_core::test]
+    async fn barrier_drops_stale_actions_when_becoming_leader() {
+        let env = TestCoreEnv::create_with_single_node(1, 0).await;
+        let bifrost = Bifrost::init_in_memory(env.metadata_writer).await;
+        let mut storage = open_store().await;
+        let mut processor = processor(PersistedFeatures::default());
+        let mut node_ctx = NodeContext::new(
+            GenerationalNodeId::new(1, 0),
+            Configuration::live(),
+            PartitionReplicaSetStates::default(),
+            RuleBookCacheHandle::detached(),
+            bifrost,
+            InvokerCapacity::new_unlimited(),
+            PartitionLeaderHandlesRegistry::default(),
+        );
+
+        // The delayed send, as the legacy path stores it.
+        let wake_up_time = MillisSinceEpoch::new(1_744_000_060_000);
+        let metadata = PreFlightInvocationMetadata {
+            execution_time: Some(wake_up_time),
+            ..PreFlightInvocationMetadata::mock()
+        };
+        let invocation_id = InvocationId::generate(&metadata.invocation_target, None);
+        let mut txn = storage.transaction();
+        txn.put_invocation_status(
+            &invocation_id,
+            &InvocationStatus::Scheduled(ScheduledInvocation { metadata }),
+        )
+        .unwrap();
+        txn.commit().await.unwrap();
+        let stale_timer = || Action::RegisterTimer {
+            timer_value: TimerKeyValue::neo_invoke(wake_up_time, invocation_id),
+        };
+
+        let mut actions = vec![stale_timer()];
+        let mut leadership = TestLeadership(DetailedRunMode::BecomingLeader);
+        apply_barrier_with(
+            &mut node_ctx,
+            &mut processor,
+            &mut storage,
+            barrier(
+                SemanticRestateVersion::current().clone(),
+                vec![PartitionFeatureChange::EnableVqueues.id()],
+            ),
+            Lsn::OLDEST,
+            &mut actions,
+            &mut leadership,
+        )
+        .await
+        .expect("enable vqueues");
+        assert_that!(leadership.0, eq(DetailedRunMode::Leader));
+        assert_that!(processor.enabled_features().vqueues, eq(true));
+        assert_that!(actions, empty());
+
+        let mut actions = vec![stale_timer()];
+        apply_barrier_with(
+            &mut node_ctx,
+            &mut processor,
+            &mut storage,
+            barrier(SemanticRestateVersion::current().clone(), Vec::new()),
+            Lsn::new(2),
+            &mut actions,
+            &mut leadership,
+        )
+        .await
+        .expect("barrier as leader");
+        assert_that!(actions, len(eq(1)));
     }
 
     /// Enabling vqueues gives every stored invocation its entry, so the partition,
