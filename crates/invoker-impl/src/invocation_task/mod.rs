@@ -58,7 +58,7 @@ use super::Notification;
 use crate::TokenBucket;
 use crate::error::{InvocationMemoryExhausted, InvokerError};
 use crate::fair_channel;
-use crate::invocation_state_machine::UnackedProposals;
+use crate::invocation_state_machine::JournalTracker;
 use crate::metric_definitions::{INVOKER_EAGER_STATE_TRUNCATED, INVOKER_TASK_DURATION};
 
 // Clippy false positive, might be caused by Bytes contained within HeaderValue.
@@ -338,9 +338,8 @@ pub(super) struct InvocationTask<DMR> {
     schemas: Live<DMR>,
     invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
     invoker_rx: mpsc::UnboundedReceiver<Notification>,
-    /// Whether the partition processor has yet to store some of this attempt's commands or run
-    /// completions. Waiting for it doesn't count as deployment inactivity.
-    unacked_proposals: UnackedProposals,
+    /// Tracks proposals still awaiting storage by the partition processor.
+    journal_tracker: JournalTracker,
 
     // throttling
     action_token_bucket: Option<TokenBucket>,
@@ -419,7 +418,7 @@ where
         deployment_metadata_resolver: Live<Schemas>,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
-        unacked_proposals: UnackedProposals,
+        journal_tracker: JournalTracker,
         action_token_bucket: Option<TokenBucket>,
         limit_key: LimitKey<ReString>,
         idempotency_key: Option<ReString>,
@@ -440,7 +439,7 @@ where
             schemas: deployment_metadata_resolver,
             invoker_tx,
             invoker_rx,
-            unacked_proposals,
+            journal_tracker,
             message_size_limit,
             message_size_warning,
             retry_count_since_last_stored_entry,

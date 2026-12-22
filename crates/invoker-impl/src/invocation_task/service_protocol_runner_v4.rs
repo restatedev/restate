@@ -633,9 +633,18 @@ where
         release_interval.tick().await; // consume initial immediate tick
         let mut inactivity_timeout =
             std::pin::pin!(tokio::time::sleep(self.invocation_task.inactivity_timeout));
+        let mut was_full = false;
         loop {
             // Stop reading from the deployment while the invoker hasn't caught up.
             let has_capacity = self.invocation_task.invoker_tx.has_capacity();
+            if was_full && has_capacity {
+                // Give the deployment a full inactivity window once we can read again.
+                inactivity_timeout
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
+            }
+            was_full = !has_capacity;
+
             tokio::select! {
                 opt_completion = self.invocation_task.invoker_rx.recv() => {
                     match opt_completion {
@@ -722,15 +731,17 @@ where
                     outbound_budget.release_excess();
                 },
                 _ = &mut inactivity_timeout => {
-                    if !self.invocation_task.invoker_tx.is_empty() || self.invocation_task.unacked_proposals.any() {
-                        // Restate hasn't processed everything the deployment sent yet. The
-                        // deployment may be waiting for it, which isn't deployment inactivity.
+                    if !self.invocation_task.invoker_tx.is_empty()
+                        || self.invocation_task.journal_tracker.has_unacked_proposals()
+                        || !self.invocation_task.invoker_rx.is_empty()
+                    {
+                        // The deployment may still be waiting for us to process a proposal or
+                        // forward a reply. The timer can win even when the receive branch is ready.
                         trace!("Restate is behind the deployment, deferring the inactivity timeout");
                         inactivity_timeout.as_mut().reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
                     } else {
                         debug!("Inactivity detected, going to suspend invocation");
-                        // Just return. This will drop the invoker_rx and http_stream_tx,
-                        // closing the request stream and the invoker input channel.
+                        // Dropping the request sender lets the deployment suspend.
                         return TerminalLoopState::Continue(())
                     }
                 },
@@ -1965,7 +1976,8 @@ mod tests {
 
     use super::*;
     use crate::fair_channel;
-    use crate::invocation_state_machine::UnackedProposals;
+    use crate::invocation_state_machine::JournalTracker;
+    use crate::invocation_state_machine::tests::create_test_invocation_state_machine;
     use crate::invocation_task::InvocationTaskOutput;
     use crate::test_util::EmptyStorageReader;
     use crate::tests::MockSchemas;
@@ -2012,21 +2024,22 @@ mod tests {
     }
 
     /// An invocation task, with its output receiver, its notification sender (closing it ends the
-    /// bidi stream loop) and the flag the invocation state machine would set.
+    /// bidi stream loop) and its journal tracker.
     fn silent_invocation_task(
         inactivity_and_abort_timeout: Duration,
         replay_timeout: Duration,
+        output_capacity: NonZeroUsize,
     ) -> (
         InvocationTask<MockSchemas>,
         fair_channel::Receiver<InvocationTaskOutput>,
         mpsc::UnboundedSender<Notification>,
-        UnackedProposals,
+        JournalTracker,
     ) {
         let invocation_target = InvocationTarget::mock_service();
         let invoker_output_rx = fair_channel::Receiver::default();
-        let invoker_tx = invoker_output_rx.sender(NonZeroUsize::MAX);
+        let invoker_tx = invoker_output_rx.sender(output_capacity);
         let (notification_tx, invoker_rx) = mpsc::unbounded_channel();
-        let unacked_proposals = UnackedProposals::default();
+        let journal_tracker = JournalTracker::default();
         let invocation_task = InvocationTask::new(
             ServiceClient::from_options(
                 &ServiceClientOptions::default(),
@@ -2046,7 +2059,7 @@ mod tests {
             Live::from_value(MockSchemas::default()),
             invoker_tx,
             invoker_rx,
-            unacked_proposals.clone(),
+            journal_tracker.clone(),
             None,
             LimitKey::None,
             None,
@@ -2057,16 +2070,83 @@ mod tests {
             invocation_task,
             invoker_output_rx,
             notification_tx,
-            unacked_proposals,
+            journal_tracker,
         )
     }
 
     #[tokio::test(start_paused = true)]
     async fn inactivity_timeout_waits_for_restate_to_catch_up() {
         let inactivity_timeout = Duration::from_secs(10);
-        let (mut invocation_task, invoker_output_rx, _notification_tx, unacked_proposals) =
-            silent_invocation_task(inactivity_timeout, inactivity_timeout);
+        let (mut invocation_task, invoker_output_rx, notification_tx, journal_tracker) =
+            silent_invocation_task(inactivity_timeout, inactivity_timeout, NonZeroUsize::MAX);
+        let mut state_machine = create_test_invocation_state_machine();
+        state_machine.start(
+            tokio::spawn(async {}).abort_handle(),
+            notification_tx,
+            journal_tracker,
+        );
         // An output the invoker hasn't received yet, as when its main loop lags behind.
+        invocation_task.send_invoker_tx(InvocationTaskOutputInner::Closed);
+        let mut runner = ServiceProtocolRunner::new(
+            &mut invocation_task,
+            ServiceProtocolVersion::V5,
+            &Deployment::mock(),
+            1000,
+        );
+        let (http_stream_tx, mut http_stream_rx) = mpsc::unbounded_channel();
+        let mut decoder_stream = futures::stream::pending();
+        let mut outbound_budget = LocalMemoryPool::unlimited();
+        let mut attempt_span = ServiceSpan::noop();
+        let mut storage_reader = EmptyStorageReader;
+        let mut bidi_stream_loop = std::pin::pin!(runner.bidi_stream_loop(
+            http_stream_tx,
+            &mut decoder_stream,
+            &mut storage_reader,
+            JournalKind::V2,
+            0,
+            &mut outbound_budget,
+            &mut attempt_span,
+        ));
+        // The invoker hasn't received everything the deployment sent.
+        let waiting = 3 * inactivity_timeout;
+        assert!(
+            tokio::time::timeout(waiting, &mut bidi_stream_loop)
+                .await
+                .is_err()
+        );
+
+        // The partition processor hasn't stored everything the deployment sent.
+        invoker_output_rx.recv().await;
+        state_machine.notify_new_command(1, true);
+        assert!(
+            tokio::time::timeout(waiting, &mut bidi_stream_loop)
+                .await
+                .is_err()
+        );
+
+        // Make the timer and the command ack ready before polling the runner again.
+        tokio::time::advance(2 * inactivity_timeout).await;
+        state_machine.notify_stored_ack(1);
+        assert!(futures::poll!(bidi_stream_loop.as_mut()).is_pending());
+        assert!(http_stream_rx.try_recv().unwrap().is_ok());
+
+        assert!(
+            tokio::time::timeout(inactivity_timeout / 2, &mut bidi_stream_loop)
+                .await
+                .is_err(),
+            "forwarding the ack must restart the inactivity timeout"
+        );
+        assert!(matches!(
+            tokio::time::timeout(inactivity_timeout, &mut bidi_stream_loop).await,
+            Ok(TerminalLoopState::Continue(()))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inactivity_timeout_restarts_after_output_backpressure() {
+        let inactivity_timeout = Duration::from_secs(10);
+        let (mut invocation_task, invoker_output_rx, _notification_tx, _) =
+            silent_invocation_task(inactivity_timeout, inactivity_timeout, NonZeroUsize::MIN);
         invocation_task.send_invoker_tx(InvocationTaskOutputInner::Closed);
         let mut runner = ServiceProtocolRunner::new(
             &mut invocation_task,
@@ -2088,32 +2168,23 @@ mod tests {
             &mut outbound_budget,
             &mut attempt_span,
         ));
-        let started = tokio::time::Instant::now();
 
-        // The invoker hasn't received everything the deployment sent.
-        let waiting = 3 * inactivity_timeout;
         assert!(
-            tokio::time::timeout(waiting, &mut bidi_stream_loop)
+            tokio::time::timeout(inactivity_timeout / 2, &mut bidi_stream_loop)
                 .await
                 .is_err()
         );
-
-        // The partition processor hasn't stored everything the deployment sent.
         invoker_output_rx.recv().await;
-        unacked_proposals.set(true);
         assert!(
-            tokio::time::timeout(waiting, &mut bidi_stream_loop)
+            tokio::time::timeout(3 * inactivity_timeout / 4, &mut bidi_stream_loop)
                 .await
-                .is_err()
+                .is_err(),
+            "the original deadline must not expire after reads resume"
         );
-
-        // Once Restate caught up, the deployment is inactive within one more timeout.
-        unacked_proposals.set(false);
         assert!(matches!(
-            bidi_stream_loop.await,
-            TerminalLoopState::Continue(())
+            tokio::time::timeout(inactivity_timeout / 2, &mut bidi_stream_loop).await,
+            Ok(TerminalLoopState::Continue(()))
         ));
-        assert!(started.elapsed() <= 2 * waiting + inactivity_timeout);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2123,7 +2194,7 @@ mod tests {
         let handler_timeout = Duration::from_secs(3600);
 
         let (mut invocation_task, _invoker_output_rx, _notification_tx, _) =
-            silent_invocation_task(handler_timeout, replay_timeout);
+            silent_invocation_task(handler_timeout, replay_timeout, NonZeroUsize::MAX);
         let mut runner = ServiceProtocolRunner::new(
             &mut invocation_task,
             ServiceProtocolVersion::V5,

@@ -3,9 +3,9 @@
 ## Bug Fix
 
 ### What Changed
-The inactivity timeout now only counts time in which your service is idle. While Restate is
-still storing something your service sent it, such as the result of a `ctx.run` or a call,
-the timeout does not run out.
+When the inactivity timeout expires, Restate defers suspension while it is still storing
+something your service sent, such as the result of a `ctx.run` or a call, or while it has a
+reply queued for your service.
 
 ### Why This Matters
 Before, if Restate took longer than the inactivity timeout to store such a step, for example

@@ -70,8 +70,8 @@ use crate::error::InvokerError;
 use crate::error::SdkInvocationErrorV2;
 use crate::input_command::{InputCommand, TimedInputCommand};
 use crate::invocation_state_machine::InvocationStateMachine;
+use crate::invocation_state_machine::JournalTracker;
 use crate::invocation_state_machine::OnTaskError;
-use crate::invocation_state_machine::UnackedProposals;
 use crate::invocation_task::InvocationTask;
 use crate::invocation_task::{InvocationTaskOutput, InvocationTaskOutputInner};
 use crate::metric_definitions::{
@@ -138,7 +138,7 @@ trait InvocationTaskRunner<SR> {
         storage_reader: SR,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
-        unacked_proposals: UnackedProposals,
+        journal_tracker: JournalTracker,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle;
@@ -189,7 +189,7 @@ where
         storage_reader: IR,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
         invoker_rx: mpsc::UnboundedReceiver<Notification>,
-        unacked_proposals: UnackedProposals,
+        journal_tracker: JournalTracker,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle {
@@ -211,7 +211,7 @@ where
                 self.schemas.clone(),
                 invoker_tx,
                 invoker_rx,
-                unacked_proposals,
+                journal_tracker,
                 self.action_token_bucket.clone(),
                 limit_key,
                 idempotency_key,
@@ -1747,7 +1747,7 @@ where
 
         // Start the InvocationTask
         let (completions_tx, completions_rx) = mpsc::unbounded_channel();
-        let unacked_proposals = UnackedProposals::default();
+        let journal_tracker = JournalTracker::default();
         let abort_handle = self.invocation_task_runner.start_invocation_task(
             options,
             invocation_id,
@@ -1760,14 +1760,14 @@ where
             self.task_outputs
                 .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
             completions_rx,
-            unacked_proposals.clone(),
+            journal_tracker.clone(),
             &mut self.invocation_tasks,
             budget,
         );
 
         // Transition the state machine, and store it
         self.status_store.on_start(invocation_id);
-        ism.start(abort_handle, completions_tx, unacked_proposals);
+        ism.start(abort_handle, completions_tx, journal_tracker);
         trace!(
             restate.invocation.target = %ism.invocation_target,
             "Invocation task started state. Invocation state: {:?}",
@@ -2003,7 +2003,7 @@ mod tests {
             storage_reader: IR,
             invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             invoker_rx: mpsc::UnboundedReceiver<Notification>,
-            _unacked_proposals: UnackedProposals,
+            _journal_tracker: JournalTracker,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2038,7 +2038,7 @@ mod tests {
             _storage_reader: SR,
             _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             _invoker_rx: mpsc::UnboundedReceiver<Notification>,
-            _unacked_proposals: UnackedProposals,
+            _journal_tracker: JournalTracker,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2062,7 +2062,7 @@ mod tests {
             _storage_reader: SR,
             _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
             _invoker_rx: mpsc::UnboundedReceiver<Notification>,
-            _unacked_proposals: UnackedProposals,
+            _journal_tracker: JournalTracker,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
