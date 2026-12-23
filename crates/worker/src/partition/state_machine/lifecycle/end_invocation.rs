@@ -32,7 +32,7 @@ use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
 use restate_storage_api::timer_table::WriteTimerTable;
 use restate_storage_api::vqueue_table::{self, EntryOrigin, ReadVQueueTable, WriteVQueueTable};
 use restate_types::blob::BlobId;
-use restate_types::errors::{InvocationError, KILLED_INVOCATION_ERROR};
+use restate_types::errors::{InvocationError, InvocationErrorCode, KILLED_INVOCATION_ERROR};
 use restate_types::identifiers::{BaseEntryId, InvocationId, InvocationUuid};
 use restate_types::invocation::ResponseResult;
 use restate_types::journal::EntryType;
@@ -40,7 +40,7 @@ use restate_types::journal_v2::raw::RawEntry;
 use restate_types::journal_v2::{self, CommandType, EntryMetadata, OutputCommand, OutputResult};
 use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::storage::{StoredRawEntry, StoredRawEntryHeader};
-use restate_types::vqueues::EntryTargetExt;
+use restate_types::vqueues::{EntryKind, EntryTargetExt};
 use restate_vqueues::VQueue;
 use restate_worker_api::processor::PartitionFeatures;
 
@@ -294,16 +294,8 @@ where
                 }
             };
 
-            if let (
-                EndInvocationReason::End | EndInvocationReason::Completed { .. },
-                ResponseResult::Failure(err),
-            ) = (&reason, &output)
-            {
-                end_status = if err.code == restate_types::errors::codes::ABORTED {
-                    vqueue_table::Status::Cancelled
-                } else {
-                    vqueue_table::Status::Failed
-                };
+            if let ResponseResult::Failure(err) = &output {
+                refine_end_status(&mut end_status, &reason, err.code);
             }
 
             // A large result is stored in the content blob of the Output entry
@@ -402,6 +394,31 @@ where
                 &invocation_metadata.journal_metadata.span_context,
                 Ok(()),
             );
+            // Unless the outcome is counted. The journal may be dropped below.
+            if vqueue_id.is_some()
+                && invocation_target.scope().is_some()
+                && ctx.processor.fsm().features().is_scope_counters_enabled()
+            {
+                let failure_code = match &reason {
+                    EndInvocationReason::Completed { output, .. } => match &output.result {
+                        OutputResult::Success(_) => None,
+                        OutputResult::Failure(failure) => Some(failure.code),
+                    },
+                    // An unpinned invocation produced no Output to read.
+                    EndInvocationReason::End if pinned_service_protocol_version.is_some() => {
+                        match response_cache.read_last_output_entry_result(ctx).await? {
+                            Some(ResponseResult::Failure(err)) => Some(err.code),
+                            _ => None,
+                        }
+                    }
+                    EndInvocationReason::End
+                    | EndInvocationReason::Killed
+                    | EndInvocationReason::Failed(_) => None,
+                };
+                if let Some(code) = failure_code {
+                    refine_end_status(&mut end_status, &reason, code);
+                }
+            }
         }
 
         // If no retention, immediately cleanup the invocation status
@@ -445,12 +462,34 @@ where
                 end_status,
                 completion_retention,
             );
+            ctx.count_scope_entry(
+                &vqueue_id,
+                &invocation_target.entry_target_ref(),
+                EntryOrigin::of(&source, &limit_key),
+                EntryKind::Invocation,
+                vqueue_table::ScopeCounter::ended(end_status),
+            );
         } else {
             // Consume inbox and move on
             ctx.consume_inbox(&invocation_target).await?;
         }
 
         Ok(())
+    }
+}
+
+/// The status of an entry whose invocation ended or completed with a failure of `code`.
+fn refine_end_status(
+    end_status: &mut vqueue_table::Status,
+    reason: &EndInvocationReason,
+    code: InvocationErrorCode,
+) {
+    if let EndInvocationReason::End | EndInvocationReason::Completed { .. } = reason {
+        *end_status = if code == restate_types::errors::codes::ABORTED {
+            vqueue_table::Status::Cancelled
+        } else {
+            vqueue_table::Status::Failed
+        };
     }
 }
 

@@ -301,6 +301,10 @@ pub enum KeyKind {
     /// The partition's registry records: the registry, its walks and its
     /// migration jobs, one key each (see `crate::registry::records`).
     Registry,
+
+    /// Per-scope counters of the entries that enter the partition's vqueues and
+    /// of those that end (see `crate::scope_counters_table`).
+    ScopeCounters,
 }
 
 impl KeyKind {
@@ -375,6 +379,8 @@ impl KeyKind {
 
             // The registry, its walks and its migration jobs.
             KeyKind::Registry => b"rg",
+
+            KeyKind::ScopeCounters => b"sc",
         }
     }
 
@@ -423,6 +429,7 @@ impl KeyKind {
             b"zR" => Some(KeyKind::Stats),
             b"zS" => Some(KeyKind::LegacyStats),
             b"rg" => Some(KeyKind::Registry),
+            b"sc" => Some(KeyKind::ScopeCounters),
             _ => None,
         }
     }
@@ -463,6 +470,9 @@ impl KeyKind {
             KeyKind::VQueueMeta => vqueue_meta_merge::full_merge(key, existing_val, operands),
             KeyKind::Blob => blob_table::merge::full_merge(key, existing_val, operands),
             KeyKind::Stats => crate::stats::full_merge(key, existing_val, operands),
+            KeyKind::ScopeCounters => {
+                crate::scope_counters_table::full_merge(existing_val, operands)
+            }
             // Leftover retired keys stay: keep whatever is stored rather than
             // failing the merge, which would fail the compaction.
             KeyKind::LegacyStats => Some(existing_val.unwrap_or_default().to_vec()),
@@ -489,6 +499,7 @@ impl KeyKind {
         match kind {
             KeyKind::Blob => blob_table::merge::partial_merge(key, operands),
             KeyKind::Stats => crate::stats::partial_merge(key, operands),
+            KeyKind::ScopeCounters => crate::scope_counters_table::partial_merge(operands),
             _ => None,
         }
     }
@@ -1014,6 +1025,56 @@ impl KeyDecode for OptionalScope {
             b'u' => Ok(Self(None)),
             _ => Err(StorageError::Generic(anyhow!(
                 "unknown scope prefix: {tag:x?}"
+            ))),
+        }
+    }
+}
+
+/// Codec wrapper for an optional string in a table key: `0` for `None`, or `1` followed by
+/// the length-delimited string. Prefix-free and canonical, but not ordered.
+#[derive(Debug)]
+#[repr(transparent)]
+pub(crate) struct OptionalString(Option<ReString>);
+
+impl OptionalString {
+    #[inline]
+    pub(crate) fn from_ref(value: &Option<ReString>) -> &Self {
+        // SAFETY: OptionalString is repr(transparent) over Option<ReString> and imposes no
+        // additional validity invariants; the reference keeps the input's lifetime.
+        unsafe { &*std::ptr::from_ref(value).cast::<Self>() }
+    }
+
+    pub(crate) fn into_inner(self) -> Option<ReString> {
+        self.0
+    }
+}
+
+impl KeyEncode for OptionalString {
+    fn encode<B: BufMut>(&self, target: &mut B) {
+        match &self.0 {
+            Some(value) => {
+                target.put_u8(1);
+                value.encode(target);
+            }
+            None => target.put_u8(0),
+        }
+    }
+
+    fn serialized_length(&self) -> usize {
+        1 + self.0.as_ref().map_or(0, KeyEncode::serialized_length)
+    }
+}
+
+impl KeyDecode for OptionalString {
+    fn decode(source: &mut &[u8]) -> crate::Result<Self> {
+        if !source.has_remaining() {
+            return Err(StorageError::DataIntegrityError);
+        }
+        match source.get_u8() {
+            0 => Ok(Self(None)),
+            1 => Ok(Self(Some(ReString::decode(source)?))),
+            tag => Err(StorageError::Generic(anyhow!(
+                "unknown optional string tag: {tag:x?}"
             ))),
         }
     }

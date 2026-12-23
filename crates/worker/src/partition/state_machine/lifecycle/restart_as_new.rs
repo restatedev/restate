@@ -157,6 +157,12 @@ where
                     entry.content_len(),
                 );
             }
+            ctx.count_scope_journal_entry(
+                new_invocation_id.partition_key(),
+                &completed_invocation.invocation_target,
+                completed_invocation.entry_origin(),
+                entry.content_len(),
+            );
 
             match entry.ty() {
                 EntryType::Command(_) => {
@@ -221,6 +227,12 @@ where
                         entry.content_len(),
                     );
                 }
+                ctx.count_scope_journal_entry(
+                    new_invocation_id.partition_key(),
+                    &completed_invocation.invocation_target,
+                    completed_invocation.entry_origin(),
+                    entry.content_len(),
+                );
                 // Copy over this notification
                 journal_table_v2::WriteJournalTable::copy_journal_entry(
                     ctx.storage,

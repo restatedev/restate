@@ -67,6 +67,7 @@ pub const ALL_TABLE_DOCS: &[StaticTableDocs] = &[
     table_docs!(Registry),
     table_docs!(Rules),
     table_docs!(Scheduler),
+    table_docs!(restate_storage_query_api::tables::scope_counters::ScopeCounters),
     table_docs!(Service),
     table_docs!(State),
     table_docs!(VqueueEntryStatus),

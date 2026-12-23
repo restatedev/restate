@@ -48,6 +48,7 @@ mod promise;
 mod rules;
 mod scanner_task;
 mod scheduler_status;
+mod scope_counters;
 mod service;
 mod state;
 mod statistics;

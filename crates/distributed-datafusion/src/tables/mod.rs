@@ -52,6 +52,7 @@ pub(crate) mod partitions;
 pub(crate) mod promise;
 pub(crate) mod rules;
 pub(crate) mod scheduler_status;
+pub(crate) mod scope_counters;
 pub(crate) mod service;
 pub(crate) mod state;
 pub(crate) mod stats;

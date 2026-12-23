@@ -640,6 +640,16 @@ where
             {
                 feature_changes.push(PartitionFeatureChange::EnableVqLifecycleRefined);
             }
+            // Unlike the features above, this one needs a newer version than this binary may
+            // run: a barrier it can't apply itself would stop the partition.
+            let scope_counters = PartitionFeatureChange::EnableScopeCounters;
+            if (on_by_default_from_1_9 || config.common.experimental.is_scope_counters_enabled())
+                && SemanticRestateVersion::current()
+                    .is_equal_or_newer_than(scope_counters.min_required_version())
+                && !processor.fsm().features().is_scope_counters_enabled()
+            {
+                feature_changes.push(scope_counters);
+            }
             if config.common.experimental.is_write_blob_table_enabled()
                 && !processor
                     .fsm()
@@ -1545,6 +1555,7 @@ mod tests {
                 vq_lifecycle_refined: true,
                 invocation_status_output_blob: true,
                 journal_v1_retired: true,
+                scope_counters: true,
             },
         );
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();

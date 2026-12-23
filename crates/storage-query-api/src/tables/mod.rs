@@ -85,6 +85,7 @@ pub mod promise;
 pub mod registry;
 pub mod rules;
 pub mod scheduler;
+pub mod scope_counters;
 pub mod service;
 pub mod state;
 pub mod stats;
