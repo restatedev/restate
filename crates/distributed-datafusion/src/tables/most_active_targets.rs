@@ -75,6 +75,9 @@ fn append_row(builder: &mut MostActiveTargetsBatchBuilder, entry: &MostActiveTar
     }
     row.num_actions(entry.num_actions);
     row.partition_action_share(entry.partition_action_share());
+    if let Some(share) = entry.scope_action_share() {
+        row.scope_action_share(share);
+    }
     row.window_start(entry.window_start.as_u64() as i64);
     row.window_end(entry.window_end.as_u64() as i64);
 }
@@ -129,6 +132,7 @@ mod tests {
                 service_name: ReString::new(target.service_name()),
                 service_key: target.key().map(ReString::new),
                 num_actions,
+                scope_actions: target.scope().map(|_| 600),
                 window_start: MillisSinceEpoch::new(1_000),
                 window_end: MillisSinceEpoch::new(61_000),
             },
@@ -172,8 +176,14 @@ mod tests {
         let targets: Arc<dyn ScanPartition> =
             Arc::new(SysMostActiveTargetsTable::create_local_scanner());
         for (expr, expected) in [
-            (col("num_actions").gt_eq(lit(200u64)), vec!["7", "7", "42"]),
-            (col("partition_key").eq(lit(7u64)), vec!["7", "7"]),
+            (
+                col("num_actions").gt_eq(lit(200u64)),
+                vec!["share 0.6666", "7", "share 0.3333", "7", "42"],
+            ),
+            (
+                col("partition_key").eq(lit(7u64)),
+                vec!["share 0.6666", "7", "share 0.3333", "7"],
+            ),
             (col("partition_key").eq(lit(43u64)), vec![]),
         ] {
             let batches = read(
@@ -189,9 +199,18 @@ mod tests {
                 for row in 0..batch.num_rows() {
                     let partition_key =
                         array_value_to_string(column("partition_key"), row).unwrap();
-                    // Only the scoped services have a scope, and only the object a key.
+                    // Only the scoped services have a scope and a share of its actions, and only
+                    // the object a key.
                     let scoped = partition_key == "7";
                     assert_eq!(column("scope").is_null(row), !scoped);
+                    if scoped {
+                        partition_keys.push(format!(
+                            "share {}",
+                            array_value_to_string(column("scope_action_share"), row).unwrap()
+                        ));
+                    } else {
+                        assert!(column("scope_action_share").is_null(row));
+                    }
                     assert_eq!(column("service_key").is_null(row), scoped);
                     assert!(!column("service_name").is_null(row));
                     assert_eq!(

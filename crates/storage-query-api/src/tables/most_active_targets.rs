@@ -27,9 +27,14 @@ define_schema! {
     /// per partition key. To reduce the noise, only keys with at least 1% of the partition's total
     /// actions are reported. Unscoped and unkeyed services are filtered out as well.
     ///
+    /// All services in a scope share its partition key, so a scope also shows the up to 16 scoped
+    /// services and keys with the most actions within it, ranked among the scoped services and
+    /// keys of the whole partition, with their share of the scope's actions in
+    /// `scope_action_share`. Keys longer than 256 bytes are left out of that ranking.
+    ///
     /// The counts and shares are approximate, and never higher than the actual ones. When a
-    /// partition key has more than 4 services and keys, the 4 shown are picked at random, weighted
-    /// towards the busier ones.
+    /// partition key has more than 4 services and keys, the 4 sampled are picked at random,
+    /// weighted towards the busier ones.
     ///
     /// See `sys_most_active_partition_keys` for the total actions of each partition key.
     most_active_targets {
@@ -55,6 +60,10 @@ define_schema! {
             /// received, from 0 to 1, rounded down to 4 decimal places. Approximate, see the table
             /// description.
             partition_action_share: OrderedF64 => DataType::Float64,
+            /// The share of its scope's actions within the window that this service and key
+            /// received, from 0 to 1, rounded down to 4 decimal places. NULL for unscoped
+            /// services. Approximate, see the table description.
+            scope_action_share: Option<OrderedF64> => DataType::Float64,
             /// Start of the window.
             window_start: MillisSinceEpoch => TimestampMillisecond,
             /// End of the window.

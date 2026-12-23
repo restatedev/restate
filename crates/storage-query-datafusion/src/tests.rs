@@ -330,6 +330,7 @@ async fn query_sys_most_active_targets() {
             service_name: ReString::new(target.service_name()),
             service_key: target.key().map(ReString::new),
             num_actions,
+            scope_actions: target.scope().map(|_| partition_key_actions),
             window_start: MillisSinceEpoch::new(1_000),
             window_end: MillisSinceEpoch::new(61_000),
         }
@@ -350,7 +351,7 @@ async fn query_sys_most_active_targets() {
     );
     let engine = MockQueryEngine::create_with(
         MockStatusHandle::default()
-            .with_most_active_target(entry(7, 600, greeter, 600))
+            .with_most_active_target(entry(7, 600, greeter, 450))
             .with_most_active_target(entry(42, 900, object("Cart"), 700))
             .with_most_active_target(entry(42, 900, object("Profile"), 200)),
         MockSchemas::default(),
@@ -388,10 +389,12 @@ async fn query_sys_most_active_targets() {
     // Filtering on the partition key reads only that partition key's rows.
     let records = query(
         "SELECT partition_key, service_name, service_key, num_actions, partition_action_share, \
-         window_start, window_end FROM sys_most_active_targets WHERE partition_key = 42",
+         window_start, window_end, scope_action_share FROM sys_most_active_targets \
+         WHERE partition_key = 42",
     )
     .await;
     assert_eq!(records.num_rows(), 2);
+    assert!(records.column(7).is_null(0) && records.column(7).is_null(1));
     assert_that!(
         records,
         row!(
@@ -420,10 +423,12 @@ async fn query_sys_most_active_targets() {
         )
     );
 
-    // Scoped services have a scope, and regular services no key.
-    let records =
-        query("SELECT scope, service_name, service_key FROM sys_most_active_targets WHERE partition_key = 7")
-            .await;
+    // Scoped services have a scope and their share of its actions, and regular services no key.
+    let records = query(
+        "SELECT scope, service_name, service_key, scope_action_share \
+         FROM sys_most_active_targets WHERE partition_key = 7",
+    )
+    .await;
     assert_eq!(records.num_rows(), 1);
     assert_that!(
         records,
@@ -432,6 +437,7 @@ async fn query_sys_most_active_targets() {
             {
                 "scope" => LargeStringArray: eq("tenant"),
                 "service_name" => LargeStringArray: eq("Greeter"),
+                "scope_action_share" => Float64Array: eq(0.75),
             }
         )
     );
