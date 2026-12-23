@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use anyhow::bail;
 use cling::prelude::*;
 use tracing::error;
 
@@ -36,11 +37,19 @@ pub struct SealOpts {
 }
 
 async fn seal(connection: &ConnectionInfo, opts: &SealOpts) -> anyhow::Result<()> {
+    let mut attempted = 0;
+    let mut succeeded = false;
     for log_id in opts.log_id.iter().flatten().map(LogId::from) {
-        if let Err(err) = inner_seal(connection, opts, log_id).await {
-            error!("Failed to seal log chain for log={log_id}: {err}");
+        attempted += 1;
+        match inner_seal(connection, opts, log_id).await {
+            Ok(()) => succeeded = true,
+            Err(err) => error!("Failed to seal log chain for log={log_id}: {err}"),
         }
         c_println!("");
+    }
+
+    if attempted > 0 && !succeeded {
+        bail!("all seal operations failed");
     }
 
     Ok(())
