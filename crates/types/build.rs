@@ -100,6 +100,11 @@ fn main() -> std::io::Result<()> {
 fn build_restate_proto(out_dir: &Path) -> std::io::Result<()> {
     prost_build::Config::new()
         .bytes(["."])
+        // Decoded iteratively, instead of recursively as the generated code would do
+        .extern_path(
+            ".restate.journal.events.Future",
+            "crate::journal_v2::FutureMessage",
+        )
         .enum_attribute(
             "ServiceTag",
             "#[derive(::enum_map::Enum, ::derive_more::IsVariant, ::derive_more::Display)]",
