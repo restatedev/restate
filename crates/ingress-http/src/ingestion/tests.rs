@@ -977,3 +977,14 @@ async fn half_close_drains_inflight_records() {
     );
     stream.assert_terminated().await;
 }
+
+/// prost's recursion limit must be enabled. Otherwise a small request of nested groups, an unknown
+/// field to us, overflows the stack. Any dependency can turn it off by enabling the
+/// `no-recursion-limit` feature of prost.
+#[test]
+fn deeply_nested_request_is_rejected() {
+    let nested_groups = |depth| [vec![0x7b; depth], vec![0x7c; depth]].concat();
+
+    IngestionRequest::decode(nested_groups(50).as_slice()).unwrap();
+    IngestionRequest::decode(nested_groups(200).as_slice()).unwrap_err();
+}

@@ -642,17 +642,26 @@ pub struct InvokerOptions {
     /// runaway recursion in service code.
     ///
     /// When an invocation awaits on (or suspends on) a future whose nesting depth
-    /// exceeds this limit, the attempt fails with a "maximum promise recursion
-    /// reached" error, and the invocation is then handled according to
-    /// `on-future-recursion-limit`.
+    /// exceeds this limit, the attempt fails with error `RT0025` and the invocation
+    /// is paused.
     ///
-    /// Default: `1000`.
+    /// Values higher than `1000` are clamped down to it.
+    ///
+    /// Default: `100`.
     ///
     /// Since v1.7.3
-    pub max_awaited_future_depth: usize,
+    max_awaited_future_depth: usize,
 }
 
 impl InvokerOptions {
+    /// Futures are processed recursively, higher values risk overflowing the stack.
+    const MAX_AWAITED_FUTURE_DEPTH: usize = 1000;
+
+    pub fn max_awaited_future_depth(&self) -> usize {
+        self.max_awaited_future_depth
+            .min(Self::MAX_AWAITED_FUTURE_DEPTH)
+    }
+
     pub fn concurrent_invocations_limit(&self) -> Option<NonZeroUsize> {
         self.concurrent_invocations_limit
     }
@@ -794,7 +803,7 @@ impl Default for InvokerOptions {
             per_invocation_memory_limit: None,
             per_invocation_initial_memory: DEFAULT_PER_INVOCATION_INITIAL_MEMORY,
             service_client: ServiceClientOptions::default(),
-            max_awaited_future_depth: 1000,
+            max_awaited_future_depth: 100,
         }
     }
 }

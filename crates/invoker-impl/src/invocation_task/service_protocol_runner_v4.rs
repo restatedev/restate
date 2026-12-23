@@ -34,8 +34,8 @@ use restate_service_client::{Endpoint, Method, Parts, Request};
 use restate_service_protocol::codec::ProtobufRawEntryCodec;
 use restate_service_protocol_v4::entry_codec::ServiceProtocolV4Codec;
 use restate_service_protocol_v4::message_codec::{
-    Decoder, Encoder, EncodingError, Message, MessageHeader, MessageType, ServiceWireDecoder,
-    StateEntry, proto,
+    Decoder, Encoder, EncodingError, Message, MessageEncodingError, MessageHeader, MessageType,
+    ServiceWireDecoder, StateEntry, proto,
 };
 use restate_service_protocol_v4::proto_lite;
 use restate_tracing_instrumentation::ServiceSpan;
@@ -216,6 +216,7 @@ where
                 self.service_protocol_version,
                 self.invocation_task.message_size_warning,
                 self.invocation_task.message_size_limit,
+                self.max_awaited_future_depth,
                 deployment_type_str,
             )
             .throttle(self.invocation_task.action_token_bucket.take())
@@ -1894,6 +1895,7 @@ pin_project_lite::pin_project! {
         #[pin]
         inner: S,
         decoder: Decoder,
+        max_awaited_future_depth: usize,
         rx_counter: Counter,
     }
 }
@@ -1904,6 +1906,7 @@ impl<S> DecoderStream<S> {
         service_protocol_version: ServiceProtocolVersion,
         message_size_warning: NonZeroUsize,
         message_size_limit: NonZeroUsize,
+        max_awaited_future_depth: usize,
         deployment_type_str: &'static str,
     ) -> Self {
         Self {
@@ -1913,6 +1916,7 @@ impl<S> DecoderStream<S> {
                 message_size_warning,
                 message_size_limit,
             ),
+            max_awaited_future_depth,
             rx_counter: counter!(INVOKER_RECEIVED_BYTES, "type" => deployment_type_str),
         }
     }
@@ -1948,6 +1952,12 @@ where
                     Some(Err(e)) => return Poll::Ready(Some(Err(e))),
                     None => return Poll::Ready(None),
                 },
+                // Beyond what we can decode, and therefore also beyond the configured limit
+                Err(EncodingError::MessageEncoding(_, MessageEncodingError::FutureTooDeep)) => {
+                    return Poll::Ready(Some(Err(InvokerError::MaxFutureDepthReached {
+                        limit: *this.max_awaited_future_depth,
+                    })));
+                }
                 Err(e) => return Poll::Ready(Some(Err(e.into()))),
             }
         }
@@ -1963,6 +1973,7 @@ mod tests {
     use restate_types::config::ServiceClientOptions;
     use restate_types::identifiers::ServiceId;
     use restate_types::invocation::{FencingToken, VirtualObjectHandlerType};
+    use restate_types::journal_v2::{FutureMessage, MAX_DECODABLE_FUTURE_DEPTH};
     use restate_types::live::Live;
     use restate_types::schema::invocation_target::InvocationTargetMetadata;
     use restate_types::schema::invocation_target::test_util::MockInvocationTargetResolver;
@@ -2171,6 +2182,37 @@ mod tests {
             "the attempt should fail with the replay timeout"
         );
         assert_eq!(started.elapsed(), replay_timeout);
+    }
+
+    #[tokio::test]
+    async fn undecodably_deep_future_reaches_the_depth_limit() {
+        let version = ServiceProtocolVersion::V7;
+        let awaiting_on =
+            (0..=MAX_DECODABLE_FUTURE_DEPTH).fold(FutureMessage::default(), |nested, _| {
+                FutureMessage {
+                    nested_futures: vec![nested],
+                    ..Default::default()
+                }
+            });
+        let message = Encoder::new(version).encode(Message::Suspension(proto::SuspensionMessage {
+            awaiting_on: Some(awaiting_on),
+        }));
+
+        let mut stream = std::pin::pin!(DecoderStream::new(
+            futures::stream::iter([Ok(ResponseChunk::Data(message))]),
+            version,
+            NonZeroUsize::MAX,
+            NonZeroUsize::MAX,
+            100,
+            "test",
+        ));
+        let Some(Err(error)) = stream.next().await else {
+            panic!("the message must be rejected");
+        };
+        assert!(
+            matches!(error, InvokerError::MaxFutureDepthReached { limit: 100 }),
+            "{error}"
+        );
     }
 
     #[test]

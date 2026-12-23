@@ -45,11 +45,7 @@ pub mod proto {
     );
 
     mod pb_conversion {
-        use restate_types::{
-            errors::ConversionError,
-            invocation::DeploymentAffinityPolicy,
-            journal_v2::{CombinatorType, NotificationId, SignalId, UnresolvedFuture},
-        };
+        use restate_types::invocation::DeploymentAffinityPolicy;
 
         impl super::DeploymentAffinity {
             pub fn into_policy(self) -> Option<DeploymentAffinityPolicy> {
@@ -67,206 +63,6 @@ pub mod proto {
                     Some(DeploymentAffinityPolicy::Required) => Self::Required,
                 }
             }
-        }
-
-        impl From<CombinatorType> for super::CombinatorType {
-            fn from(value: CombinatorType) -> Self {
-                match value {
-                    CombinatorType::Unknown => Self::Unknown,
-                    CombinatorType::FirstCompleted => Self::FirstCompleted,
-                    CombinatorType::AllCompleted => Self::AllCompleted,
-                    CombinatorType::FirstSucceededOrAllFailed => Self::FirstSucceededOrAllFailed,
-                    CombinatorType::AllSucceededOrFirstFailed => Self::AllSucceededOrFirstFailed,
-                }
-            }
-        }
-
-        impl From<super::CombinatorType> for CombinatorType {
-            fn from(value: super::CombinatorType) -> Self {
-                match value {
-                    super::CombinatorType::Unknown => Self::Unknown,
-                    super::CombinatorType::FirstCompleted => Self::FirstCompleted,
-                    super::CombinatorType::AllCompleted => Self::AllCompleted,
-                    super::CombinatorType::FirstSucceededOrAllFailed => {
-                        Self::FirstSucceededOrAllFailed
-                    }
-                    super::CombinatorType::AllSucceededOrFirstFailed => {
-                        Self::AllSucceededOrFirstFailed
-                    }
-                }
-            }
-        }
-
-        impl super::Future {
-            // Checks whether the nesting depth of this future stays within
-            // `max_depth`, returning `true` as soon as the bound is exceeded.
-            //
-            // The traversal is iterative rather than recursive to avoid a
-            // possible stack overflow on deeply nested futures. It trades that
-            // for some heap allocation: an explicit stack pre-sized to
-            // `max_depth`.
-            pub fn is_too_deep(&self, max_depth: usize) -> bool {
-                let mut stack = Vec::with_capacity(max_depth.min(128));
-                stack.push(DepthStackFrame {
-                    inner: self,
-                    cursor: 0,
-                });
-
-                let mut depth = 0;
-                while let Some(mut current) = stack.pop() {
-                    depth = depth.max(stack.len());
-                    if depth > max_depth {
-                        return true;
-                    }
-
-                    if current.cursor >= current.inner.nested_futures.len() {
-                        continue;
-                    }
-
-                    let child = &current.inner.nested_futures[current.cursor];
-                    current.cursor += 1;
-                    stack.push(current);
-                    stack.push(DepthStackFrame {
-                        inner: child,
-                        cursor: 0,
-                    });
-                }
-
-                false
-            }
-        }
-
-        pub struct MaxDepthReached;
-        struct DepthStackFrame<'a> {
-            inner: &'a super::Future,
-            cursor: usize,
-        }
-
-        impl From<UnresolvedFuture> for super::Future {
-            fn from(value: UnresolvedFuture) -> Self {
-                let (combinator, notifications, nested) = value.split();
-
-                let mut f = Self {
-                    combinator_type: super::CombinatorType::from(combinator).into(),
-                    nested_futures: nested.into_iter().map(Into::into).collect(),
-                    ..Default::default()
-                };
-
-                for notif in notifications {
-                    match notif {
-                        NotificationId::CompletionId(v) => f.waiting_completions.push(v),
-                        NotificationId::SignalIndex(v) => f.waiting_signals.push(v),
-                        NotificationId::SignalName(v) => f.waiting_named_signals.push(v.into()),
-                    }
-                }
-
-                f
-            }
-        }
-
-        impl TryFrom<super::Future> for UnresolvedFuture {
-            type Error = ConversionError;
-            fn try_from(value: super::Future) -> Result<Self, Self::Error> {
-                let super::Future {
-                    combinator_type,
-                    nested_futures,
-                    waiting_completions,
-                    waiting_named_signals,
-                    waiting_signals,
-                } = value;
-
-                let combinator: CombinatorType = super::CombinatorType::try_from(combinator_type)
-                    .map_err(|v| ConversionError::unexpected_enum_variant("combinator_type", v.0))?
-                    .into();
-
-                let notifications = waiting_completions
-                    .into_iter()
-                    .map(NotificationId::for_completion)
-                    .chain(
-                        waiting_signals
-                            .into_iter()
-                            .map(SignalId::for_index)
-                            .map(NotificationId::for_signal),
-                    )
-                    .chain(
-                        waiting_named_signals
-                            .into_iter()
-                            .map(|s| SignalId::for_name(s.into()))
-                            .map(NotificationId::for_signal),
-                    );
-
-                let mut builder = UnresolvedFuture::builder(combinator).futures(notifications);
-
-                for fut in nested_futures {
-                    builder = builder.future(UnresolvedFuture::try_from(fut)?);
-                }
-
-                builder.build().map_err(ConversionError::invalid_data)
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod test {
-
-        #[test]
-        fn future_depth() {
-            // Fut([])
-            let fut = super::Future {
-                ..Default::default()
-            };
-
-            assert!(!fut.is_too_deep(0));
-
-            // Fut([Fut, Fut]) --> max depth is 1
-            let fut = super::Future {
-                nested_futures: vec![
-                    super::Future {
-                        ..Default::default()
-                    },
-                    super::Future {
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            };
-
-            assert!(!fut.is_too_deep(1));
-            assert!(fut.is_too_deep(0));
-
-            // Fut([Fut([Fut]), Fut]) --> max depth is 2
-            let fut = super::Future {
-                nested_futures: vec![
-                    super::Future {
-                        nested_futures: vec![super::Future {
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    },
-                    super::Future {
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            };
-
-            assert!(!fut.is_too_deep(2));
-            assert!(!fut.is_too_deep(3));
-            assert!(fut.is_too_deep(1));
-
-            let mut fut = super::Future {
-                ..Default::default()
-            };
-
-            for _ in 0..10 {
-                fut = super::Future {
-                    nested_futures: vec![fut],
-                    ..Default::default()
-                };
-            }
-
-            assert!(!fut.is_too_deep(10));
-            assert!(fut.is_too_deep(9));
         }
     }
 }
@@ -451,16 +247,17 @@ pub mod proto_lite {
 #[cfg(feature = "message-codec")]
 mod dto {
     use prost::Message;
+    use restate_types::journal_v2::{CombinatorType, FutureMessage};
     use restate_types::service_protocol::ServiceProtocolVersion;
 
     use crate::{
         message_codec::{ServiceWireDecoder, ServiceWireEncoder},
-        proto::{CombinatorType, Future, SuspensionMessage},
+        proto::SuspensionMessage,
     };
 
     impl SuspensionMessage {
         fn flatten_future(
-            fut: &Future,
+            fut: &FutureMessage,
             completions: &mut Vec<u32>,
             signals: &mut Vec<u32>,
             named_signals: &mut Vec<String>,
@@ -503,7 +300,7 @@ mod dto {
 
     impl From<SuspensionMessageV6> for SuspensionMessage {
         fn from(value: SuspensionMessageV6) -> Self {
-            let fut = Future {
+            let fut = FutureMessage {
                 combinator_type: CombinatorType::Unknown.into(),
                 waiting_completions: value.waiting_completions,
                 waiting_signals: value.waiting_signals,
