@@ -221,6 +221,9 @@ pub struct MigrationJobRow {
     pub last_error: Option<String>,
     #[serde(deserialize_with = "timestamp")]
     pub last_error_at: Option<DateTime<Utc>>,
+    /// how far an unfinished job is and when it should end, worked out here rather than read
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<super::migrations::Estimate>,
 }
 
 /// A timestamp column as the JSON writer prints it, RFC 3339 with the column's `+00:00` zone,
