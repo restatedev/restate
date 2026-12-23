@@ -59,6 +59,7 @@ use crate::TokenBucket;
 use crate::error::{InvocationMemoryExhausted, InvokerError};
 use crate::fair_channel;
 use crate::metric_definitions::{INVOKER_EAGER_STATE_TRUNCATED, INVOKER_TASK_DURATION};
+use crate::pending_work::{PendingWork, PendingWorkGuard, Tracked};
 
 // Clippy false positive, might be caused by Bytes contained within HeaderValue.
 // https://github.com/rust-lang/rust/issues/40543#issuecomment-1212981256
@@ -188,6 +189,7 @@ pub(super) struct InvocationTaskOutput {
     pub(super) inner: InvocationTaskOutputInner,
     /// When the task produced this output.
     pub(super) received_at: tokio::time::Instant,
+    pub(super) _pending_work: PendingWorkGuard,
 }
 
 /// Rough weight of the heap allocations of outputs whose payload isn't measured.
@@ -210,7 +212,6 @@ impl fair_channel::Weight for InvocationTaskOutput {
                 // Sent once per attempt, when the deployment is selected or responds.
                 InvocationTaskOutputInner::PinnedDeployment(..)
                 | InvocationTaskOutputInner::ServerHeaderReceived(_)
-                | InvocationTaskOutputInner::InactivityTimeoutFired
                 // Terminal: the last output of an attempt.
                 | InvocationTaskOutputInner::Closed
                 | InvocationTaskOutputInner::SuspendedV2(..)
@@ -253,9 +254,6 @@ pub(super) enum InvocationTaskOutputInner {
         /// handler is declared non-preemptable.
         suspendable: bool,
     },
-    /// The inactivity timeout closed the request stream. Sent before anything the deployment
-    /// writes afterwards, so the invoker can tell what was still waiting to be stored then.
-    InactivityTimeoutFired,
     Closed,
     SuspendedV2(HashSet<NotificationId>, RequestStreamEnd),
     SuspendedV3(UnresolvedFuture, RequestStreamEnd),
@@ -357,7 +355,9 @@ pub(super) struct InvocationTask<DMR> {
     // Invoker tx/rx
     schemas: Live<DMR>,
     invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
-    invoker_rx: mpsc::UnboundedReceiver<Notification>,
+    invoker_rx: mpsc::UnboundedReceiver<Tracked<Notification>>,
+    /// Work Restate is still processing for this attempt.
+    pending_work: PendingWork,
 
     // throttling
     action_token_bucket: Option<TokenBucket>,
@@ -435,7 +435,8 @@ where
         retry_count_since_last_stored_entry: u32,
         deployment_metadata_resolver: Live<Schemas>,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
-        invoker_rx: mpsc::UnboundedReceiver<Notification>,
+        invoker_rx: mpsc::UnboundedReceiver<Tracked<Notification>>,
+        pending_work: PendingWork,
         action_token_bucket: Option<TokenBucket>,
         limit_key: LimitKey<ReString>,
         idempotency_key: Option<ReString>,
@@ -456,6 +457,7 @@ where
             schemas: deployment_metadata_resolver,
             invoker_tx,
             invoker_rx,
+            pending_work,
             message_size_limit,
             message_size_warning,
             retry_count_since_last_stored_entry,
@@ -730,6 +732,7 @@ impl<Schemas> InvocationTask<Schemas> {
             invocation_id: self.invocation_id,
             fencing_token: self.fencing_token,
             inner: invocation_task_output_inner,
+            _pending_work: self.pending_work.acquire(),
         });
     }
 }

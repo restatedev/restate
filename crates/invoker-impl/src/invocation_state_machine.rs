@@ -28,9 +28,9 @@ use crate::error::RequestedErrorBehavior;
 use crate::invocation_task::RequestStreamEnd;
 use crate::metric_definitions::{
     SUSPENSION_REASON_EAGER_SUSPENSION, SUSPENSION_REASON_INACTIVITY_TIMEOUT,
-    SUSPENSION_REASON_INACTIVITY_TIMEOUT_UNACKED, SUSPENSION_REASON_PAUSE,
-    SUSPENSION_REASON_REQUEST_RESPONSE, SUSPENSION_REASON_SDK,
+    SUSPENSION_REASON_PAUSE, SUSPENSION_REASON_REQUEST_RESPONSE, SUSPENSION_REASON_SDK,
 };
+use crate::pending_work::{PendingWork, PendingWorkGuard, Tracked};
 use crate::state_machine_manager::SuspensionInProgress;
 
 use super::*;
@@ -74,41 +74,45 @@ pub(super) struct InvocationStateMachine<K: TimerKey = tokio_util::time::delay_q
     pub(super) budget: Option<LocalMemoryPool>,
 }
 
-/// This struct tracks which commands the invocation task generates,
-/// and which ones have been already stored and acked by the partition processor.
-/// This information is used to decide when it's safe to retry.
-///
-/// Every time the invocation task generates a new command, the index is notified to this struct with
-/// [`JournalTracker::notify_command_sent_to_partition_processor`], and every time the invoker receives
-/// [`InputCommand::StoredCommandAck`], the index is notified to this struct with [`JournalTracker::notify_acked_command_from_partition_processor`].
-/// Similar story applies to notifications, because we need to wait for the self-proposed notifications from the SDK to be propagated to the
-/// partition processor before retrying.
-///
-/// After the retry timer is fired, we can check whether we can retry immediately or not with [`JournalTracker::can_retry`].
-///
-/// **Note**: For Journal V1 Command == Entry
-#[derive(Default, Debug, Clone)]
+/// Tracks journal proposals and acknowledgements for an invocation attempt.
+#[derive(Debug, Default)]
 struct JournalTracker {
     last_acked_command_from_partition_processor: Option<CommandIndex>,
     last_command_sent_to_partition_processor: Option<CommandIndex>,
     last_acked_notifications_from_partition_processor: HashSet<NotificationId>,
-    last_notifications_proposed_to_partition_processor: HashSet<NotificationId>,
+    unacked_notification_proposals: HashSet<NotificationId>,
 }
 
 impl JournalTracker {
     fn notify_acked_command_from_partition_processor(&mut self, idx: CommandIndex) {
         self.last_acked_command_from_partition_processor =
-            cmp::max(Some(idx), self.last_acked_command_from_partition_processor)
+            cmp::max(Some(idx), self.last_acked_command_from_partition_processor);
     }
 
     fn notify_command_sent_to_partition_processor(&mut self, idx: CommandIndex) {
         self.last_command_sent_to_partition_processor =
-            cmp::max(Some(idx), self.last_command_sent_to_partition_processor)
+            cmp::max(Some(idx), self.last_command_sent_to_partition_processor);
     }
 
     fn notify_acked_notification_from_partition_processor(&mut self, id: NotificationId) {
+        self.unacked_notification_proposals.remove(&id);
         self.last_acked_notifications_from_partition_processor
             .insert(id);
+    }
+
+    fn notify_notification_proposed_to_partition_processor(&mut self, id: NotificationId) {
+        if !self
+            .last_acked_notifications_from_partition_processor
+            .contains(&id)
+        {
+            self.unacked_notification_proposals.insert(id);
+        }
+    }
+
+    fn has_unacked_proposals(&self) -> bool {
+        self.last_acked_command_from_partition_processor
+            < self.last_command_sent_to_partition_processor
+            || !self.unacked_notification_proposals.is_empty()
     }
 
     /// A single matching notification makes the report outdated, even if the SDK
@@ -130,39 +134,25 @@ impl JournalTracker {
                 .any(|future| self.acked_any_notification_in(future)),
         }
     }
+}
 
-    fn notify_notification_proposed_to_partition_processor(&mut self, id: NotificationId) {
-        self.last_notifications_proposed_to_partition_processor
-            .insert(id);
-    }
+/// All unacknowledged proposals share one guard. Ordered command acknowledgements
+/// only need the highest acknowledged and proposed indexes in the tracker.
+struct InFlightJournal {
+    tracker: JournalTracker,
+    work: PendingWork,
+    pending_proposals: Option<PendingWorkGuard>,
+}
 
-    fn can_retry(&self) -> bool {
-        let commands_condition = match (
-            self.last_acked_command_from_partition_processor,
-            self.last_command_sent_to_partition_processor,
-        ) {
-            (_, None) => {
-                // The invocation task didn't generate new commands.
-                // We're always good to retry in this case.
-                true
-            }
-            (Some(last_acked_command), Some(last_proposed_command)) => {
-                // Last acked must be higher than last sent,
-                // otherwise we'll end up retrying when not all the commands have been stored.
-                last_acked_command >= last_proposed_command
-            }
-            _ => false,
-        };
-        if !commands_condition {
-            return false;
+impl InFlightJournal {
+    fn update(&mut self, update: impl FnOnce(&mut JournalTracker)) {
+        update(&mut self.tracker);
+        if self.tracker.has_unacked_proposals() {
+            self.pending_proposals
+                .get_or_insert_with(|| self.work.acquire());
+        } else {
+            self.pending_proposals = None;
         }
-
-        // If the notifications sent from PP to invoker contains all the ones sent from Invoker to PP, we're good to retry.
-        let notifications_condition = self
-            .last_notifications_proposed_to_partition_processor
-            .is_subset(&self.last_acked_notifications_from_partition_processor);
-
-        commands_condition && notifications_condition
     }
 }
 
@@ -198,8 +188,8 @@ enum AttemptState<K: TimerKey> {
     InFlight {
         // If there is no completions_tx,
         // then the stream is open in request/response mode
-        notifications_tx: Option<mpsc::UnboundedSender<Notification>>,
-        journal_tracker: JournalTracker,
+        notifications_tx: Option<mpsc::UnboundedSender<Tracked<Notification>>>,
+        journal: InFlightJournal,
         abort_handle: AbortHandle,
 
         // Acks that should be propagated back to the SDK
@@ -229,9 +219,6 @@ enum AttemptState<K: TimerKey> {
         // queues waiting for the permit need another suspension.
         // Boxed to keep the state machine small: few attempts ever get one.
         requested_eager_suspension: Option<Box<SuspensionInProgress>>,
-        // Whether commands or run completions of the attempt were still waiting to be stored
-        // when the inactivity timeout closed the request stream.
-        unacked_at_inactivity_timeout: bool,
     },
 
     WaitingRetry {
@@ -247,13 +234,13 @@ impl<K: TimerKey> fmt::Debug for AttemptState<K> {
         match self {
             AttemptState::New => f.write_str("New"),
             AttemptState::InFlight {
-                journal_tracker,
+                journal,
                 abort_handle,
                 notifications_tx,
                 ..
             } => f
                 .debug_struct("InFlight")
-                .field("journal_tracker", journal_tracker)
+                .field("journal_tracker", &journal.tracker)
                 .field("abort_handle", abort_handle)
                 .field(
                     "notifications_tx_open",
@@ -322,7 +309,8 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     pub(super) fn start(
         &mut self,
         abort_handle: AbortHandle,
-        notifications_tx: mpsc::UnboundedSender<Notification>,
+        notifications_tx: mpsc::UnboundedSender<Tracked<Notification>>,
+        pending_work: PendingWork,
     ) {
         debug_assert!(matches!(
             &self.invocation_state,
@@ -331,7 +319,11 @@ impl<K: TimerKey> InvocationStateMachine<K> {
 
         self.invocation_state = AttemptState::InFlight {
             notifications_tx: Some(notifications_tx),
-            journal_tracker: Default::default(),
+            journal: InFlightJournal {
+                tracker: JournalTracker::default(),
+                work: pending_work,
+                pending_proposals: None,
+            },
             abort_handle,
             command_acks_to_propagate: Default::default(),
             run_completion_proposals_to_ack: Default::default(),
@@ -339,7 +331,6 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             should_notify_pinned_deployment: false,
             suspendable_mark: None,
             requested_eager_suspension: None,
-            unacked_at_inactivity_timeout: false,
         };
     }
 
@@ -445,7 +436,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         self.last_transient_error_event = None;
 
         if let AttemptState::InFlight {
-            journal_tracker,
+            journal,
             command_acks_to_propagate: entries_to_ack,
             ..
         } = &mut self.invocation_state
@@ -453,7 +444,9 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             if requested_ack {
                 entries_to_ack.insert(command_index);
             }
-            journal_tracker.notify_command_sent_to_partition_processor(command_index);
+            journal.update(|tracker| {
+                tracker.notify_command_sent_to_partition_processor(command_index)
+            });
         }
     }
 
@@ -482,7 +475,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             .expect("RunCompletion notification id must be a CompletionId");
 
         if let AttemptState::InFlight {
-            journal_tracker,
+            journal,
             run_completion_proposals_to_ack,
             using_deployment,
             ..
@@ -499,14 +492,16 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             {
                 run_completion_proposals_to_ack.insert(completion_id);
             }
-            journal_tracker.notify_notification_proposed_to_partition_processor(notification_id);
+            journal.update(|tracker| {
+                tracker.notify_notification_proposed_to_partition_processor(notification_id)
+            });
         }
     }
 
     pub(super) fn notify_stored_ack(&mut self, command_index: CommandIndex) {
         match &mut self.invocation_state {
             AttemptState::InFlight {
-                journal_tracker,
+                journal,
                 command_acks_to_propagate,
                 notifications_tx,
                 suspendable_mark,
@@ -516,10 +511,12 @@ impl<K: TimerKey> InvocationStateMachine<K> {
                     Self::try_send_notification(
                         notifications_tx,
                         suspendable_mark,
-                        Notification::CommandAck(command_index),
+                        journal.work.track(Notification::CommandAck(command_index)),
                     );
                 }
-                journal_tracker.notify_acked_command_from_partition_processor(command_index);
+                journal.update(|tracker| {
+                    tracker.notify_acked_command_from_partition_processor(command_index)
+                });
             }
             AttemptState::WaitingRetry {
                 journal_tracker, ..
@@ -537,7 +534,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     ) {
         match &mut self.invocation_state {
             AttemptState::InFlight {
-                journal_tracker,
+                journal,
                 notifications_tx,
                 run_completion_proposals_to_ack,
                 suspendable_mark,
@@ -552,8 +549,11 @@ impl<K: TimerKey> InvocationStateMachine<K> {
                     }
                     _ => Notification::Entry(entry_index),
                 };
-                journal_tracker.notify_acked_notification_from_partition_processor(notification_id);
-                Self::try_send_notification(notifications_tx, suspendable_mark, to_send);
+                let reply = journal.work.track(to_send);
+                journal.update(|tracker| {
+                    tracker.notify_acked_notification_from_partition_processor(notification_id)
+                });
+                Self::try_send_notification(notifications_tx, suspendable_mark, reply);
             }
             AttemptState::WaitingRetry {
                 journal_tracker, ..
@@ -567,10 +567,10 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     /// Sends the notification (or ack) to the invocation task and clears the suspendable mark,
     /// as it may unblock the SDK. If the task no longer reads from the channel, the channel is
     /// closed.
-    pub(super) fn try_send_notification(
-        notifications_tx: &mut Option<mpsc::UnboundedSender<Notification>>,
+    fn try_send_notification(
+        notifications_tx: &mut Option<mpsc::UnboundedSender<Tracked<Notification>>>,
         suspendable_mark: &mut Option<SuspendableMark>,
-        notification: Notification,
+        notification: Tracked<Notification>,
     ) {
         *suspendable_mark = None;
         *notifications_tx = notifications_tx
@@ -620,27 +620,15 @@ impl<K: TimerKey> InvocationStateMachine<K> {
             return OnTaskError::Pause;
         }
 
-        let journal_tracker = match self.invocation_state {
-            AttemptState::InFlight {
-                ref journal_tracker,
-                ..
-            } => Some(journal_tracker),
-            AttemptState::New => None,
-            AttemptState::WaitingRetry {
-                ref journal_tracker,
+        if let AttemptState::WaitingRetry { timer_fired, .. } = self.invocation_state {
+            // TODO: https://github.com/restatedev/restate/issues/538
+            assert!(
                 timer_fired,
-                ..
-            } => {
-                // TODO: https://github.com/restatedev/restate/issues/538
-                assert!(
-                    timer_fired,
-                    "Restate does not support multiple retry timers yet. This would require \
-                        deduplicating timers by some mean (e.g. fencing them off, overwriting \
-                        old timers, not registering a new timer if an old timer has not fired yet, etc.)"
-                );
-                Some(journal_tracker)
-            }
-        };
+                "Restate does not support multiple retry timers yet. This would require \
+                deduplicating timers by some mean (e.g. fencing them off, overwriting \
+                old timers, not registering a new timer if an old timer has not fired yet, etc.)"
+            );
+        }
 
         // The SDK can request a specific behavior, which takes precedence over the retry policy.
         let next_retry_interval_override = match requested_error_behavior {
@@ -677,9 +665,17 @@ impl<K: TimerKey> InvocationStateMachine<K> {
                 };
             };
             let retry_timer_key = register_timer(next_timer);
+            let journal_tracker =
+                match std::mem::replace(&mut self.invocation_state, AttemptState::New) {
+                    AttemptState::New => JournalTracker::default(),
+                    AttemptState::InFlight { journal, .. } => journal.tracker,
+                    AttemptState::WaitingRetry {
+                        journal_tracker, ..
+                    } => journal_tracker,
+                };
             self.invocation_state = AttemptState::WaitingRetry {
                 timer_fired: false,
-                journal_tracker: journal_tracker.cloned().unwrap_or_default(),
+                journal_tracker,
                 retry_timer_key,
             };
             OnTaskError::Retrying(next_timer)
@@ -697,7 +693,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
                 timer_fired,
                 journal_tracker,
                 ..
-            } => *timer_fired && journal_tracker.can_retry(),
+            } => *timer_fired && !journal_tracker.has_unacked_proposals(),
             _ => false,
         }
     }
@@ -752,7 +748,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         let AttemptState::InFlight {
             notifications_tx: Some(notifications_tx),
             run_completion_proposals_to_ack,
-            journal_tracker,
+            journal,
             suspendable_mark,
             ..
         } = &mut self.invocation_state
@@ -762,7 +758,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         // The task closes its end of the channel when it stops reading notifications.
         if notifications_tx.is_closed()
             || !run_completion_proposals_to_ack.is_empty()
-            || journal_tracker.acked_any_notification_in(awaiting_on)
+            || journal.tracker.acked_any_notification_in(awaiting_on)
         {
             return None;
         }
@@ -837,38 +833,12 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         }
     }
 
-    /// Records whether commands or run completions of the attempt were still waiting to be
-    /// stored when the inactivity timeout closed the request stream. What the deployment writes
-    /// afterwards, e.g. the result of a run that outlasted the timeout, doesn't count.
-    ///
-    /// An ack that arrives between the timeout and this call is missed, so this undercounts.
-    pub(super) fn notify_inactivity_timeout(&mut self) {
-        if let AttemptState::InFlight {
-            journal_tracker,
-            unacked_at_inactivity_timeout,
-            ..
-        } = &mut self.invocation_state
-        {
-            *unacked_at_inactivity_timeout = !journal_tracker.can_retry();
-        }
-    }
-
     /// Why the attempt ended suspended, as the `reason` label of the suspension counter.
-    ///
-    /// An inactivity timeout that fires while writes of the attempt are still waiting to be
-    /// stored separates a suspend loop under load from an invocation that simply waits for a
-    /// result, see [`Self::notify_inactivity_timeout`].
     pub(super) fn suspension_reason(&self, request_stream_end: RequestStreamEnd) -> &'static str {
         match request_stream_end {
             RequestStreamEnd::Open => SUSPENSION_REASON_SDK,
             RequestStreamEnd::RequestResponse => SUSPENSION_REASON_REQUEST_RESPONSE,
-            RequestStreamEnd::InactivityTimeout => match &self.invocation_state {
-                AttemptState::InFlight {
-                    unacked_at_inactivity_timeout: true,
-                    ..
-                } => SUSPENSION_REASON_INACTIVITY_TIMEOUT_UNACKED,
-                _ => SUSPENSION_REASON_INACTIVITY_TIMEOUT,
-            },
+            RequestStreamEnd::InactivityTimeout => SUSPENSION_REASON_INACTIVITY_TIMEOUT,
             // The invoker closes the channel of a running attempt only to suspend it eagerly or
             // to pause it. A pause can still arrive after an eager suspension closed the channel,
             // not the other way around.
@@ -937,7 +907,7 @@ impl fmt::Display for AttemptDeploymentId {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use googletest::matchers::{eq, some};
@@ -950,7 +920,7 @@ mod tests {
     use restate_test_util::{assert, check};
     use restate_types::retries::RetryPolicy;
 
-    fn create_test_invocation_state_machine() -> InvocationStateMachine<u64> {
+    pub(crate) fn create_test_invocation_state_machine() -> InvocationStateMachine<u64> {
         InvocationStateMachine::create(
             VQueueId::custom(0, "test"),
             ReservedResources::new_empty(),
@@ -1040,7 +1010,8 @@ mod tests {
         let abort_handle = tokio::spawn(async {}).abort_handle();
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        invocation_state_machine.start(abort_handle, tx);
+        let pending_work = PendingWork::default();
+        invocation_state_machine.start(abort_handle, tx, pending_work.clone());
         invocation_state_machine.notify_new_command(1, true);
         invocation_state_machine.notify_new_command(2, false);
         invocation_state_machine.notify_new_command(3, true);
@@ -1050,23 +1021,30 @@ mod tests {
         invocation_state_machine.notify_stored_ack(3);
 
         // Check notification was sent for ack 1 and 3
-        let notification = rx.recv().await;
+        let notification = rx.recv().await.map(|message| message.value);
         assert_that!(notification, some(pat!(Notification::CommandAck(eq(1)))));
-        let notification = rx.recv().await;
+        let notification = rx.recv().await.map(|message| message.value);
         assert_that!(notification, some(pat!(Notification::CommandAck(eq(3)))));
 
         // Channel should be empty
         let try_recv = rx.try_recv();
         assert_that!(try_recv, err(eq(TryRecvError::Empty)));
+
+        // A failed send must release the reply guard as well as the journal guard.
+        drop(rx);
+        invocation_state_machine.notify_new_command(4, true);
+        assert!(pending_work.any());
+        invocation_state_machine.notify_stored_ack(4);
+        assert!(!pending_work.any());
     }
 
     fn start_with_protocol(
         ism: &mut InvocationStateMachine<u64>,
         version: ServiceProtocolVersion,
-    ) -> mpsc::UnboundedReceiver<Notification> {
+    ) -> mpsc::UnboundedReceiver<Tracked<Notification>> {
         let abort_handle = tokio::spawn(async {}).abort_handle();
         let (tx, rx) = mpsc::unbounded_channel();
-        ism.start(abort_handle, tx);
+        ism.start(abort_handle, tx, Default::default());
         ism.notify_pinned_deployment(
             PinnedDeployment::new(DeploymentId::default(), version),
             true,
@@ -1089,14 +1067,17 @@ mod tests {
         // PP echoes back the stored notification — the ISM must swap to the ack
         ism.notify_entry(7, NotificationId::CompletionId(5));
         assert_that!(
-            rx.recv().await,
+            rx.recv().await.map(|message| message.value),
             some(pat!(Notification::ProposeRunCompletionAck(eq(5))))
         );
 
         // The proposal was consumed: a second notify_entry for the same id falls
         // back to the regular Entry path.
         ism.notify_entry(7, NotificationId::CompletionId(5));
-        assert_that!(rx.recv().await, some(pat!(Notification::Entry(eq(7)))));
+        assert_that!(
+            rx.recv().await.map(|message| message.value),
+            some(pat!(Notification::Entry(eq(7))))
+        );
     }
 
     #[test(tokio::test)]
@@ -1116,7 +1097,10 @@ mod tests {
         // PP echoes back the stored notification — the ISM forwards the full Entry,
         // exactly like before protocol v7 existed.
         ism.notify_entry(7, NotificationId::CompletionId(5));
-        assert_that!(rx.recv().await, some(pat!(Notification::Entry(eq(7)))));
+        assert_that!(
+            rx.recv().await.map(|message| message.value),
+            some(pat!(Notification::Entry(eq(7))))
+        );
     }
 
     #[test(tokio::test)]
@@ -1134,7 +1118,10 @@ mod tests {
         );
 
         ism.notify_entry(7, NotificationId::CompletionId(5));
-        assert_that!(rx.recv().await, some(pat!(Notification::Entry(eq(7)))));
+        assert_that!(
+            rx.recv().await.map(|message| message.value),
+            some(pat!(Notification::Entry(eq(7))))
+        );
     }
 
     #[test(tokio::test)]
@@ -1144,11 +1131,17 @@ mod tests {
 
         // No prior proposal: a completion notification flows through as Entry.
         ism.notify_entry(3, NotificationId::CompletionId(5));
-        assert_that!(rx.recv().await, some(pat!(Notification::Entry(eq(3)))));
+        assert_that!(
+            rx.recv().await.map(|message| message.value),
+            some(pat!(Notification::Entry(eq(3))))
+        );
 
         // Signals are also never swapped — only completion ids tracked at propose time qualify.
         ism.notify_entry(4, NotificationId::SignalIndex(17));
-        assert_that!(rx.recv().await, some(pat!(Notification::Entry(eq(4)))));
+        assert_that!(
+            rx.recv().await.map(|message| message.value),
+            some(pat!(Notification::Entry(eq(4))))
+        );
     }
 
     #[test(tokio::test)]
@@ -1159,6 +1152,7 @@ mod tests {
         invocation_state_machine.start(
             tokio::spawn(async {}).abort_handle(),
             mpsc::unbounded_channel().0,
+            Default::default(),
         );
 
         // Notify error
@@ -1179,6 +1173,7 @@ mod tests {
         invocation_state_machine.start(
             tokio::spawn(async {}).abort_handle(),
             mpsc::unbounded_channel().0,
+            Default::default(),
         );
 
         // Get error again
@@ -1199,6 +1194,7 @@ mod tests {
         invocation_state_machine.start(
             tokio::spawn(async {}).abort_handle(),
             mpsc::unbounded_channel().0,
+            Default::default(),
         );
         assert_eq!(
             invocation_state_machine.start_message_retry_count_since_last_stored_command,
@@ -1220,10 +1216,14 @@ mod tests {
         let abort_handle = tokio::spawn(async {}).abort_handle();
         let (tx, _rx) = mpsc::unbounded_channel();
 
-        invocation_state_machine.start(abort_handle, tx);
+        let pending_work = PendingWork::default();
+        invocation_state_machine.start(abort_handle, tx, pending_work.clone());
 
         // Invoker generates entry 1
         invocation_state_machine.notify_new_command(1, false);
+        invocation_state_machine.notify_new_command(2, false);
+        invocation_state_machine.notify_stored_ack(1);
+        assert!(pending_work.any());
         assert!(let
             OnTaskError::Retrying(_) = invocation_state_machine.handle_task_error(
                 true,
@@ -1233,8 +1233,7 @@ mod tests {
             )
         );
 
-        // PP sends ack for command 1
-        invocation_state_machine.notify_stored_ack(1);
+        assert!(!pending_work.any());
 
         // Still waiting retry timer fired
         assert!(!invocation_state_machine.is_ready_to_retry());
@@ -1242,6 +1241,8 @@ mod tests {
 
         // After the retry timer fires, we're ready to retry
         invocation_state_machine.notify_retry_timer_fired(0);
+        assert!(!invocation_state_machine.is_ready_to_retry());
+        invocation_state_machine.notify_stored_ack(2);
         assert!(invocation_state_machine.is_ready_to_retry());
     }
 
@@ -1252,7 +1253,8 @@ mod tests {
         let abort_handle = tokio::spawn(async {}).abort_handle();
         let (tx, _rx) = mpsc::unbounded_channel();
 
-        invocation_state_machine.start(abort_handle, tx);
+        let pending_work = PendingWork::default();
+        invocation_state_machine.start(abort_handle, tx, pending_work.clone());
         // Only RunCompletion notifications are valid proposals today; the ISM asserts this.
         // requested_ack=false because this test is about journal-tracker accounting for
         // retry safety, not about the v7 ack swap.
@@ -1274,6 +1276,8 @@ mod tests {
                 |_| 0
             )
         );
+
+        assert!(!pending_work.any());
 
         // Waiting notifications acks and retry timer fired
         assert!(!invocation_state_machine.is_ready_to_retry());
@@ -1347,29 +1351,9 @@ mod tests {
             ism.suspension_reason(RequestStreamEnd::RequestResponse),
             "request_response"
         );
-
-        // Everything stored when the timeout fired. A run that completes afterwards and
-        // suspends before its result is stored doesn't change that.
-        ism.notify_new_command(1, false);
-        ism.notify_stored_ack(1);
-        ism.notify_inactivity_timeout();
-        ism.notify_new_notification_proposal(
-            NotificationType::Completion(CompletionType::Run),
-            NotificationId::CompletionId(7),
-            false,
-        );
         assert_eq!(
             ism.suspension_reason(RequestStreamEnd::InactivityTimeout),
             "inactivity_timeout"
-        );
-
-        // The run completion was still waiting to be stored when the timeout fired. An ack
-        // arriving later doesn't change that either.
-        ism.notify_inactivity_timeout();
-        ism.notify_entry(2, NotificationId::CompletionId(7));
-        assert_eq!(
-            ism.suspension_reason(RequestStreamEnd::InactivityTimeout),
-            "inactivity_timeout_unacked"
         );
 
         // A pause that arrives after an eager suspension closed the channel.
