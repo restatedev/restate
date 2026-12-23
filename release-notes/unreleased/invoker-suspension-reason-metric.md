@@ -38,6 +38,6 @@ None. To see which share of suspensions comes from attempts that timed out befor
 stored:
 
 ```promql
-sum(rate(restate_invoker_task_suspensions_total{reason="inactivity_timeout_unacked"}[5m]))
+(sum(rate(restate_invoker_task_suspensions_total{reason="inactivity_timeout_unacked"}[5m])) or vector(0))
   / sum(rate(restate_invoker_task_suspensions_total[5m]))
 ```
