@@ -904,8 +904,27 @@ pub struct StateKeysQueryResult {
     service_name: String,
     service_key: String,
     key: String,
-    #[serde_as(as = "serde_with::hex::Hex")]
-    value: Vec<u8>,
+    #[serde(default)]
+    #[serde_as(as = "Option<serde_with::hex::Hex>")]
+    value: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StateValues {
+    Include,
+    /// Read key names only. The returned map contains empty bytes for each key.
+    NamesOnly,
+}
+
+impl StateValues {
+    fn bytes(self, value: Option<Vec<u8>>) -> Result<Bytes> {
+        match self {
+            Self::NamesOnly => Ok(Bytes::new()),
+            Self::Include => value
+                .map(Bytes::from)
+                .ok_or_else(|| anyhow::anyhow!("State query returned a key without its value")),
+        }
+    }
 }
 
 /// Fetch the K/V state of `service` (optionally of a single `key`) within `scope`, where
@@ -915,6 +934,7 @@ pub(crate) async fn get_state_keys(
     service: &str,
     key: Option<&str>,
     scope: Option<&str>,
+    values: StateValues,
 ) -> Result<HashMap<ServiceId, HashMap<String, Bytes>>> {
     let mut filter = format!("service_name = '{service}'");
     if let Some(k) = key {
@@ -933,8 +953,12 @@ pub(crate) async fn get_state_keys(
         None if supports_scopes => filter.push_str(" AND scope IS NULL"),
         None => {}
     }
+    let column = match values {
+        StateValues::Include => ", value",
+        StateValues::NamesOnly => "",
+    };
     let sql = format!(
-        "SELECT {}service_name, service_key, key, value FROM state WHERE {filter}",
+        "SELECT {}service_name, service_key, key{column} FROM state WHERE {filter}",
         if supports_scopes { "scope, " } else { "" }
     );
     let query_result_iter = client.run_json_query::<StateKeysQueryResult>(sql).await?;
@@ -949,7 +973,36 @@ pub(crate) async fn get_state_keys(
                 row.service_key,
             ))
             .or_default()
-            .insert(row.key, Bytes::from(row.value));
+            .insert(row.key, values.bytes(row.value)?);
     }
     Ok(user_state)
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_absent_state_from_empty_bytes() {
+        let omitted: StateKeysQueryResult =
+            serde_json::from_str(r#"{"service_name":"cart","service_key":"a","key":"items"}"#)
+                .unwrap();
+        assert!(
+            StateValues::NamesOnly
+                .bytes(omitted.value.clone())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(StateValues::Include.bytes(omitted.value).is_err());
+        for (encoded, bytes) in [("", &[][..]), ("00ff", &[0, 255][..])] {
+            let row: StateKeysQueryResult = serde_json::from_value(serde_json::json!({
+                "service_name":"cart","service_key":"a","key":"items","value":encoded
+            }))
+            .unwrap();
+            assert_eq!(
+                StateValues::Include.bytes(row.value).unwrap().as_ref(),
+                bytes
+            );
+        }
+    }
 }

@@ -21,7 +21,7 @@ use restate_cli_util::{CliContext, c_println};
 use restate_types::Scope;
 
 use crate::cli_env::CliEnv;
-use crate::clients::datafusion_helpers::get_state_keys;
+use crate::clients::datafusion_helpers::{StateValues, get_state_keys};
 use crate::commands::state::util::{compute_version, state_get_command, update_state};
 use crate::ui::fmt::{DryRun, Field, Formatter, IfEmpty, IncludeFormatting, OutputFormatter};
 
@@ -75,9 +75,19 @@ async fn clear(env: &CliEnv, opts: &Clear) -> Result<()> {
         Some((svc, key)) => (svc, Some(key)),
     };
 
+    let cli = CliContext::get();
+    let json = cli.json_output();
+    // An explicit dry run and a JSON plan awaiting confirmation both end
+    // at confirm(). An interactive prompt can still lead to a versioned write.
+    let preview = opts.dry_run.dry_run || (json && !cli.auto_confirm());
+    let values = if preview || opts.force {
+        StateValues::NamesOnly
+    } else {
+        StateValues::Include
+    };
     #[allow(clippy::mutable_key_type)]
-    let services_state = get_state_keys(&sql_client, svc, key, opts.scope.as_deref()).await?;
-    let json = CliContext::get().json_output();
+    let services_state =
+        get_state_keys(&sql_client, svc, key, opts.scope.as_deref(), values).await?;
     if services_state.is_empty() {
         let mut f = Formatter::new();
         f.nothing_to_do(format!("No state found for {}", opts.query));
@@ -116,6 +126,7 @@ async fn clear(env: &CliEnv, opts: &Clear) -> Result<()> {
         c_println!();
     }
     f.confirm(&opts.dry_run, "Are you sure?")?;
+    anyhow::ensure!(!preview, "Cannot apply a state preview");
 
     if !json {
         c_println!();
