@@ -9,31 +9,37 @@
 // by the Apache License, Version 2.0.
 
 use std::fmt::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use std::sync::OnceLock;
+use arc_swap::ArcSwap;
 
 const BUF_INITIAL_CAPACITY: usize = 2048;
 
-static GLOBAL_STDOUT_CONSOLE: OnceLock<Console> = OnceLock::new();
-static GLOBAL_STDERR_CONSOLE: OnceLock<Console> = OnceLock::new();
+static GLOBAL_STDOUT_CONSOLE: OnceLock<ArcSwap<Console>> = OnceLock::new();
+static GLOBAL_STDERR_CONSOLE: OnceLock<ArcSwap<Console>> = OnceLock::new();
+
+fn stdout_slot() -> &'static ArcSwap<Console> {
+    GLOBAL_STDOUT_CONSOLE.get_or_init(|| ArcSwap::from_pointee(Console::stdout()))
+}
+
+fn stderr_slot() -> &'static ArcSwap<Console> {
+    GLOBAL_STDERR_CONSOLE.get_or_init(|| ArcSwap::from_pointee(Console::stderr()))
+}
 
 pub fn set_stdout(out: Console) {
-    let _ = GLOBAL_STDOUT_CONSOLE.set(out);
+    stdout_slot().store(Arc::new(out));
 }
 
 pub fn set_stderr(err: Console) {
-    let _ = GLOBAL_STDERR_CONSOLE.set(err);
+    stderr_slot().store(Arc::new(err));
 }
 
 pub fn stdout() -> Console {
-    let out = GLOBAL_STDOUT_CONSOLE.get_or_init(Console::stdout);
-    out.clone()
+    stdout_slot().load().as_ref().clone()
 }
 
 pub fn stderr() -> Console {
-    let err = GLOBAL_STDERR_CONSOLE.get_or_init(Console::stderr);
-    err.clone()
+    stderr_slot().load().as_ref().clone()
 }
 
 #[derive(Debug, Clone)]
@@ -93,5 +99,54 @@ impl Write for Console {
                 write!(guard, "{s}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_CONSOLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use super::*;
+
+    #[test]
+    fn set_stdout_and_set_stderr_can_be_restored() {
+        let _guard = TEST_CONSOLE_LOCK.blocking_lock();
+        let sentinel_out = Console::in_memory();
+        let sentinel_err = Console::in_memory();
+        set_stdout(sentinel_out.clone());
+        set_stderr(sentinel_err.clone());
+
+        let mem_out = Console::in_memory();
+        let mem_err = Console::in_memory();
+        set_stdout(mem_out.clone());
+        set_stderr(mem_err.clone());
+
+        writeln!(stdout(), "captured out").unwrap();
+        writeln!(stderr(), "captured err").unwrap();
+
+        set_stdout(sentinel_out.clone());
+        set_stderr(sentinel_err.clone());
+
+        assert_eq!(mem_out.take_buffer().as_deref(), Some("captured out\n"));
+        assert_eq!(mem_err.take_buffer().as_deref(), Some("captured err\n"));
+
+        writeln!(stdout(), "after restore").unwrap();
+        writeln!(stderr(), "after restore err").unwrap();
+        assert_eq!(mem_out.take_buffer().as_deref(), Some(""));
+        assert_eq!(mem_err.take_buffer().as_deref(), Some(""));
+        assert_eq!(
+            sentinel_out.take_buffer().as_deref(),
+            Some("after restore\n")
+        );
+        assert_eq!(
+            sentinel_err.take_buffer().as_deref(),
+            Some("after restore err\n")
+        );
+
+        set_stdout(Console::stdout());
+        set_stderr(Console::stderr());
     }
 }
