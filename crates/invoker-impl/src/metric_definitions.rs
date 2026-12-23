@@ -85,7 +85,7 @@ pub(crate) fn describe_metrics() {
     describe_counter!(
         INVOKER_TASK_SUSPENSIONS,
         Unit::Count,
-        "Invocation attempts that ended suspended, by reason: the SDK suspended on its own (sdk), the deployment runs in request/response mode (request_response), the inactivity timeout closed the request stream after everything the attempt wrote was stored (inactivity_timeout) or while some of it was still not stored (inactivity_timeout_unacked), a queue was blocked on the invocation's permit (eager_suspension), or the invocation was paused (pause). Sums up to restate.invoker.invocation_tasks.total with status suspended"
+        "Invocation attempts that ended suspended, by reason: the SDK suspended on its own (sdk), the deployment runs in request/response mode (request_response), the inactivity timeout closed the request stream after everything the attempt wrote was stored (inactivity_timeout) or while some of it was still not stored (inactivity_timeout_unacked), a queue was blocked on the invocation's permit (eager_suspension), or the invoker closed the request stream to pause the invocation (pause; a pause that arrives after the request stream closed keeps the earlier reason). Sums up to restate.invoker.invocation_tasks.total with status suspended"
     );
 
     describe_counter!(

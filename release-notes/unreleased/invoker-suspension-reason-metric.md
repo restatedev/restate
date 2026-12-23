@@ -13,7 +13,7 @@ suspended, labelled by `partition_id` and `reason`:
 | `inactivity_timeout_unacked` | the inactivity timeout fired while some of what the attempt wrote was still not stored. |
 | `request_response` | the deployment runs in request/response mode (for example AWS Lambda), where a handler suspends at the first result it has to wait for. |
 | `eager_suspension` | Restate suspended a waiting invocation to free its concurrency slot for a queued invocation. |
-| `pause` | the invocation was paused. |
+| `pause` | Restate closed the request stream to pause the invocation. A pause that arrives after the inactivity timeout, or on a request/response deployment, keeps that reason instead, so this is not a count of all pauses. |
 | `sdk` | the SDK suspended on its own. |
 
 ### Why This Matters
