@@ -709,6 +709,7 @@ mod tests {
     use crate::keys::KeyKind;
     use crate::partition_db::{PartitionCell, State};
     use crate::snapshots::{CaptureGuard, CommitFenceRequest};
+    use crate::tests::wait_for_durable_lsn;
     use crate::{
         DroppedPartitionStore, PartitionStore, PartitionStoreTransaction, SnapshotErrorKind,
     };
@@ -1538,13 +1539,8 @@ mod tests {
                 )
                 .await?;
             write_applied_lsn(&mut store, 400).await?;
-            // A flush can return before its completion listener publishes the LSN.
             store.partition_db().flush_memtables(true).await?;
-            drop(
-                timeout(DEADLINE, fresh_watch.wait_for(|lsn| *lsn == Lsn::new(400)))
-                    .await
-                    .context("waiting for durable LSN 400 before replacement")??,
-            );
+            wait_for_durable_lsn(&mut fresh_watch, Lsn::new(400)).await?;
             write_applied_lsn(&mut store, 500).await?;
             let replaced_cf_id = store.cf_for_key_kind(KeyKind::Fsm).id();
             // Resume the callback before dropping its retired CF on unwind.
@@ -1583,14 +1579,7 @@ mod tests {
 
             write_applied_lsn(&mut store, 600).await?;
             store.partition_db().flush_memtables(true).await?;
-            drop(
-                timeout(
-                    DEADLINE,
-                    imported_watch.wait_for(|lsn| *lsn == Lsn::new(600)),
-                )
-                .await
-                .context("waiting for durable LSN 600 after import")??,
-            );
+            wait_for_durable_lsn(&mut imported_watch, Lsn::new(600)).await?;
             assert_eq!(*fresh_watch.borrow(), Lsn::INVALID);
             assert_eq!(*original_watch.borrow(), Lsn::INVALID);
             drop(store);
@@ -1661,8 +1650,6 @@ mod tests {
 
     #[restate_core::test]
     async fn durable_notifications_follow_physical_database_opens() -> anyhow::Result<()> {
-        const DEADLINE: Duration = Duration::from_secs(10);
-
         RocksDbManager::init();
         let partition = Partition::new(PartitionId::MIN, KeyRange::FULL);
         let other_partition = Partition::new(PartitionId::from(1), KeyRange::FULL);
@@ -1694,13 +1681,8 @@ mod tests {
             let mut old_watch = store.get_durable_lsn().await?;
             let old_cf_id = store.cf_for_key_kind(KeyKind::Fsm).id();
             write_applied_lsn(&mut store, 100).await?;
-            // A flush can return before its completion listener publishes the LSN.
             store.partition_db().flush_memtables(true).await?;
-            drop(
-                timeout(DEADLINE, old_watch.wait_for(|lsn| *lsn == Lsn::new(100)))
-                    .await
-                    .context("waiting for durable LSN 100 before reopening")??,
-            );
+            wait_for_durable_lsn(&mut old_watch, Lsn::new(100)).await?;
             let old_notifications = database.notifications;
             drop(database.rocksdb);
             drop(store);
@@ -1717,11 +1699,7 @@ mod tests {
             assert_eq!(recovered_lsn, Lsn::new(100));
             write_applied_lsn(&mut store, 200).await?;
             store.partition_db().flush_memtables(true).await?;
-            drop(
-                timeout(DEADLINE, new_watch.wait_for(|lsn| *lsn == Lsn::new(200)))
-                    .await
-                    .context("waiting for durable LSN 200 after reopening")??,
-            );
+            wait_for_durable_lsn(&mut new_watch, Lsn::new(200)).await?;
             let retired_lsn = *old_watch.borrow();
             assert_eq!(retired_lsn, Lsn::INVALID);
             drop(store);
@@ -1745,7 +1723,7 @@ mod tests {
             let manager = PartitionStoreManager::create(use_multi_db_layout).await?;
             let mut store = manager.open(&partition, None).await?;
             let database = store.partition_db().rocksdb().clone();
-            let old_watch = store.get_durable_lsn().await?;
+            let mut old_watch = store.get_durable_lsn().await?;
             write_applied_lsn(&mut store, 100).await?;
             let mut snapshot = store
                 .create_local_snapshot(
@@ -1770,7 +1748,7 @@ mod tests {
                     SnapshotId::new(),
                 )
                 .await?;
-            assert_eq!(*old_watch.borrow(), Lsn::new(200));
+            wait_for_durable_lsn(&mut old_watch, Lsn::new(200)).await?;
 
             // RocksDB rejects this after the old CF has been dropped. Retrying
             // must create a fresh store rather than return the deleted handle.
@@ -1790,12 +1768,12 @@ mod tests {
                     .is_none()
             );
             let mut store = manager.open(&partition, None).await?;
-            let new_watch = store.get_durable_lsn().await?;
+            let mut new_watch = store.get_durable_lsn().await?;
             assert_eq!(*new_watch.borrow(), Lsn::INVALID);
             assert_eq!(store.get_applied_lsn().await?, None);
             write_applied_lsn(&mut store, 300).await?;
             store.partition_db().flush_memtables(true).await?;
-            assert_eq!(*new_watch.borrow(), Lsn::new(300));
+            wait_for_durable_lsn(&mut new_watch, Lsn::new(300)).await?;
             assert_eq!(*old_watch.borrow(), Lsn::INVALID);
             drop(store);
             drop(manager);
@@ -1829,15 +1807,13 @@ mod tests {
             let manager = PartitionStoreManager::create(use_multi_db_layout).await?;
             let state = Arc::downgrade(&manager.state);
             let mut store = manager.open(&partition, None).await?;
-            let durable_lsn = store.get_durable_lsn().await?;
+            let mut durable_lsn = store.get_durable_lsn().await?;
 
             write_applied_lsn(&mut store, 100).await?;
             store.partition_db().flush_memtables(true).await?;
-            assert_eq!(
-                *durable_lsn.borrow(),
-                Lsn::new(100),
-                "live_manager_receives_flush_notifications"
-            );
+            wait_for_durable_lsn(&mut durable_lsn, Lsn::new(100))
+                .await
+                .context("live_manager_receives_flush_notifications")?;
 
             drop(manager);
             assert!(
@@ -1849,11 +1825,9 @@ mod tests {
             // the manager and its partition cells have been released.
             write_applied_lsn(&mut store, 200).await?;
             store.partition_db().flush_memtables(true).await?;
-            assert_eq!(
-                *durable_lsn.borrow(),
-                Lsn::new(200),
-                "retained_store_receives_flush_notifications_after_manager_release"
-            );
+            wait_for_durable_lsn(&mut durable_lsn, Lsn::new(200))
+                .await
+                .context("retained_store_receives_flush_notifications_after_manager_release")?;
 
             let database = store.partition_db().rocksdb().clone();
             drop(store);
