@@ -17,6 +17,7 @@ pub const INVOKER_INPUT_QUEUE_WAIT: &str = "restate.invoker.input_queue_wait.sec
 pub const INVOKER_INPUT_QUEUE_LENGTH: &str = "restate.invoker.input_queue.length";
 pub const INVOKER_EAGER_STATE_TRUNCATED: &str = "restate.invoker.eager_state_truncated.total";
 pub const INVOKER_EAGER_SUSPENSION: &str = "restate.invoker.eager_suspension.total";
+pub const INVOKER_TASK_SUSPENSIONS: &str = "restate.invoker.task_suspensions.total";
 
 pub const INVOKER_SENT_BYTES: &str = "restate.invoker.sent.bytes.total";
 pub const INVOKER_RECEIVED_BYTES: &str = "restate.invoker.received.bytes.total";
@@ -30,6 +31,13 @@ pub const TASK_OP_COMPLETED: &str = "completed";
 pub const EAGER_SUSPENSION_QUEUE_BLOCKED: &str = "queue_blocked";
 pub const EAGER_SUSPENSION_INVOCATION_AWAITING: &str = "invocation_awaiting";
 pub const EAGER_SUSPENSION_PREVIOUS_FAILED: &str = "previous_suspension_failed";
+
+pub const SUSPENSION_REASON_SDK: &str = "sdk";
+pub const SUSPENSION_REASON_REQUEST_RESPONSE: &str = "request_response";
+pub const SUSPENSION_REASON_INACTIVITY_TIMEOUT: &str = "inactivity_timeout";
+pub const SUSPENSION_REASON_INACTIVITY_TIMEOUT_UNACKED: &str = "inactivity_timeout_unacked";
+pub const SUSPENSION_REASON_EAGER_SUSPENSION: &str = "eager_suspension";
+pub const SUSPENSION_REASON_PAUSE: &str = "pause";
 
 pub(crate) fn describe_metrics() {
     describe_counter!(
@@ -72,6 +80,12 @@ pub(crate) fn describe_metrics() {
         INVOKER_EAGER_SUSPENSION,
         Unit::Count,
         "Waiting invocations suspended because a queue is blocked on their permit, by trigger: a queue got blocked (queue_blocked), the invocation reported an await (invocation_awaiting), or an earlier eager suspension failed (previous_suspension_failed)"
+    );
+
+    describe_counter!(
+        INVOKER_TASK_SUSPENSIONS,
+        Unit::Count,
+        "Invocation attempts that ended suspended, by reason: the SDK suspended on its own (sdk), the deployment runs in request/response mode (request_response), the inactivity timeout closed the request stream after the invoker saw everything the attempt wrote acknowledged as stored (inactivity_timeout) or while some of it was still unacknowledged (inactivity_timeout_unacked), a queue was blocked on the invocation's permit (eager_suspension), or the invoker closed the request stream to pause the invocation (pause; a pause that arrives after the request stream closed keeps the earlier reason). Sums up to restate.invoker.invocation_tasks.total with status suspended"
     );
 
     describe_counter!(

@@ -72,12 +72,13 @@ use crate::input_command::{InputCommand, TimedInputCommand};
 use crate::invocation_state_machine::InvocationStateMachine;
 use crate::invocation_state_machine::OnTaskError;
 use crate::invocation_task::InvocationTask;
-use crate::invocation_task::{InvocationTaskOutput, InvocationTaskOutputInner};
+use crate::invocation_task::{InvocationTaskOutput, InvocationTaskOutputInner, RequestStreamEnd};
 use crate::metric_definitions::{
     EAGER_SUSPENSION_INVOCATION_AWAITING, EAGER_SUSPENSION_PREVIOUS_FAILED,
     EAGER_SUSPENSION_QUEUE_BLOCKED, INVOKER_EAGER_SUSPENSION, INVOKER_ENQUEUE,
     INVOKER_INPUT_QUEUE_LENGTH, INVOKER_INPUT_QUEUE_WAIT, INVOKER_INVOCATION_TASKS,
-    TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED, TASK_OP_SUSPENDED,
+    INVOKER_TASK_SUSPENSIONS, TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED,
+    TASK_OP_SUSPENDED,
 };
 use crate::status_store::InvocationStatusStore;
 
@@ -109,6 +110,27 @@ fn fence(
         effect: Box::new(effect),
         received_at,
     }
+}
+
+/// Counts the attempt as suspended, and why. The reason goes to a counter of its own, so the
+/// `suspended` series of [`INVOKER_INVOCATION_TASKS`] keep their labels.
+fn count_suspended_task(
+    invoker_id_label: &Arc<str>,
+    ism: &InvocationStateMachine,
+    request_stream_end: RequestStreamEnd,
+) {
+    counter!(
+        INVOKER_INVOCATION_TASKS,
+        "status" => TASK_OP_SUSPENDED,
+        "partition_id" => invoker_id_label.clone()
+    )
+    .increment(1);
+    counter!(
+        INVOKER_TASK_SUSPENSIONS,
+        "reason" => ism.suspension_reason(request_stream_end),
+        "partition_id" => invoker_id_label.clone()
+    )
+    .increment(1);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -569,6 +591,12 @@ where
                 suspendable,
                 ..
             } => self.handle_awaiting_on(options, invocation_id, unresolved_future, suspendable),
+            InvocationTaskOutputInner::InactivityTimeoutFired => {
+                self.invocation_state_machine_manager
+                    .handle_for_invocation(&invocation_id, |_, ism| {
+                        ism.notify_inactivity_timeout()
+                    });
+            }
             InvocationTaskOutputInner::Closed => {
                 self.handle_invocation_task_closed(invocation_id, received_at)
                     .await
@@ -597,13 +625,23 @@ where
                 )
                 .await
             }
-            InvocationTaskOutputInner::SuspendedV2(future) => {
-                self.handle_invocation_task_suspended_v2(invocation_id, future, received_at)
-                    .await
+            InvocationTaskOutputInner::SuspendedV2(future, request_stream_end) => {
+                self.handle_invocation_task_suspended_v2(
+                    invocation_id,
+                    future,
+                    request_stream_end,
+                    received_at,
+                )
+                .await
             }
-            InvocationTaskOutputInner::SuspendedV3(future) => {
-                self.handle_invocation_task_suspended_v3(invocation_id, future, received_at)
-                    .await
+            InvocationTaskOutputInner::SuspendedV3(future, request_stream_end) => {
+                self.handle_invocation_task_suspended_v3(
+                    invocation_id,
+                    future,
+                    request_stream_end,
+                    received_at,
+                )
+                .await
             }
             InvocationTaskOutputInner::ShouldYield { oom, budget } => {
                 self.handle_invocation_task_should_yield(invocation_id, oom, budget, received_at)
@@ -1082,18 +1120,14 @@ where
         &mut self,
         invocation_id: InvocationId,
         waiting_for_notifications: HashSet<NotificationId>,
+        request_stream_end: RequestStreamEnd,
         received_at: tokio::time::Instant,
     ) {
         if let Some((sender, _, ism)) = self
             .invocation_state_machine_manager
             .remove_invocation(&invocation_id)
         {
-            counter!(
-                INVOKER_INVOCATION_TASKS,
-                "status" => TASK_OP_SUSPENDED,
-                "partition_id" => self.invoker_id_label.clone()
-            )
-            .increment(1);
+            count_suspended_task(&self.invoker_id_label, &ism, request_stream_end);
             self.status_store.on_end(&invocation_id);
 
             if ism.requested_pause {
@@ -1153,18 +1187,14 @@ where
         &mut self,
         invocation_id: InvocationId,
         future: UnresolvedFuture,
+        request_stream_end: RequestStreamEnd,
         received_at: tokio::time::Instant,
     ) {
         if let Some((sender, _, ism)) = self
             .invocation_state_machine_manager
             .remove_invocation(&invocation_id)
         {
-            counter!(
-                INVOKER_INVOCATION_TASKS,
-                "status" => TASK_OP_SUSPENDED,
-                "partition_id" => self.invoker_id_label.clone()
-            )
-            .increment(1);
+            count_suspended_task(&self.invoker_id_label, &ism, request_stream_end);
             self.status_store.on_end(&invocation_id);
 
             if ism.requested_pause {
@@ -3005,6 +3035,7 @@ mod tests {
             .handle_invocation_task_suspended_v2(
                 invocation_id,
                 HashSet::new(), // No pending entries
+                RequestStreamEnd::ClosedByInvoker,
                 tokio::time::Instant::now(),
             )
             .await;

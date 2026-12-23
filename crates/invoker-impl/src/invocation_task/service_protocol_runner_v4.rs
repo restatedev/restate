@@ -73,10 +73,10 @@ use crate::error::{
     RequestedErrorBehavior, SdkInvocationErrorV2,
 };
 use crate::invocation_task::{
-    InvocationTask, InvocationTaskOutputInner, InvokerBodySender, InvokerBodyType, ResponseChunk,
-    ResponseStream, TerminalLoopState, X_RESTATE_SERVER, collect_eager_state,
-    invocation_id_to_header_value, leased_frame, new_invoker_body, retry_after,
-    service_protocol_version_to_header_value,
+    InvocationTask, InvocationTaskOutputInner, InvokerBodySender, InvokerBodyType,
+    RequestStreamEnd, ResponseChunk, ResponseStream, TerminalLoopState, X_RESTATE_SERVER,
+    collect_eager_state, invocation_id_to_header_value, leased_frame, new_invoker_body,
+    retry_after, service_protocol_version_to_header_value,
 };
 use crate::metric_definitions::{
     INVOKER_CLIENT_REQUESTS, INVOKER_RECEIVED_BYTES, INVOKER_SENT_BYTES,
@@ -431,6 +431,7 @@ where
             trace!(
                 "Protocol is not in bidi stream mode, will now drop the sender side of the request"
             );
+            self.invocation_task.request_stream_end = RequestStreamEnd::RequestResponse;
             // Drop the http_stream_tx.
             // This is required in HTTP/1.1 to let the deployment send the headers back
             drop(http_stream_tx)
@@ -699,6 +700,7 @@ where
                             // Completion channel is closed,
                             // the invoker main loop won't send completions anymore.
                             // Response stream might still be open though.
+                            self.invocation_task.request_stream_end = RequestStreamEnd::ClosedByInvoker;
                             return TerminalLoopState::Continue(())
                         },
                     }
@@ -731,6 +733,8 @@ where
                 },
                 _ = &mut inactivity_timeout, if has_capacity => {
                     debug!("Inactivity detected, going to suspend invocation");
+                    self.invocation_task.request_stream_end = RequestStreamEnd::InactivityTimeout;
+                    self.invocation_task.send_invoker_tx(InvocationTaskOutputInner::InactivityTimeoutFired);
                     // Just return. This will drop the invoker_rx and http_stream_tx,
                     // closing the request stream and the invoker input channel.
                     return TerminalLoopState::Continue(())
@@ -1966,6 +1970,7 @@ mod tests {
 
     use super::*;
     use crate::fair_channel;
+    use crate::invocation_task::InvocationTaskOutput;
     use crate::test_util::EmptyStorageReader;
     use crate::tests::MockSchemas;
 
@@ -2010,17 +2015,14 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn stalled_replay_fails_after_replay_timeout() {
-        let replay_timeout = Duration::from_secs(30);
-        // Longer than the replay timeout, and it would let the handler override them.
-        let handler_timeout = Duration::from_secs(3600);
-
+    fn invocation_task(
+        handler_timeout: Duration,
+        replay_timeout: Duration,
+        invoker_output_rx: &fair_channel::Receiver<InvocationTaskOutput>,
+        invoker_rx: mpsc::UnboundedReceiver<Notification>,
+    ) -> InvocationTask<MockSchemas> {
         let invocation_target = InvocationTarget::mock_service();
-        let invoker_output_rx = fair_channel::Receiver::default();
-        let invoker_tx = invoker_output_rx.sender(NonZeroUsize::MAX);
-        let (_notification_tx, invoker_rx) = mpsc::unbounded_channel();
-        let mut invocation_task = InvocationTask::new(
+        InvocationTask::new(
             ServiceClient::from_options(
                 &ServiceClientOptions::default(),
                 AssumeRoleCacheMode::None,
@@ -2037,13 +2039,92 @@ mod tests {
             NonZeroUsize::MAX,
             0,
             Live::from_value(MockSchemas::default()),
-            invoker_tx,
+            invoker_output_rx.sender(NonZeroUsize::MAX),
             invoker_rx,
             None,
             LimitKey::None,
             None,
             1000,
             restate_types::service_protocol::ServiceProtocolVersion::V7,
+        )
+    }
+
+    /// The bidi stream loop records why it closed the request stream, which is why the SDK
+    /// suspends afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn bidi_stream_loop_records_why_the_request_stream_closed() {
+        let inactivity_timeout = Duration::from_secs(5);
+        let invoker_output_rx = fair_channel::Receiver::default();
+        let (notification_tx, invoker_rx) = mpsc::unbounded_channel();
+        let mut invocation_task = invocation_task(
+            inactivity_timeout,
+            Duration::from_secs(60),
+            &invoker_output_rx,
+            invoker_rx,
+        );
+
+        // Nothing is exchanged with the deployment: the inactivity timeout closes the stream.
+        let started = tokio::time::Instant::now();
+        let result = bidi_stream_loop(&mut invocation_task).await;
+        assert!(matches!(result, TerminalLoopState::Continue(())));
+        assert_eq!(started.elapsed(), inactivity_timeout);
+        assert_eq!(
+            invocation_task.request_stream_end,
+            RequestStreamEnd::InactivityTimeout
+        );
+        assert!(matches!(
+            invoker_output_rx.recv().await.inner,
+            InvocationTaskOutputInner::InactivityTimeoutFired
+        ));
+
+        // The invoker closes the notification channel to pause or to suspend eagerly.
+        drop(notification_tx);
+        let started = tokio::time::Instant::now();
+        let result = bidi_stream_loop(&mut invocation_task).await;
+        assert!(matches!(result, TerminalLoopState::Continue(())));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(
+            invocation_task.request_stream_end,
+            RequestStreamEnd::ClosedByInvoker
+        );
+    }
+
+    async fn bidi_stream_loop(
+        invocation_task: &mut InvocationTask<MockSchemas>,
+    ) -> TerminalLoopState<()> {
+        let mut runner = ServiceProtocolRunner::new(
+            invocation_task,
+            ServiceProtocolVersion::V5,
+            &Deployment::mock(),
+            1000,
+        );
+        let (http_stream_tx, _http_stream_rx) = mpsc::unbounded_channel();
+        runner
+            .bidi_stream_loop(
+                http_stream_tx,
+                &mut futures::stream::pending(),
+                &mut EmptyStorageReader,
+                JournalKind::V2,
+                1,
+                &mut LocalMemoryPool::unlimited(),
+                &mut ServiceSpan::noop(),
+            )
+            .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_replay_fails_after_replay_timeout() {
+        let replay_timeout = Duration::from_secs(30);
+        // Longer than the replay timeout, and it would let the handler override them.
+        let handler_timeout = Duration::from_secs(3600);
+
+        let invoker_output_rx = fair_channel::Receiver::default();
+        let (_notification_tx, invoker_rx) = mpsc::unbounded_channel();
+        let mut invocation_task = invocation_task(
+            handler_timeout,
+            replay_timeout,
+            &invoker_output_rx,
+            invoker_rx,
         );
         let mut runner = ServiceProtocolRunner::new(
             &mut invocation_task,
