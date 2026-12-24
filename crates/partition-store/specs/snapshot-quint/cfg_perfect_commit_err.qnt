@@ -1,6 +1,6 @@
 // C2: PERFECT lease (atomic mutex), PublishCommitButError enabled, no crash.
-// Calibration (SPEC.md): I4 and I1 must FAIL here, because put() discards the upload of a
-// snapshot whose pointer write was already committed (P:936-947 + P:717-720).
+// Pre-fix calibration (SPEC.md): I4 and I1 failed when put() discarded unconditionally on error.
+// After resolve_failed_pointer_update re-reads latest.json, I1 and I4 hold.
 module cfg_perfect_commit_err {
   import snapshot_store(
     N = 2, F = 4, NUM_RETAINED = 2, MODE = 0, MAX_SKEW = 0,

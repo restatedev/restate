@@ -31,7 +31,6 @@ def short(v, prefix):
     if isinstance(v, list):
         return [short(x, prefix) for x in v]
     return v
-    return v
 
 
 def main(path):

@@ -4,11 +4,10 @@
 # Prints exactly one PASS / FAIL / VIOLATION line per check.
 # All configurations use LAT=1 (< MARGIN) except cfg_lapsing_lat4 (C8), which uses LAT=4.
 #
-#   ./run.sh            full run  (~15 min)
-#   SAMPLES_HOLD=20000 ./run.sh   faster, weaker
+#   ./run.sh                         full run  (~15 min)
+#   S_BIG=20000 S_SMALL=5000 ./run.sh   faster, weaker
 set -u
 Q=${QUINT:-quint}
-QT=${QUINT:-quint}
 cd "$(dirname "$0")" || exit 1
 
 # sample budget: the main invariants get the full budget, the structural ones less

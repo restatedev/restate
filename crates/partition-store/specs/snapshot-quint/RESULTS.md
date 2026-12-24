@@ -11,7 +11,8 @@ read that the stored lease id is still ours (b, `L:470-505`), then starts the op
 a *second* local check, bounded by the operation deadline `expires_at - LEASE_SAFETY_MARGIN`
 (c, `L:288-296`, `L:634-641`). `delete_under_lease` (`P:748-790`) sends shared-SST deletes in
 batches through it, and it is used by the discard of created shared SSTs (`P:740-741`, own-prefix
-objects still unfenced at `P:734-738`), by eviction cleanup (`P:1506`, metadata too `P:1515`) and by
+objects still unfenced at `P:734-738`), by eviction cleanup's shared SSTs (evicted `metadata.json`
+is owned solely by that snapshot and deleted unfenced in PR #4212) and by
 the orphan sweep (`P:2039`). The model now starts every shared-SST delete through
 `fenceConfirm` + a locally re-checked `start*Delete` and lets it land within `LAT` ticks (a new
 constant; `Tick` refuses to advance past `start+LAT`, so a started delete cannot be late). The
@@ -260,16 +261,13 @@ two directed runs are the evidence for C7 instead. C1 never discards a created s
    P:1108 and P:1112). I2 ("conditional write protects the pointer") is therefore only true for
    object stores that support `UpdateVersion`; the model always assumes the CAS, so it cannot
    exhibit a pointer regression. Not modelled.
-2. **Discard re-reads the clock per object instead of using the last check.** The code deletes
-   `own_objects` unconditionally and then `created_shared_ssts` under
-   `take_while(|_| lease_guard.is_valid())` (P:731-740, P:734). SPEC.md says "delete created only
-   if the last check said valid"; the model collapses the per-object reads into one decision taken
-   from the last `CheckLease`, which is the weaker (more permissive) reading — a real discard is
-   *less* likely to delete than the model's `Discard`.
-3. **Deletion batching.** `ORPHAN_DELETE_BATCH_SIZE = 1000` (P:138) with one `is_valid()` per
-   batch (P:1983-1990). The model requires a check per key, i.e. it is stricter than the code
-   (the code's check→delete window spans up to 1000 keys, the spec's `BATCH=2` knob is not
-   modelled).
+2. **Discard and sweep fencing.** Superseded by items 0a–0c above: both discard of created shared
+   SSTs and orphan sweep deletes now go through `delete_under_lease` (`DELETE_BATCH_SIZE = 1000`
+   per `fenced()` check); own-prefix objects and evicted `metadata.json` are deleted unfenced.
+3. **Evicted `metadata.json` fencing.** The model's `evictDeleteMetaF` still requires `fenced`
+   (stricter than the code since PR #4212 switched evicted `metadata.json` to an unfenced delete;
+   `metadata.json` belongs only to the evicted snapshot and is deleted only after its unreferenced
+   SSTs are gone).
 4. **Sweep frequency.** `ORPHAN_SCAN_INTERVAL = 24h` and `claim_orphan_scan` (P:135, P:1122-1139,
    P:1235) allow the orphan sweep at most once per interval per partition; the model treats every
    post-publish cleanup as sweep-eligible (over-approximation, conservative for finding bugs).
@@ -287,12 +285,13 @@ two directed runs are the evidence for C7 instead. C1 never discards a created s
 8. **PERFECT mode is a spec abstraction, not a code path.** The code has one implementation with
    the safety margin (L:353-354). In `MODE=0` the model makes `is_valid` always true and allows a
    takeover only after a release marker (`exp = 0`, L:462) — an atomic mutex.
-9a. **The publish path is not fenced, and its check→CAS window is not modelled.** `put_snapshot_inner`
-   re-reads the clock right before the conditional put (`P:933`) and the code's own comment says the
-   window to the CAS landing cannot be closed (`P:920-925`); the model takes that local check
-   atomically with the CAS, so a *lapsed writer publishing* cannot be expressed. Because of that,
-   `W_foreignPublish` is unreachable for `skew <= MARGIN`; with `MAX_SKEW > MARGIN` it is reachable
-   (the local check passes while another node's takeover condition already holds).
+9a. **The publish check→CAS window is not modelled.** `put_snapshot_inner` confirms the lease via
+   `lease_guard.confirm()` right before the conditional put, which checks both local validity and
+   the stored lease id in the metadata store, though a narrow window remains until the CAS lands;
+   the model takes its local check atomically with the CAS, so a *lapsed writer publishing* cannot
+   be expressed. Because of that, `W_foreignPublish` is unreachable for `skew <= MARGIN`; with
+   `MAX_SKEW > MARGIN` it is reachable (the local check passes while another node's takeover
+   condition already holds).
 9b. **`checkedAt` is cleared on release/crash.** SPEC.md's bounded-stall guard "no node has
    `now - checkedAt > MAX_STALL`" is applied to nodes that have an outstanding local check
    (`checkedAt ≥ 0`); otherwise no time could ever advance in bounded mode.

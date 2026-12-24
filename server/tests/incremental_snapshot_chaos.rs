@@ -389,6 +389,8 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
     let mut corruptions_by_mode = [0usize; CORRUPTIONS.len()];
     let mut fallback_restores_by_mode = [0usize; CORRUPTIONS.len()];
     let mut fallback_restores = 0usize;
+    let mut acked_sum = [0i64; NUM_PARTITIONS as usize];
+    let mut attempted_sum = [0i64; NUM_PARTITIONS as usize];
     let mut success_rx = success_rx.clone();
 
     // Past the configured duration, keep going until both corruption modes ran, bounded so an
@@ -400,9 +402,9 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
         info!("Chaos iteration {}", iteration);
 
         for i in 0..10u64 {
-            let partition = ((invocation_counter + i) % NUM_PARTITIONS as u64) as u32;
+            let counter_key = ((invocation_counter + i) % NUM_PARTITIONS as u64) as usize;
             let node_idx = (iteration as usize) % num_nodes;
-            let url = format!("http://localhost/Counter/{partition}/add");
+            let url = format!("http://localhost/Counter/{counter_key}/add");
             let client = if cluster.nodes[node_idx].pid().is_some() {
                 &ingress_clients[node_idx]
             } else {
@@ -413,13 +415,16 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
                     .map(|idx| &ingress_clients[idx])
                     .unwrap_or(&ingress_clients[0])
             };
+            let delta = 1i32;
+            attempted_sum[counter_key] += i64::from(delta);
             let result: Result<reqwest::Response, _> = client
                 .post(&url)
                 .header("content-type", "application/json")
-                .body(invocation_counter.to_string())
+                .body(delta.to_string())
                 .send()
                 .await;
             if result.is_ok_and(|r| r.status().is_success()) {
+                acked_sum[counter_key] += i64::from(delta);
                 success_tx.send_modify(|v| *v += 1);
             }
             invocation_counter += 1;
@@ -572,7 +577,7 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
             )?;
         }
         fallback_restores += restores.fallbacks;
-        if let Some(mode) = corruption {
+        if expect_fallback && let Some(mode) = corruption {
             fallback_restores_by_mode[mode.index()] += restores.fallbacks;
         }
         info!("Node '{}' restored from snapshot", node_name);
@@ -626,13 +631,43 @@ async fn incremental_snapshot_chaos() -> googletest::Result<()> {
         exercised_corruptions, corruptions_by_mode
     );
     for (idx, corruption) in CORRUPTIONS.iter().enumerate() {
-        if corruptions_by_mode[idx] > 0 {
-            assert!(
-                fallback_restores_by_mode[idx] > 0,
-                "{corruption:?} corrupted {} snapshot(s), but no restore fell back to an older snapshot",
-                corruptions_by_mode[idx]
-            );
-        }
+        assert!(
+            corruptions_by_mode[idx] > 0,
+            "{corruption:?} was never exercised during the chaos run"
+        );
+        assert!(
+            fallback_restores_by_mode[idx] > 0,
+            "{corruption:?} corrupted {} snapshot(s), but no restore fell back to an older snapshot",
+            corruptions_by_mode[idx]
+        );
+    }
+
+    // Verify that no acknowledged counter updates were lost or corrupted across restarts and
+    // fallback restores. Requests that errored at the HTTP layer may still have committed, so
+    // the persisted value must lie in [acked_sum, attempted_sum].
+    for counter_key in 0..NUM_PARTITIONS as usize {
+        assert!(
+            acked_sum[counter_key] > 0,
+            "Counter/{counter_key} should have acknowledged updates"
+        );
+        let url = format!("http://localhost/Counter/{counter_key}/get");
+        let response = ingress_clients[0].post(&url).send().await?;
+        assert!(
+            response.status().is_success(),
+            "Counter/{counter_key}/get failed: {}",
+            response.status()
+        );
+        let value: i64 = response.json().await?;
+        assert!(
+            value >= acked_sum[counter_key] && value <= attempted_sum[counter_key],
+            "Counter/{counter_key} value {value} out of expected range [{}..={}]",
+            acked_sum[counter_key],
+            attempted_sum[counter_key]
+        );
+        info!(
+            "Counter/{counter_key} verified: value={value} (acked={}, attempted={})",
+            acked_sum[counter_key], attempted_sum[counter_key]
+        );
     }
 
     let total_ops = *success_rx.borrow();
