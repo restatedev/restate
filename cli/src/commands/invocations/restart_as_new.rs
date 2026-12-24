@@ -56,16 +56,12 @@ pub async fn run_restart_as_new(State(env): State<CliEnv>, opts: &RestartAsNew) 
     let client = clients::AdminClient::new(&env).await?;
     let sql_client = clients::DataFusionHttpClient::from(client.clone());
 
-    let filter = format!(
-        "{} AND status = 'completed' LIMIT {}",
-        create_query_filter(&opts.query)?,
-        opts.limit
-    );
+    let filter = build_filter(&opts.query, opts.limit)?;
 
     let invocations = find_active_invocations_simple(&sql_client, &filter).await?;
     if invocations.is_empty() {
         return no_invocations_to_change(format!(
-            "No invocations found for query {}! Note that the restart command only works on completed invocations.",
+            "No invocations found for query {}! Note that the restart command only works on completed invocations; workflows are not supported.",
             opts.query
         ));
     };
@@ -116,4 +112,26 @@ pub async fn run_restart_as_new(State(env): State<CliEnv>, opts: &RestartAsNew) 
         );
     }
     finish_invocation_results(f, "restart", succeeded.len(), failed)
+}
+
+fn build_filter(query: &str, limit: usize) -> Result<String> {
+    Ok(format!(
+        "{} AND status = 'completed' AND target_service_ty != 'workflow' LIMIT {limit}",
+        create_query_filter(query)?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_filter;
+
+    #[test]
+    fn filter_excludes_workflows_and_requires_completed() {
+        assert_eq!(
+            build_filter("Flow/wf", 500).unwrap(),
+            "((target = 'Flow/wf' AND target_service_ty = 'service') \
+             OR (target LIKE 'Flow/wf/%' AND target_service_ty != 'service')) \
+             AND status = 'completed' AND target_service_ty != 'workflow' LIMIT 500"
+        );
+    }
 }
