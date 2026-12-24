@@ -51,6 +51,17 @@ pub(crate) fn list_profiles(doc: &DocumentMut) -> Vec<String> {
         .collect()
 }
 
+/// The profiles users can select, starting with the built-in local profile.
+pub(super) fn profile_choices(doc: &DocumentMut) -> Vec<String> {
+    let mut names = vec![LOCAL_PROFILE.as_str().to_string()];
+    names.extend(
+        list_profiles(doc)
+            .into_iter()
+            .filter(|name| LOCAL_PROFILE != name.as_str()),
+    );
+    names
+}
+
 /// `default` and `global` are the config file's shared sections, not profiles; names starting
 /// with `__` are kept for the CLI's own (e.g. the profile of the `RESTATE_*` variables).
 pub(crate) fn is_reserved(name: &str) -> bool {
