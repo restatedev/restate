@@ -77,6 +77,7 @@ async fn replicated_loglet_client(
         Live::from_value(config),
         Prometheus::default(),
         address_book,
+        None,
     )
     .await?;
 
