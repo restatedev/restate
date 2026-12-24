@@ -72,7 +72,7 @@
 //!
 //! | Rule | Reads the candidate … |
 //! |---|---|
-//! | **G0** pinned keys | … never, unless the query restricts its first key field to a list of points (as G4), when the conditions pin a finite set of exact partition keys and the source's primary key starts with the partition key (its `PINNED_KEYS`): the scan then reads only those keys' rows, such as one scope's or one unscoped object's, which are usually fewer than an index walks. `admin.query-engine.disable-key-pinned-scans` turns this off |
+//! | **G0** pinned keys | … never, unless the query restricts its first key field to a list of points (as G4), when the conditions pin a finite set of exact partition keys and the source's primary key starts with the partition key (its `PINNED_KEYS`): the scan then reads only those keys' rows, such as one scope's or one unscoped object's, which are usually fewer than an index walks. But for one key's records since a time (as G7), where nothing above the source keeps some of its rows by their position (a LIMIT, an OFFSET or a fetch, short of a JOIN or an aggregation) or merges on its key order, the read compares the index with the key's rows on each partition, and reads the index only where it walks far fewer keys than the key holds rows ([`IndexUse::Compared`]). `admin.query-engine.disable-key-pinned-scans` turns this off |
 //! | **G1** order wanted | … in its order, forward or backward, when that is the demand's order, if it narrows the lanes (keeps fewer than all) or has none |
 //! | **G2** LIMIT without ORDER BY | … in no order, if it narrows the lanes; without lanes, if the query restricts a column of its key (the hour through the column it buckets) |
 //! | **G3** keys alone | … an index with an order, in no order, when it covers the query, the query restricts its order column to points or from below ("since T"), and it doesn't ask for its first rows in this index's order (an ORDER BY of its order column with a LIMIT, which only G1 serves) |
@@ -166,18 +166,20 @@ use restate_util_string::ReString;
 use crate::distributed::demand::Demand;
 use crate::source_registry::PartitionSourceDescriptor;
 
-/// Whether a source's conditions pin a finite set of exact partition keys,
+/// How many exact partition keys a source's conditions pin, if a finite set,
 /// whose rows its scan reads alone (rule G0).
-pub(crate) type PinnedKeys = fn(&[Arc<dyn PhysicalExpr>]) -> anyhow::Result<bool>;
+pub(crate) type PinnedKeys = fn(&[Arc<dyn PhysicalExpr>]) -> anyhow::Result<Option<usize>>;
 
 /// [`PinnedKeys`] of a source sharded by partition key whose primary key starts
-/// with it, so a scan of a few partition keys reads their rows alone: whether
-/// the conditions allow a finite set of partition keys, such as one scope's or
+/// with it, so a scan of a few partition keys reads their rows alone: how many
+/// partition keys the conditions allow, if a finite set, such as one scope's or
 /// one unscoped object's.
 pub(crate) fn pins_partition_keys<S: LogicalSchema<Sharding = PartitionKeySharding>>(
     filters: &[Arc<dyn PhysicalExpr>],
-) -> anyhow::Result<bool> {
-    Ok(S::candidate_shard_keys(filters)?.into_values().is_some())
+) -> anyhow::Result<Option<usize>> {
+    Ok(S::candidate_shard_keys(filters)?
+        .into_values()
+        .map(|keys| keys.len()))
 }
 
 pub(crate) type SelectPrimary =
@@ -720,6 +722,10 @@ pub(crate) struct Candidate {
     /// Whether the query pins a finite set of partition keys whose rows the
     /// source's scan reads alone, with key-pinned scans switched on (rule G0).
     pub(crate) pinned: bool,
+    /// Whether it pins exactly one, and nothing around the source takes its
+    /// first rows or merges on its key order ([`Surroundings`]): a partition
+    /// may compare an index read with that key's rows (rule G0).
+    pub(crate) compares_pin: bool,
     /// The table's preferences for this entry.
     pub(crate) prefer: Preferences,
 }
@@ -784,6 +790,7 @@ impl Candidate {
             covered: covered::<B>(&description.covers, projection),
             drops_rows: description.drops_rows,
             pinned: false,
+            compares_pin: false,
             prefer: Preferences {
                 covered_without_demand: B::COVERED_WITHOUT_DEMAND,
                 fetches_since_a_time: B::FETCHES_SINCE_A_TIME,
@@ -812,6 +819,10 @@ pub(crate) enum IndexUse {
     /// In no order. Nothing above the source relies on an order, so a partition
     /// that can't read the index scans without sorting.
     Unordered,
+    /// In no order, as [`Self::Unordered`], where the query pins one partition
+    /// key: each partition reads that key's rows instead where they are denser
+    /// than the index keys it would walk, by its estimates (rule G0).
+    Compared,
 }
 
 /// Decides whether to read a candidate, and why: the one replaceable part of
@@ -846,9 +857,20 @@ pub(crate) struct RuleBased;
 impl AccessPolicy for RuleBased {
     fn choose(&self, candidate: &Candidate, demand: Option<&Demand>) -> Option<IndexUse> {
         // G0: the rows of the pinned partition keys, read alone, rather than
-        // any index but one read at a list of points.
+        // any index but one read at a list of points; or, for one key's
+        // records since a time (as G7), an index each partition compares with
+        // them, where nothing above asks for any rows first.
         if candidate.pinned && !Self::points(candidate) {
-            return None;
+            let records = candidate.compares_pin
+                && demand.is_none()
+                && !candidate.covered
+                && candidate.prefer.fetches_since_a_time
+                && candidate.order.is_some_and(|order| {
+                    candidate
+                        .restriction_of(order.column)
+                        .is_some_and(Restriction::bounded_below)
+                });
+            return records.then_some(IndexUse::Compared);
         }
         let Some(order) = candidate.order else {
             return Self::unordered(candidate);
@@ -1113,6 +1135,11 @@ pub(crate) struct IndexCandidate {
     /// ([`IndexRead::sorted_fetch`]).
     #[bilrost(4)]
     pub(crate) sorted_fetch: Option<u32>,
+    /// Whether a partition compares the read with the rows of the one
+    /// partition key the query pins, and reads those instead where they are
+    /// denser ([`IndexUse::Compared`], [`IndexRead::scans_dense_key`]).
+    #[bilrost(5)]
+    pub(crate) scan_dense_key: bool,
 }
 
 /// The access path chosen for one source before distribution.
@@ -1132,6 +1159,25 @@ pub(crate) enum Access {
     },
 }
 
+/// What the plan around a source relies on besides its demand, which a policy
+/// can't see in it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Surroundings {
+    /// It is a JOIN's input: a JOIN may merge on the scan's key order, or turn
+    /// the other side's keys into lookups, which a walk of an index can do
+    /// neither of, so it never replaces such a scan (G6).
+    pub(crate) join_input: bool,
+    /// A JOIN merges on the scan's key order.
+    pub(crate) merges: bool,
+    /// Something keeps some of its rows by their position: a LIMIT the source
+    /// holds, or a LIMIT, an OFFSET or a fetch above it, short of a JOIN or an
+    /// aggregation ([`RowBounds`]), whether or not it is a demand the policy
+    /// sees.
+    ///
+    /// [`RowBounds`]: crate::distributed::demand::RowBounds
+    pub(crate) limited: bool,
+}
+
 /// Today's rules ([`RuleBased`]) for a source that isn't a JOIN's input: see
 /// [`select_access_with`]. Planning passes whether each source is one.
 #[cfg(test)]
@@ -1141,7 +1187,14 @@ pub(crate) fn select_access(
     demand: Option<&Demand>,
     projection: &Schema,
 ) -> anyhow::Result<Access> {
-    select_access_with(&RuleBased, source, predicate, demand, projection, false)
+    select_access_with(
+        &RuleBased,
+        source,
+        predicate,
+        demand,
+        projection,
+        Surroundings::default(),
+    )
 }
 
 /// Complete primary keys first, then the declared indexes `policy` chooses,
@@ -1169,16 +1222,17 @@ pub(crate) fn select_access(
 /// scans instead applies that predicate before keeping its first rows, so none
 /// of the rows the sort needs is lost.
 ///
-/// `join_input` says the source is a JOIN's input: a JOIN may merge on the
-/// scan's key order, or turn the other side's keys into lookups, which a walk
-/// of an index can do neither of, so it never replaces such a scan (G6).
+/// `around` says what else the plan around the source relies on: whether it
+/// is a JOIN's input, which an index walk never replaces (G6), merged on its
+/// key order, or limited, which a read compared with a pinned key's rows
+/// isn't (G0).
 pub(crate) fn select_access_with(
     policy: &(impl AccessPolicy + ?Sized),
     source: &PartitionSourceDescriptor,
     predicate: Option<&Arc<dyn PhysicalExpr>>,
     demand: Option<&Demand>,
     projection: &Schema,
-    join_input: bool,
+    around: Surroundings,
 ) -> anyhow::Result<Access> {
     let filters = predicate.map(std::slice::from_ref).unwrap_or_default();
     if let Some(select) = source.primary_access
@@ -1190,17 +1244,24 @@ pub(crate) fn select_access_with(
     // The operator's switch, before any policy: a view that waits for index
     // reads is never read where this coordinator doesn't read indexes.
     let index_reads = Configuration::pinned().index_reads_enabled();
-    // G0's fact, behind its switch: whether the conditions pin a finite set of
-    // partition keys, whose rows the source's scan reads alone.
-    let pinned = !Configuration::pinned()
+    // G0's facts, behind its switch: how many partition keys the conditions
+    // pin, if a finite set, whose rows the source's scan reads alone; and
+    // whether a read may compare an index with one key's rows.
+    let pins = if Configuration::pinned()
         .admin
         .query_engine
         .disable_key_pinned_scans
-        && source
+    {
+        None
+    } else {
+        source
             .pinned_keys
             .map(|pins| pins(filters))
             .transpose()?
-            .unwrap_or(false);
+            .flatten()
+    };
+    let pinned = pins.is_some();
+    let compares_pin = pins == Some(1) && !around.merges && !around.limited;
     // Read once for the query's plan, which carries it to the workers.
     let max_share = Share::of(
         Configuration::pinned()
@@ -1225,12 +1286,14 @@ pub(crate) fn select_access_with(
             continue;
         };
         candidate.pinned = pinned;
+        candidate.compares_pin = compares_pin;
         if candidate.gated && !index_reads {
             continue;
         }
-        let ordered = match policy.choose(&candidate, demand) {
+        let (ordered, compared) = match policy.choose(&candidate, demand) {
             None => continue,
-            Some(IndexUse::Unordered) => None,
+            Some(IndexUse::Unordered) => (None, false),
+            Some(IndexUse::Compared) => (None, true),
             // A read chosen for the demand delivers its order, or isn't read.
             Some(IndexUse::Demand) => {
                 let Some((order, demand)) = candidate.order.zip(demand) else {
@@ -1239,7 +1302,7 @@ pub(crate) fn select_access_with(
                 if order.direction_for(demand).is_none() {
                     continue;
                 }
-                Some((order, demand))
+                (Some((order, demand)), false)
             }
         };
         if !workers_know(&nodes, &index.introduced())
@@ -1292,16 +1355,18 @@ pub(crate) fn select_access_with(
             ordering,
             max_share,
             sorted_fetch,
+            scan_dense_key: compared,
         });
     }
     // G6: where nothing was chosen, the first index that covers the query, in
     // no order, instead of scanning every row, if the policy says so.
-    if candidates.is_empty() && !join_input {
+    if candidates.is_empty() && !around.join_input {
         for index in &source.indexes {
             let Some(mut candidate) = index.candidate(filters, projection)? else {
                 continue;
             };
             candidate.pinned = pinned;
+            candidate.compares_pin = compares_pin;
             if !candidate.covered
                 || (candidate.gated && !index_reads)
                 || !policy.instead_of_scan(&candidate, demand)
@@ -1315,6 +1380,7 @@ pub(crate) fn select_access_with(
                 ordering: Vec::new(),
                 max_share: None,
                 sorted_fetch: None,
+                scan_dense_key: false,
             });
             break;
         }
@@ -1438,6 +1504,7 @@ pub struct IndexRead {
     ordering: Arc<[SortedColumn]>,
     max_share: Option<Share>,
     sorted_fetch: Option<NonZeroUsize>,
+    scan_dense_key: bool,
 }
 
 impl IndexRead {
@@ -1447,7 +1514,24 @@ impl IndexRead {
             ordering,
             max_share: None,
             sorted_fetch: None,
+            scan_dense_key: false,
         }
+    }
+
+    /// Compares the read with the rows of the one partition key the query
+    /// pins, as the planning node decided ([`Self::scans_dense_key`]).
+    pub(crate) fn with_scan_dense_key(mut self, compare: bool) -> Self {
+        self.scan_dense_key = compare;
+        self
+    }
+
+    /// Whether a read in no order that fetches its rows reads the rows of the
+    /// one partition key the query pins instead, where they are denser than
+    /// the index keys it would walk (rule G0). Only where the planning node
+    /// found that the query pins one key, that nothing above takes its first
+    /// rows or merges on its key order, and that key-pinned scans are on.
+    pub fn scans_dense_key(&self) -> bool {
+        self.scan_dense_key && self.is_unordered()
     }
 
     /// The planning node's `max-index-read-share`, in millionths
