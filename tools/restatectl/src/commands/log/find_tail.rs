@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use anyhow::bail;
 use cling::prelude::*;
 
 use restate_cli_util::_comfy_table::{Cell, Color, Table};
@@ -38,7 +39,10 @@ async fn find_tail(connection: &ConnectionInfo, opts: &FindTailOpts) -> anyhow::
 
     chain_table.set_styled_header(header_row);
 
+    let mut attempted = 0;
+    let mut succeeded = false;
     for log_id in opts.log_id.clone().into_iter().flatten() {
+        attempted += 1;
         let find_tail_request = FindTailRequest { log_id };
 
         let response = match connection
@@ -52,7 +56,10 @@ async fn find_tail(connection: &ConnectionInfo, opts: &FindTailOpts) -> anyhow::
             })
             .await
         {
-            Ok(response) => response,
+            Ok(response) => {
+                succeeded = true;
+                response
+            }
             Err(err) => {
                 chain_table.add_row(vec![
                     Cell::new(log_id),
@@ -78,6 +85,10 @@ async fn find_tail(connection: &ConnectionInfo, opts: &FindTailOpts) -> anyhow::
     }
 
     c_println!("{}", chain_table);
+
+    if attempted > 0 && !succeeded {
+        bail!("failed to find the tail for all requested logs");
+    }
 
     Ok(())
 }

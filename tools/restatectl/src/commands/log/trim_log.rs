@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use cling::prelude::*;
 use tracing::error;
 
@@ -33,10 +33,18 @@ pub struct TrimLogOpts {
 }
 
 async fn trim_log(connection: &ConnectionInfo, opts: &TrimLogOpts) -> anyhow::Result<()> {
+    let mut attempted = 0;
+    let mut succeeded = false;
     for log_id in opts.log_id.iter().flatten() {
-        if let Err(err) = trim_log_inner(connection, opts, log_id).await {
-            error!("Failed to trim log {log_id}: {err}");
+        attempted += 1;
+        match trim_log_inner(connection, opts, log_id).await {
+            Ok(()) => succeeded = true,
+            Err(err) => error!("Failed to trim log {log_id}: {err}"),
         }
+    }
+
+    if attempted > 0 && !succeeded {
+        bail!("all trim operations failed");
     }
 
     Ok(())

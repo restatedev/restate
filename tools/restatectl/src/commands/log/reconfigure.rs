@@ -62,11 +62,19 @@ pub struct ReconfigureOpts {
 async fn reconfigure(connection: &ConnectionInfo, opts: &ReconfigureOpts) -> anyhow::Result<()> {
     let logs = connection.get_logs().await?;
 
+    let mut attempted = 0;
+    let mut succeeded = false;
     for log_id in opts.log_id.iter().flatten().map(LogId::from) {
-        if let Err(err) = inner_reconfigure(connection, opts, &logs, log_id).await {
-            error!("Failed to reconfigure log {log_id}: {err}");
+        attempted += 1;
+        match inner_reconfigure(connection, opts, &logs, log_id).await {
+            Ok(()) => succeeded = true,
+            Err(err) => error!("Failed to reconfigure log {log_id}: {err}"),
         }
         c_println!("");
+    }
+
+    if attempted > 0 && !succeeded {
+        bail!("all reconfigure operations failed");
     }
 
     Ok(())

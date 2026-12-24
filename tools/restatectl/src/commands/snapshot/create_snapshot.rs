@@ -8,6 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+use anyhow::bail;
 use cling::prelude::*;
 use tracing::error;
 
@@ -70,11 +71,20 @@ async fn create_snapshot(
             .collect()
     };
 
+    let mut attempted = 0;
+    let mut succeeded = false;
     for partition_id in ids {
-        // make sure partition_id fits in a u16
-        if let Err(err) = inner_create_snapshot(connection, opts, partition_id).await {
-            error!("Failed to create snapshot for partition {partition_id}: {err}");
+        attempted += 1;
+        match inner_create_snapshot(connection, opts, partition_id).await {
+            Ok(()) => succeeded = true,
+            Err(err) => {
+                error!("Failed to create snapshot for partition {partition_id}: {err}")
+            }
         }
+    }
+
+    if attempted > 0 && !succeeded {
+        bail!("all snapshot creation operations failed");
     }
 
     Ok(())
