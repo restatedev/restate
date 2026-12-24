@@ -38,6 +38,7 @@ use tokio::{
 use tower::Service;
 use tracing::{debug, trace};
 
+use restate_core::{ShutdownError, TaskCenter, TaskKind};
 use restate_types::time::MillisSinceEpoch;
 
 use crate::pool::{
@@ -96,10 +97,12 @@ impl<C: Clone + Send + Sync + 'static> Pool<C> {
 
         let policy = EvictionPolicy::from_config(&config);
         if policy.is_enabled() {
-            tokio::task::Builder::new()
-                .name("h2:eviction-task")
-                .spawn(eviction_task(Arc::downgrade(&authorities), policy))
-                .unwrap();
+            // Fails only if task center is shutting down, in which case idle connections
+            // are not worth evicting anymore.
+            let _ = spawn(
+                "h2:eviction-task",
+                eviction_task(Arc::downgrade(&authorities), policy),
+            );
         }
 
         Self {
@@ -218,6 +221,28 @@ impl EvictionPolicy {
         }
 
         None
+    }
+}
+
+/// Spawns pool work on TaskCenter's default runtime so that connections don't inherit the
+/// caller's runtime (e.g. a partition processor's), which can be shut down while the pool still
+/// uses them. Outside of TaskCenter (tests, benches), the task runs on the current runtime.
+fn spawn<F>(name: &'static str, fut: F) -> Result<(), ShutdownError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match TaskCenter::try_current() {
+        // Unmanaged: the task's lifetime is bound to the pool or connection that owns it.
+        Some(tc) => tc
+            .spawn_unmanaged(TaskKind::H2ConnectionPool, name, fut)
+            .map(drop),
+        None => {
+            tokio::task::Builder::new()
+                .name(name)
+                .spawn(fut)
+                .expect("to spawn on the current runtime");
+            Ok(())
+        }
     }
 }
 
