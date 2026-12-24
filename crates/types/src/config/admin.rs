@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 
 use restate_util_time::{FriendlyDuration, NonZeroFriendlyDuration};
 
-use super::{CommonOptions, ListenerOptions, QueryEngineOptions};
+use super::{CommonOptions, ListenerOptions, QueryEngineOptions, ServerTlsOptions};
 use crate::net::address::{AdminPort, AdvertisedAddress, BindAddress};
 use crate::net::listener::AddressBook;
 
@@ -133,6 +133,16 @@ pub struct AdminOptions {
     /// Since v1.8.2
     pub leader_handover_max_attempts: NonZeroU32,
 
+    /// # TLS configuration for the admin listener
+    ///
+    /// Inherits `cert-file` and `key-file` from `[tls]` when unset. Client authentication and
+    /// its allow-list are never inherited.
+    ///
+    /// Since v1.9.0
+    #[serde(default, skip_serializing_if = "ServerTlsOptions::is_default")]
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    pub tls: ServerTlsOptions,
+
     /// Disable serving the Restate Web UI on the admin port. Default is `false`.
     pub disable_web_ui: bool,
 
@@ -205,6 +215,7 @@ impl Default for AdminOptions {
             #[cfg(any(test, feature = "test-util"))]
             disable_cluster_controller: false,
             disable_web_ui: false,
+            tls: ServerTlsOptions::default(),
             storage_accounting_update_interval: None,
         }
     }
