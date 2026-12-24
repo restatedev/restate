@@ -1959,9 +1959,11 @@ impl SnapshotRepository {
                 None => continue,
             };
 
-            let last_modified = MillisSinceEpoch::new(
-                u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or_default(),
-            );
+            // Treat a negative (pre-epoch) mtime as maximally new rather than epoch 0 so a bogus
+            // object-store timestamp fails safe by skipping the object instead of sweeping it.
+            let last_modified = u64::try_from(meta.last_modified.timestamp_millis())
+                .map(MillisSinceEpoch::new)
+                .unwrap_or(MillisSinceEpoch::MAX);
 
             if sweep_patterns::is_shared_sst(object_path) {
                 scan.shared_sst_files.insert(meta.location, last_modified);
