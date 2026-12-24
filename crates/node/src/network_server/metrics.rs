@@ -8,11 +8,11 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::fmt::Write;
 use std::sync::Arc;
 
 use axum::extract::State;
-use metrics_exporter_prometheus::formatting;
+use metrics::Key;
+use metrics_exporter_prometheus::{LabelSet, formatting};
 use rocksdb::statistics::{Histogram, Ticker};
 use tracing::warn;
 
@@ -22,8 +22,7 @@ use restate_rocksdb::{CfName, RocksDb, RocksDbManager};
 use restate_types::protobuf::common::DatabaseKind;
 
 use crate::network_server::prometheus_helpers::{
-    MetricUnit, format_rocksdb_histogram_for_prometheus, format_rocksdb_property_for_prometheus,
-    format_rocksdb_stat_ticker_for_prometheus,
+    MetricUnit, write_counters, write_gauges, write_summaries,
 };
 use crate::network_server::state::NodeCtrlHandlerState;
 
@@ -245,134 +244,142 @@ pub async fn render_metrics(State(state): State<NodeCtrlHandlerState>) -> String
             restate_storage_query_api::submit_metrics();
             restate_partition_store::query_read::submit_metrics();
             // Internal system metrics
-            let _ = write!(&mut out, "{}", prometheus_handle.render());
+            out = prometheus_handle.render();
         }
 
         let manager = RocksDbManager::get();
-        let all_dbs = manager.get_all_dbs();
-
-        let mut labels = state.prometheus_handle.global_labels().clone();
-
-        // Overall write buffer manager stats
-        format_rocksdb_property_for_prometheus(
+        let global = state.prometheus_handle.global_labels();
+        let labels = |db: Option<&str>, cf: Option<&str>| {
+            let mut values = global.clone();
+            for (key, value) in [("db", db), ("cf", cf)] {
+                if let Some(value) = value {
+                    values.insert(key.to_owned(), formatting::sanitize_label_value(value));
+                }
+            }
+            LabelSet::from_key_and_global(&Key::from_static_name("unused"), &values)
+        };
+        let global_labels = labels(None, None);
+        write_gauges(
             &mut out,
-            &labels,
-            MetricUnit::Bytes,
             "rocksdb.memory.write_buffer_manager_capacity",
-            manager.get_total_write_buffer_capacity(),
-        );
-
-        format_rocksdb_property_for_prometheus(
-            &mut out,
-            &labels,
             MetricUnit::Bytes,
+            [(&global_labels, manager.get_total_write_buffer_capacity())],
+        );
+        write_gauges(
+            &mut out,
             "rocksdb.memory.write_buffer_manager_usage",
-            manager.get_total_write_buffer_usage(),
+            MetricUnit::Bytes,
+            [(&global_labels, manager.get_total_write_buffer_usage())],
         );
 
-        // db-level tickers
-        for db in &all_dbs {
-            labels.insert("db".to_owned(), formatting::sanitize_label_value(db.name()));
-
-            // Tickers (Counters)
-            for ticker in ROCKSDB_TICKERS {
-                format_rocksdb_stat_ticker_for_prometheus(&mut out, db, &labels, *ticker);
-            }
-            // Histograms
-            for (histogram, name, unit) in ROCKSDB_HISTOGRAMS {
-                format_rocksdb_histogram_for_prometheus(
-                    &mut out,
-                    name,
-                    db.get_histogram_data(*histogram),
-                    *unit,
-                    &labels,
-                );
-            }
-
-            // Memory Usage Stats (Gauges)
-            let memory_usage = manager
-                .get_db_memory_usage_stats(db)
-                .expect("get_memory_usage_stats");
-
-            format_rocksdb_property_for_prometheus(
+        // Reuse the label set and the memory stats for each database.
+        let dbs: Vec<_> = manager
+            .get_all_dbs()
+            .into_iter()
+            .map(|db| {
+                let db_labels = labels(Some(db.name()), None);
+                let usage = manager
+                    .get_db_memory_usage_stats(&db)
+                    .expect("get_memory_usage_stats");
+                (db, db_labels, usage)
+            })
+            .collect();
+        for &ticker in ROCKSDB_TICKERS {
+            write_counters(
                 &mut out,
-                &labels,
-                MetricUnit::Bytes,
-                "rocksdb.memory.approx-memtable",
-                memory_usage.approximate_mem_table_total(),
+                ticker,
+                dbs.iter()
+                    .map(|(db, labels, _)| (labels, db.get_ticker_count(ticker))),
             );
-
-            format_rocksdb_property_for_prometheus(
+        }
+        for &(histogram, name, unit) in ROCKSDB_HISTOGRAMS {
+            write_summaries(
                 &mut out,
-                &labels,
-                MetricUnit::Bytes,
-                "rocksdb.memory.approx-memtable-unflushed",
-                memory_usage.approximate_mem_table_unflushed(),
+                name,
+                unit,
+                dbs.iter()
+                    .map(|(db, labels, _)| (labels, db.get_histogram_data(histogram))),
             );
-
-            format_rocksdb_property_for_prometheus(
+        }
+        write_gauges(
+            &mut out,
+            "rocksdb.memory.approx-memtable",
+            MetricUnit::Bytes,
+            dbs.iter()
+                .map(|(_, labels, usage)| (labels, usage.approximate_mem_table_total())),
+        );
+        write_gauges(
+            &mut out,
+            "rocksdb.memory.approx-memtable-unflushed",
+            MetricUnit::Bytes,
+            dbs.iter()
+                .map(|(_, labels, usage)| (labels, usage.approximate_mem_table_unflushed())),
+        );
+        write_gauges(
+            &mut out,
+            "rocksdb.memory.approx-memtable-readers",
+            MetricUnit::Bytes,
+            dbs.iter()
+                .map(|(_, labels, usage)| (labels, usage.approximate_mem_table_readers_total())),
+        );
+        for &(property, unit) in ROCKSDB_DB_PROPERTIES {
+            write_gauges(
                 &mut out,
-                &labels,
-                MetricUnit::Bytes,
-                "rocksdb.memory.approx-memtable-readers",
-                memory_usage.approximate_mem_table_readers_total(),
+                property,
+                unit,
+                dbs.iter()
+                    .map(|(db, labels, _)| (labels, db_property(db, property))),
             );
+        }
 
-            // Other per-database properties
-            for (property, unit) in ROCKSDB_DB_PROPERTIES {
-                format_rocksdb_property_for_prometheus(
-                    &mut out,
-                    &labels,
-                    *unit,
-                    property,
-                    db_property(db, property),
-                );
-            }
-
-            // A partition store's snapshots, and how long ago its oldest was taken, or
-            // 0 without one. Compactions keep every version a snapshot sees, in all
-            // column families, for as long as it lives.
-            if db.kind() == DatabaseKind::PartitionStore {
-                format_rocksdb_property_for_prometheus(
-                    &mut out,
-                    &labels,
-                    MetricUnit::Count,
-                    "rocksdb.num-snapshots",
-                    db_property(db, "rocksdb.num-snapshots"),
-                );
-                format_rocksdb_property_for_prometheus(
-                    &mut out,
-                    &labels,
-                    MetricUnit::Seconds,
-                    "rocksdb.snapshot-max-age",
+        // Compactions retain the versions visible to every open snapshot.
+        let partitions = dbs
+            .iter()
+            .filter(|(db, _, _)| db.kind() == DatabaseKind::PartitionStore);
+        write_gauges(
+            &mut out,
+            "rocksdb.num-snapshots",
+            MetricUnit::Count,
+            partitions
+                .clone()
+                .map(|(db, labels, _)| (labels, db_property(db, "rocksdb.num-snapshots"))),
+        );
+        write_gauges(
+            &mut out,
+            "rocksdb.snapshot-max-age",
+            MetricUnit::Seconds,
+            partitions.map(|(db, labels, _)| {
+                (
+                    labels,
                     snapshot_age(
                         db_property(db, "rocksdb.oldest-snapshot-time"),
                         WallClock::now_ms().as_u64() / 1000,
                     ),
-                );
+                )
+            }),
+        );
+
+        let mut cfs = Vec::new();
+        for (db, _, _) in &dbs {
+            for cf in db.cfs() {
+                let cf_labels = labels(Some(db.name()), Some(&cf));
+                cfs.push((db, cf, cf_labels));
             }
         }
-
-        for db in &all_dbs {
-            let mut labels = state.prometheus_handle.global_labels().clone();
-            labels.insert("db".to_owned(), formatting::sanitize_label_value(db.name()));
-            // Properties (Gauges)
-            // For properties, we need to get them for each column family.
-            for cf in &db.cfs() {
-                labels.insert("cf".to_owned(), formatting::sanitize_label_value(cf));
-                for (property, unit) in ROCKSDB_CF_PROPERTIES {
-                    format_rocksdb_property_for_prometheus(
-                        &mut out,
-                        &labels,
-                        *unit,
-                        property,
-                        db.inner()
-                            .get_property_int_cf(cf, property)
-                            .unwrap_or_default()
-                            .unwrap_or_default(),
-                    );
-                }
-            }
+        for &(property, unit) in ROCKSDB_CF_PROPERTIES {
+            write_gauges(
+                &mut out,
+                property,
+                unit,
+                cfs.iter().map(|(db, cf, labels)| {
+                    let value = db
+                        .inner()
+                        .get_property_int_cf(cf, property)
+                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    (labels, value)
+                }),
+            );
         }
         out
     })
@@ -413,6 +420,34 @@ mod tests {
     use restate_types::sharding::{KeyRange, PartitionId};
 
     use super::*;
+
+    #[restate_core::test]
+    async fn rocksdb_metrics_share_one_type_line_across_databases() {
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let mut stores = Vec::new();
+        for id in [1, 2] {
+            let partition = Partition::new(PartitionId::from(id), KeyRange::FULL);
+            stores.push(manager.open(&partition, None).await.unwrap());
+        }
+
+        let metrics = render_metrics(State(NodeCtrlHandlerState {
+            prometheus_handle: Default::default(),
+            task_center: restate_core::TaskCenter::current(),
+        }))
+        .await;
+        let mut families = std::collections::HashSet::new();
+        for line in metrics.lines() {
+            if let Some(header) = line.strip_prefix("# TYPE ") {
+                let name = header.split_whitespace().next().unwrap();
+                assert!(families.insert(name), "duplicate TYPE for {name}");
+            }
+        }
+        let counter = "restate_rocksdb_block_cache_bytes_read_total";
+        assert!(families.contains(counter));
+        let samples = metrics.lines().filter(|line| line.starts_with(counter));
+        assert_eq!(samples.count(), stores.len());
+    }
 
     /// A partition's database is reported as a partition store, with the snapshots
     /// taken on it, whether all partitions share one database or each has its own.
