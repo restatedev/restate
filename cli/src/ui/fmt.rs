@@ -366,7 +366,8 @@ pub trait OutputFormatter {
     /// - JSON without `--yes`: emits the plan document (`"applied": false`, `hint`,
     ///   `apply_command`) and stops with
     ///   [`ConfirmationRequired`](exit::ConfirmationRequired) (exit 3). With `--yes`,
-    ///   the final document carries `"dry_run": false, "applied": true`.
+    ///   the final document carries `"dry_run": false, "applied": true` unless
+    ///   [`Formatter::batch_results`] reports that no item succeeded.
     fn confirm(&mut self, dry_run: &DryRun, prompt: &str) -> anyhow::Result<()>;
 
     /// Report the command's failure, with the next steps suggested so far. Human output
@@ -738,6 +739,20 @@ impl Formatter {
         } else {
             Formatter::Human(HumanFormatter::default())
         }
+    }
+
+    /// Report a confirmed batch. Unlike single changes, batches still emit their
+    /// results on failure, so confirmation alone doesn't mean anything was applied.
+    pub fn batch_results(
+        &mut self,
+        succeeded: usize,
+        headers: &[impl AsRef<str>],
+        rows: impl IntoIterator<Item = impl AsRef<[Field]>>,
+    ) {
+        if let Formatter::Json(f) = self {
+            f.doc.insert(APPLIED.to_owned(), Value::Bool(succeeded > 0));
+        }
+        self.table("results", headers, rows, IfEmpty::Nothing);
     }
 }
 
@@ -1540,6 +1555,34 @@ mod tests {
         assert_eq!(columns.line(&rows[0]), " [0]: Input        5s ago");
         // An empty last cell leaves the padding, which `journal` trims.
         assert_eq!(columns.line(&rows[1]), " [1]: Run    load  ");
+    }
+
+    #[test]
+    fn confirmed_batch_reports_whether_any_item_succeeded() {
+        for (succeeded, outcomes, applied) in [
+            (0, ["failed", "failed"], false),
+            (1, ["removed", "failed"], true),
+            (2, ["removed", "removed"], true),
+        ] {
+            let mut f = Formatter::Json(JsonFormatter {
+                auto_confirm: true,
+                ..Default::default()
+            });
+            f.confirm(&DryRun::default(), "Remove?").unwrap();
+            f.batch_results(succeeded, &["outcome"], outcomes.map(|o| [Field::new(o)]));
+
+            let Formatter::Json(f) = f else {
+                unreachable!()
+            };
+            assert_eq!(
+                f.into_document(),
+                json!({
+                    "dry_run": false,
+                    "applied": applied,
+                    "results": [{"outcome": outcomes[0]}, {"outcome": outcomes[1]}]
+                })
+            );
+        }
     }
 
     #[test]
