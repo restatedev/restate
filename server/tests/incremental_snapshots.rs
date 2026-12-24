@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::num::{NonZeroU8, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use enumset::EnumSet;
@@ -58,6 +58,7 @@ struct SnapshotCluster {
 impl SnapshotCluster {
     async fn start(
         name: &str,
+        snapshots_dir: &Path,
         num_retained: u8,
         configure: impl FnOnce(&mut Configuration),
     ) -> googletest::Result<Self> {
@@ -68,9 +69,8 @@ impl SnapshotCluster {
         base_config.common.log_format = LogFormat::Compact;
         base_config.common.log_disable_ansi_codes = true;
 
-        let snapshots_dir = tempdir()?.keep();
         base_config.worker.snapshots.destination =
-            Some(Url::from_file_path(&snapshots_dir).unwrap().to_string());
+            Some(Url::from_file_path(snapshots_dir).unwrap().to_string());
         base_config.worker.snapshots.experimental_snapshot_type = SnapshotType::Incremental;
         base_config.worker.snapshots.num_retained = NonZeroU8::new(num_retained).unwrap();
         base_config.worker.snapshots.check_interval = Some(Duration::from_millis(50).into());
@@ -233,12 +233,17 @@ async fn incremental_snapshot_cleanup() -> googletest::Result<()> {
     const RECORDS_PER_SNAPSHOT: u64 = 10;
     const INVOCATIONS_PER_BURST: usize = 5;
 
-    let mut cluster =
-        SnapshotCluster::start("incremental-snapshot-cleanup", RETAIN_SNAPSHOTS, |config| {
+    let snapshots_dir = tempdir()?;
+    let mut cluster = SnapshotCluster::start(
+        "incremental-snapshot-cleanup",
+        snapshots_dir.path(),
+        RETAIN_SNAPSHOTS,
+        |config| {
             config.worker.snapshots.snapshot_interval_num_records =
                 Some(NonZeroU64::new(RECORDS_PER_SNAPSHOT).unwrap());
-        })
-        .await?;
+        },
+    )
+    .await?;
 
     info!("Creating {TOTAL_SNAPSHOTS} automatic snapshots");
     let mut invocation_counter = 0;
@@ -279,13 +284,19 @@ async fn incremental_snapshot_cleanup() -> googletest::Result<()> {
 
 /// Manual snapshots requested back to back, each waiting for the previous one's cleanup to
 /// release the partition's snapshot lease.
-#[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+#[restate_core::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sequential_snapshots() -> googletest::Result<()> {
     const RETAIN_SNAPSHOTS: u8 = 3;
     const NUM_SNAPSHOTS: usize = 4;
 
-    let mut cluster =
-        SnapshotCluster::start("back-to-back-manual-snapshots", RETAIN_SNAPSHOTS, |_| {}).await?;
+    let snapshots_dir = tempdir()?;
+    let mut cluster = SnapshotCluster::start(
+        "back-to-back-manual-snapshots",
+        snapshots_dir.path(),
+        RETAIN_SNAPSHOTS,
+        |_| {},
+    )
+    .await?;
 
     info!("Triggering {NUM_SNAPSHOTS} back-to-back manual snapshots");
     let mut snapshot_ids = HashSet::new();

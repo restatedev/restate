@@ -629,8 +629,8 @@ pub(crate) fn import_marker_path(rocksdb: &Arc<RocksDb>, cf_name: &CfName) -> Pa
         .join(format!(".snapshot-import-{cf_name}"))
 }
 
-fn import_marker_exists(path: &Path) -> bool {
-    match std::fs::metadata(path) {
+async fn import_marker_exists(path: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || match std::fs::metadata(&path) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
@@ -638,7 +638,9 @@ fn import_marker_exists(path: &Path) -> bool {
             // Be conservative: an unreadable marker may still mean an unverified import.
             true
         }
-    }
+    })
+    .await
+    .unwrap_or(true)
 }
 
 fn create_import_marker(path: &Path) -> std::io::Result<()> {
@@ -648,12 +650,14 @@ fn create_import_marker(path: &Path) -> std::io::Result<()> {
     sync_parent_dir(path)
 }
 
-fn remove_import_marker(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => sync_parent_dir(path),
+async fn remove_import_marker(path: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
+        Ok(()) => sync_parent_dir(&path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
-    }
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
@@ -757,7 +761,7 @@ impl PartitionCell {
         // A marker means an import may have committed a column family that was never verified.
         // Drop it and report the store as missing, so a restore runs again instead of using it.
         let marker = import_marker_path(&database.rocksdb, &self.meta.cf_name());
-        if import_marker_exists(&marker) {
+        if import_marker_exists(marker.clone()).await {
             warn!(
                 partition_id = %self.meta.partition_id,
                 cf_name = %self.meta.cf_name(),
@@ -809,7 +813,7 @@ impl PartitionCell {
         self.drop_stale_cf(guard, rocksdb).await?;
         // A marker left by a failed import refers to a column family that no longer exists.
         let marker = import_marker_path(rocksdb, &self.meta.cf_name());
-        if let Err(error) = remove_import_marker(&marker) {
+        if let Err(error) = remove_import_marker(marker.clone()).await {
             warn!(
                 partition_id = %self.meta.partition_id,
                 marker = %marker.display(),
@@ -856,12 +860,6 @@ impl PartitionCell {
 
         let rocksdb = &database.rocksdb;
 
-        // The import commits the column family to RocksDB's MANIFEST before verification scans
-        // it. Record that durably first, so a crash or a dropped restore leaves a marker that
-        // makes the next open restore from the snapshot again.
-        let marker = import_marker_path(rocksdb, &self.meta.cf_name());
-        create_import_marker(&marker)?;
-
         // Validation failures leave the current store intact. Once replacement
         // starts, reset its watch even if dropping or importing the CF fails.
         self.drop_cf(guard).await?;
@@ -877,13 +875,20 @@ impl PartitionCell {
         self.drop_stale_cf(guard, rocksdb).await?;
 
         let rocksdb = Arc::clone(&database.rocksdb);
+        let marker = import_marker_path(&rocksdb, &self.meta.cf_name());
+        let marker_for_import = marker.clone();
         let cf_name = self.cf_name();
         self.start_open(
             guard,
             database,
             StorageTaskKind::ImportColumnFamily,
             move |native| {
-                let result = native.import_cf(cf_name.into(), import_metadata);
+                // The import commits the column family to RocksDB's MANIFEST before verification
+                // scans it. Record that durably on the lifecycle thread first, so a crash or a
+                // dropped restore leaves a marker that makes the next open restore again.
+                let result = create_import_marker(&marker_for_import)
+                    .map_err(RocksError::from)
+                    .and_then(|()| native.import_cf(cf_name.into(), import_metadata));
                 // Remove the snapshot's files only after the import has finished. This
                 // runs on the lifecycle thread, so it happens even if the caller or its
                 // runtime goes away.
@@ -924,7 +929,7 @@ impl PartitionCell {
             return Err(error);
         }
         let guard = unverified.defuse();
-        if let Err(error) = remove_import_marker(&marker) {
+        if let Err(error) = remove_import_marker(marker.clone()).await {
             // The column family is verified, so using it is safe. Leaving the marker makes the
             // next open restore again, which is wasteful but never exposes unverified data.
             warn!(
@@ -977,8 +982,10 @@ impl PartitionCell {
         Ok(())
     }
 
-    /// Reads every key of `cf_name`, which makes RocksDB verify each block it reads against its
-    /// checksum. [Checksums] are verified on read, so the first corrupt block fails the scan.
+    /// Reads every visible key of `cf_name`, which makes RocksDB verify each reachable data and
+    /// index block it reads against its checksum. [Checksums] are verified on read, so the first
+    /// corrupt block fails the scan. Note that forward iteration does not exercise Bloom filter
+    /// blocks or older-level data blocks completely shadowed by range tombstones.
     ///
     /// Stops at a key boundary when the database shuts down or the restore is cancelled. That is
     /// reported as a shutdown, not as corruption, so the snapshot is not discarded as defective.

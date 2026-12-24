@@ -42,6 +42,7 @@ The snapshot metadata file (`metadata.json`) now includes a `file_keys` field th
 - **Enabling incremental**: Safe once every node runs this version (see Migration Guidance below); existing full snapshots continue to work
 - **Mixed modes**: The repository supports both full and incremental snapshots coexisting
 - **Downgrades become unsafe**: see below
+- **Corrupted shared SSTs**: deduplication reuses an existing object in `ssts/` when its size matches. Restore verifies checksums and falls back to an older retained snapshot if an object is corrupt, but if a shared SST is corrupted in place without changing its size, delete the corrupted object from `ssts/` (or temporarily switch to `full`) so subsequent snapshots upload a fresh copy instead of reusing it.
 - **New `check-interval` option**: `worker.snapshots.check-interval` sets how often snapshot triggers are checked. The default, `1s`, keeps the current behavior; setting it also removes the 30 to 60 second delay before the first check after startup.
 
 ### Downgrade Caveat
