@@ -175,8 +175,9 @@ impl SyncReport {
 /// ones user `user_id` can reach through the Cloud API of `login`. Existing ones (same user,
 /// account, environment and Cloud API) are refreshed in place under their current name, new
 /// ones are added as `<user>/<account>/<environment>` (`user_label` is the email, else the
-/// user id; the environment id is appended when that name is taken). Profiles written before
-/// credentials were kept per user, which name the environment but no user, are adopted.
+/// user id; the environment id is appended when that name is taken, followed by a numeric
+/// suffix if needed). Profiles written before credentials were kept per user, which name the
+/// environment but no user, are adopted.
 /// Nothing is removed: profiles of environments the user can no longer reach, of other users
 /// or of another Cloud API stay as they are. The config file isn't written.
 pub(crate) fn sync_cloud_profiles(
@@ -210,7 +211,13 @@ pub(crate) fn sync_cloud_profiles(
                     environment.account_name, environment.environment.name
                 );
                 if doc.contains_key(&name) {
-                    name = format!("{name}/{environment_id}");
+                    let base = format!("{name}/{environment_id}");
+                    name = base.clone();
+                    let mut suffix = 2;
+                    while doc.contains_key(&name) {
+                        name = format!("{base}/{suffix}");
+                        suffix += 1;
+                    }
                 }
                 write_section(
                     doc,
@@ -344,6 +351,12 @@ admin_base_url = "http://self-hosted:9070"
 
     /// Alice's login through the Cloud API of `login`, reaching `env_1`, `env_2` and `env_3`.
     fn login(login: &CloudConfig) -> (DocumentMut, SyncReport) {
+        let mut doc = CONFIG.parse::<DocumentMut>().unwrap();
+        let report = sync_login(&mut doc, login);
+        (doc, report)
+    }
+
+    fn sync_login(doc: &mut DocumentMut, login: &CloudConfig) -> SyncReport {
         use crate::clients::cloud::types::DescribeEnvironmentResponse;
 
         let environment = |id: &str, name: &str| CloudEnvironment {
@@ -365,9 +378,7 @@ admin_base_url = "http://self-hosted:9070"
             environment("env_2", "staging"),
             environment("env_3", "new"),
         ];
-        let mut doc = CONFIG.parse::<DocumentMut>().unwrap();
-        let report = sync_cloud_profiles(&mut doc, login, "u1", "alice@acme.dev", &environments);
-        (doc, report)
+        sync_cloud_profiles(doc, login, "u1", "alice@acme.dev", &environments)
     }
 
     fn dev_login() -> CloudConfig {
@@ -397,6 +408,40 @@ admin_base_url = "http://self-hosted:9070"
             doc["renamed"]["admin_base_url"].as_str(),
             Some("https://env_1:9070")
         );
+    }
+
+    #[test]
+    fn sync_preserves_profiles_when_both_generated_names_are_taken() {
+        let base = "alice@acme.dev/acme/new";
+        let with_environment = "alice@acme.dev/acme/new/env_3";
+        let mut doc = CONFIG.parse::<DocumentMut>().unwrap();
+        doc[with_environment] = table();
+        doc[with_environment]["admin_base_url"] = value("http://another-self-hosted:9070");
+        let original_base = doc[base].to_string();
+        let original_with_environment = doc[with_environment].to_string();
+        let config = CloudConfig::default();
+
+        let report = sync_login(&mut doc, &config);
+        assert_eq!(doc[base].to_string(), original_base);
+        assert_eq!(doc[with_environment].to_string(), original_with_environment);
+        let (imported, change) = &report.profiles[2];
+        assert_eq!(*change, Change::Added);
+        assert_eq!(
+            doc[imported]["cloud"]["environment_id"].as_str(),
+            Some("env_3")
+        );
+
+        let profile_count = list_profiles(&doc).len();
+        doc[imported]["admin_base_url"] = value("https://stale:9070");
+        let report = sync_login(&mut doc, &config);
+        assert_eq!(report.profiles[2], (imported.clone(), Change::Updated));
+        assert_eq!(
+            doc[imported]["admin_base_url"].as_str(),
+            Some("https://env_3:9070")
+        );
+        assert_eq!(list_profiles(&doc).len(), profile_count);
+        assert_eq!(doc[base].to_string(), original_base);
+        assert_eq!(doc[with_environment].to_string(), original_with_environment);
     }
 
     #[test]
