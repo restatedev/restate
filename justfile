@@ -28,6 +28,9 @@ libc := "gnu"
 arch := "" # use the default architecture
 os := "" # use the default os
 profile := "release" # cargo profile used by the `docker` recipe
+auditable := "false" # "true" makes `build` embed the crate list with cargo-auditable, for SBOM scanners
+
+_cargo_build := if auditable == "true" { "auditable build" } else { "build" }
 
 _features := if features == "all" {
         "--all-features"
@@ -136,7 +139,7 @@ chef-cook *flags: (_target-installed target)
     cargo chef cook --recipe-path recipe.json {{ _target-option }} {{ _features }} "$@"
 
 build *flags: (_target-installed target)
-    cargo build {{ _target-option }} {{ _features }} "$@"
+    cargo {{ _cargo_build }} {{ _target-option }} {{ _features }} "$@"
 
 build-tools *flags: (_target-installed target)
     cd {{justfile_directory()}}/tools/xtask; cargo build {{ _target-option }} {{ _features }} "$@"
