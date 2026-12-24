@@ -3352,6 +3352,50 @@ mod tests {
         service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
         assert!(service_inner.is_suspendable(&unscoped));
 
+        // A proposed run completion with requested_ack = false still blocks eager suspension
+        // until the partition processor echoes the stored notification back.
+        let run_proposal: RawNotification = Entry::from(restate_types::journal_v2::RunCompletion {
+            completion_id: 99,
+            result: restate_types::journal_v2::RunResult::Success(Bytes::default()),
+        })
+        .encode::<ServiceProtocolV4Codec>()
+        .try_into()
+        .unwrap();
+        service_inner
+            .handle_new_notification_proposal(
+                unscoped,
+                run_proposal,
+                false,
+                tokio::time::Instant::now(),
+            )
+            .await;
+        assert!(!service_inner.is_suspendable(&unscoped));
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        assert!(!service_inner.is_suspendable(&unscoped));
+        service_inner.handle_notification(&options, unscoped, 3, NotificationId::CompletionId(99));
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        assert!(service_inner.is_suspendable(&unscoped));
+
+        // A command with requested_ack = true also blocks eager suspension until acked.
+        service_inner
+            .handle_new_command(
+                unscoped,
+                2,
+                RawCommand::new(
+                    restate_types::journal_v2::CommandType::Run,
+                    Bytes::default(),
+                ),
+                true,
+                tokio::time::Instant::now(),
+            )
+            .await;
+        assert!(!service_inner.is_suspendable(&unscoped));
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        assert!(!service_inner.is_suspendable(&unscoped));
+        service_inner.handle_stored_command_ack(&options, unscoped, 2);
+        service_inner.handle_awaiting_on(&options, unscoped, awaiting(1), true);
+        assert!(service_inner.is_suspendable(&unscoped));
+
         // A queue blocked on a limit key is only served by holders under the blocked prefix.
         // It keeps needing a suspension while none of them waits, and gets it once one does.
         let t1 = SuspensionResource::LimitKeyConcurrency {
