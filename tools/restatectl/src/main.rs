@@ -15,16 +15,10 @@ use std::io::Write;
 use cling::prelude::*;
 use crossterm::execute;
 use restatectl::CliApp;
-use rustls::crypto::aws_lc_rs;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ClingFinished<CliApp> {
-    // Explicitly install a crypto provider in order to avoid that using tls panics because the
-    // workspace-hack activates the aws-lc-rs as well as ring rustls feature. Activating both
-    // features will cause panics because of https://github.com/rustls/rustls/issues/1877.
-    aws_lc_rs::default_provider()
-        .install_default()
-        .expect("no other default crypto provider being installed");
+    restate_core::network::tls::install_default_crypto_provider();
 
     let _ = ctrlc::set_handler(move || {
         // Showing cursor again if it was hidden by dialoguer.
