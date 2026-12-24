@@ -100,11 +100,7 @@ impl IntoResponse for QueryError {
     fn into_response(self) -> Response {
         let mut headers = http::HeaderMap::new();
         let status_code = match &self {
-            QueryError::Datafusion(datafusion::error::DataFusionError::Plan(_))
-            | QueryError::Datafusion(datafusion::error::DataFusionError::SchemaError(_, _))
-            | QueryError::Datafusion(datafusion::error::DataFusionError::SQL(_, _)) => {
-                StatusCode::BAD_REQUEST
-            }
+            QueryError::Datafusion(err) if is_client_side_error(err) => StatusCode::BAD_REQUEST,
             QueryError::Datafusion(_) | QueryError::SessionInitialization(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -130,6 +126,20 @@ impl IntoResponse for QueryError {
         )
             .into_response()
     }
+}
+
+/// Whether a DataFusion error was caused by the caller's query rather than by the server.
+///
+/// DataFusion wraps ordinary planning and schema errors (`Plan`, `SchemaError`, `SQL`) in
+/// transparent layers such as `Diagnostic` and `Context`, so matching only the outermost variant
+/// answers plain client mistakes (an unknown column or table, an invalid function, a negative
+/// `LIMIT`) with 500. Classify by the innermost cause instead: those three variants are leaves,
+/// so `find_root` cannot skip past a client error to an unrelated one.
+fn is_client_side_error(err: &DataFusionError) -> bool {
+    matches!(
+        err.find_root(),
+        DataFusionError::Plan(_) | DataFusionError::SchemaError(_, _) | DataFusionError::SQL(_, _)
+    )
 }
 
 /// Query the system and service state by using SQL.
@@ -345,6 +355,46 @@ mod tests {
     use restate_storage_query_datafusion::context::DataFusionQueryEngine;
 
     use super::*;
+
+    #[test]
+    fn client_side_query_errors_are_bad_request_even_when_wrapped() {
+        use datafusion::common::Diagnostic;
+
+        // A client mistake (here: a planning error) must be answered 400 no matter how many
+        // transparent layers DataFusion wrapped it in.
+        let plan = || DataFusionError::Plan("No field named nope".into());
+        for err in [
+            plan(),
+            DataFusionError::Context("planning failed".into(), Box::new(plan())),
+            DataFusionError::Diagnostic(
+                Box::new(Diagnostic::new_error("planning failed", None)),
+                Box::new(plan()),
+            ),
+            DataFusionError::Shared(std::sync::Arc::new(plan())),
+            DataFusionError::Collection(vec![plan()]),
+        ] {
+            assert_eq!(
+                QueryError::Datafusion(err).into_response().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        // A genuine server fault stays 500, wrapped or not.
+        let execution = || DataFusionError::Execution("out of memory".into());
+        for err in [
+            execution(),
+            DataFusionError::Context("execution failed".into(), Box::new(execution())),
+            DataFusionError::Diagnostic(
+                Box::new(Diagnostic::new_error("execution failed", None)),
+                Box::new(execution()),
+            ),
+        ] {
+            assert_eq!(
+                QueryError::Datafusion(err).into_response().status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+    }
 
     #[tokio::test]
     async fn engine_selection_is_explicit_and_preserves_responses() {
