@@ -17,6 +17,7 @@ use tracing::{debug, info, instrument, warn};
 use restate_clock::WallClock;
 use restate_clock::time::MillisSinceEpoch;
 use restate_core::cancellation_token;
+use restate_metadata_store::WriteError;
 use restate_types::GenerationalNodeId;
 use restate_types::identifiers::{PartitionId, SnapshotId};
 use restate_types::logs::Lsn;
@@ -101,8 +102,10 @@ impl SnapshotPartitionTask {
                         SnapshotErrorKind::RepositoryNotConfigured
                     }
                     // Another node, e.g. the previous leader, is still snapshotting this
-                    // partition, or its lease has not expired yet.
-                    LeaseError::Held { .. } => {
+                    // partition, its lease has not expired yet, or it won a concurrent acquire
+                    // race on the same key.
+                    LeaseError::Held { .. }
+                    | LeaseError::MetadataWrite(WriteError::FailedPrecondition(_)) => {
                         debug!("Snapshot lease held elsewhere: {e}");
                         SnapshotErrorKind::SnapshotInProgress
                     }

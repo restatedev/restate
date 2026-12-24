@@ -270,6 +270,23 @@ impl<C: Clock + Clone + Send + Sync + 'static> SnapshotLeaseGuard<C> {
         }
     }
 
+    /// Confirms that this lease is still locally valid and still held in the metadata store.
+    ///
+    /// Returns `false` if the local validity check fails, the store read errors, or the stored
+    /// lease is missing or belongs to another node; a confirmed mismatch or missing value also
+    /// fires [`Self::lease_lost`]. The no-op guard skips the store read.
+    pub async fn confirm(&self) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+
+        match self {
+            Self::Lease(g) => g.confirm_lease().await,
+            #[cfg(any(test, feature = "test-util"))]
+            Self::NoOp(_) => true,
+        }
+    }
+
     /// Run `op`, typically an object-store delete, only while this lease is provably held, and
     /// never past the lease's operation deadline.
     ///
@@ -288,18 +305,8 @@ impl<C: Clock + Clone + Send + Sync + 'static> SnapshotLeaseGuard<C> {
     where
         F: std::future::Future<Output = T>,
     {
-        if !self.is_valid() {
+        if !self.confirm().await {
             return None;
-        }
-
-        match self {
-            Self::Lease(g) => {
-                if !g.confirm_lease().await {
-                    return None;
-                }
-            }
-            #[cfg(any(test, feature = "test-util"))]
-            Self::NoOp(_) => {}
         }
 
         // Check again in the poll that starts `op`: the task may have stalled since the checks
@@ -487,7 +494,8 @@ mod inner {
         /// it gives the current holder time to drain its operation while
         /// preventing a different node from believing the lease is up for grabs.
         pub(super) fn is_valid(&self) -> bool {
-            self.clock.recent() + LEASE_SAFETY_MARGIN < self.expires_at()
+            !self.lease_lost.is_cancelled()
+                && self.clock.recent() + LEASE_SAFETY_MARGIN < self.expires_at()
         }
 
         #[instrument(
@@ -627,14 +635,17 @@ mod inner {
                                 match guard.as_ref() {
                                     SnapshotLeaseGuard::Lease(g) => {
                                         // Retry transient metadata-store errors while the lease
-                                        // is still valid. A single network blip should not cost
-                                        // us the lease - acquire uses the same policy.
+                                        // is still valid and at least one caller still holds it.
+                                        // A single network blip should not cost us the lease -
+                                        // acquire uses the same policy.
                                         let result = retry_policy
                                             .clone()
                                             .retry_if(
                                                 || async { g.renew().await },
                                                 |e: &LeaseError| {
-                                                    e.retryable() && g.is_valid()
+                                                    e.retryable()
+                                                        && g.is_valid()
+                                                        && Arc::strong_count(&guard) > 1
                                                 },
                                             )
                                             .await;
@@ -747,7 +758,8 @@ mod inner {
         }
 
         pub(super) fn is_valid(&self) -> bool {
-            WallClock.recent() + LEASE_SAFETY_MARGIN < self.expires_at
+            !self.lease_lost.is_cancelled()
+                && WallClock.recent() + LEASE_SAFETY_MARGIN < self.expires_at
         }
 
         #[cfg(test)]
@@ -1252,6 +1264,10 @@ mod tests {
             "op must not run once the store shows a takeover"
         );
         assert!(lease_lost.is_cancelled());
+        assert!(
+            !guard.is_valid(),
+            "a confirmed takeover must mark is_valid() false"
+        );
     }
 
     #[restate_core::test]
@@ -1432,6 +1448,10 @@ mod tests {
 
         guard.test_mark_released();
         assert!(lease_lost.is_cancelled());
+        assert!(
+            !guard.is_valid(),
+            "cancelling lease_lost must mark is_valid() false"
+        );
 
         let result = guard.run_under_lease(async { 42 }).await;
         assert_eq!(result, None);

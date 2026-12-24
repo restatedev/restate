@@ -688,12 +688,12 @@ impl SnapshotRepository {
                 .map_err(|e| PutSnapshotError::from(e, progress.clone()))?,
         );
 
-        // Uploads can outlive a lease duration, so re-check immediately before publishing rather
-        // than trusting the lease we held when the upload started. This narrows, but cannot close,
-        // the window: the lease may still lapse between here and the CAS landing. A late writer
-        // that loses the race to a newer snapshot is turned away as superseded by build_latest_v2
-        // or, if it checked first, by the conditional put.
-        if !lease_guard.is_valid() {
+        // Uploads can outlive a lease duration, so confirm the lease in the metadata store
+        // immediately before publishing rather than trusting only the local clock check from when
+        // the upload started. This catches takeovers even under clock skew; a late writer that
+        // still loses a race after this check is turned away by build_latest_v2 or the conditional
+        // put.
+        if !lease_guard.confirm().await {
             return Err(PutSnapshotError::from(
                 anyhow::anyhow!(
                     "lease lost before publishing the snapshot pointer; abandoning snapshot"
@@ -702,6 +702,7 @@ impl SnapshotRepository {
             ));
         }
 
+        let snapshot_complete_path = progress.snapshot_complete_path.clone();
         let conditions = self.conditional_put_options(maybe_stored.map(|(_, v)| v));
         match self
             .object_store
@@ -715,14 +716,20 @@ impl SnapshotRepository {
             ),
             Err(err) => {
                 let stored = self
-                    .resolve_failed_pointer_update(snapshot, &latest_path, err, progress.clone())
+                    .resolve_failed_pointer_update(snapshot, &latest_path, err, progress)
                     .await?;
                 // A newer snapshot was published on top of ours; it owns eviction from here, and
-                // whatever ours would have evicted is left to the orphan sweep.
+                // whatever ours would have evicted is left to the orphan sweep. Our snapshot is
+                // already listed in latest.json, so never pass its files to the discard path.
                 if stored.snapshot_id != snapshot.snapshot_id {
                     return PartitionSnapshotStatus::try_from(&stored)
                         .map(PutOutcome::Published)
-                        .map_err(|e| PutSnapshotError::from(e, progress));
+                        .map_err(|e| {
+                            PutSnapshotError::from(
+                                e,
+                                SnapshotUploadProgress::with_snapshot_path(snapshot_complete_path),
+                            )
+                        });
                 }
             }
         }
@@ -738,7 +745,12 @@ impl SnapshotRepository {
 
         PartitionSnapshotStatus::try_from(&new_latest)
             .map(PutOutcome::Published)
-            .map_err(|e| PutSnapshotError::from(e, progress.clone()))
+            .map_err(|e| {
+                PutSnapshotError::from(
+                    e,
+                    SnapshotUploadProgress::with_snapshot_path(snapshot_complete_path),
+                )
+            })
     }
 
     /// The conditional write of `latest.json` can land even though it returns an error, e.g. on a
