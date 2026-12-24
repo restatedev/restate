@@ -211,18 +211,21 @@ pub struct WorkerOptions {
     /// *Since v1.7.0*
     pub rule_book_poll_interval: NonZeroFriendlyDuration,
 
-    /// Create a database per partition
+    /// Use a database per partition
     ///
-    /// This asks the node to create a database per partition. Enabling this is only
-    /// effective for fresh empty nodes. If this was enabled on a node that already has
-    /// the single db layout, the node will continue to use the single db layout.
+    /// `true` keeps each partition in its own database; `false` keeps all partitions in one
+    /// shared database. When set, the node converts its partition stores to that layout on
+    /// startup. When unset, an existing node keeps its current layout and a new node starts
+    /// with a shared database. Changes take effect on restart.
     ///
-    /// It's possible in future versions (>=v1.8.0+) to include automatic migration
-    /// facility when enabling this option on a legacy node.
+    /// Conversion reuses the data files through hard links instead of copying them, so all
+    /// partition databases must be on one file system that supports hard links. The node
+    /// serves requests once conversion finishes; an interrupted conversion is picked up on
+    /// the next start.
     /// *Since v1.7.0*
     #[cfg_attr(feature = "schemars", schemars(skip))]
-    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
-    pub use_multi_db_layout: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub use_multi_db_layout: Option<bool>,
 
     /// # Self-proposal queue memory limit
     ///
@@ -349,7 +352,7 @@ impl Default for WorkerOptions {
                 NonZeroUsize::new(256 * 1024 * 1024).unwrap(),
             ),
             rule_book_poll_interval: NonZeroFriendlyDuration::from_secs_unchecked(30),
-            use_multi_db_layout: false,
+            use_multi_db_layout: None,
             self_proposal_queue_memory_limit: NonZeroByteCount::new(
                 NonZeroUsize::new(64 * 1024 * 1024).expect("non zero"),
             ),
@@ -1792,6 +1795,33 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn partition_store_layout_distinguishes_omission_from_explicit_false() {
+        let defaults = WorkerOptions::default();
+        assert_eq!(defaults.use_multi_db_layout, None);
+        let base = toml::to_string(&defaults).unwrap();
+        for (setting, expected) in [
+            ("", None),
+            ("use-multi-db-layout = false\n", Some(false)),
+            ("use-multi-db-layout = true\n", Some(true)),
+        ] {
+            let options: WorkerOptions = toml::from_str(&format!("{setting}{base}")).unwrap();
+            assert_eq!(options.use_multi_db_layout, expected);
+            // A config dump must preserve an explicit false so reloading it still
+            // requests the shared layout rather than adopting the current one.
+            let dumped = toml::to_string(&options).unwrap();
+            let table: toml::Value = toml::from_str(&dumped).unwrap();
+            assert_eq!(
+                table
+                    .get("use-multi-db-layout")
+                    .and_then(toml::Value::as_bool),
+                expected
+            );
+            let reloaded: WorkerOptions = toml::from_str(&dumped).unwrap();
+            assert_eq!(reloaded.use_multi_db_layout, expected);
+        }
+    }
 
     #[test]
     fn scheduler_is_enabled_by_default_and_can_be_disabled() {
