@@ -15,9 +15,9 @@ use datafusion::arrow::datatypes::DataType;
 define_sort_order!(sys_inbox(partition_key));
 
 define_table!(
-    /// Invocations queued for a Virtual Object or Workflow key.
+    /// Deprecated: the legacy inbox, empty since v1.8.0.
     ///
-    /// Only one invocation runs at a time per key; the others wait here, ordered by `sequence_number`.
+    /// Invocations queued for a Virtual Object or Workflow key are in `sys_vqueues` with `stage = 'inbox'`, counted per vqueue by `num_inbox` in `sys_vqueue_meta`.
     sys_inbox(
     /// Internal column that is used for partitioning the services invocations. Can be ignored.
     partition_key: DataType::UInt64,
