@@ -1073,6 +1073,42 @@ pub struct StorageOptions {
     )]
     pub rocksdb_compact_on_deletions_min_sst_file_size: ByteCount,
 
+    /// # Compact-on-blob-releases count trigger
+    ///
+    /// Fewest released blobs that make an SST file worth compacting. The file is marked for
+    /// compaction if it also meets `rocksdb-compact-on-blob-releases-percent`, so that the space
+    /// of released blobs is reclaimed before periodic compaction gets to them.
+    ///
+    /// Applies to SST files written after the change. [Supports configuration hot-reloading]
+    ///
+    /// Default is 64
+    ///
+    /// Since v1.8.2
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    #[serde(
+        skip_serializing_if = "serde_helpers::is_default_compact_on_blob_releases_count",
+        default = "serde_helpers::default_compact_on_blob_releases_count"
+    )]
+    pub rocksdb_compact_on_blob_releases_count: NonZeroU64,
+
+    /// # Compact-on-blob-releases percent trigger
+    ///
+    /// Percentage of an SST file's blob rows that must be releases for the file to be marked for
+    /// compaction, next to `rocksdb-compact-on-blob-releases-count`. With 0, only the count
+    /// decides. Values above 100 turn off compaction on blob releases.
+    ///
+    /// Applies to SST files written after the change. [Supports configuration hot-reloading]
+    ///
+    /// Default is 50
+    ///
+    /// Since v1.8.2
+    #[cfg_attr(feature = "schemars", schemars(skip))]
+    #[serde(
+        skip_serializing_if = "serde_helpers::is_default_compact_on_blob_releases_percent",
+        default = "serde_helpers::default_compact_on_blob_releases_percent"
+    )]
+    pub rocksdb_compact_on_blob_releases_percent: u8,
+
     /// # Disable automatic rocksdb memory reclaimer
     ///
     /// When set to `true`, disables RocksDB's memory reclaimer for partition stores.
@@ -1388,6 +1424,10 @@ impl Default for StorageOptions {
             rocksdb_compact_on_deletions_ratio: serde_helpers::default_compact_on_deletions_ratio(),
             rocksdb_compact_on_deletions_min_sst_file_size:
                 serde_helpers::default_compact_on_deletions_min_sst_file_size(),
+            rocksdb_compact_on_blob_releases_count:
+                serde_helpers::default_compact_on_blob_releases_count(),
+            rocksdb_compact_on_blob_releases_percent:
+                serde_helpers::default_compact_on_blob_releases_percent(),
             rocksdb_disable_auto_memory_reclaimer: false,
             rocksdb_max_background_flushes: None,
             rocksdb_max_background_compactions: None,
@@ -1715,7 +1755,7 @@ impl SnapshotsOptions {
 }
 
 mod serde_helpers {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU64, NonZeroUsize};
 
     use restate_util_bytecount::ByteCount;
     use restate_util_time::FriendlyDuration;
@@ -1760,6 +1800,22 @@ mod serde_helpers {
 
     pub fn is_default_compact_on_deletions_min_sst_file_size(v: &ByteCount) -> bool {
         *v == default_compact_on_deletions_min_sst_file_size()
+    }
+
+    pub const fn default_compact_on_blob_releases_count() -> NonZeroU64 {
+        NonZeroU64::new(64).unwrap()
+    }
+
+    pub fn is_default_compact_on_blob_releases_count(v: &NonZeroU64) -> bool {
+        *v == default_compact_on_blob_releases_count()
+    }
+
+    pub const fn default_compact_on_blob_releases_percent() -> u8 {
+        50
+    }
+
+    pub fn is_default_compact_on_blob_releases_percent(v: &u8) -> bool {
+        *v == default_compact_on_blob_releases_percent()
     }
 
     pub const fn default_finished_migration_jobs_retention() -> FriendlyDuration {
