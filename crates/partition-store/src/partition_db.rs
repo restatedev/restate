@@ -41,6 +41,7 @@ use restate_util_lifecycle::{KeepAlive, Scope, ScopePayload};
 use restate_util_string::ToReString;
 use restate_util_time::DurationExt;
 
+use crate::blob_table::BlobReleaseCollectorFactory;
 use crate::compaction_filter::PartitionCompactionFactory;
 use crate::durable_lsn_tracking::{
     AppliedLsnCollectorFactory, DurableLsnEventListener, DurableLsnSenders,
@@ -1425,6 +1426,8 @@ impl CfConfigurator for RocksConfigurator<AllDataCf> {
 
         // Always collect applied LSN table properties in partition store CFs
         cf_options.add_table_properties_collector_factory(AppliedLsnCollectorFactory);
+        // Compact files dense in released blobs before periodic compaction gets to them
+        cf_options.add_table_properties_collector_factory(BlobReleaseCollectorFactory);
 
         // -- Initial Memory Configuration --
         let mem_config = PartitionDbMemoryConfig::calculate(

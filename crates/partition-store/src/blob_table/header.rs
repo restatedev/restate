@@ -188,6 +188,11 @@ impl HeaderUpdate {
         }
     }
 
+    /// Whether the update can lower a ref count, and so may release the blob.
+    pub(super) fn may_release(&self) -> bool {
+        self.floor < 0
+    }
+
     /// Composes `self` followed by `next`.
     fn merge(self, next: &HeaderUpdate) -> Self {
         Self {
