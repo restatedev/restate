@@ -13,8 +13,10 @@ use std::num::NonZeroU16;
 use restate_clock::RoughTimestamp;
 use restate_memory::NonZeroByteCount;
 use restate_sharding::PartitionKey;
+use restate_types::deployment::PinnedDeployment;
+use restate_types::invocation::DeploymentAffinity;
 use restate_types::vqueues::{CanonicalEntryId, EntryId, EntryKind, Seq};
-use restate_util_string::ReString;
+use restate_util_string::{ReString, ToReString};
 
 use super::Status;
 use super::stats::EntryStatistics;
@@ -269,6 +271,10 @@ pub struct EntryMetadataRef<'a> {
     pub retry_attempts: u32,
     #[bilrost(tag(4), encoding(fixed))]
     pub retry_count_since_last_stored_command: u32,
+    /// The deployment the invocation should run on while it isn't pinned to one. Kept once it is
+    /// pinned: `deployment` then takes precedence.
+    #[bilrost(tag(5))]
+    pub affinity_deployment: Option<&'a str>,
 }
 
 impl<'a> From<&'a EntryMetadata> for EntryMetadataRef<'a> {
@@ -279,6 +285,7 @@ impl<'a> From<&'a EntryMetadata> for EntryMetadataRef<'a> {
             needed_memory: value.needed_memory,
             retry_attempts: value.retry_attempts,
             retry_count_since_last_stored_command: value.retry_count_since_last_stored_command,
+            affinity_deployment: value.affinity_deployment.as_deref(),
         }
     }
 }
@@ -295,6 +302,24 @@ pub struct EntryMetadata {
     pub retry_attempts: u32,
     #[bilrost(tag(4), encoding(fixed))]
     pub retry_count_since_last_stored_command: u32,
+    /// The deployment the invocation should run on while it isn't pinned to one. Kept once it is
+    /// pinned: `deployment` then takes precedence.
+    #[bilrost(tag(5))]
+    pub affinity_deployment: Option<ReString>,
+}
+
+impl EntryMetadata {
+    pub fn for_invocation(
+        pinned_deployment: Option<&PinnedDeployment>,
+        deployment_affinity: Option<&DeploymentAffinity>,
+    ) -> Self {
+        Self {
+            deployment: pinned_deployment.map(|pinned| pinned.deployment_id.to_restring()),
+            affinity_deployment: deployment_affinity
+                .map(|affinity| affinity.deployment_id.to_restring()),
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +387,7 @@ mod tests {
                 needed_memory: Some(NonZeroByteCount::new(NonZeroUsize::new(32_768).unwrap())),
                 retry_attempts: 5,
                 retry_count_since_last_stored_command: 2,
+                affinity_deployment: Some(ReString::from("dp_15VqmTOnXH3Vv2pl5HOG7Ua")),
             },
             stats,
         };

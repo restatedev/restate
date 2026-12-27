@@ -1342,10 +1342,10 @@ where
             None => RoughTimestamp::from_unix_millis_clamped(created_at_unix),
         };
 
-        let mut metadata = EntryMetadata::default();
-        if let Some(ref pinned) = invoked.pinned_deployment {
-            metadata.deployment = Some(pinned.deployment_id.to_restring());
-        }
+        let metadata = EntryMetadata::for_invocation(
+            invoked.pinned_deployment.as_ref(),
+            invoked.deployment_affinity.as_ref(),
+        );
 
         // Prepare Lock
         // We only use has_lock = true for exclusive handlers of virtual objects
@@ -1464,10 +1464,10 @@ where
             None => RoughTimestamp::from_unix_millis_clamped(created_at_unix),
         };
 
-        let mut metadata = EntryMetadata::default();
-        if let Some(ref pinned) = completed.pinned_deployment {
-            metadata.deployment = Some(pinned.deployment_id.to_restring());
-        }
+        let metadata = EntryMetadata::for_invocation(
+            completed.pinned_deployment.as_ref(),
+            completed.deployment_affinity.as_ref(),
+        );
 
         // Completed invocations cannot hold locks
         // The run_at of the entry_key for completed invocations is set to be the cleanup time.
@@ -1566,10 +1566,10 @@ where
             None => RoughTimestamp::from_unix_millis_clamped(created_at_unix),
         };
 
-        let mut metadata = EntryMetadata::default();
-        if let Some(ref pinned) = parked.pinned_deployment {
-            metadata.deployment = Some(pinned.deployment_id.to_restring());
-        }
+        let metadata = EntryMetadata::for_invocation(
+            parked.pinned_deployment.as_ref(),
+            parked.deployment_affinity.as_ref(),
+        );
 
         // Prepare Lock
         // We only use has_lock = true for exclusive handlers of virtual objects

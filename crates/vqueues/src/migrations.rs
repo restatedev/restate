@@ -43,7 +43,7 @@ use restate_types::state_mut::StateMutationInput;
 use restate_types::storage::StorageCodec;
 use restate_types::vqueues::{EntryId, EntryKind, EntryTargetExt, Seq};
 use restate_types::{LimitKey, LockName, ServiceName};
-use restate_util_string::{ReString, ToReString};
+use restate_util_string::ReString;
 use restate_util_time::DurationExt;
 
 use crate::{VQueue, VQueueEvent, VQueuesMetaCache};
@@ -301,14 +301,10 @@ async fn migrate_inboxes(
                     .try_as_inboxed()
                     .expect("inbox entry must be inboxed");
 
-                let entry_metadata = EntryMetadata {
-                    deployment: inboxed
-                        .metadata
-                        .input
-                        .pinned_deployment()
-                        .map(|pinned_deployment| pinned_deployment.deployment_id.to_restring()),
-                    ..Default::default()
-                };
+                let entry_metadata = EntryMetadata::for_invocation(
+                    inboxed.metadata.input.pinned_deployment(),
+                    inboxed.metadata.deployment_affinity.as_ref(),
+                );
 
                 vqueue.enqueue_new(
                     UniqueTimestamp::from_unix_millis_unchecked(
@@ -550,14 +546,10 @@ async fn migrate_scheduled_invocation(
     let entry_created_at =
         UniqueTimestamp::from_unix_millis_unchecked(scheduled.metadata.timestamps.creation_time());
 
-    let entry_metadata = EntryMetadata {
-        deployment: scheduled
-            .metadata
-            .input
-            .pinned_deployment()
-            .map(|pinned_deployment| pinned_deployment.deployment_id.to_restring()),
-        ..Default::default()
-    };
+    let entry_metadata = EntryMetadata::for_invocation(
+        scheduled.metadata.input.pinned_deployment(),
+        scheduled.metadata.deployment_affinity.as_ref(),
+    );
 
     // We use a special value (0) for invocations under the following assumptions:
     // - We don't allow two invocations with the same ID to co-exist

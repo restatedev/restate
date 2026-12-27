@@ -74,6 +74,7 @@ async fn vqueue_entry_status_not_in_returns_non_excluded_rows() {
         needed_memory: None,
         retry_attempts: 0,
         retry_count_since_last_stored_command: 0,
+        affinity_deployment: None,
     };
 
     let mut ids = Vec::new();
@@ -254,6 +255,7 @@ async fn get_vqueue_entry_status_header_fields() {
         needed_memory: Some(needed_memory.into()),
         retry_attempts: 7,
         retry_count_since_last_stored_command: 2,
+        affinity_deployment: None,
     };
 
     let mut tx = engine.partition_store().transaction();

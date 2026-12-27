@@ -11,9 +11,14 @@
 use super::*;
 
 use restate_storage_api::inbox_table::ReadInboxTable;
-use restate_types::invocation::SubmitNotificationSink;
+use restate_storage_api::vqueue_table::{EntryMetadata, EntryStatusHeader, ReadVQueueTable};
+use restate_types::identifiers::{BaseEntryId, DeploymentId};
+use restate_types::invocation::{
+    DeploymentAffinity, DeploymentAffinityPolicy, SubmitNotificationSink,
+};
 use restate_types::partitions::{PartitionFeatureChange, PersistedFeatures};
 use restate_types::time::MillisSinceEpoch;
+use restate_util_string::ToReString;
 use std::time::{Duration, SystemTime};
 use test_log::test;
 
@@ -337,8 +342,6 @@ enum StaleTimer {
 #[restate_core::test]
 async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer) {
     use restate_partition_store::migrations::MigrationContext;
-    use restate_storage_api::vqueue_table::{EntryStatusHeader, ReadVQueueTable};
-    use restate_types::identifiers::BaseEntryId;
     use restate_vqueues::context::HasVQueuesMut;
 
     use crate::partition::processor::{FsmMut, HasFsmMut};
@@ -351,6 +354,7 @@ async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer)
     .await;
     let invocation_target = InvocationTarget::mock_virtual_object();
     let invocation_id = InvocationId::generate(&invocation_target, None);
+    let affinity_id = DeploymentId::new();
     let wake_up_time = MillisSinceEpoch::from(SystemTime::now() + Duration::from_secs(60));
 
     // The delayed send, applied before vqueues are enabled.
@@ -359,6 +363,10 @@ async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer)
             invocation_id,
             invocation_target,
             execution_time: Some(wake_up_time),
+            deployment_affinity: Some(DeploymentAffinity {
+                deployment_id: affinity_id,
+                policy: DeploymentAffinityPolicy::Required,
+            }),
             // Keeps the completed invocation around for the stale timer to find it.
             completion_retention_duration: Duration::from_secs(60),
             ..ServiceInvocation::mock()
@@ -415,6 +423,11 @@ async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer)
         .unwrap()
         .expect("vqueue entry");
     assert_that!(entry.stats().num_attempts, eq(1));
+    // The migration carries the affinity over to the entry.
+    assert_eq!(
+        entry.metadata().affinity_deployment,
+        Some(affinity_id.to_restring())
+    );
     assert_that!(
         env.storage
             .get_invocation_status(&invocation_id)
@@ -448,4 +461,63 @@ async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer)
         pat!(InvocationStatus::Completed(_))
     );
     env.shutdown().await;
+}
+
+/// The vqueue entry of an invocation holds its deployment affinity from the start, also once the
+/// invocation is pinned to a deployment.
+#[restate_core::test]
+async fn vqueue_entry_records_deployment_affinity() {
+    let mut env = TestEnv::create_with_features(PersistedFeatures::from_iter([
+        PartitionFeatureChange::EnableJournalV2,
+        PartitionFeatureChange::EnableVqueues,
+    ]))
+    .await;
+    let affinity_id = DeploymentId::new();
+    let invocation_target = InvocationTarget::mock_service();
+    let invocation_id = InvocationId::generate(&invocation_target, None);
+
+    env.apply(commands::InvokeCommand::test_envelope(ServiceInvocation {
+        invocation_id,
+        invocation_target,
+        deployment_affinity: Some(DeploymentAffinity {
+            deployment_id: affinity_id,
+            policy: DeploymentAffinityPolicy::Preferred,
+        }),
+        ..ServiceInvocation::mock()
+    }))
+    .await;
+    let metadata = vqueue_entry_metadata(&mut env, invocation_id).await;
+    assert_eq!(metadata.deployment, None);
+    assert_eq!(
+        metadata.affinity_deployment,
+        Some(affinity_id.to_restring())
+    );
+
+    env.run_invocation(invocation_id).await;
+    env.apply(fixtures::pinned_deployment(
+        invocation_id,
+        ServiceProtocolVersion::V6,
+    ))
+    .await;
+    let metadata = vqueue_entry_metadata(&mut env, invocation_id).await;
+    assert_eq!(
+        metadata.deployment,
+        Some(DeploymentId::default().to_restring())
+    );
+    assert_eq!(
+        metadata.affinity_deployment,
+        Some(affinity_id.to_restring())
+    );
+    env.shutdown().await;
+}
+
+async fn vqueue_entry_metadata(env: &mut TestEnv, invocation_id: InvocationId) -> EntryMetadata {
+    env.storage
+        .transaction()
+        .get_vqueue_entry_status(&BaseEntryId::from(invocation_id))
+        .await
+        .unwrap()
+        .expect("vqueue entry")
+        .metadata()
+        .clone()
 }
