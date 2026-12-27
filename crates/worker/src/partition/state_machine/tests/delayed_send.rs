@@ -12,6 +12,7 @@ use super::*;
 
 use restate_storage_api::inbox_table::ReadInboxTable;
 use restate_storage_api::vqueue_table::{EntryMetadata, EntryStatusHeader, ReadVQueueTable};
+use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{BaseEntryId, DeploymentId};
 use restate_types::invocation::{
     DeploymentAffinity, DeploymentAffinityPolicy, SubmitNotificationSink,
@@ -494,16 +495,17 @@ async fn vqueue_entry_records_deployment_affinity() {
     );
 
     env.run_invocation(invocation_id).await;
-    env.apply(fixtures::pinned_deployment(
+    let pinned_id = DeploymentId::new();
+    env.apply(commands::InvokerEffectCommand::test_envelope(Effect {
         invocation_id,
-        ServiceProtocolVersion::V6,
-    ))
+        kind: InvokerEffectKind::PinnedDeployment(PinnedDeployment {
+            deployment_id: pinned_id,
+            service_protocol_version: ServiceProtocolVersion::V6,
+        }),
+    }))
     .await;
     let metadata = vqueue_entry_metadata(&mut env, invocation_id).await;
-    assert_eq!(
-        metadata.deployment,
-        Some(DeploymentId::default().to_restring())
-    );
+    assert_eq!(metadata.deployment, Some(pinned_id.to_restring()));
     assert_eq!(
         metadata.affinity_deployment,
         Some(affinity_id.to_restring())
