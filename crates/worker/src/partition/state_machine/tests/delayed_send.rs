@@ -11,7 +11,9 @@
 use super::*;
 
 use restate_storage_api::inbox_table::ReadInboxTable;
-use restate_storage_api::vqueue_table::{EntryMetadata, EntryStatusHeader, ReadVQueueTable};
+use restate_storage_api::vqueue_table::{
+    EntryDeployment, EntryMetadata, EntryStatusHeader, ReadVQueueTable,
+};
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{BaseEntryId, DeploymentId};
 use restate_types::invocation::{
@@ -426,8 +428,8 @@ async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer)
     assert_that!(entry.stats().num_attempts, eq(1));
     // The migration carries the affinity over to the entry.
     assert_eq!(
-        entry.metadata().affinity_deployment,
-        Some(affinity_id.to_restring())
+        entry.metadata().deployment,
+        Some(EntryDeployment::Affinity(affinity_id.to_restring()))
     );
     assert_that!(
         env.storage
@@ -464,8 +466,8 @@ async fn stale_timer_after_vqueues_migration(#[case] stale_timer_at: StaleTimer)
     env.shutdown().await;
 }
 
-/// The vqueue entry of an invocation holds its deployment affinity from the start, also once the
-/// invocation is pinned to a deployment.
+/// The vqueue entry of an invocation holds its deployment affinity until the invocation is pinned
+/// to a deployment.
 #[restate_core::test]
 async fn vqueue_entry_records_deployment_affinity() {
     let mut env = TestEnv::create_with_features(PersistedFeatures::from_iter([
@@ -488,10 +490,9 @@ async fn vqueue_entry_records_deployment_affinity() {
     }))
     .await;
     let metadata = vqueue_entry_metadata(&mut env, invocation_id).await;
-    assert_eq!(metadata.deployment, None);
     assert_eq!(
-        metadata.affinity_deployment,
-        Some(affinity_id.to_restring())
+        metadata.deployment,
+        Some(EntryDeployment::Affinity(affinity_id.to_restring()))
     );
 
     env.run_invocation(invocation_id).await;
@@ -505,10 +506,9 @@ async fn vqueue_entry_records_deployment_affinity() {
     }))
     .await;
     let metadata = vqueue_entry_metadata(&mut env, invocation_id).await;
-    assert_eq!(metadata.deployment, Some(pinned_id.to_restring()));
     assert_eq!(
-        metadata.affinity_deployment,
-        Some(affinity_id.to_restring())
+        metadata.deployment,
+        Some(EntryDeployment::Pinned(pinned_id.to_restring()))
     );
     env.shutdown().await;
 }

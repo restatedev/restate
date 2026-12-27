@@ -170,7 +170,7 @@ fn apply_scope_stats(
 /// not contribute.
 fn pinned<'a>(entry: &EntryStateRef<'a>) -> Option<(&'a str, StageStatus)> {
     let metadata: &'a _ = entry.metadata;
-    metadata.deployment.as_deref().map(|id| (id, bucket(entry)))
+    metadata.pinned_deployment().map(|id| (id, bucket(entry)))
 }
 
 fn apply_deployment_stats(
@@ -237,8 +237,8 @@ mod tests {
     use restate_storage_api::Transaction;
     use restate_storage_api::vqueue_table::stats::EntryStatistics;
     use restate_storage_api::vqueue_table::{
-        EntryKey, EntryMetadata, EntryStateRef, ReadVQueueTable, Stage, Status, StoredEntryRef,
-        WriteVQueueTable,
+        EntryDeployment, EntryKey, EntryMetadata, EntryStateRef, ReadVQueueTable, Stage, Status,
+        StoredEntryRef, WriteVQueueTable,
     };
     use restate_types::partition_table::Partition;
     use restate_types::sharding::{KeyRange, PartitionId};
@@ -311,7 +311,7 @@ mod tests {
             key.run_at(),
         );
         let metadata = EntryMetadata {
-            deployment: Some("dp_initial".into()),
+            deployment: Some(EntryDeployment::Pinned("dp_initial".into())),
             ..EntryMetadata::default()
         };
         let initial = EntryStateRef {
@@ -414,11 +414,11 @@ mod tests {
         // Unpin, assign, repin, and remove a deployment without changing stage/status.
         let unpinned = EntryMetadata::default();
         let metadata_a = EntryMetadata {
-            deployment: Some("dp_a".into()),
+            deployment: Some(EntryDeployment::Pinned("dp_a".into())),
             ..metadata.clone()
         };
         let metadata_b = EntryMetadata {
-            deployment: Some("dp_b".into()),
+            deployment: Some(EntryDeployment::Pinned("dp_b".into())),
             ..metadata.clone()
         };
         for (next_metadata, expected_a, expected_b) in [

@@ -16,8 +16,8 @@ use googletest::prelude::{assert_that, eq};
 
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef, EntryValue, Stage,
-    Status, WriteVQueueTable, stats::EntryStatistics,
+    EntryContext, EntryDeployment, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef,
+    EntryValue, Stage, Status, WriteVQueueTable, stats::EntryStatistics,
 };
 use restate_types::clock::UniqueTimestamp;
 use restate_types::time::MillisSinceEpoch;
@@ -88,7 +88,7 @@ async fn get_vqueue_entry_value_fields() {
     let value = EntryValue {
         status: Status::BackingOff,
         metadata: EntryMetadata {
-            deployment: Some("dp_123".to_restring()),
+            deployment: Some(EntryDeployment::Pinned("dp_123".to_restring())),
             ..Default::default()
         },
         stats,

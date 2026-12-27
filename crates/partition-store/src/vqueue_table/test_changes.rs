@@ -21,8 +21,8 @@ use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryValue, ReadVQueueTable,
-    Stage, Status, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryDeployment, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryValue,
+    ReadVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId};
 use restate_types::{LockName, Scope, ServiceName};
@@ -92,7 +92,7 @@ impl Change {
         let running = invoked.acquire_lock();
         let finished = running.release_lock();
         let deployed = EntryMetadata {
-            deployment: Some(ReString::from_static("dp_pinned")),
+            deployment: Some(EntryDeployment::Pinned(ReString::from_static("dp_pinned"))),
             ..EntryMetadata::default()
         };
         let value = |status, transitioned: u64, metadata: &EntryMetadata| {

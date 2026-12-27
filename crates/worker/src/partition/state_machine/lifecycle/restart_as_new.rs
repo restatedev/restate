@@ -365,7 +365,9 @@ mod tests {
     use restate_storage_api::invocation_status_table::{
         InFlightInvocationMetadata, InvocationStatusDiscriminants, ReadInvocationStatusTable,
     };
-    use restate_storage_api::vqueue_table::{EntryStatusHeader, ReadVQueueTable, Stage};
+    use restate_storage_api::vqueue_table::{
+        EntryDeployment, EntryStatusHeader, ReadVQueueTable, Stage,
+    };
     use restate_types::identifiers::{
         BaseEntryId, DeploymentId, InvocationId, InvocationUuid, PartitionProcessorRpcRequestId,
         WithPartitionKey,
@@ -1045,7 +1047,7 @@ mod tests {
         assert_eq!(entry_status.stage(), Stage::Inbox);
         assert_eq!(
             entry_status.metadata().deployment,
-            Some(new_deployment_id.to_restring())
+            Some(EntryDeployment::Pinned(new_deployment_id.to_restring()))
         );
 
         test_env.shutdown().await;

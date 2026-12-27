@@ -23,8 +23,8 @@ use restate_partition_store::stats::aggregated::{
     VirtualObjectStats, VirtualObjectStatsKey,
 };
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, ReadVQueueTable, Stage, Status,
-    StoredEntryRef, WriteVQueueTable, stats::EntryStatistics,
+    EntryContext, EntryDeployment, EntryKey, EntryMetadata, EntryStateRef, ReadVQueueTable, Stage,
+    Status, StoredEntryRef, WriteVQueueTable, stats::EntryStatistics,
 };
 use restate_types::config::Configuration;
 use restate_types::identifiers::DeploymentId;
@@ -487,7 +487,8 @@ async fn schema_statistics_preserve_sql_pruning_and_owner_execution() {
                     status,
                     entry_key: &key,
                     metadata: &EntryMetadata {
-                        deployment: deployment.map(|id| id.as_str().into()),
+                        deployment: deployment
+                            .map(|id| EntryDeployment::Pinned(id.as_str().into())),
                         ..Default::default()
                     },
                     stats: &EntryStatistics::new(created_at, key.run_at()),

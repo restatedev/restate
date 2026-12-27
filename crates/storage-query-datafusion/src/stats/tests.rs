@@ -29,8 +29,8 @@ use restate_partition_store::stats::aggregated::{
 use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, Stage, Status,
-    WriteVQueueTable, stats::EntryStatistics,
+    EntryContext, EntryDeployment, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, Stage,
+    Status, WriteVQueueTable, stats::EntryStatistics,
 };
 use restate_storage_query_api::{
     QueryEngine, QueryOptions, QuerySession, SessionOptions, SessionTable,
@@ -382,7 +382,7 @@ async fn populate(store: &mut PartitionStore, second: bool) {
                     status,
                     entry_key: &key,
                     metadata: &EntryMetadata {
-                        deployment: deployment.map(Into::into),
+                        deployment: deployment.map(|id| EntryDeployment::Pinned(id.into())),
                         ..Default::default()
                     },
                     stats: &EntryStatistics::new(created, key.run_at()),

@@ -18,8 +18,8 @@ use restate_storage_api::lock_table::LoadLocks;
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::WaitStats;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryMetadata, EntryOrigin, EntryStatusHeader, ReadVQueueTable, ScanVQueueTable,
-    Stage, Status, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryDeployment, EntryMetadata, EntryOrigin, EntryStatusHeader, ReadVQueueTable,
+    ScanVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_types::partition_table::Partition;
 use restate_types::sharding::{KeyRange, PartitionId};
@@ -85,7 +85,7 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
         let id = entry.to_base_id(qid.partition_key());
         let mut cache = VQueuesMetaCache::new_empty(16);
         let metadata = EntryMetadata {
-            deployment: Some("dp_old".into()),
+            deployment: Some(EntryDeployment::Pinned("dp_old".into())),
             ..Default::default()
         };
         let mut tx = store.transaction();
@@ -153,7 +153,7 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
         let mut tx = store.transaction();
         let header = tx.get_vqueue_entry_status(&id).await.unwrap().unwrap();
         let new_metadata = EntryMetadata {
-            deployment: Some("dp_new".into()),
+            deployment: Some(EntryDeployment::Pinned("dp_new".into())),
             ..metadata.clone()
         };
         VQueue::<VQueueEvent, _>::get(&qid, &mut tx, &mut cache, None)
@@ -162,7 +162,7 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
             .unwrap()
             .update_entry_metadata(&header, &target, EntryOrigin::default(), &new_metadata);
         let header = tx.get_vqueue_entry_status(&id).await.unwrap().unwrap();
-        assert_eq!(header.metadata().deployment.as_deref(), Some("dp_new"));
+        assert_eq!(header.metadata().pinned_deployment(), Some("dp_new"));
         let mut events = Vec::new();
         let queue = VQueue::<VQueueEvent, _>::get(&qid, &mut tx, &mut cache, Some(&mut events))
             .await
@@ -257,7 +257,7 @@ async fn finishing_preserves_cleanup_events_and_queue_metrics() {
             assert_eq!(finished.stage(), Stage::Finished);
             assert!(!finished.has_lock());
             assert_eq!(finished.status(), Status::Cancelled);
-            assert_eq!(finished.metadata().deployment.as_deref(), Some("dp_new"));
+            assert_eq!(finished.metadata().pinned_deployment(), Some("dp_new"));
             assert!(
                 tx.get_vqueue_inbox(&qid, Stage::Finished, finished.entry_key())
                     .unwrap()

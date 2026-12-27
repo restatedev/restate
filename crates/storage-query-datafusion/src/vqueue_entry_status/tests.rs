@@ -21,8 +21,8 @@ use googletest::prelude::{assert_that, eq};
 
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef, Stage, Status,
-    WriteVQueueTable,
+    EntryContext, EntryDeployment, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef,
+    Stage, Status, WriteVQueueTable,
     stats::{EntryStatistics, WaitStats},
 };
 use restate_types::clock::UniqueTimestamp;
@@ -47,7 +47,6 @@ async fn vqueue_entry_status_not_in_returns_non_excluded_rows() {
         needed_memory: None,
         retry_attempts: 0,
         retry_count_since_last_stored_command: 0,
-        affinity_deployment: None,
     };
 
     let mut ids = Vec::new();
@@ -195,11 +194,10 @@ async fn get_vqueue_entry_status_header_fields() {
 
     let needed_memory = NonZeroUsize::new(4096).unwrap();
     let metadata = EntryMetadata {
-        deployment: Some("dp_status".to_restring()),
+        deployment: Some(EntryDeployment::Pinned("dp_status".to_restring())),
         needed_memory: Some(needed_memory.into()),
         retry_attempts: 7,
         retry_count_since_last_stored_command: 2,
-        affinity_deployment: None,
     };
 
     let mut tx = engine.partition_store().transaction();

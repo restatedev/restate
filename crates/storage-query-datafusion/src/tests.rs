@@ -102,7 +102,6 @@ async fn offline_query_access_preserves_persisted_rows_without_live_state() {
                 needed_memory: None,
                 retry_attempts: 0,
                 retry_count_since_last_stored_command: 0,
-                affinity_deployment: None,
             },
             stats: &EntryStatistics::new(
                 UniqueTimestamp::try_from_unix_millis(now).unwrap(),

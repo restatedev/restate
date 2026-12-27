@@ -28,8 +28,8 @@ use restate_partition_store::PartitionStoreManager;
 use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef, EntryValue, Stage,
-    Status, WriteVQueueTable,
+    EntryContext, EntryDeployment, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef,
+    EntryValue, Stage, Status, WriteVQueueTable,
     stats::{EntryStatistics, WaitStats},
 };
 use restate_storage_query_api::QuerySession;
@@ -74,7 +74,6 @@ async fn vqueue_entry_status_not_in_returns_non_excluded_rows() {
         needed_memory: None,
         retry_attempts: 0,
         retry_count_since_last_stored_command: 0,
-        affinity_deployment: None,
     };
 
     let mut ids = Vec::new();
@@ -251,11 +250,10 @@ async fn get_vqueue_entry_status_header_fields() {
 
     let needed_memory = NonZeroUsize::new(4096).unwrap();
     let metadata = EntryMetadata {
-        deployment: Some("dp_status".to_restring()),
+        deployment: Some(EntryDeployment::Pinned("dp_status".to_restring())),
         needed_memory: Some(needed_memory.into()),
         retry_attempts: 7,
         retry_count_since_last_stored_command: 2,
-        affinity_deployment: None,
     };
 
     let mut tx = engine.partition_store().transaction();
@@ -392,7 +390,7 @@ async fn vqueues_view_matches_v1_stage_reads() {
             let mut stats = EntryStatistics::new(created_at, entry_key.run_at());
             stats.num_attempts = index as u32;
             let metadata = EntryMetadata {
-                deployment: Some("dp_1".to_restring()),
+                deployment: Some(EntryDeployment::Pinned("dp_1".to_restring())),
                 ..Default::default()
             };
             let value = EntryValue {
@@ -1941,7 +1939,7 @@ async fn the_stage_index_covers_both_tables() {
         stats.num_attempts = n as u32;
         stats.num_errors = (n % 2) as u32;
         let metadata = EntryMetadata {
-            deployment: deployment.map(|deployment| deployment.to_restring()),
+            deployment: deployment.map(|id| EntryDeployment::Pinned(id.to_restring())),
             ..Default::default()
         };
         tx.create_vqueue_entry_status(
@@ -1993,7 +1991,7 @@ async fn the_stage_index_covers_both_tables() {
         StoredEntryRef::from_header(&header),
         EntryStateRef {
             metadata: &EntryMetadata {
-                deployment: Some("dp_new".to_restring()),
+                deployment: Some(EntryDeployment::Pinned("dp_new".to_restring())),
                 ..Default::default()
             },
             ..EntryStateRef::from_header(&header)

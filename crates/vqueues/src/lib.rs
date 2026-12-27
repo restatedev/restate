@@ -39,9 +39,9 @@ use restate_storage_api::lock_table::{LockState, WriteLockTable};
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::{EntryStatistics, WaitStats};
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryStatusHeader,
-    EntryValue, ReadVQueueTable, SchedulerEntryValue, Stage, Status, StoredEntryRef,
-    VQueueDisposition, WriteVQueueTable, metadata,
+    EntryContext, EntryDeployment, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef,
+    EntryStatusHeader, EntryValue, ReadVQueueTable, SchedulerEntryValue, Stage, Status,
+    StoredEntryRef, VQueueDisposition, WriteVQueueTable, metadata,
 };
 use restate_storage_api::{StorageError, lock_table};
 use restate_types::ServiceName;
@@ -626,7 +626,7 @@ where
         let stats = header.stats().clone();
 
         if let Some(deployment_id) = pinned_deployment {
-            metadata.deployment = Some(deployment_id.to_restring());
+            metadata.deployment = Some(EntryDeployment::Pinned(deployment_id.to_restring()));
         }
 
         debug!(

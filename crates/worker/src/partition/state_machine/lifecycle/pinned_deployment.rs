@@ -23,7 +23,9 @@ use restate_storage_api::promise_table::{ReadPromiseTable, WritePromiseTable};
 use restate_storage_api::service_status_table::WriteVirtualObjectStatusTable;
 use restate_storage_api::state_table::{ReadStateTable, WriteStateTable};
 use restate_storage_api::timer_table::WriteTimerTable;
-use restate_storage_api::vqueue_table::{EntryStatusHeader, ReadVQueueTable, WriteVQueueTable};
+use restate_storage_api::vqueue_table::{
+    EntryDeployment, EntryStatusHeader, ReadVQueueTable, WriteVQueueTable,
+};
 use restate_storage_api::{journal_table as journal_table_v1, journal_table_v2};
 use restate_types::deployment::PinnedDeployment;
 use restate_types::identifiers::{BaseEntryId, InvocationId};
@@ -107,7 +109,9 @@ where
                 );
             };
             let mut metadata = header.metadata().clone();
-            metadata.deployment = Some(self.pinned_deployment.deployment_id.to_restring());
+            metadata.deployment = Some(EntryDeployment::Pinned(
+                self.pinned_deployment.deployment_id.to_restring(),
+            ));
 
             VQueue::get(
                 vqueue_id,
