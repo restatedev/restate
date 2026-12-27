@@ -147,7 +147,7 @@ async fn describe(env: &CliEnv, opts: &Describe) -> Result<()> {
                 Field::new(handler.output_description.as_str()),
             ];
             if opts.extra {
-                // How many invocations are pinned on this deployment+service+handler.
+                // How many active invocations need this deployment+service+handler.
                 let count = active_inv
                     .iter()
                     .flatten()

@@ -27,7 +27,8 @@ use restate_limiter::{Level, LimitKey};
 use restate_storage_api::Transaction;
 use restate_storage_api::invocation_status_table::{
     CompletedInvocation, CompletedResult, CompletionStatus, InFlightInvocationMetadata,
-    InvocationStatus, ResponseResultRef, WriteInvocationStatusTable,
+    InvocationStatus, PreFlightInvocationMetadata, ResponseResultRef, ScheduledInvocation,
+    WriteInvocationStatusTable,
 };
 use restate_storage_api::state_table::WriteStateTable;
 use restate_storage_api::vqueue_table::stats::WaitStats;
@@ -40,12 +41,15 @@ use restate_types::Scope;
 use restate_types::blob::BlobId;
 use restate_types::clock::UniqueTimestamp;
 use restate_types::config::Configuration;
+use restate_types::deployment::PinnedDeployment;
 use restate_types::errors::{InvocationError, KILLED_INVOCATION_ERROR, codes};
 use restate_types::identifiers::InvocationUuid;
 use restate_types::identifiers::{
     BaseEntryId, DeploymentId, InvocationId, PartitionId, PartitionKey, ServiceId,
 };
-use restate_types::invocation::{InvocationTarget, VirtualObjectHandlerType};
+use restate_types::invocation::{
+    DeploymentAffinity, DeploymentAffinityPolicy, InvocationTarget, VirtualObjectHandlerType,
+};
 use restate_types::journal::EntryType;
 use restate_types::journal_v2::NotificationId;
 use restate_types::journal_v2::UnresolvedFuture;
@@ -899,6 +903,82 @@ async fn query_sys_invocation_status_completed() {
             ),
         )
     );
+}
+
+/// The CLI counts the active invocations of a deployment with this query to tell whether it's
+/// drained: an invocation counts for its pinned deployment, or until then for its affinity one.
+#[restate_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn count_active_invocations_by_pinned_or_affinity_deployment() {
+    let [old, new] = [1, 2].map(|i| DeploymentId::from_parts(i, 0));
+    let affinity = Some(DeploymentAffinity {
+        deployment_id: old,
+        policy: DeploymentAffinityPolicy::Required,
+    });
+    let invoked = |pinned: Option<DeploymentId>, deployment_affinity| {
+        InvocationStatus::Invoked(InFlightInvocationMetadata {
+            pinned_deployment: pinned
+                .map(|id| PinnedDeployment::new(id, ServiceProtocolVersion::V5)),
+            deployment_affinity,
+            ..InFlightInvocationMetadata::mock()
+        })
+    };
+    let statuses = [
+        // Need `old`
+        InvocationStatus::Scheduled(ScheduledInvocation {
+            metadata: PreFlightInvocationMetadata {
+                deployment_affinity: affinity,
+                ..PreFlightInvocationMetadata::mock()
+            },
+        }),
+        invoked(None, affinity),
+        invoked(Some(old), affinity),
+        // Needs `new`: pinning wins over the affinity
+        invoked(Some(new), affinity),
+        // Need neither
+        invoked(None, None),
+        InvocationStatus::Completed(CompletedInvocation {
+            deployment_affinity: affinity,
+            ..CompletedInvocation::mock_neo()
+        }),
+    ];
+
+    let mut engine = MockQueryEngine::create().await;
+    let mut tx = engine.partition_store().transaction();
+    for (i, status) in statuses.iter().enumerate() {
+        let id = InvocationId::from_parts(i as u64, InvocationUuid::from_u128(i as u128));
+        tx.put_invocation_status(&id, status).unwrap();
+    }
+    tx.commit().await.unwrap();
+    drop(tx);
+
+    let needed = "COALESCE(pinned_deployment_id, affinity_deployment_id)";
+    let rows = engine
+        .execute(format!(
+            "SELECT {needed} || ' ' || COUNT(1) AS row
+            FROM sys_invocation_status
+            WHERE {needed} IN ('{old}', '{new}') AND status != 'completed'
+            GROUP BY {needed}"
+        ))
+        .await
+        .unwrap()
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut got: Vec<_> = rows
+        .iter()
+        .flat_map(|batch| {
+            datafusion::common::cast::as_large_string_array(batch.column(0))
+                .unwrap()
+                .iter()
+                .flatten()
+                .map(str::to_owned)
+        })
+        .collect();
+    got.sort();
+    let mut expected = vec![format!("{old} 3"), format!("{new} 1")];
+    expected.sort();
+    assert_eq!(got, expected);
 }
 
 /// Regression: `NOT IN (> 3 values)` must not be used to build a lookup range
