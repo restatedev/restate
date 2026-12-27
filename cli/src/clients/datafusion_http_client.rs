@@ -27,7 +27,7 @@ use restate_types::SemanticRestateVersion;
 use crate::cli_env::CliEnv;
 use crate::clients::AdminClient;
 
-use super::errors::{ApiError, ApiErrorBody, ClientError};
+use super::errors::{ApiError, ApiErrorBody, ClientError, retry_after_secs};
 
 /// Header selecting the query engine on the admin `/query` endpoint. The response carries the
 /// same header with the engine that served the query.
@@ -143,6 +143,7 @@ impl DataFusionHttpClient {
         let http_status_code = resp.status();
         let url = resp.url().clone();
         if !resp.status().is_success() {
+            let retry_after_secs = retry_after_secs(resp.headers());
             let body = resp.text().await?;
             info!("Response from {} ({})", url, http_status_code);
             info!("  {}", body);
@@ -150,6 +151,7 @@ impl DataFusionHttpClient {
             return Err(ClientError::Api(ApiError {
                 http_status_code,
                 url: url.into(),
+                retry_after_secs,
                 body: ApiErrorBody::parse(body),
             }));
         }
@@ -183,6 +185,7 @@ impl DataFusionHttpClient {
         let http_status_code = resp.status();
         let url = resp.url().clone();
         if !resp.status().is_success() {
+            let retry_after_secs = retry_after_secs(resp.headers());
             let body = resp.text().await?;
             info!("Response from {} ({})", url, http_status_code);
             info!("  {}", body);
@@ -190,6 +193,7 @@ impl DataFusionHttpClient {
             return Err(ClientError::Api(ApiError {
                 http_status_code,
                 url: url.into(),
+                retry_after_secs,
                 body: ApiErrorBody::parse(body),
             }));
         }
@@ -277,3 +281,81 @@ const _: () = {
     const fn assert_send<T: Send + Sync>() {}
     assert_send::<DataFusionHttpClient>();
 };
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::routing::post;
+
+    use restate_admin_rest_model::version::AdminApiVersion;
+
+    use super::*;
+    use crate::error::RestateCliError;
+
+    /// The messages of an arrow and a JSON query that the server answers with a 429.
+    async fn rate_limited_messages(response_headers: HeaderMap) -> [String; 2] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/query",
+            post(|| async move {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    response_headers,
+                    r#"{"message":"Rate limited"}"#,
+                )
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = DataFusionHttpClient::from(AdminClient {
+            inner: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base_url: format!("http://{addr}").parse().unwrap(),
+            bearer_token: None,
+            request_timeout: Duration::from_secs(10),
+            admin_api_version: AdminApiVersion::Unknown,
+            restate_server_version: SemanticRestateVersion::unknown(),
+            advertised_ingress_address: None,
+            experimental_features: HashMap::new(),
+        });
+        let query = || "SELECT 1".to_owned();
+        let arrow = client.run_arrow_query(query()).await.err().unwrap();
+        let json = client
+            .run_json_query::<serde_json::Value>(query())
+            .await
+            .unwrap_err();
+        server.abort();
+
+        [arrow, json].map(|err| {
+            RestateCliError::from(err)
+                .message()
+                .replace(&addr.to_string(), "server")
+        })
+    }
+
+    #[tokio::test]
+    async fn rate_limited_queries_report_the_retry_delay() {
+        let retry_after =
+            |value| HeaderMap::from_iter([(header::RETRY_AFTER, HeaderValue::from_static(value))]);
+        for message in rate_limited_messages(retry_after("42")).await {
+            assert_eq!(
+                message,
+                "Rate limited (429 Too Many Requests at 'http://server/query', retry after 42s)"
+            );
+        }
+        // Without a delay in seconds, only the exchange is reported.
+        for headers in [HeaderMap::new(), retry_after("soon")] {
+            for message in rate_limited_messages(headers).await {
+                assert_eq!(
+                    message,
+                    "Rate limited (429 Too Many Requests at 'http://server/query')"
+                );
+            }
+        }
+    }
+}

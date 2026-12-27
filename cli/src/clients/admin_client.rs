@@ -30,7 +30,7 @@ use crate::build_info;
 use crate::cli_env::CliEnv;
 use crate::clients::AdminClientInterface;
 
-use super::errors::{ApiError, ApiErrorBody, ClientError};
+use super::errors::{ApiError, ApiErrorBody, ClientError, retry_after_secs};
 
 /// Discovery is one request that waits for the server to reach the endpoint, which can take
 /// longer than the default request timeout (e.g. a Restate Cloud tunnel that isn't there
@@ -73,6 +73,7 @@ where
         let http_status_code = self.inner.status();
         let url = self.inner.url().clone();
         if !http_status_code.is_success() {
+            let retry_after_secs = retry_after_secs(self.inner.headers());
             let body = self.inner.text().await?;
             info!("Response from {} ({})", url, http_status_code);
             info!("  {}", body);
@@ -80,6 +81,7 @@ where
             return Err(ClientError::Api(ApiError {
                 http_status_code,
                 url: url.into(),
+                retry_after_secs,
                 body: ApiErrorBody::parse(body),
             }));
         }
@@ -92,11 +94,13 @@ where
         let url = self.inner.url().clone();
 
         debug!("Response from {} ({})", url, http_status_code);
+        let retry_after_secs = retry_after_secs(self.inner.headers());
         let body = self.inner.text().await?;
         debug!("  {}", body);
         Ok(ApiError {
             http_status_code,
             url: url.into(),
+            retry_after_secs,
             body: ApiErrorBody::parse(body),
         })
     }

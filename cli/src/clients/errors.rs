@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use arrow::error::ArrowError;
+use http::HeaderMap;
 use serde::Deserialize;
 use thiserror::Error;
 use url::Url;
@@ -95,7 +96,19 @@ pub struct ApiError {
     /// The request URL, only for display (a `String` rather than a `Url` keeps
     /// `ClientError` small).
     pub url: String,
+    /// How long the server asks to wait before retrying, see [`retry_after_secs`].
+    pub retry_after_secs: Option<u64>,
     pub body: ApiErrorBody,
+}
+
+/// The `Retry-After` header, if it is a number of seconds, as the Restate server sends it.
+pub(super) fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(http::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// Where a Restate error code (e.g. `META0003`) is documented. The page's anchors are
@@ -112,7 +125,11 @@ pub fn error_docs_url(code: &str) -> String {
 /// output carries too.
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} at '{}'", self.http_status_code, self.url)
+        write!(f, "{} at '{}'", self.http_status_code, self.url)?;
+        if let Some(secs) = self.retry_after_secs {
+            write!(f, ", retry after {secs}s")?;
+        }
+        Ok(())
     }
 }
 

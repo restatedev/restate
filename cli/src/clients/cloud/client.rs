@@ -22,7 +22,7 @@ use restate_cli_util::CliContext;
 use crate::build_info;
 use crate::cli_env::CliEnv;
 
-use super::super::errors::{ApiError, ApiErrorBody, ClientError};
+use super::super::errors::{ApiError, ApiErrorBody, ClientError, retry_after_secs};
 
 /// A lazy wrapper around a reqwest response that deserializes the body on
 /// demand and decodes our custom error body on non-2xx responses.
@@ -44,6 +44,7 @@ where
         let http_status_code = self.inner.status();
         let url = self.inner.url().clone();
         if !self.status_code().is_success() {
+            let retry_after_secs = retry_after_secs(self.inner.headers());
             let body = self.inner.text().await?;
             info!("Response from {} ({})", url, http_status_code);
             info!("  {}", body);
@@ -51,6 +52,7 @@ where
             return Err(ClientError::Api(ApiError {
                 http_status_code,
                 url: url.into(),
+                retry_after_secs,
                 body: ApiErrorBody::parse(body),
             }));
         }

@@ -450,6 +450,7 @@ mod tests {
         let api = ApiError {
             http_status_code: StatusCode::NOT_FOUND,
             url: "http://localhost:9070/deployments/dp_x".to_owned(),
+            retry_after_secs: None,
             body: ApiErrorBody::parse(
                 r#"{"restate_code":"META0003","message":"[META0003] [META0003] no deployment"}"#
                     .to_owned(),
@@ -504,6 +505,7 @@ mod tests {
         ClientError::Api(ApiError {
             http_status_code: StatusCode::FORBIDDEN,
             url: "http://localhost:9070/services/Greeter".to_owned(),
+            retry_after_secs: None,
             body: ApiErrorBody::parse(body.to_owned()),
         })
     }
