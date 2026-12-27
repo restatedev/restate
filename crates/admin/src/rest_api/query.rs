@@ -154,6 +154,10 @@ impl IntoResponse for QueryError {
                 ("Server-Timing" = String, description = "Query planning duration in milliseconds")
             )),
         (status = 400, description = "Invalid query or engine selection", body = QueryErrorBody),
+        (status = 429, description = "Query rate limit exceeded", body = QueryErrorBody,
+            headers(
+                ("Retry-After" = u64, description = "Seconds to wait before retrying")
+            )),
         (status = 500, description = "Internal query error", body = QueryErrorBody),
         (status = 503, description = "Query service not available", body = QueryErrorBody),
     )
@@ -337,6 +341,7 @@ impl RecordBatchWriter for JsonWriter {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::num::NonZeroU32;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use http_body_util::BodyExt;
@@ -488,6 +493,37 @@ mod tests {
         assert_eq!(response.headers()[QUERY_ENGINE_HEADER], "v1");
         response.into_body().collect().await.unwrap();
         assert_eq!(legacy.load(Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_response_is_documented() {
+        let bucket = gardal::LocalTokenBucket::new(
+            gardal::Limit::per_minute(NonZeroU32::MIN),
+            gardal::StdClock,
+        );
+        bucket.try_consume_one().unwrap();
+        let rate_limited = bucket.try_consume_one().unwrap_err();
+
+        let response = QueryError::RateLimited(rate_limited).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = response.headers()[RETRY_AFTER_HEADER].to_str().unwrap();
+        assert!((1..=60).contains(&retry_after.parse::<u64>().unwrap()));
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"message": "Rate limited"})
+        );
+
+        let operation = serde_json::to_value(<__path_query as utoipa::Path>::operation()).unwrap();
+        let documented = &operation["responses"]["429"];
+        assert_eq!(
+            documented["headers"][RETRY_AFTER_HEADER]["schema"]["type"], "integer",
+            "{operation}"
+        );
+        assert_eq!(
+            documented["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/QueryErrorBody"
+        );
     }
 
     #[restate_core::test]
