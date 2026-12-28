@@ -388,6 +388,9 @@ struct TaskCenterInner {
     graceful_shutdown_completed: AtomicBool,
     current_exit_code: AtomicI32,
     managed_tasks: Mutex<HashMap<TaskId, Arc<Task>>>,
+    /// Set right before the root task is cancelled. Unlike the root's cancellation token, whose
+    /// `is_cancelled` locks a mutex, it's cheap to check while holding the lock of `managed_tasks`.
+    root_cancelled: AtomicBool,
     global_metadata: OnceLock<Metadata>,
     address_book: OnceLock<AddressBook>,
     memory_controller: MemoryController,
@@ -428,6 +431,7 @@ impl TaskCenterInner {
             graceful_shutdown_completed: AtomicBool::new(false),
             current_exit_code: AtomicI32::new(0),
             managed_tasks: Mutex::new(HashMap::new()),
+            root_cancelled: AtomicBool::new(false),
             global_metadata: OnceLock::new(),
             address_book: OnceLock::new(),
             memory_controller: MemoryController::default(),
@@ -550,7 +554,7 @@ impl TaskCenterInner {
             parent_partition,
             cancel,
             future,
-        );
+        )?;
 
         trace!(
             kind = ?kind,
@@ -606,7 +610,7 @@ impl TaskCenterInner {
             parent_partition,
             cancel,
             future,
-        );
+        )?;
 
         trace!(
             kind = ?parent_kind,
@@ -772,24 +776,17 @@ impl TaskCenterInner {
             handle: Mutex::new(None),
         });
 
-        self.managed_tasks
-            .lock()
-            .insert(context.id, Arc::clone(&task));
-        let mut handle_mut = task.handle.lock();
-
         let fut = wrapper(Arc::clone(self), context, future);
-
-        let tokio_task = tokio::task::Builder::new().name(name);
-        let inner_handle = tokio_task
-            .spawn_local(fut)
-            .expect("must run on a runtime started with start_runtime");
-        *handle_mut = Some(TaskHandle {
-            cancellation_token,
-            inner_handle,
-        });
-
-        // drop the lock
-        drop(handle_mut);
+        self.register_task(&task, || {
+            let inner_handle = tokio::task::Builder::new()
+                .name(name)
+                .spawn_local(fut)
+                .expect("must run on a runtime started with start_runtime");
+            TaskHandle {
+                cancellation_token,
+                inner_handle,
+            }
+        })?;
 
         Ok(id)
     }
@@ -994,7 +991,7 @@ impl TaskCenterInner {
         partition_id: Option<PartitionId>,
         cancel: CancellationToken,
         future: F,
-    ) -> TaskId
+    ) -> Result<TaskId, ShutdownError>
     where
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
@@ -1012,16 +1009,45 @@ impl TaskCenterInner {
             handle: Mutex::new(None),
         });
 
-        inner.managed_tasks.lock().insert(id, Arc::clone(&task));
-
-        let mut handle_mut = task.handle.lock();
-
         let fut = wrapper(inner, context, future);
-        *handle_mut = Some(self.spawn_on_runtime(kind, &name, cancel, fut));
-        // drop the lock
-        drop(handle_mut);
-        // Task is ready
-        id
+        self.register_task(&task, || self.spawn_on_runtime(kind, &name, cancel, fut))?;
+        Ok(id)
+    }
+
+    /// Registers `task` and stores the handle of the task that `spawn` starts. Fails without
+    /// starting it once shutdown has cancelled the root task.
+    ///
+    /// Shutdown cancels the root before it cancels and awaits all registered tasks. Checking the
+    /// root under the lock of the registry guarantees that shutdown sees every task registered
+    /// here. Locking the handle before releasing the registry guarantees that whoever finds the
+    /// task, e.g. to await it on shutdown, finds it with its handle.
+    fn register_task(
+        &self,
+        task: &Arc<Task>,
+        spawn: impl FnOnce() -> TaskHandle<()>,
+    ) -> Result<(), ShutdownError> {
+        let handle = {
+            let mut tasks = self.managed_tasks.lock();
+            // Shutdown sets the flag before it takes this lock to collect the tasks to cancel, so
+            // the lock makes it visible to every registration that comes after.
+            if self.root_cancelled.load(Ordering::Relaxed) {
+                None
+            } else {
+                tasks.insert(task.context.id, Arc::clone(task));
+                Some(task.handle.lock())
+            }
+        };
+        // The registry lock is released here, so dropping the unspawned future can't deadlock.
+        let Some(mut handle) = handle else {
+            return Err(ShutdownError);
+        };
+        *handle = Some(spawn());
+        Ok(())
+    }
+
+    fn cancel_root(&self) {
+        self.root_cancelled.store(true, Ordering::Relaxed);
+        self.root_task_context.cancel();
     }
 
     fn spawn_on_runtime<F, T>(
@@ -1182,7 +1208,7 @@ impl TaskCenterInner {
                     } else {
                         info!("Restate has gracefully shutdown in {:?}", start.elapsed());
                     };
-                    this.root_task_context.cancel();
+                    this.cancel_root();
                     this.global_cancel_token.cancel();
                 })
                 .in_current_span(),
@@ -1227,7 +1253,7 @@ impl TaskCenterInner {
 
         self.await_managed_runtimes_shutdown().await;
         // global shutdown trigger
-        self.root_task_context.cancel();
+        self.cancel_root();
         self.cancel_tasks(None, None).await;
         // notify outer components that we have completed the shutdown.
         let on_shutdown = self.on_shutdown.lock().take();
@@ -1920,6 +1946,45 @@ mod tests {
         );
         runtime.await;
         assert!(tc.inner.managed_runtimes.lock().is_empty());
+        Ok(())
+    }
+
+    /// Shutdown cancels and awaits the tasks that are registered when it has cancelled the root.
+    /// So no task may be registered afterwards, not even by a task that isn't cancelled yet.
+    #[tokio::test]
+    async fn no_task_is_registered_after_root_is_cancelled() -> Result<()> {
+        let tc = TaskCenterBuilder::default()
+            .default_runtime_handle(tokio::runtime::Handle::current())
+            .build()?
+            .into_handle();
+        let (spawner_tx, spawner_rx) = oneshot::channel::<()>();
+        let (result_tx, result_rx) = oneshot::channel();
+        tc.spawn(TaskKind::Disposable, "spawner", async move {
+            spawner_rx.await?;
+            let child = TaskCenter::spawn_child(TaskKind::Disposable, "child", async { Ok(()) });
+            let _ = result_tx.send(child);
+            Ok(())
+        })?;
+        let (local_tx, local_rx) = oneshot::channel::<()>();
+        let runtime = tc.start_runtime(
+            TaskKind::PartitionProcessor,
+            "local-test",
+            None,
+            || async move {
+                local_rx.await.unwrap();
+                TaskCenter::spawn_local(TaskKind::Disposable, "local", async { Ok(()) })
+            },
+        )?;
+
+        tc.inner.cancel_root();
+        spawner_tx.send(()).unwrap();
+        local_tx.send(()).unwrap();
+
+        assert!(
+            result_rx.await?.is_err(),
+            "spawn_child fails although its parent isn't cancelled"
+        );
+        assert!(runtime.await.is_err(), "spawn_local fails");
         Ok(())
     }
 
