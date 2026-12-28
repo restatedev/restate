@@ -54,6 +54,10 @@ pub trait DiscoveryClient {
         &self,
         req: DiscoveryRequest,
     ) -> impl Future<Output = Result<DiscoveryResponse, Self::Error>> + Send;
+
+    fn status_code(_err: &Self::Error) -> http::StatusCode {
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
 
 #[cfg(any(test, feature = "test-util"))]
