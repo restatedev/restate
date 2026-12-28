@@ -44,7 +44,8 @@ use crate::ui::fmt::{
 ///
 /// A deployment is drained when newer deployments serve the latest revision of all its
 /// services, and none of its invocations are still in flight (invocations keep running on the
-/// deployment they started on). Check with `restate deployments describe <id> --extra`.
+/// deployment they started on) or waiting to start on it because of a deployment affinity.
+/// Check with `restate deployments describe <id> --extra`.
 /// Removing a deployment that isn't drained is refused unless --force. Several deployments
 /// can be removed at once, confirming them together.
 #[derive(Run, Parser, Collect, Clone)]

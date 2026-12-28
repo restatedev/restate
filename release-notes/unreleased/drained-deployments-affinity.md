@@ -24,6 +24,10 @@ killed.
 - Nothing changes for invocations without a deployment affinity, or with servers that don't support
   it.
 
+- While a cluster is being upgraded from a version without deployment affinity, these commands can
+  fail with an error until all nodes run the new version.
+
 ### Migration Guidance
 
-No action is needed.
+No action is needed. If one of these commands fails during a rolling upgrade, run it again once all
+nodes are upgraded.
