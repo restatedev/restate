@@ -17,7 +17,7 @@ use crate::console::choose_fuzzy;
 use crate::error::RestateCliError;
 use crate::ui::fmt::{Field, Formatter, IncludeFormatting, Outcome, OutputFormatter};
 
-use super::sections::{is_local, list_profiles};
+use super::sections::{is_local, is_reserved, profile_choices};
 
 /// Select the profile for later commands; overridden by -p and $RESTATE_PROFILE
 ///
@@ -41,11 +41,12 @@ pub struct Use {
 
 pub async fn run_use(State(env): State<CliEnv>, opts: &Use) -> Result<()> {
     let doc = env.load_config_document()?;
-    let mut names = vec![LOCAL_PROFILE.as_str().to_string()];
-    names.extend(list_profiles(&doc));
+    let names = profile_choices(&doc);
 
     let name = match &opts.name {
-        Some(name) if is_local(name) || names.contains(name) => name.clone(),
+        Some(name) if is_local(name) || (!is_reserved(name) && doc.contains_key(name)) => {
+            name.clone()
+        }
         Some(name) => {
             return Err(RestateCliError::not_found(format!(
                 "No profile \"{name}\" in {}; the profiles are: [{}]",
@@ -57,20 +58,21 @@ pub async fn run_use(State(env): State<CliEnv>, opts: &Use) -> Result<()> {
             .into());
         }
         None => {
-            let current = env.saved_profile()?;
+            let saved = env.saved_profile()?;
+            let local = LOCAL_PROFILE;
+            let current = saved.as_deref().map(|name| {
+                if local == name {
+                    local.as_str().as_str()
+                } else {
+                    name
+                }
+            });
             let mut labels = Vec::with_capacity(names.len());
             for name in &names {
                 let config = CliEnv::profile_config(&env.config_file, &Profile::new(name))?;
-                labels.push(format_profile_label(
-                    &doc,
-                    config.as_ref(),
-                    name,
-                    current.as_deref(),
-                ));
+                labels.push(format_profile_label(&doc, config.as_ref(), name, current));
             }
-            let default_index = current
-                .as_deref()
-                .and_then(|cur| names.iter().position(|name| name == cur));
+            let default_index = current.and_then(|cur| names.iter().position(|name| name == cur));
             names[choose_fuzzy("Select a profile:", &labels, default_index)?].clone()
         }
     };

@@ -13,11 +13,11 @@ use cling::prelude::*;
 use figment::Profile;
 
 use crate::{
-    cli_env::{CliConfig, CliEnv, EnvironmentType, LOCAL_PROFILE, ProfileSource},
+    cli_env::{CliConfig, CliEnv, EnvironmentType, ProfileSource},
     ui::fmt::{Field, Formatter, IfEmpty, IncludeFormatting, OutputFormatter},
 };
 
-use super::sections::list_profiles;
+use super::sections::profile_choices;
 
 /// List the profiles of the CLI config file, marking the current one
 ///
@@ -32,17 +32,7 @@ use super::sections::list_profiles;
 pub struct List {}
 
 pub async fn run_list(State(env): State<CliEnv>, _opts: &List) -> Result<()> {
-    let mut names = vec![LOCAL_PROFILE.as_str().to_string()];
-    names.extend(list_profiles(&env.load_config_document()?));
-
-    let mut entries = Vec::with_capacity(names.len());
-    for name in names {
-        let profile = Profile::new(&name);
-        let Some(config) = CliEnv::profile_config(&env.config_file, &profile)? else {
-            continue;
-        };
-        entries.push((name, config));
-    }
+    let entries = load_profile_entries(&env)?;
     let (headers, rows) = build_profile_table(&env, &entries);
 
     let mut f = Formatter::new();
@@ -58,6 +48,18 @@ pub async fn run_list(State(env): State<CliEnv>, _opts: &List) -> Result<()> {
         IncludeFormatting::No,
     );
     f.finish()
+}
+
+fn load_profile_entries(env: &CliEnv) -> Result<Vec<(String, CliConfig)>> {
+    let names = profile_choices(&env.load_config_document()?);
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let profile = Profile::new(&name);
+        if let Some(config) = CliEnv::profile_config(&env.config_file, &profile)? {
+            entries.push((name, config));
+        }
+    }
+    Ok(entries)
 }
 
 fn build_profile_table(
@@ -155,19 +157,23 @@ mod tests {
         let mut os_env = OsEnv::default();
         os_env.insert(CLI_CONFIG_HOME_ENV, home.path().display().to_string());
         let env = CliEnv::load_from_env(&os_env, &GlobalOpts::default()).unwrap();
-        let mut entries = Vec::new();
-        for name in ["local"]
-            .into_iter()
-            .map(str::to_owned)
-            .chain(list_profiles(&env.load_config_document().unwrap()))
-        {
-            if let Some(cfg) =
-                CliEnv::profile_config(&env.config_file, &Profile::new(&name)).unwrap()
-            {
-                entries.push((name, cfg));
-            }
-        }
+        let entries = load_profile_entries(&env).unwrap();
         (env, entries)
+    }
+
+    #[test]
+    fn local_is_listed_once_with_configured_settings() {
+        for section in ["local", "LoCaL"] {
+            let (_, entries) = load_entries(&format!(
+                "[staging]\nadmin_base_url = \"http://staging:9070/\"\n\n[{section}]\nadmin_base_url = \"http://localhost:19070/\"\n"
+            ));
+            let names: Vec<_> = entries.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["local", "staging"]);
+            assert_eq!(
+                entries[0].1.admin_base_url.as_ref().unwrap().to_string(),
+                "http://localhost:19070/"
+            );
+        }
     }
 
     #[test]
