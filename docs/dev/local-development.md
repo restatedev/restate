@@ -7,6 +7,11 @@ This file contains recommendations for how to set up your local development envi
 ### Required dependencies
 
 To build the project, you need the Rust toolchain. Follow the guide here <https://rustup.rs/> to set up Rust, Cargo, etc.
+The required Rust version is pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml); install it by running the following in the repository root:
+
+```shell
+rustup toolchain install
+```
 
 The project contains some Rust libraries binding to native libraries/build tools, which you'll require during the development, notably:
 
@@ -27,7 +32,7 @@ sudo dnf install clang lld lldb libcxx cmake openssl-devel rocksdb-devel protobu
 On MacOS, you can use [homebrew](https://brew.sh)
 
 ```shell
-brew install cmake protobuf just
+brew install cmake protobuf just cargo-nextest
 ```
 
 Optionally, you can install node and Java for supporting tools and examples:
