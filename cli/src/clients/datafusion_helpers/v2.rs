@@ -77,8 +77,25 @@ pub async fn find_active_invocations_simple(
     Ok(invocations)
 }
 
-/// Active invocations pinned to each of `deployment_ids`, in one query. Deployments with
-/// none are absent.
+/// SQL expression for the deployment that an active invocation in `sys_invocation_status` needs:
+/// the one it's pinned to, or until then the one it has an affinity to. The affinity stays set
+/// after pinning, so the pinned deployment goes first and each invocation counts only once.
+async fn needed_deployment_expr(client: &DataFusionHttpClient) -> Result<&'static str> {
+    Ok(
+        if client
+            .check_columns_exists("sys_invocation_status", &["affinity_deployment_id"])
+            .await?
+        {
+            "COALESCE(pinned_deployment_id, affinity_deployment_id)"
+        } else {
+            // Servers without deployment affinity
+            "pinned_deployment_id"
+        },
+    )
+}
+
+/// Active invocations that need each of `deployment_ids` (pinned to it, or not pinned yet and
+/// with an affinity to it), in one scan. Deployments with none are absent.
 pub async fn count_active_inv_by_deployment(
     client: &DataFusionHttpClient,
     deployment_ids: &[DeploymentId],
@@ -88,36 +105,39 @@ pub async fn count_active_inv_by_deployment(
     }
     #[derive(Deserialize)]
     struct Row {
-        pinned_deployment_id: DeploymentId,
+        deployment_id: DeploymentId,
         inv_count: i64,
     }
+    let needed_deployment = needed_deployment_expr(client).await?;
     let query = format!(
-        "SELECT pinned_deployment_id, COUNT(1) AS inv_count
+        "SELECT {needed_deployment} AS deployment_id, COUNT(1) AS inv_count
         FROM sys_invocation_status
-        WHERE pinned_deployment_id IN ({}) AND status != 'completed'
-        GROUP BY pinned_deployment_id",
+        WHERE {needed_deployment} IN ({}) AND status != 'completed'
+        GROUP BY {needed_deployment}",
         sql_id_list(deployment_ids)
     );
     Ok(client
         .run_json_query::<Row>(query)
         .await?
         .into_iter()
-        .map(|row| (row.pinned_deployment_id, row.inv_count))
+        .map(|row| (row.deployment_id, row.inv_count))
         .collect())
 }
 
+/// Like [`count_active_inv_by_deployment`] for one deployment, by service and handler.
 pub async fn count_deployment_active_inv_by_method(
     client: &DataFusionHttpClient,
     deployment_id: &DeploymentId,
 ) -> Result<Vec<ServiceHandlerUsage>> {
+    let needed_deployment = needed_deployment_expr(client).await?;
     let query = format!(
         "SELECT
             target_service_name as service,
             target_handler_name as handler,
             COUNT(1) AS inv_count
             FROM sys_invocation_status
-            WHERE pinned_deployment_id = '{deployment_id}' AND status != 'completed'
-            GROUP BY pinned_deployment_id, target_service_name, target_handler_name"
+            WHERE {needed_deployment} = '{deployment_id}' AND status != 'completed'
+            GROUP BY target_service_name, target_handler_name"
     );
 
     Ok(client.run_json_query::<ServiceHandlerUsage>(query).await?)
@@ -952,4 +972,101 @@ pub(crate) async fn get_state_keys(
             .insert(row.key, Bytes::from(row.value));
     }
     Ok(user_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+    use arrow::ipc::writer::StreamWriter;
+    use axum::Json;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use serde_json::{Value, json};
+
+    use restate_admin_rest_model::version::AdminApiVersion;
+
+    use crate::clients::AdminClient;
+
+    use super::*;
+
+    /// A server with or without the affinity columns, which records the scans of
+    /// `sys_invocation_status` and answers them with `rows`.
+    async fn stub_server(
+        has_affinity: bool,
+        rows: Value,
+    ) -> (DataFusionHttpClient, Arc<Mutex<Vec<String>>>) {
+        let scans: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorded = scans.clone();
+        let handler = move |Json(body): Json<Value>| async move {
+            let query = body["query"].as_str().unwrap().to_owned();
+            if query.contains("information_schema") {
+                let count: ArrayRef = Arc::new(Int64Array::from(vec![i64::from(has_affinity)]));
+                let batch = RecordBatch::try_from_iter([("count", count)]).unwrap();
+                let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+                writer.write(&batch).unwrap();
+                return writer.into_inner().unwrap().into_response();
+            }
+            recorded.lock().unwrap().push(query);
+            Json(json!({ "rows": rows })).into_response()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().route("/query", post(handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = AdminClient {
+            inner: reqwest::Client::new(),
+            base_url: base_url.parse().unwrap(),
+            bearer_token: None,
+            request_timeout: Duration::from_secs(10),
+            admin_api_version: AdminApiVersion::Unknown,
+            restate_server_version: SemanticRestateVersion::unknown(),
+            advertised_ingress_address: None,
+            experimental_features: HashMap::new(),
+        };
+        (client.into(), scans)
+    }
+
+    #[tokio::test]
+    async fn active_invocations_count_affinity_in_one_scan_if_the_server_has_it() {
+        let id = DeploymentId::new();
+        for (has_affinity, needed_deployment) in [
+            (
+                true,
+                "COALESCE(pinned_deployment_id, affinity_deployment_id)",
+            ),
+            (false, "pinned_deployment_id"),
+        ] {
+            let (client, scans) =
+                stub_server(has_affinity, json!([{"deployment_id": id, "inv_count": 3}])).await;
+            let counts = count_active_inv_by_deployment(&client, &[id])
+                .await
+                .unwrap();
+            assert_eq!(counts, HashMap::from([(id, 3)]));
+
+            let (by_method_client, by_method_scans) = stub_server(
+                has_affinity,
+                json!([{"service": "Greeter", "handler": "greet", "inv_count": 3}]),
+            )
+            .await;
+            let usage = count_deployment_active_inv_by_method(&by_method_client, &id)
+                .await
+                .unwrap();
+            assert_eq!(usage[0].inv_count, 3);
+
+            for scans in [scans, by_method_scans] {
+                let scans = scans.lock().unwrap();
+                assert_eq!(scans.len(), 1, "{scans:?}");
+                assert!(
+                    scans[0].contains(&format!("WHERE {needed_deployment} ")),
+                    "{scans:?}"
+                );
+                assert_eq!(scans[0].contains("affinity"), has_affinity, "{scans:?}");
+            }
+        }
+    }
 }

@@ -29,10 +29,11 @@ pub enum DeploymentStatus {
     /// An active endpoint is an endpoint that has the latest revision of one or more services.
     Active,
     /// A draining endpoint is an endpoint that has all of its services replaced
-    /// by higher revisions on other endpoints, but it still has pinned invocations.
+    /// by higher revisions on other endpoints, but it still has active invocations: pinned to it,
+    /// or not pinned yet and with an affinity to it.
     Draining,
-    /// A draining endpoint is an endpoint that has all of its services replaced
-    /// by higher revisions on other endpoints, and it has NO pinned invocations.
+    /// A drained endpoint is an endpoint that has all of its services replaced
+    /// by higher revisions on other endpoints, and it has NO such active invocations.
     Drained,
 }
 
