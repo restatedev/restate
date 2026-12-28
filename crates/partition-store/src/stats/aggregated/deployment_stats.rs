@@ -38,9 +38,7 @@ define_aggregated_stat!(
     /// stage/status is unchanged.
     table: DeploymentStats,
     definition: "deployment_stats/2",
-    // v1.8.2 shipped `deployment_stats/1`. The version can't be newer than the
-    // binary's, so raise this one when the workspace version is next bumped.
-    introduced: (1, 8, 2),
+    introduced: (1, 8, 3),
     schema: DeploymentStatsSchema,
     value: StageStatusGauge,
     key: DeploymentStatsKey(
