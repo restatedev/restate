@@ -20,9 +20,9 @@ use tonic::{Request, Response, Status};
 use restate_cli_util::CliContext;
 use restate_core::protobuf::node_ctl_svc::node_ctl_svc_server::{NodeCtlSvc, NodeCtlSvcServer};
 use restate_core::protobuf::node_ctl_svc::{
-    GetMetadataRequest, GetMetadataResponse, IdentResponse, ProvisionClusterRequest,
-    ProvisionClusterResponse, TriggerCompactionRequest, TriggerCompactionResponse,
-    new_node_ctl_client,
+    ConfigOverrides, GetMetadataRequest, GetMetadataResponse, IdentResponse,
+    ProvisionClusterRequest, ProvisionClusterResponse, TriggerCompactionRequest,
+    TriggerCompactionResponse, UpdateConfigOverridesRequest, new_node_ctl_client,
 };
 use restate_types::logs::metadata::Logs;
 use restate_types::net::address::ControlPort;
@@ -112,6 +112,24 @@ impl NodeCtlSvc for ControlService {
     ) -> Result<Response<TriggerCompactionResponse>, Status> {
         self.record("compact");
         Ok(Response::new(TriggerCompactionResponse::default()))
+    }
+
+    async fn get_config_overrides(
+        &self,
+        _: Request<()>,
+    ) -> Result<Response<ConfigOverrides>, Status> {
+        Err(Status::unimplemented("config overrides"))
+    }
+
+    async fn update_config_overrides(
+        &self,
+        _: Request<UpdateConfigOverridesRequest>,
+    ) -> Result<Response<ConfigOverrides>, Status> {
+        Err(Status::unimplemented("config overrides"))
+    }
+
+    async fn clear_config_overrides(&self, _: Request<()>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("config overrides"))
     }
 }
 
