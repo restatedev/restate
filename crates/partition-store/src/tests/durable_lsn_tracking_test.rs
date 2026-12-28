@@ -25,6 +25,7 @@ use restate_types::{
 };
 
 use crate::PartitionStoreManager;
+use crate::tests::wait_for_durable_lsn;
 
 const PARTITION: Partition = Partition::new(
     PartitionId::MIN,
@@ -32,16 +33,16 @@ const PARTITION: Partition = Partition::new(
 );
 
 #[restate_core::test]
-async fn track_latest_applied_lsn_single_db() -> googletest::Result<()> {
+async fn track_latest_applied_lsn_single_db() -> anyhow::Result<()> {
     track_latest_applied_lsn(false).await
 }
 
 #[restate_core::test]
-async fn track_latest_applied_lsn_multi_db() -> googletest::Result<()> {
+async fn track_latest_applied_lsn_multi_db() -> anyhow::Result<()> {
     track_latest_applied_lsn(true).await
 }
 
-async fn track_latest_applied_lsn(multi_db: bool) -> googletest::Result<()> {
+async fn track_latest_applied_lsn(multi_db: bool) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .pretty()
@@ -57,7 +58,7 @@ async fn track_latest_applied_lsn(multi_db: bool) -> googletest::Result<()> {
 
     let mut partition_store = partition_store_manager.open(&PARTITION, None).await?;
 
-    let watch_durable_lsn = partition_store.get_durable_lsn().await?;
+    let mut watch_durable_lsn = partition_store.get_durable_lsn().await?;
 
     let mut txn = partition_store.transaction();
     txn.put_applied_lsn(Lsn::new(100)).unwrap();
@@ -72,7 +73,7 @@ async fn track_latest_applied_lsn(multi_db: bool) -> googletest::Result<()> {
 
     partition_store.partition_db().flush_memtables(true).await?;
 
-    assert_eq!(Lsn::new(100), *watch_durable_lsn.borrow());
+    wait_for_durable_lsn(&mut watch_durable_lsn, Lsn::new(100)).await?;
     assert_eq!(
         Lsn::new(100),
         *partition_store.get_durable_lsn().await?.borrow()
@@ -93,7 +94,7 @@ async fn track_latest_applied_lsn(multi_db: bool) -> googletest::Result<()> {
     // The old watch stays reset after the database reopens.
     assert_eq!(Lsn::INVALID, *watch_durable_lsn.borrow());
     // The new watch recovers the durable position from storage.
-    let watch_durable_lsn = partition_store.get_durable_lsn().await?;
+    let mut watch_durable_lsn = partition_store.get_durable_lsn().await?;
     assert_eq!(Lsn::new(100), *watch_durable_lsn.borrow());
 
     partition_store.partition_db().flush_memtables(true).await?;
@@ -115,7 +116,7 @@ async fn track_latest_applied_lsn(multi_db: bool) -> googletest::Result<()> {
     }
 
     partition_store.partition_db().flush_memtables(true).await?;
-    assert_eq!(Lsn::new(200), *watch_durable_lsn.borrow());
+    wait_for_durable_lsn(&mut watch_durable_lsn, Lsn::new(200)).await?;
 
     Ok(())
 }

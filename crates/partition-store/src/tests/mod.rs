@@ -12,10 +12,13 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::Context as _;
 use futures::Stream;
 use restate_core::TestCoreEnv;
 use restate_types::partitions::Partition;
+use tokio::sync::watch;
 use tokio_stream::StreamExt;
 
 use crate::{PartitionStore, PartitionStoreManager};
@@ -25,6 +28,7 @@ use restate_types::identifiers::{
     InvocationId, PartitionId, PartitionKey, PartitionProcessorRpcRequestId, ServiceId,
 };
 use restate_types::invocation::{InvocationTarget, ServiceInvocation, Source};
+use restate_types::logs::Lsn;
 use restate_types::sharding::KeyRange;
 use restate_types::state_mut::ExternalStateMutation;
 
@@ -76,6 +80,25 @@ async fn storage_test_environment_with_manager(
         .expect("DB storage creation succeeds");
 
     (manager, store)
+}
+
+/// Waits until `durable_lsn` announces `expected`.
+///
+/// Use this instead of asserting on the watch after a flush or a snapshot export: either can
+/// return before RocksDB's completion listener publishes the LSN. An assertion that loses this
+/// race also hangs the test, because it holds the watch's read lock while the panic hook exits
+/// the process, which waits for the listener.
+pub(crate) async fn wait_for_durable_lsn(
+    durable_lsn: &mut watch::Receiver<Lsn>,
+    expected: Lsn,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        durable_lsn.wait_for(|lsn| *lsn == expected),
+    )
+    .await
+    .with_context(|| format!("waiting for durable LSN {expected}"))??;
+    Ok(())
 }
 
 #[restate_core::test]
