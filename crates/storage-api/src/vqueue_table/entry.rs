@@ -313,6 +313,15 @@ impl<'a> EntryMetadataRef<'a> {
             Some(EntryDeploymentRef::Affinity(_)) | None => None,
         }
     }
+
+    /// The deployment the entry has an affinity to, if any, until it is pinned.
+    #[inline]
+    pub fn affinity_deployment(&self) -> Option<&'a str> {
+        match self.deployment {
+            Some(EntryDeploymentRef::Affinity(id)) => Some(id),
+            Some(EntryDeploymentRef::Pinned(_)) | None => None,
+        }
+    }
 }
 
 impl<'a> From<&'a EntryMetadata> for EntryMetadataRef<'a> {
@@ -348,6 +357,15 @@ impl EntryMetadata {
         match &self.deployment {
             Some(EntryDeployment::Pinned(id)) => Some(id),
             Some(EntryDeployment::Affinity(_)) | None => None,
+        }
+    }
+
+    /// The deployment the entry has an affinity to, if any, until it is pinned.
+    #[inline]
+    pub fn affinity_deployment(&self) -> Option<&str> {
+        match &self.deployment {
+            Some(EntryDeployment::Affinity(id)) => Some(id),
+            Some(EntryDeployment::Pinned(_)) | None => None,
         }
     }
 

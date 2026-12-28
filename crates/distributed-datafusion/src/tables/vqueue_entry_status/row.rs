@@ -343,6 +343,12 @@ pub(crate) fn append_entry_row(
         row.fmt_deployment(deployment);
     }
 
+    if row.is_affinity_deployment_defined()
+        && let Some(deployment) = metadata.affinity_deployment()
+    {
+        row.fmt_affinity_deployment(deployment);
+    }
+
     if row.is_needed_memory_defined()
         && let Some(needed_memory) = metadata.needed_memory
     {

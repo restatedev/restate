@@ -19,6 +19,7 @@ CREATE VIEW restate.public.sys_vqueues AS SELECT
     es.latest_attempt_at,
     es.first_runnable_at,
     es.deployment,
+    es.affinity_deployment,
     es.canonical_id,
     es.target_service_name,
     es.target_handler_name,
