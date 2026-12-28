@@ -157,3 +157,35 @@ fn top_level_enum_code_with_variant_specific_code() {
         r"[E0002] specific error code. Ask on the street about E0002"
     );
 }
+
+#[derive(Error, CodedError, Debug)]
+enum WrappedBoxedError {
+    #[error("{0}")]
+    Wrapped(
+        #[source]
+        #[code]
+        BoxedCodedError,
+    ),
+}
+
+#[test]
+fn boxed_coded_error_display_is_undecorated() {
+    let boxed = OtherError {}.into_boxed();
+
+    assert_eq!(format!("{boxed}"), "some error from partition");
+    assert_eq!(
+        format!("{}", boxed.decorate()),
+        "[E0002] some error from partition. Ask on the street about E0002"
+    );
+    assert_eq!(
+        format!("{:#}", boxed.decorate()),
+        "[E0002] some error from partition\n\nlong description 2\n\nAsk on the street about E0002"
+    );
+
+    let wrapped = WrappedBoxedError::Wrapped(boxed);
+    assert_eq!(format!("{wrapped}"), "some error from partition");
+    assert_eq!(
+        format!("{}", wrapped.decorate()),
+        "[E0002] some error from partition. Ask on the street about E0002"
+    );
+}

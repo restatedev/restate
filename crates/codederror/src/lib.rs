@@ -318,26 +318,7 @@ impl CodedError for BoxedCodedError {
 
 impl Display for BoxedCodedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(code) = self.code() {
-            write!(f, "[{}] ", code.code)?;
-        }
-        write!(f, "{}", self.inner)?;
-        if f.alternate()
-            && let Some(description) = self.code().and_then(|c| c.description)
-        {
-            write!(f, "\n\n{description}")?;
-        }
-
-        if let Some(help) = self.code().and_then(|c| c.help) {
-            if f.alternate() {
-                // Add new lines after description
-                write!(f, "\n\n{help}")?;
-            } else {
-                write!(f, ". {help}")?;
-            }
-        }
-
-        Ok(())
+        Display::fmt(&self.inner, f)
     }
 }
 
