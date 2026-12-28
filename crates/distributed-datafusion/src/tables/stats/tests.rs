@@ -573,4 +573,55 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
         )
         .await;
     }
+
+    // An entry that isn't pinned yet counts as affinity under the deployment it asked
+    // for, and once pinned only as pinned.
+    let key = EntryKey::new(false, now, 3, EntryId::new(EntryKind::Invocation, [3; 16]));
+    let waiting = EntryMetadata {
+        deployment: metadata
+            .pinned_deployment()
+            .map(|id| EntryDeployment::Affinity(id.into())),
+        ..Default::default()
+    };
+    let before = EntryStateRef {
+        stage: Stage::Inbox,
+        status: Status::New,
+        entry_key: &key,
+        metadata: &waiting,
+        stats: &stats,
+    };
+    let by_assignment = "SELECT assignment, SUM(num_entries) FROM sys_deployment_stats WHERE stage IN ('inbox', 'paused') GROUP BY assignment";
+    let mut tx = stores[0].transaction();
+    tx.create_vqueue_entry_status(&context, before);
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_rows(
+        session,
+        by_assignment,
+        &[&["affinity", "1"], &["pinned", "2"]],
+    )
+    .await;
+    assert_rows(
+        session,
+        "SELECT stage, num_entries FROM sys_deployment_stats WHERE assignment = 'affinity'",
+        &[&["inbox", "1"]],
+    )
+    .await;
+    let mut tx = stores[0].transaction();
+    let header = tx
+        .get_vqueue_entry_status(&before.base_entry_id(&context))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.update_vqueue_entry_status(
+        &context,
+        StoredEntryRef::from_header(&header),
+        EntryStateRef {
+            metadata: &metadata,
+            ..before
+        },
+    );
+    tx.commit().await.unwrap();
+    drop(tx);
+    assert_rows(session, by_assignment, &[&["pinned", "3"]]).await;
 }

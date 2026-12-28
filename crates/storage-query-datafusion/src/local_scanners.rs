@@ -68,7 +68,7 @@ pub fn register_partition_scanners(
 ) {
     macro_rules! register_statistics {
         ($($table:ty),+ $(,)?) => { $(
-            remote_scanner_manager.register_partition_scanner::<$table>(Arc::new(
+            remote_scanner_manager.register_partition_scanner::<<$table as StatTable>::Source>(Arc::new(
                 <$table>::create_local_scanner(
                     Arc::clone(&partition_store_manager),
                     io_executor.clone(),

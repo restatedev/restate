@@ -123,11 +123,18 @@ impl Fixture {
             core.metadata.clone(),
         );
         register_partition_scanners(manager.clone(), env.io_executor().clone(), &coordinator);
+        // A v1.8.2 coordinator asks for the table's name. It must find nothing, since it
+        // would add the affinity entries to the pinned ones.
+        assert!(
+            coordinator
+                .local_partition_scanner("sys_deployment_stats")
+                .is_none()
+        );
         let worker = RemoteScannerManager::local_only(core.metadata.clone());
         worker.register_partition_scanner::<SysServiceStatsTable>(Arc::new(
             SysServiceStatsTable::create_local_scanner(manager.clone(), env.io_executor().clone()),
         ));
-        worker.register_partition_scanner::<SysDeploymentStatsTable>(Arc::new(
+        worker.register_partition_scanner::<DeploymentStatsSource>(Arc::new(
             SysDeploymentStatsTable::create_local_scanner(
                 manager.clone(),
                 env.io_executor().clone(),
@@ -440,11 +447,12 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
         ]).await;
     assert_rows(
         session.as_ref(),
-        "SELECT * FROM sys_deployment_stats ORDER BY deployment_id, service_name, stage, status",
+        "SELECT * FROM sys_deployment_stats ORDER BY deployment_id, service_name, assignment, stage, status",
         &[
             &[
                 s("dp_one"),
                 s("counter"),
+                s("pinned"),
                 s("finished"),
                 s("succeeded"),
                 s("1"),
@@ -452,11 +460,12 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
             &[
                 s("dp_one"),
                 s("counter"),
+                s("pinned"),
                 s("running"),
                 s("running"),
                 s("5"),
             ],
-            &[s("dp_two"), s("other"), s("running"), s("running"), s("4")],
+            &[s("dp_two"), s("other"), s("pinned"), s("running"), s("running"), s("4")],
         ],
     )
     .await;

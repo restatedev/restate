@@ -21,8 +21,10 @@
 //! entries remain counted until deletion. Timestamps and attempt counters do not
 //! affect these gauges.
 
-use restate_storage_api::vqueue_table::{EntryContext, EntryStateRef};
-use restate_types::vqueues::EntryKind;
+use restate_storage_api::vqueue_table::{
+    EntryContext, EntryDeployment, EntryMetadata, EntryStateRef,
+};
+use restate_types::vqueues::{DeploymentAssignment, EntryKind};
 
 use crate::PartitionStoreTransaction;
 use crate::registry::{Family, IndexDefinition, IndexKind};
@@ -42,7 +44,7 @@ pub(crate) static SERVICE_STATS: IndexDefinition = IndexDefinition {
     can_fill: true,
 };
 
-/// Counts by pinned deployment and service.
+/// Counts by deployment and service, pinned and affinity entries apart.
 pub(crate) static DEPLOYMENT_STATS: IndexDefinition = IndexDefinition {
     name: DeploymentStats::DEFINITION,
     introduced: DeploymentStats::INTRODUCED,
@@ -166,11 +168,16 @@ fn apply_scope_stats(
     );
 }
 
-/// The deployment an entry is pinned to, with its bucket. Unpinned entries do
-/// not contribute.
-fn pinned<'a>(entry: &EntryStateRef<'a>) -> Option<(&'a str, StageStatus)> {
-    let metadata: &'a _ = entry.metadata;
-    metadata.pinned_deployment().map(|id| (id, bucket(entry)))
+/// The deployment an entry counts under, and why.
+fn deployment<'a>(entry: &EntryStateRef<'a>) -> Option<(&'a str, DeploymentAssignment)> {
+    let metadata: &'a EntryMetadata = entry.metadata;
+    metadata
+        .deployment
+        .as_ref()
+        .map(|deployment| match deployment {
+            EntryDeployment::Pinned(id) => (id.as_str(), DeploymentAssignment::Pinned),
+            EntryDeployment::Affinity(id) => (id.as_str(), DeploymentAssignment::Affinity),
+        })
 }
 
 fn apply_deployment_stats(
@@ -182,28 +189,30 @@ fn apply_deployment_stats(
 ) {
     let service = context.target.service();
     let mut stats = storage.aggregated_stats(id);
-    match (before.and_then(pinned), after.and_then(pinned)) {
-        (Some((old, old_stage)), Some((new, new_stage))) if old == new => {
+    let old = before.and_then(deployment);
+    let new = after.and_then(deployment);
+    if old == new {
+        if let Some((deployment, assignment)) = new {
             update_stage_status::<DeploymentStats, _>(
                 &mut stats,
-                DeploymentStatsKey::borrowed(old, service),
-                Some(old_stage),
-                Some(new_stage),
+                DeploymentStatsKey::borrowed(deployment, service, assignment),
+                before.map(bucket),
+                after.map(bucket),
             );
         }
-        (old, new) => {
-            if let Some((deployment, stage)) = old {
-                stats.decrement_stage_status::<DeploymentStats, _>(
-                    DeploymentStatsKey::borrowed(deployment, service),
-                    stage,
-                );
-            }
-            if let Some((deployment, stage)) = new {
-                stats.increment_stage_status::<DeploymentStats, _>(
-                    DeploymentStatsKey::borrowed(deployment, service),
-                    stage,
-                );
-            }
+        return;
+    }
+    for (key, before, after) in [
+        (old, before.map(bucket), None),
+        (new, None, after.map(bucket)),
+    ] {
+        if let Some((deployment, assignment)) = key {
+            update_stage_status::<DeploymentStats, _>(
+                &mut stats,
+                DeploymentStatsKey::borrowed(deployment, service, assignment),
+                before,
+                after,
+            );
         }
     }
 }
@@ -242,6 +251,7 @@ mod tests {
     };
     use restate_types::partition_table::Partition;
     use restate_types::sharding::{KeyRange, PartitionId};
+    use restate_types::vqueues::DeploymentAssignment::{Affinity, Pinned};
     use restate_types::vqueues::{EntryId, EntryKind, EntryTargetRef, HandlerRef, VQueueId};
     use restate_util_string::{ReString, RestrictedValue};
 
@@ -339,8 +349,9 @@ mod tests {
             Some("increment"),
             EntryKind::Invocation,
         );
-        let deployment_a = DeploymentStatsKey::borrowed("dp_a", "counter");
-        let deployment_b = DeploymentStatsKey::borrowed("dp_b", "counter");
+        let deployment_a = DeploymentStatsKey::borrowed("dp_a", "counter", Pinned);
+        let deployment_b = DeploymentStatsKey::borrowed("dp_b", "counter", Pinned);
+        let affinity_a = DeploymentStatsKey::borrowed("dp_a", "counter", Affinity);
 
         crate::stats::aggregated::complete_gauges(&mut store).await;
 
@@ -354,8 +365,11 @@ mod tests {
         assert!(read::<VirtualObjectStats>(&tx, &object_key).is_empty());
         assert!(read::<ScopeStats>(&tx, &scope_key).is_empty());
         assert!(
-            read::<DeploymentStats>(&tx, DeploymentStatsKey::borrowed("dp_initial", "counter"))
-                .is_empty()
+            read::<DeploymentStats>(
+                &tx,
+                DeploymentStatsKey::borrowed("dp_initial", "counter", Pinned)
+            )
+            .is_empty()
         );
         tx.create_vqueue_entry_status(&context, initial);
         assert_eq!(
@@ -392,9 +406,12 @@ mod tests {
         let header = tx.get_vqueue_entry_status(&id).await.unwrap().unwrap();
         tx.update_vqueue_entry_status(&context, StoredEntryRef::from_header(&header), started);
         assert_eq!(
-            read::<DeploymentStats>(&tx, DeploymentStatsKey::borrowed("dp_initial", "counter"))
-                .iter()
-                .collect::<Vec<_>>(),
+            read::<DeploymentStats>(
+                &tx,
+                DeploymentStatsKey::borrowed("dp_initial", "counter", Pinned)
+            )
+            .iter()
+            .collect::<Vec<_>>(),
             [(StageStatus::new(Stage::Inbox, Status::Started), 1)]
         );
         assert_eq!(
@@ -412,6 +429,8 @@ mod tests {
 
         let mut current = started;
         // Unpin, assign, repin, and remove a deployment without changing stage/status.
+        // Then pin an entry with an affinity elsewhere, and to its affinity deployment:
+        // it always counts once, and never as affinity while pinned.
         let unpinned = EntryMetadata::default();
         let metadata_a = EntryMetadata {
             deployment: Some(EntryDeployment::Pinned("dp_a".into())),
@@ -421,11 +440,20 @@ mod tests {
             deployment: Some(EntryDeployment::Pinned("dp_b".into())),
             ..metadata.clone()
         };
-        for (next_metadata, expected_a, expected_b) in [
-            (&unpinned, 0, 0),
-            (&metadata_a, 1, 0),
-            (&metadata_b, 0, 1),
-            (&unpinned, 0, 0),
+        let affine = EntryMetadata {
+            deployment: Some(EntryDeployment::Affinity("dp_a".into())),
+            ..EntryMetadata::default()
+        };
+        for (next_metadata, expected_a, expected_b, expected_affinity) in [
+            (&unpinned, 0, 0, 0),
+            (&metadata_a, 1, 0, 0),
+            (&metadata_b, 0, 1, 0),
+            (&unpinned, 0, 0, 0),
+            (&affine, 0, 0, 1),
+            (&metadata_b, 0, 1, 0),
+            (&affine, 0, 0, 1),
+            (&metadata_a, 1, 0, 0),
+            (&unpinned, 0, 0, 0),
         ] {
             let next = EntryStateRef {
                 metadata: next_metadata,
@@ -447,9 +475,19 @@ mod tests {
                     .sum::<u64>(),
                 expected_b
             );
+            assert_eq!(
+                read::<DeploymentStats>(&tx, &affinity_a)
+                    .iter()
+                    .map(|(_, count)| count)
+                    .sum::<u64>(),
+                expected_affinity
+            );
             assert!(
-                read::<DeploymentStats>(&tx, DeploymentStatsKey::borrowed("dp_initial", "counter"))
-                    .is_empty()
+                read::<DeploymentStats>(
+                    &tx,
+                    DeploymentStatsKey::borrowed("dp_initial", "counter", Pinned)
+                )
+                .is_empty()
             );
             for counts in [
                 read::<ServiceStats>(&tx, &service_key),

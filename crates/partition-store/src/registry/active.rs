@@ -397,9 +397,13 @@ mod tests {
         );
         let binary = SemanticRestateVersion::current();
         for definition in INDEX_DEFINITIONS {
+            let expected = match definition.name {
+                DeploymentStats::DEFINITION => "1.8.3",
+                _ => "1.8.2",
+            };
             assert_eq!(
                 definition.introduced.to_string(),
-                "1.8.2",
+                expected,
                 "{}",
                 definition.name
             );

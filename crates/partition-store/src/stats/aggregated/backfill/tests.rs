@@ -132,8 +132,13 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
                 _ => (Stage::Paused, Status::Started),
             };
             let entry_metadata = EntryMetadata {
-                deployment: (i % 3 != 0)
-                    .then(|| EntryDeployment::Pinned(format!("dp_{}", i % 5).into())),
+                deployment: if i % 3 != 0 {
+                    Some(EntryDeployment::Pinned(format!("dp_{}", i % 5).into()))
+                } else if i % 2 == 0 {
+                    Some(EntryDeployment::Affinity("dp_affinity".into()))
+                } else {
+                    None
+                },
                 ..EntryMetadata::default()
             };
             let stats = EntryStatistics::new(
@@ -243,7 +248,7 @@ fn ids(store: &PartitionStore) -> Vec<(u32, IndexStatus)> {
         .unwrap_or_default();
     [
         "service_stats/1",
-        "deployment_stats/1",
+        "deployment_stats/2",
         "virtual_object_stats/1",
         "scope_stats/2",
     ]
@@ -332,7 +337,7 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     // to backfill and were Complete at once.
     assert_eq!(
         totals(&reference).await,
-        Some([147, 96, 75, 98]),
+        Some([147, 120, 75, 98]),
         "gauges_of_an_empty_partition_are_complete_at_once"
     );
 
@@ -347,14 +352,14 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     }
     let expected = read_all(&reference);
     assert_eq!(read_all(&store), expected, "backfill_matches_maintenance");
-    // Per partition key: 48 invocations and one mutation, 32 pinned invocations,
-    // and 24 virtual-object invocations and one mutation (workflows excluded);
+    // Per partition key: 48 invocations and one mutation, 32 pinned invocations and
+    // 8 with an affinity, and 24 virtual-object invocations and one mutation (workflows excluded);
     // the scoped entries of two partition keys.
-    assert_eq!(totals(&store).await, Some([147, 96, 75, 98]));
-    assert_eq!(totals(&reference).await, Some([147, 96, 75, 98]));
+    assert_eq!(totals(&store).await, Some([147, 120, 75, 98]));
+    assert_eq!(totals(&reference).await, Some([147, 120, 75, 98]));
 
     // Live changes apply to the completed counts. The last entry is an unpinned
-    // service invocation.
+    // service invocation with an affinity.
     for store in [&mut store, &mut reference] {
         let mut tx = store.transaction();
         let header = tx
@@ -375,7 +380,7 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
         tx.commit().await.unwrap();
     }
     assert_eq!(read_all(&store), read_all(&reference));
-    assert_eq!(totals(&store).await, Some([146, 96, 75, 97]));
+    assert_eq!(totals(&store).await, Some([146, 119, 75, 97]));
 
     // Reopening keeps the Complete gauges.
     let completed = ids(&store);
@@ -421,5 +426,5 @@ async fn backfilled_gauges_match_live_maintenance_and_rebuild_after_reset() {
     );
     assert_ne!(rebuilt, ids(&reference));
     assert_eq!(read_all(&store), read_all(&reference));
-    assert_eq!(totals(&store).await, Some([146, 96, 75, 97]));
+    assert_eq!(totals(&store).await, Some([146, 119, 75, 97]));
 }

@@ -28,7 +28,7 @@ use restate_clock::{RoughTimestamp, UniqueTimestamp};
 use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::{Stage, Status};
 use restate_types::identifiers::{CanonicalEntryId, InvocationUuid, ResourceId};
-use restate_types::vqueues::{EntryId, EntryKind, Seq, VQueueId};
+use restate_types::vqueues::{DeploymentAssignment, EntryId, EntryKind, Seq, VQueueId};
 
 use super::fields::U64Codec;
 use super::{FieldCodec, OrderedFieldCodec};
@@ -322,6 +322,51 @@ impl FieldCodec for EntryKindCodec {
         match encoded[0] {
             10 => Ok(EntryKind::Invocation),
             20 => Ok(EntryKind::StateMutation),
+            _ => Err(StorageError::DataIntegrityError),
+        }
+    }
+
+    fn take_encoded<'a>(source: &mut &'a [u8]) -> crate::Result<Self::Encoded<'a>> {
+        let Some((encoded, remaining)) = source.split_first_chunk() else {
+            return Err(StorageError::DataIntegrityError);
+        };
+        *source = remaining;
+        Ok(encoded)
+    }
+}
+
+/// Stable one-byte codes in name order, with gaps for future variants. Existing codes
+/// must not change.
+pub enum DeploymentAssignmentCodec {}
+
+impl OrderedFieldCodec for DeploymentAssignmentCodec {
+    const DESCENDING: bool = false;
+}
+
+impl FieldCodec for DeploymentAssignmentCodec {
+    type Value = DeploymentAssignment;
+    type Ref<'a> = &'a DeploymentAssignment;
+    type Encoded<'a> = &'a [u8; 1];
+
+    fn borrow(value: &DeploymentAssignment) -> &DeploymentAssignment {
+        value
+    }
+
+    fn encode_ref<B: BufMut>(value: &DeploymentAssignment, target: &mut B) {
+        target.put_u8(match value {
+            DeploymentAssignment::Affinity => 10,
+            DeploymentAssignment::Pinned => 20,
+        });
+    }
+
+    fn serialized_length_ref(_: &DeploymentAssignment) -> usize {
+        size_of::<u8>()
+    }
+
+    fn decode_encoded(encoded: Self::Encoded<'_>) -> crate::Result<DeploymentAssignment> {
+        match encoded[0] {
+            10 => Ok(DeploymentAssignment::Affinity),
+            20 => Ok(DeploymentAssignment::Pinned),
             _ => Err(StorageError::DataIntegrityError),
         }
     }
