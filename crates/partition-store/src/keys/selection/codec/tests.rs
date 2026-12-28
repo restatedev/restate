@@ -71,6 +71,11 @@ fn native_enum_predicates_preserve_membership_across_physical_orders_and_nulls()
         .collect();
     check_enum::<StageRankCodec>(&stages, Stage::VARIANTS, Stage::as_str);
     check_enum::<StatusCodec>(Status::VARIANTS, Status::VARIANTS, Status::as_str);
+    check_enum::<DeploymentAssignmentCodec>(
+        &DeploymentAssignment::VALUES,
+        &DeploymentAssignment::VALUES,
+        DeploymentAssignment::as_str,
+    );
 }
 
 fn check_enum<C>(variants: &[C::Value], literals: &[C::Value], name: fn(C::Value) -> &'static str)

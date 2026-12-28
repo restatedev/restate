@@ -28,7 +28,7 @@ use restate_storage_api::vqueue_table::{
 };
 use restate_types::config::Configuration;
 use restate_types::identifiers::DeploymentId;
-use restate_types::vqueues::{EntryTargetRef, HandlerRef, VQueueId};
+use restate_types::vqueues::{DeploymentAssignment, EntryTargetRef, HandlerRef, VQueueId};
 
 use crate::UserTables;
 use crate::tables::stats::deployment_stats::schema::{
@@ -160,7 +160,7 @@ fn full_keys(
     );
     DeploymentStats::encode_key(
         deployment_stats,
-        DeploymentStatsKey::borrowed(deployment, service),
+        DeploymentStatsKey::borrowed(deployment, service, DeploymentAssignment::Pinned),
         &mut keys[1],
     );
     VirtualObjectStats::encode_key(
@@ -313,22 +313,25 @@ async fn workers_without_ready_admission_reject_statistics_work() {
     let mut config = Configuration::default();
     config.common.experimental.set_indexes(true);
     Configuration::set(config);
-    for (source, table) in [
+    for (source, table, version) in [
         (
             ServiceStatsSource::identity(),
             SysServiceStatsTable::identity(),
+            "v2",
         ),
         (
             DeploymentStatsSource::identity(),
             SysDeploymentStatsTable::identity(),
+            "v3",
         ),
         (
             VirtualObjectStatsSource::identity(),
             SysVirtualObjectStatsTable::identity(),
+            "v2",
         ),
     ] {
         // Workers that predate the registry serve the table under its own name.
-        assert_eq!(source, format!("{table}.v2"));
+        assert_eq!(source, format!("{table}.{version}"));
     }
     let remote = GenerationalNodeId::new(2, 1);
     let old_worker = Arc::new(Mutex::new(None));

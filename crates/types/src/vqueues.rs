@@ -13,6 +13,7 @@
 //! See the [identifier module](crate::identifiers) for the relationship between
 //! [`EntryId`], [`BaseEntryId`](crate::identifiers::BaseEntryId), and [`CanonicalEntryId`].
 
+mod deployment_assignment;
 mod effective_status;
 mod entry_id;
 mod entry_target;
@@ -22,6 +23,7 @@ mod status;
 mod vqueue_id;
 
 pub use crate::identifiers::CanonicalEntryId;
+pub use deployment_assignment::DeploymentAssignment;
 pub use effective_status::EffectiveStatus;
 pub use entry_id::{EntryId, EntryIdDisplay, EntryKind};
 pub use entry_target::{EntryTargetExt, EntryTargetRef, HandlerRef};

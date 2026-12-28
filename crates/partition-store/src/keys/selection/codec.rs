@@ -29,7 +29,7 @@ use restate_storage_api::StorageError;
 use restate_storage_api::vqueue_table::{Stage, Status};
 use restate_storage_query_api::selection::ValuePredicate;
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId, InvocationId};
-use restate_types::vqueues::{EntryKind, VQueueId};
+use restate_types::vqueues::{DeploymentAssignment, EntryKind, VQueueId};
 use restate_util_string::ReString;
 
 use crate::keys::codecs::*;
@@ -435,6 +435,26 @@ impl FieldPredicateCodec for StageRankCodec {
             Stage::VARIANTS.iter().copied().filter(move |stage| {
                 *stage != Stage::Unknown && stage.as_str().starts_with(prefix)
             }),
+        )
+    }
+}
+
+impl FieldPredicateCodec for DeploymentAssignmentCodec {
+    type Literal = DeploymentAssignment;
+
+    fn finite_domain() -> Option<impl Iterator<Item = (Self::Literal, Self::Value)>> {
+        Some(
+            DeploymentAssignment::VALUES
+                .into_iter()
+                .map(|value| (value, value)),
+        )
+    }
+
+    fn prefix_values(prefix: &str) -> Option<impl Iterator<Item = Self::Value>> {
+        Some(
+            DeploymentAssignment::VALUES
+                .into_iter()
+                .filter(move |value| value.as_str().starts_with(prefix)),
         )
     }
 }

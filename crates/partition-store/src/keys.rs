@@ -190,10 +190,10 @@ pub mod codecs {
     pub use super::fields::{ServiceNameCodec, StringCodec, U8Codec, U32Codec, U64Codec};
     pub use super::legacy_codec::{DelimitedBytesCodec, LockNameCodec, OptionalScopeCodec};
     pub use super::ordered_key_codec::{
-        CanonicalEntryIdCodec, EntryIdCodec, EntryKindCodec, InvocationUuidCodec,
-        RestateEpochMillisCodec, ReverseBoolCodec, ReverseRoughTimestampCodec, ReverseU64Codec,
-        ReverseUniqueTimestampCodec, RoughTimestampCodec, SeqCodec, StageRankCodec, StatusCodec,
-        VQueueIdCodec, VQueueIdSuffixCodec,
+        CanonicalEntryIdCodec, DeploymentAssignmentCodec, EntryIdCodec, EntryKindCodec,
+        InvocationUuidCodec, RestateEpochMillisCodec, ReverseBoolCodec, ReverseRoughTimestampCodec,
+        ReverseU64Codec, ReverseUniqueTimestampCodec, RoughTimestampCodec, SeqCodec,
+        StageRankCodec, StatusCodec, VQueueIdCodec, VQueueIdSuffixCodec,
     };
 }
 

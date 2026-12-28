@@ -47,7 +47,7 @@ use restate_storage_query_api::test_util::datafusion::prelude::SessionContext;
 use restate_storage_query_api::{AsyncRowSink, LogicalSchema, RowSink, SchemaBinding, Table};
 use restate_types::partitions::Partition;
 use restate_types::sharding::{KeyRange, PartitionId};
-use restate_types::vqueues::{EffectiveStatus, EntryKind};
+use restate_types::vqueues::{DeploymentAssignment, EffectiveStatus, EntryKind};
 use restate_util_string::ReString;
 
 use crate::keys::header::IndexScope;
@@ -197,6 +197,12 @@ async fn deployment_and_object_schemas_expand_buckets_before_sql_residuals() {
     for (deployment, service, scope, handler, key, partition_key, stage, status, count) in fixtures
     {
         let bucket = StageStatus::new(stage, status);
+        // The entry waiting in the inbox isn't pinned yet.
+        let assignment = if stage == Stage::Inbox {
+            DeploymentAssignment::Affinity
+        } else {
+            DeploymentAssignment::Pinned
+        };
         let kind = if handler.is_some() {
             EntryKind::Invocation
         } else {
@@ -205,7 +211,7 @@ async fn deployment_and_object_schemas_expand_buckets_before_sql_residuals() {
         for _ in 0..count {
             AggregatedStatsMut::new(&mut transaction, deployment_id)
                 .increment_stage_status::<DeploymentStatsTable, _>(
-                    DeploymentStatsKey::borrowed(deployment, service),
+                    DeploymentStatsKey::borrowed(deployment, service, assignment),
                     bucket,
                 );
             AggregatedStatsMut::new(&mut transaction, object_id)
@@ -224,6 +230,7 @@ async fn deployment_and_object_schemas_expand_buckets_before_sql_residuals() {
         deployments.append(&DeploymentStatsRow {
             deployment_id: deployment.into(),
             service_name: service.into(),
+            assignment,
             stage,
             status: EffectiveStatus::new(stage, status),
             num_entries: count,
@@ -252,6 +259,9 @@ async fn deployment_and_object_schemas_expand_buckets_before_sql_residuals() {
         ("WHERE deployment_id LIKE 'dp_%' AND stage = 'running'",              1),
         // The `Unknown` sentinels show as NULL and are no value to select by.
         ("WHERE stage = 'unknown' AND status = 'unknown'",                     0),
+        ("WHERE deployment_id = 'dp_a' AND assignment = 'affinity'",            1),
+        ("WHERE assignment <> 'affinity' ORDER BY num_entries",                 3),
+        ("WHERE assignment = 'invalid'",                                       0),
         ("WHERE deployment_id IS NULL",                                       0),
         ("WHERE stage = 'invalid' OR status = 'invalid'",                      0),
         ("WHERE stage <> 'inbox' ORDER BY num_entries DESC LIMIT 1",           1),

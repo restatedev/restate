@@ -19,7 +19,7 @@ use restate_storage_query_api::tables::stats::deployment_stats::{
 use restate_storage_query_api::{LogicalSchema, PreparedRead, RowSink, SchemaBinding, Table};
 use restate_types::vqueues::EffectiveStatus;
 
-use crate::keys::codecs::{ServiceNameCodec, StringCodec};
+use crate::keys::codecs::{DeploymentAssignmentCodec, ServiceNameCodec, StringCodec};
 use crate::stats::macros::define_aggregated_stat;
 use crate::{Result, break_on_err};
 
@@ -27,20 +27,26 @@ use super::StageStatusGauge;
 use super::binding::{self, GaugeRow};
 
 define_aggregated_stat!(
-    /// Key for current entry counts grouped by pinned deployment and service.
+    /// Key for current entry counts grouped by deployment, service, and assignment.
     ///
-    /// The payload orders `deployment_id -> service_name` within each physical
-    /// partition. Values combine handlers, scopes, and entry kinds into sparse
-    /// stage/status counters. Unpinned entries do not contribute; repinning moves
-    /// the contribution even when the entry's stage/status is unchanged.
+    /// The payload orders `deployment_id -> service_name -> assignment` within each
+    /// physical partition. Values combine handlers, scopes, and entry kinds into
+    /// sparse stage/status counters. An entry contributes once: as `pinned` under the
+    /// deployment it is pinned to, or, while unpinned, as `affinity` under the
+    /// deployment it has an affinity to. Entries with neither do not contribute.
+    /// Pinning and repinning move the contribution even when the entry's
+    /// stage/status is unchanged.
     table: DeploymentStats,
-    definition: "deployment_stats/1",
+    definition: "deployment_stats/2",
+    // v1.8.2 shipped `deployment_stats/1`. The version can't be newer than the
+    // binary's, so raise this one when the workspace version is next bumped.
     introduced: (1, 8, 2),
     schema: DeploymentStatsSchema,
     value: StageStatusGauge,
     key: DeploymentStatsKey(
         deployment_id: StringCodec => str,
         service_name: ServiceNameCodec => str,
+        assignment: DeploymentAssignmentCodec,
     ),
     orders: &[&[
         restate_storage_query_api::ordering::OrderTerm::Column("deployment_id"),
@@ -75,6 +81,7 @@ impl SchemaBinding for DeploymentStatsBinding {
                 DeploymentStatsRow {
                     deployment_id: key.deployment_id,
                     service_name: key.service_name.into(),
+                    assignment: key.assignment,
                     stage: Stage::Unknown,
                     status: EffectiveStatus::new(Stage::Unknown, Status::Unknown),
                     num_entries: 0,
@@ -113,6 +120,7 @@ impl SchemaBinding for DeploymentStatsBinding {
         let mut row = DeploymentStatsRow {
             deployment_id: key.deployment_id,
             service_name: key.service_name.into(),
+            assignment: key.assignment,
             stage: Stage::Unknown,
             status: EffectiveStatus::new(Stage::Unknown, Status::Unknown),
             num_entries: 0,
@@ -130,6 +138,7 @@ impl SchemaBinding for DeploymentStatsBinding {
 #[cfg(test)]
 mod tests {
     use restate_types::sharding::PartitionId;
+    use restate_types::vqueues::DeploymentAssignment;
 
     use crate::keys::header::IndexScope;
     use crate::stats::Stat;
@@ -145,12 +154,12 @@ mod tests {
         let mut key = Vec::new();
         DeploymentStats::encode_key(
             partition_id,
-            DeploymentStatsKey::borrowed("dp_1", "alpha"),
+            DeploymentStatsKey::borrowed("dp_1", "alpha", DeploymentAssignment::Pinned),
             &mut key,
         );
 
         let mut prefix = Vec::new();
-        for fields in 0..=2 {
+        for fields in 0..=3 {
             prefix.clear();
             let builder = DeploymentStatsKey::prefix(partition_id, &mut prefix);
             match fields {
@@ -158,8 +167,14 @@ mod tests {
                 1 => {
                     builder.deployment_id("dp_1");
                 }
-                _ => {
+                2 => {
                     builder.deployment_id("dp_1").service_name("alpha");
+                }
+                _ => {
+                    builder
+                        .deployment_id("dp_1")
+                        .service_name("alpha")
+                        .assignment(DeploymentAssignment::Pinned);
                 }
             }
             assert!(key.starts_with(&prefix));

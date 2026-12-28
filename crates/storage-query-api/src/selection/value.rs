@@ -12,7 +12,7 @@ use restate_storage_api::vqueue_table::{Stage, Status};
 use restate_types::blob::BlobId;
 use restate_types::identifiers::{BaseEntryId, CanonicalEntryId, InvocationId};
 use restate_types::time::MillisSinceEpoch;
-use restate_types::vqueues::{EffectiveStatus, EntryKind};
+use restate_types::vqueues::{DeploymentAssignment, EffectiveStatus, EntryKind};
 use restate_util_string::ReString;
 
 /// Borrowed logical literals understood by selection value types.
@@ -65,7 +65,7 @@ pub enum LiteralConversionError {
 /// | `bool` | `Bool` | Yes |
 /// | [`MillisSinceEpoch`] | Non-negative `TimestampMillis` | Yes |
 /// | [`EntryKind`] | `String`: `"invocation"` or `"state-mutation"` | No |
-/// | [`Stage`], [`Status`], [`EffectiveStatus`] | `String`, matched against the variant's SQL name | Finite sets via [`Self::finite_strings`] |
+/// | [`Stage`], [`Status`], [`EffectiveStatus`], [`DeploymentAssignment`] | `String`, matched against the variant's SQL name | Finite sets via [`Self::finite_strings`] |
 /// | [`BaseEntryId`] | `String`, parsed as a base entry ID | No |
 /// | [`BlobId`] | `String`, parsed as a blob ID | No |
 /// | [`CanonicalEntryId`] | `String`, parsed as a canonical entry ID | No |
@@ -221,6 +221,16 @@ impl SelectionValue for Status {
 }
 
 impl SelectionValue for EffectiveStatus {
+    fn finite_strings() -> Option<impl Iterator<Item = (&'static str, Self)>> {
+        Some(
+            Self::VALUES
+                .into_iter()
+                .map(|value| (value.as_str(), value)),
+        )
+    }
+}
+
+impl SelectionValue for DeploymentAssignment {
     fn finite_strings() -> Option<impl Iterator<Item = (&'static str, Self)>> {
         Some(
             Self::VALUES

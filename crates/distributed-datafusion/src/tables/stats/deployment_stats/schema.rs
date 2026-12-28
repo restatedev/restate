@@ -20,7 +20,9 @@ impl crate::QuerySource for DeploymentStatsSource {
     type Schema = DeploymentStats;
 
     fn identity() -> restate_util_string::ReString {
-        "sys_deployment_stats.v2".into()
+        // `.v3` since `deployment_stats/2` added `assignment`: a `.v2` worker lacks the
+        // column, and a `.v2` coordinator would add affinity entries to the pinned ones.
+        "sys_deployment_stats.v3".into()
     }
 }
 

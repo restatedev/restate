@@ -440,11 +440,12 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
         ]).await;
     assert_rows(
         session.as_ref(),
-        "SELECT * FROM sys_deployment_stats ORDER BY deployment_id, service_name, stage, status",
+        "SELECT * FROM sys_deployment_stats ORDER BY deployment_id, service_name, assignment, stage, status",
         &[
             &[
                 s("dp_one"),
                 s("counter"),
+                s("pinned"),
                 s("finished"),
                 s("succeeded"),
                 s("1"),
@@ -452,11 +453,12 @@ async fn statistics_have_shared_shapes_and_sum_before_count_filters_and_limits()
             &[
                 s("dp_one"),
                 s("counter"),
+                s("pinned"),
                 s("running"),
                 s("running"),
                 s("5"),
             ],
-            &[s("dp_two"), s("other"), s("running"), s("running"), s("4")],
+            &[s("dp_two"), s("other"), s("pinned"), s("running"), s("running"), s("4")],
         ],
     )
     .await;
