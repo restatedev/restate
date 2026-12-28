@@ -15,6 +15,7 @@ use codederror::CodedError;
 use restate_core::ShutdownError;
 use restate_rocksdb::RocksError;
 use restate_storage_api::StorageError;
+use restate_types::cluster_marker::ClusterValidationError;
 use restate_types::identifiers::PartitionId;
 
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +50,12 @@ pub enum BuildError {
     #[error("snapshot repository configuration error: {0:#}")]
     #[code(unknown)]
     Snapshots(anyhow::Error),
+    #[error("partition-store layout initialization failed: {0:#}")]
+    #[code(unknown)]
+    Layout(anyhow::Error),
+    #[error(transparent)]
+    #[code(unknown)]
+    ClusterMarker(#[from] ClusterValidationError),
     #[error(transparent)]
     #[code(unknown)]
     Other(#[from] rocksdb::Error),

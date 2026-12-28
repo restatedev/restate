@@ -33,9 +33,12 @@ use crate::{DbName, OpenMode};
 #[display("{}", db_spec.name)]
 #[debug("RocksDb({} at {}", db_spec.name, db_spec.path.display())]
 pub struct RocksAccess {
+    // Keep `db` first: fields drop in order, and the native database must close before
+    // the configurators in `db_spec` let go of what they hold, such as the partition
+    // store's directory lock.
+    db: RawRocksDb,
     db_spec: DbSpec,
     db_options: rocksdb::Options,
-    db: RawRocksDb,
     // Retain the selected resources through native database destruction, including
     // when the entire RocksAccess is moved to detached cleanup.
     db_env: DbEnv,

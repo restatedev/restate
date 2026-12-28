@@ -18,7 +18,8 @@ use crate::SemanticRestateVersion;
 use crate::config::node_filepath;
 use crate::nodes_config::ClusterFingerprint;
 
-const CLUSTER_MARKER_FILE_NAME: &str = ".cluster-marker";
+/// File name of the cluster marker in the node directory.
+pub const CLUSTER_MARKER_FILE_NAME: &str = ".cluster-marker";
 const TMP_CLUSTER_MARKER_FILE_NAME: &str = ".tmp-cluster-marker";
 
 /// Compatibility information for this version.
@@ -186,6 +187,23 @@ impl ClusterMarker {
 
     pub fn uses_multi_db_layout(&self) -> bool {
         self.use_multi_db_layout
+    }
+
+    /// Records `use_multi_db_layout` as the node's partition-store layout and saves the marker.
+    ///
+    /// This is the moment a layout conversion takes effect, so every new database must
+    /// already be on disk.
+    ///
+    /// # Errors
+    /// Fails if writing, renaming or syncing the marker fails. Stop startup then, and read
+    /// the marker again on the next start: the new marker may be in place even though
+    /// syncing its directory failed.
+    pub fn commit_partition_store_layout(
+        &mut self,
+        use_multi_db_layout: bool,
+    ) -> Result<(), ClusterValidationError> {
+        self.use_multi_db_layout = use_multi_db_layout;
+        write_new_cluster_marker(&node_filepath(CLUSTER_MARKER_FILE_NAME), self)
     }
 }
 

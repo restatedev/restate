@@ -41,10 +41,10 @@ use restate_metadata_server::{
     BoxedMetadataServer, MetadataServer, MetadataStoreClient, ReadModifyWriteError,
 };
 use restate_metadata_store::{ReadWriteError, WriteError, retry_on_retryable_error};
-use restate_partition_store::PartitionStoreManager;
+use restate_partition_store::{PartitionStoreLayout, PartitionStoreManager};
 use restate_service_client::initialize_gcp_federation_config;
 use restate_tracing_instrumentation::prometheus_metrics::Prometheus;
-use restate_types::cluster_marker::{ClusterMarker, ClusterValidationError};
+use restate_types::cluster_marker::ClusterValidationError;
 use restate_types::config::Configuration;
 use restate_types::errors::IntoMaybeRetryable;
 use restate_types::health::NodeStatus;
@@ -189,12 +189,19 @@ impl Node {
         let tc = TaskCenter::current();
         debug_assert!(is_set, "Global metadata was already set");
 
-        let marker = ClusterMarker::validate_or_create(
-            config.common.cluster_name(),
+        let layout = PartitionStoreLayout::prepare(
+            config.common.cluster_name().to_owned(),
             config.worker.use_multi_db_layout,
-        )?;
+        )
+        .await
+        .map_err(|error| match error {
+            restate_partition_store::BuildError::ClusterMarker(error) => {
+                BuildError::ClusterValidation(error)
+            }
+            error => BuildError::PartitionStoreManager(error),
+        })?;
 
-        let is_provisioned = marker.provisioned();
+        let is_provisioned = layout.marker().provisioned();
 
         // If MetadataServerKind::Local and Role::MetadataServer are configured,
         // we use an in-memory client, ignoring the rest of the client config.
@@ -323,8 +330,7 @@ impl Node {
 
         let bifrost = bifrost_svc.handle();
 
-        let partition_store_manager =
-            PartitionStoreManager::create(marker.uses_multi_db_layout()).await?;
+        let partition_store_manager = PartitionStoreManager::create_with_layout(layout).await?;
 
         let log_server = if config.has_role(Role::LogServer) {
             Some(

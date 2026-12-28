@@ -41,7 +41,7 @@ use crate::partition_db::{
 use crate::snapshots::{
     CommitFenceRequest, LocalPartitionSnapshot, PartitionSnapshotStatus, Snapshots,
 };
-use crate::{BuildError, OpenError, PartitionStore, SnapshotErrorKind};
+use crate::{BuildError, OpenError, PartitionStore, PartitionStoreLayout, SnapshotErrorKind};
 
 const PARTITION_CF_PREFIX: &str = "data-";
 // Closing and dropping a partition wait for its in-flight work and open handles, such as
@@ -132,6 +132,7 @@ struct CachedDb {
 }
 
 pub struct PartitionStoreManager {
+    layout_lock: Option<Arc<std::fs::File>>,
     state: Arc<SharedState>,
     snapshots: Snapshots,
     db_cache: AsyncMutex<HashMap<restate_rocksdb::DbName, CachedDb>>,
@@ -142,7 +143,27 @@ pub struct PartitionStoreManager {
 }
 
 impl PartitionStoreManager {
+    /// Creates a manager for tests, without converting the layout or locking the directory.
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn create(use_multi_db_layout: bool) -> Result<Arc<Self>, BuildError> {
+        Self::create_inner(use_multi_db_layout, None).await
+    }
+
+    /// Creates the manager for a layout from [`PartitionStoreLayout::prepare`].
+    ///
+    /// The manager and every database it opens keep the layout's directory lock, so no other
+    /// process can use the node's partition stores until they have all closed.
+    ///
+    /// # Errors
+    /// Fails if the storage background tasks or the snapshot repository can't be set up.
+    pub async fn create_with_layout(layout: PartitionStoreLayout) -> Result<Arc<Self>, BuildError> {
+        Self::create_inner(layout.marker.uses_multi_db_layout(), Some(layout.lock)).await
+    }
+
+    async fn create_inner(
+        use_multi_db_layout: bool,
+        layout_lock: Option<Arc<std::fs::File>>,
+    ) -> Result<Arc<Self>, BuildError> {
         crate::metric_definitions::describe_metrics();
 
         // Start the memory controller, how do we know when db is dropped?
@@ -153,6 +174,7 @@ impl PartitionStoreManager {
         let memory_controller = MemoryController::start(state.clone(), compaction)?;
 
         let psm = Arc::new(Self {
+            layout_lock,
             state: state.clone(),
             snapshots: Snapshots::create(&Configuration::pinned())
                 .await
@@ -204,7 +226,8 @@ impl PartitionStoreManager {
             &notifications,
             self.use_multi_db_layout,
             self.compaction,
-        );
+        )
+        .with_layout_lock(self.layout_lock.clone());
 
         let db_spec = DbSpecBuilder::new(
             db_name.clone(),

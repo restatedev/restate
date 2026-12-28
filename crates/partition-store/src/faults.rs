@@ -8,7 +8,7 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-//! Fault injection for a partition's work.
+//! Fault injection for partition work and startup layout conversion.
 //!
 //! Every partition has a [`Faults`], a handle that all its openings share. Arming a fault
 //! for a [`FaultPoint`] makes the next run of that work in the partition pick it up,
@@ -27,6 +27,11 @@
 //! // The next deletion fails with this error instead of running.
 //! faults.fail(FaultPoint::Delete, RocksError::ReadOnly);
 //! ```
+//!
+//! The startup layout conversion has a handle of its own, passed to
+//! `PartitionStoreLayout::prepare_with_faults`, and uses the `Layout*` points. A paused
+//! conversion keeps the directory lock and its open databases, so a test can end the
+//! process right there and check that the next start recovers.
 //!
 //! While a task waits at a paused point, `resume.closed()` resolves once the task is
 //! dropped instead, such as when its processor stops.
@@ -89,6 +94,30 @@ pub enum FaultPoint {
     /// A walk's slice staged its work and records, before it commits. Can fail:
     /// the failure clears what the slice staged, as any staging failure does.
     SliceStaged,
+    /// Layout conversion saved its journal, before creating any new database. Can fail.
+    /// Like every `Layout*` point, it is armed on the conversion's handle, not a partition's.
+    LayoutJournalSynced,
+    /// Layout conversion exported a partition's SST files, before importing them. Can fail.
+    LayoutExported,
+    /// Layout conversion created a partition's column family in its new database, before
+    /// checking it. Can fail.
+    LayoutImported,
+    /// Layout conversion moved and checked one partition. Can fail.
+    LayoutPartitionPrepared,
+    /// Layout conversion synced a new database, before moving it into place. Can fail.
+    LayoutDestinationSynced,
+    /// Layout conversion moved a new database into place, before syncing the directories.
+    /// The marker still names the old layout. Can fail.
+    LayoutDestinationRenamed,
+    /// Layout conversion recorded the new layout in the marker, before deleting the old
+    /// databases. Can fail.
+    LayoutCommitted,
+    /// Layout cleanup deleted one database of the layout left behind. Can fail.
+    LayoutDatabaseRemoved,
+    /// Layout cleanup deleted the staging directory, before deleting the journal. Can fail.
+    LayoutStagingRemoved,
+    /// Layout cleanup deleted the journal; the conversion is over. Can fail.
+    LayoutJournalRemoved,
 }
 
 impl FaultPoint {
@@ -96,13 +125,26 @@ impl FaultPoint {
     pub fn can_fail(self) -> bool {
         matches!(
             self,
-            Self::Open | Self::Delete | Self::RegistryFlush | Self::PassStart | Self::SliceStaged
+            Self::Open
+                | Self::Delete
+                | Self::RegistryFlush
+                | Self::PassStart
+                | Self::SliceStaged
+                | Self::LayoutJournalSynced
+                | Self::LayoutExported
+                | Self::LayoutImported
+                | Self::LayoutPartitionPrepared
+                | Self::LayoutDestinationSynced
+                | Self::LayoutDestinationRenamed
+                | Self::LayoutCommitted
+                | Self::LayoutDatabaseRemoved
+                | Self::LayoutStagingRemoved
+                | Self::LayoutJournalRemoved
         )
     }
 }
 
-/// The faults armed for a partition, a handle whose clones share them; see the module
-/// documentation.
+/// The faults armed for a partition or startup conversion, shared by its handle's clones.
 #[derive(Clone, Default)]
 pub struct Faults {
     #[cfg(any(test, feature = "faults"))]
@@ -248,6 +290,25 @@ pub(crate) async fn inject(fault: Option<Fault>) -> Result<(), RocksError> {
             let _ = reached.send(());
             // Returns once the test resumes or drops `resume`.
             let _ = resume.await;
+            Ok(())
+        }
+        #[cfg(any(test, feature = "faults"))]
+        Some(Fault::Fail(error)) => Err(error),
+        #[cfg(not(any(test, feature = "faults")))]
+        Some(fault) => match fault {},
+    }
+}
+
+/// Applies `fault` on a blocking thread. A pause blocks the thread, and everything it holds
+/// stays held, until the test resumes it. Avoid calling this from async code: a pause
+/// would block a runtime thread.
+pub(crate) fn inject_blocking(fault: Option<Fault>) -> Result<(), RocksError> {
+    match fault {
+        None => Ok(()),
+        #[cfg(any(test, feature = "faults"))]
+        Some(Fault::Pause { reached, resume }) => {
+            let _ = reached.send(());
+            let _ = resume.blocking_recv();
             Ok(())
         }
         #[cfg(any(test, feature = "faults"))]

@@ -73,6 +73,7 @@ zerocopy = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+restate-partition-store = { path = ".", features = ["test-util"] }
 restate-core = { workspace = true, features = ["test-util"] }
 restate-object-store-util = { workspace = true, features = ["test-util"] }
 restate-rocksdb = { workspace = true, features = ["test-util"] }

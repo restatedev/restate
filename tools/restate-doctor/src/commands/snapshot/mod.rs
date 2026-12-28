@@ -38,8 +38,8 @@ use restate_metadata_store::{
     MetadataStore, MetadataStoreClient, ProvisionError, ReadError, WriteError,
 };
 use restate_object_store_util::create_object_store_client;
-use restate_partition_store::PartitionStoreManager;
 use restate_partition_store::snapshots::SnapshotRepository;
+use restate_partition_store::{PartitionStoreLayout, PartitionStoreManager};
 use restate_rocksdb::RocksDbManager;
 use restate_storage_query_api::SessionOptions;
 use restate_storage_query_datafusion::context::{DataFusionQueryEngine, SelectPartitions};
@@ -314,7 +314,7 @@ async fn run(
     info!(%cluster_name, "Using cluster identity for snapshot validation");
     let nodes_config = NodesConfiguration::new(
         Version::MIN,
-        cluster_name,
+        cluster_name.clone(),
         cluster_fingerprint.unwrap_or_else(ClusterFingerprint::generate),
     );
     metadata_writer
@@ -324,7 +324,10 @@ async fn run(
         .await?;
 
     RocksDbManager::init();
-    let manager = PartitionStoreManager::create(true)
+    let layout = PartitionStoreLayout::prepare(cluster_name, Some(true))
+        .await
+        .context("failed to prepare the partition store layout")?;
+    let manager = PartitionStoreManager::create_with_layout(layout)
         .await
         .context("failed to create the partition store manager")?;
     let snapshot_repository = SnapshotRepository::new_from_config(
