@@ -24,8 +24,6 @@ use crate::preview;
 /// The code of the findings about data sources that couldn't be read
 pub const SOURCE_UNAVAILABLE: &str = "source-unavailable";
 
-/// A processor that hasn't reported for this long is considered stale
-const STALE_REPORT_SECS: i64 = 30;
 /// A node that started less than this long ago has recently restarted
 const RECENT_RESTART_SECS: u64 = 600;
 
@@ -513,18 +511,12 @@ fn partition_findings(
                 format!("{} is {}", r.node, mode_label(r.mode)),
             ));
         }
-        if let Some(updated) = r.updated_at
-            && (now - updated).num_seconds() > STALE_REPORT_SECS
-        {
+        if let Some(age) = r.stale_report_age_secs(now) {
             findings.push(Finding::new(
                 Severity::Warning,
                 "stale-report",
                 subject,
-                format!(
-                    "{} last reported {} ago",
-                    r.node,
-                    short_duration((now - updated).num_seconds())
-                ),
+                format!("{} last reported {} ago", r.node, short_duration(age)),
             ));
         }
     }
