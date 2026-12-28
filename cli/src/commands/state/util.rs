@@ -28,7 +28,7 @@ use restate_types::invocation::ServiceType;
 use restate_types::state_mut::StateMutationVersion;
 
 use crate::cli_env::CliEnv;
-use crate::clients::datafusion_helpers::get_state_keys;
+use crate::clients::datafusion_helpers::{StateValues, get_state_keys};
 use crate::clients::{AdminClient, AdminClientInterface, ClientError, DataFusionHttpClient};
 use crate::error::RestateCliError;
 
@@ -64,7 +64,7 @@ pub(crate) async fn get_current_state(
     // 1. get the key-value pairs
     //
     let sql_client = DataFusionHttpClient::from(client);
-    let user_state = get_state_keys(&sql_client, service, Some(key), scope)
+    let user_state = get_state_keys(&sql_client, service, Some(key), scope, StateValues::Include)
         .await?
         .into_values()
         .next()
