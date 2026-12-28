@@ -22,6 +22,7 @@ use restate_bifrost::Bifrost;
 use restate_core::network::NetworkServerBuilder;
 use restate_core::network::Networking;
 use restate_core::network::TransportConnect;
+use restate_core::network::net_util::ListenerTls;
 use restate_core::partitions::PartitionRouting;
 use restate_core::{MetadataWriter, TaskCenter, TaskKind};
 use restate_ingestion_client::IngestionClient;
@@ -87,6 +88,7 @@ impl<T: TransportConnect> AdminRole<T> {
         query_engine: Arc<QueryEngine>,
         cluster_state_refresher: Option<ClusterStateRefresher<T>>,
         local_rule_book_observer: Option<Arc<dyn RuleBookObserver>>,
+        tls: Option<ListenerTls>,
     ) -> Result<Self, AdminRoleBuildError> {
         health_status.update(AdminStatus::StartingUp);
         let config = updateable_config.pinned();
@@ -128,6 +130,7 @@ impl<T: TransportConnect> AdminRole<T> {
             admin = admin.with_rule_book_observer(observer);
         }
         admin = admin.with_replica_sets(replica_set_states.clone());
+        admin = admin.with_tls(tls);
 
         let controller = cluster_state_refresher.map(|refresher| {
             cluster_controller::Service::create(

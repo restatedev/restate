@@ -72,6 +72,7 @@ pub struct HttpIngressPort;
 impl ListenerPort for HttpIngressPort {
     const NAME: &'static str = "http-ingress-server";
     const DEFAULT_PORT: u16 = 8080;
+    const SUPPORTS_TLS: bool = true;
     const UDS_NAME: &'static str = "ingress.sock";
     const IS_ANONYMOUS_UDS_ALLOWED: bool = true;
     fn default_port_str() -> &'static str {
@@ -87,6 +88,7 @@ pub struct AdminPort;
 impl ListenerPort for AdminPort {
     const NAME: &'static str = "admin-api-server";
     const DEFAULT_PORT: u16 = 9070;
+    const SUPPORTS_TLS: bool = true;
     const UDS_NAME: &'static str = "admin.sock";
     const IS_ANONYMOUS_UDS_ALLOWED: bool = true;
     fn default_port_str() -> &'static str {
