@@ -13,8 +13,10 @@ use std::num::NonZeroU16;
 use restate_clock::RoughTimestamp;
 use restate_memory::NonZeroByteCount;
 use restate_sharding::PartitionKey;
+use restate_types::deployment::PinnedDeployment;
+use restate_types::invocation::DeploymentAffinity;
 use restate_types::vqueues::{CanonicalEntryId, EntryId, EntryKind, Seq};
-use restate_util_string::ReString;
+use restate_util_string::{ReString, ToReString};
 
 use super::Status;
 use super::stats::EntryStatistics;
@@ -256,11 +258,42 @@ impl From<&EntryMetadata> for SchedulerEntryMetadata {
     }
 }
 
+/// The deployment that an entry needs.
+#[derive(Debug, Clone, PartialEq, Eq, bilrost::Oneof)]
+pub enum EntryDeployment {
+    /// The invocation is pinned to this deployment.
+    #[bilrost(1)]
+    Pinned(ReString),
+    /// The invocation isn't pinned to a deployment yet, and has an affinity to this one. Pinning
+    /// the invocation replaces it.
+    #[bilrost(5)]
+    Affinity(ReString),
+}
+
+/// See [`EntryDeployment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bilrost::Oneof)]
+pub enum EntryDeploymentRef<'a> {
+    #[bilrost(1)]
+    Pinned(&'a str),
+    #[bilrost(5)]
+    Affinity(&'a str),
+}
+
+impl<'a> From<&'a EntryDeployment> for EntryDeploymentRef<'a> {
+    #[inline]
+    fn from(value: &'a EntryDeployment) -> Self {
+        match value {
+            EntryDeployment::Pinned(id) => Self::Pinned(id),
+            EntryDeployment::Affinity(id) => Self::Affinity(id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Eq, Default, PartialEq, bilrost::Message)]
 #[non_exhaustive]
 pub struct EntryMetadataRef<'a> {
-    #[bilrost(tag(1))]
-    pub deployment: Option<&'a str>,
+    #[bilrost(oneof(1, 5))]
+    pub deployment: Option<EntryDeploymentRef<'a>>,
     // If set, this is the amount of memory the invocation seems to require to
     // run on the invoker side.
     #[bilrost(tag(2), encoding(fixed))]
@@ -271,11 +304,22 @@ pub struct EntryMetadataRef<'a> {
     pub retry_count_since_last_stored_command: u32,
 }
 
+impl<'a> EntryMetadataRef<'a> {
+    /// The deployment the entry is pinned to, if any.
+    #[inline]
+    pub fn pinned_deployment(&self) -> Option<&'a str> {
+        match self.deployment {
+            Some(EntryDeploymentRef::Pinned(id)) => Some(id),
+            Some(EntryDeploymentRef::Affinity(_)) | None => None,
+        }
+    }
+}
+
 impl<'a> From<&'a EntryMetadata> for EntryMetadataRef<'a> {
     #[inline]
     fn from(value: &'a EntryMetadata) -> Self {
         Self {
-            deployment: value.deployment.as_deref(),
+            deployment: value.deployment.as_ref().map(Into::into),
             needed_memory: value.needed_memory,
             retry_attempts: value.retry_attempts,
             retry_count_since_last_stored_command: value.retry_count_since_last_stored_command,
@@ -285,8 +329,8 @@ impl<'a> From<&'a EntryMetadata> for EntryMetadataRef<'a> {
 
 #[derive(Debug, Clone, Default, bilrost::Message)]
 pub struct EntryMetadata {
-    #[bilrost(tag(1))]
-    pub deployment: Option<ReString>,
+    #[bilrost(oneof(1, 5))]
+    pub deployment: Option<EntryDeployment>,
     // If set, this is the amount of memory the invocation seems to require to
     // run on the invoker side.
     #[bilrost(tag(2), encoding(fixed))]
@@ -295,6 +339,33 @@ pub struct EntryMetadata {
     pub retry_attempts: u32,
     #[bilrost(tag(4), encoding(fixed))]
     pub retry_count_since_last_stored_command: u32,
+}
+
+impl EntryMetadata {
+    /// The deployment the entry is pinned to, if any.
+    #[inline]
+    pub fn pinned_deployment(&self) -> Option<&str> {
+        match &self.deployment {
+            Some(EntryDeployment::Pinned(id)) => Some(id),
+            Some(EntryDeployment::Affinity(_)) | None => None,
+        }
+    }
+
+    pub fn for_invocation(
+        pinned_deployment: Option<&PinnedDeployment>,
+        deployment_affinity: Option<&DeploymentAffinity>,
+    ) -> Self {
+        Self {
+            deployment: pinned_deployment
+                .map(|pinned| EntryDeployment::Pinned(pinned.deployment_id.to_restring()))
+                .or_else(|| {
+                    deployment_affinity.map(|affinity| {
+                        EntryDeployment::Affinity(affinity.deployment_id.to_restring())
+                    })
+                }),
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -358,7 +429,9 @@ mod tests {
         let stored = EntryValue {
             status: Status::BackingOff,
             metadata: EntryMetadata {
-                deployment: Some(ReString::from("dp_11nGQpCRmau6ypL82KH2TnP")),
+                deployment: Some(EntryDeployment::Affinity(
+                    "dp_11nGQpCRmau6ypL82KH2TnP".into(),
+                )),
                 needed_memory: Some(NonZeroByteCount::new(NonZeroUsize::new(32_768).unwrap())),
                 retry_attempts: 5,
                 retry_count_since_last_stored_command: 2,
@@ -379,5 +452,48 @@ mod tests {
             }
         );
         assert_eq!(decoded, SchedulerEntryValue::from(&stored));
+    }
+
+    /// Pinned entries keep the encoding from before [`EntryDeployment`]: a string with tag 1.
+    #[test]
+    fn entry_deployment_encoding_is_compatible() {
+        use bilrost::{BorrowedMessage, Message, OwnedMessage};
+
+        #[derive(Debug, PartialEq, bilrost::Message)]
+        struct OldMetadata {
+            #[bilrost(tag(1))]
+            deployment: Option<ReString>,
+        }
+
+        let id = ReString::from("dp_11nGQpCRmau6ypL82KH2TnP");
+        let metadata = |deployment| EntryMetadata {
+            deployment: Some(deployment),
+            ..Default::default()
+        };
+
+        let old = OldMetadata {
+            deployment: Some(id.clone()),
+        };
+        let pinned = metadata(EntryDeployment::Pinned(id.clone())).encode_to_vec();
+        assert_eq!(pinned, old.encode_to_vec());
+        assert_eq!(
+            EntryMetadataRef::decode_borrowed(&pinned)
+                .unwrap()
+                .pinned_deployment(),
+            Some(id.as_str())
+        );
+
+        // An older node reads an entry with an affinity as not pinned.
+        let affinity = metadata(EntryDeployment::Affinity(id.clone())).encode_to_vec();
+        assert_eq!(
+            OldMetadata::decode(affinity.as_slice()).unwrap(),
+            OldMetadata { deployment: None }
+        );
+        assert_eq!(
+            EntryMetadataRef::decode_borrowed(&affinity)
+                .unwrap()
+                .deployment,
+            Some(EntryDeploymentRef::Affinity(&id))
+        );
     }
 }

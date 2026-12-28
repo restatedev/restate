@@ -120,7 +120,7 @@ use restate_types::time::MillisSinceEpoch;
 use restate_types::vqueues::{self, EntryId, EntryTargetExt, EntryTargetRef, Seq, VQueueId};
 use restate_types::{RESTATE_VERSION_1_9_0, journal::*};
 use restate_types::{RestateVersion, SemanticRestateVersion};
-use restate_util_string::{ReString, ToReString};
+use restate_util_string::ReString;
 use restate_vqueues::{VQueue, VQueueHandle};
 use restate_wal_protocol::timer::TimerKeyDisplay;
 use restate_wal_protocol::timer::TimerKeyValue;
@@ -1069,13 +1069,10 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             .vqueue_id
             .as_ref()
             .expect("invariant violation: vqueue id must be set");
-        let entry_metadata = vqueue_table::EntryMetadata {
-            deployment: metadata
-                .input
-                .pinned_deployment()
-                .map(|pinned_deployment| pinned_deployment.deployment_id.to_restring()),
-            ..Default::default()
-        };
+        let entry_metadata = vqueue_table::EntryMetadata::for_invocation(
+            metadata.input.pinned_deployment(),
+            metadata.deployment_affinity.as_ref(),
+        );
 
         VQueue::vqueue_from_invocation_target(
             record_unique_ts,

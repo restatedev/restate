@@ -338,7 +338,7 @@ pub(crate) fn append_entry_row(
     }
 
     if row.is_deployment_defined()
-        && let Some(deployment) = metadata.deployment
+        && let Some(deployment) = metadata.pinned_deployment()
     {
         row.fmt_deployment(deployment);
     }

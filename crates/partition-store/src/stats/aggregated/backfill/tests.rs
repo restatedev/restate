@@ -23,8 +23,8 @@ use restate_storage_api::invocation_status_table::{
 };
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, ReadVQueueTable, Stage, Status,
-    StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryDeployment, EntryKey, EntryMetadata, EntryStateRef, ReadVQueueTable, Stage,
+    Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_storage_api::{StorageError, Transaction};
 use restate_storage_query_api::SchemaBinding;
@@ -132,7 +132,8 @@ pub(crate) async fn seed(store: &mut PartitionStore) -> (InvocationId, Invocatio
                 _ => (Stage::Paused, Status::Started),
             };
             let entry_metadata = EntryMetadata {
-                deployment: (i % 3 != 0).then(|| format!("dp_{}", i % 5).into()),
+                deployment: (i % 3 != 0)
+                    .then(|| EntryDeployment::Pinned(format!("dp_{}", i % 5).into())),
                 ..EntryMetadata::default()
             };
             let stats = EntryStatistics::new(

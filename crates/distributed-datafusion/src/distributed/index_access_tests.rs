@@ -15,8 +15,8 @@
 //! its table is a subquery under a `LIMIT`, which filters aren't pushed through.
 
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryStateRef, EntryValue, Stage, Status,
-    WriteVQueueTable, stats::EntryStatistics,
+    EntryContext, EntryDeployment, EntryKey, EntryMetadata, EntryStateRef, EntryValue, Stage,
+    Status, WriteVQueueTable, stats::EntryStatistics,
 };
 use restate_types::clock::UniqueTimestamp;
 use restate_types::time::MillisSinceEpoch;
@@ -60,7 +60,7 @@ async fn stage_index_access_matches_scans_across_windows_and_owners() {
             );
             let stats = EntryStatistics::new(at, entry_key.run_at());
             let metadata = EntryMetadata {
-                deployment: deployment.map(|d| d.to_restring()),
+                deployment: deployment.map(|id| EntryDeployment::Pinned(id.to_restring())),
                 ..Default::default()
             };
             let status = match stage {

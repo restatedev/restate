@@ -21,8 +21,8 @@ use googletest::prelude::{assert_that, eq};
 
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef, Stage, Status,
-    WriteVQueueTable,
+    EntryContext, EntryDeployment, EntryId, EntryKey, EntryKind, EntryMetadata, EntryStateRef,
+    Stage, Status, WriteVQueueTable,
     stats::{EntryStatistics, WaitStats},
 };
 use restate_types::clock::UniqueTimestamp;
@@ -194,7 +194,7 @@ async fn get_vqueue_entry_status_header_fields() {
 
     let needed_memory = NonZeroUsize::new(4096).unwrap();
     let metadata = EntryMetadata {
-        deployment: Some("dp_status".to_restring()),
+        deployment: Some(EntryDeployment::Pinned("dp_status".to_restring())),
         needed_memory: Some(needed_memory.into()),
         retry_attempts: 7,
         retry_count_since_last_stored_command: 2,

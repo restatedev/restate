@@ -19,8 +19,8 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryKey, EntryMetadata, EntryOrigin, EntryValue, ReadVQueueTable, Stage, Status,
-    StoredEntryRef, WriteVQueueTable,
+    EntryDeployment, EntryKey, EntryMetadata, EntryOrigin, EntryValue, ReadVQueueTable, Stage,
+    Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_storage_query_api::selection::ValuePredicate;
 use restate_types::config::Configuration;
@@ -1616,7 +1616,7 @@ async fn stored_bytes_are_pinned() {
         .unwrap()
         .unwrap();
     let deployed = EntryMetadata {
-        deployment: Some(ReString::from_static("dp_pinned")),
+        deployment: Some(EntryDeployment::Pinned(ReString::from_static("dp_pinned"))),
         retry_attempts: 2,
         ..EntryMetadata::default()
     };

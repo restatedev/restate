@@ -40,7 +40,7 @@ pub(crate) fn append_vqueues_row<'a>(
         entry_key.run_at().as_unix_millis().as_u64() as i64,
         &canonical_id,
         &entry.stats,
-        entry.metadata.deployment.as_deref(),
+        entry.metadata.pinned_deployment(),
     );
 }
 
@@ -64,7 +64,7 @@ pub(crate) fn append_vqueues_status_row(
         header.next_run_at.as_unix_millis().as_u64() as i64,
         id,
         &header.stats,
-        header.metadata.deployment,
+        header.metadata.pinned_deployment(),
     );
 }
 

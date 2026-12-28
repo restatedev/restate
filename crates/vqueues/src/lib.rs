@@ -39,9 +39,9 @@ use restate_storage_api::lock_table::{LockState, WriteLockTable};
 use restate_storage_api::vqueue_table::metadata::{VQueueLink, VQueueMeta};
 use restate_storage_api::vqueue_table::stats::{EntryStatistics, WaitStats};
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef, EntryStatusHeader,
-    EntryValue, ReadVQueueTable, SchedulerEntryValue, Stage, Status, StoredEntryRef,
-    VQueueDisposition, WriteVQueueTable, metadata,
+    EntryContext, EntryDeployment, EntryKey, EntryMetadata, EntryOrigin, EntryStateRef,
+    EntryStatusHeader, EntryValue, ReadVQueueTable, SchedulerEntryValue, Stage, Status,
+    StoredEntryRef, VQueueDisposition, WriteVQueueTable, metadata,
 };
 use restate_storage_api::{StorageError, lock_table};
 use restate_types::ServiceName;
@@ -626,7 +626,7 @@ where
         let stats = header.stats().clone();
 
         if let Some(deployment_id) = pinned_deployment {
-            metadata.deployment = Some(deployment_id.to_restring());
+            metadata.deployment = Some(EntryDeployment::Pinned(deployment_id.to_restring()));
         }
 
         debug!(
@@ -1342,10 +1342,10 @@ where
             None => RoughTimestamp::from_unix_millis_clamped(created_at_unix),
         };
 
-        let mut metadata = EntryMetadata::default();
-        if let Some(ref pinned) = invoked.pinned_deployment {
-            metadata.deployment = Some(pinned.deployment_id.to_restring());
-        }
+        let metadata = EntryMetadata::for_invocation(
+            invoked.pinned_deployment.as_ref(),
+            invoked.deployment_affinity.as_ref(),
+        );
 
         // Prepare Lock
         // We only use has_lock = true for exclusive handlers of virtual objects
@@ -1464,10 +1464,10 @@ where
             None => RoughTimestamp::from_unix_millis_clamped(created_at_unix),
         };
 
-        let mut metadata = EntryMetadata::default();
-        if let Some(ref pinned) = completed.pinned_deployment {
-            metadata.deployment = Some(pinned.deployment_id.to_restring());
-        }
+        let metadata = EntryMetadata::for_invocation(
+            completed.pinned_deployment.as_ref(),
+            completed.deployment_affinity.as_ref(),
+        );
 
         // Completed invocations cannot hold locks
         // The run_at of the entry_key for completed invocations is set to be the cleanup time.
@@ -1566,10 +1566,10 @@ where
             None => RoughTimestamp::from_unix_millis_clamped(created_at_unix),
         };
 
-        let mut metadata = EntryMetadata::default();
-        if let Some(ref pinned) = parked.pinned_deployment {
-            metadata.deployment = Some(pinned.deployment_id.to_restring());
-        }
+        let metadata = EntryMetadata::for_invocation(
+            parked.pinned_deployment.as_ref(),
+            parked.deployment_affinity.as_ref(),
+        );
 
         // Prepare Lock
         // We only use has_lock = true for exclusive handlers of virtual objects

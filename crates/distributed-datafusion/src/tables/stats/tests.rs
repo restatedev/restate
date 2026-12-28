@@ -20,8 +20,8 @@ use restate_rocksdb::RocksDbManager;
 use restate_storage_api::Transaction;
 use restate_storage_api::vqueue_table::stats::EntryStatistics;
 use restate_storage_api::vqueue_table::{
-    EntryContext, EntryId, EntryKey, EntryKind, EntryMetadata, EntryOrigin, EntryStateRef,
-    ReadVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
+    EntryContext, EntryDeployment, EntryId, EntryKey, EntryKind, EntryMetadata, EntryOrigin,
+    EntryStateRef, ReadVQueueTable, Stage, Status, StoredEntryRef, WriteVQueueTable,
 };
 use restate_storage_query_api::{QueryOptions, QuerySession, SessionOptions};
 use restate_types::LimitKey;
@@ -222,7 +222,8 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
                     },
                     entry_key: &key,
                     metadata: &EntryMetadata {
-                        deployment: invocation.then(|| deployment.clone().into()),
+                        deployment: invocation
+                            .then(|| EntryDeployment::Pinned(deployment.clone().into())),
                         ..Default::default()
                     },
                     stats: &EntryStatistics::new(created_at, key.run_at()),
@@ -505,7 +506,7 @@ async fn stats_tables_aggregate_filter_and_follow_lifecycle_across_stores() {
     };
     let key = EntryKey::new(false, now, 2, EntryId::new(EntryKind::Invocation, [2; 16]));
     let metadata = EntryMetadata {
-        deployment: Some(deployment.into()),
+        deployment: Some(EntryDeployment::Pinned(deployment.into())),
         ..Default::default()
     };
     let stats = EntryStatistics::new(created_at, key.run_at());
