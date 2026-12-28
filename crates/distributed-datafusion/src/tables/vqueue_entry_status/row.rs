@@ -71,6 +71,7 @@ pub(crate) fn covered_row(
         latest_attempt_at: stats.latest_attempt_at.map(|at| at.to_unix_millis()),
         first_runnable_at: stats.first_runnable_at,
         deployment: None,
+        affinity_deployment: None,
         needed_memory: None,
         retry_attempts: 0,
         retry_count_since_last_stored_command: 0,

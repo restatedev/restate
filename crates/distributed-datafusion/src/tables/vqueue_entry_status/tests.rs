@@ -474,6 +474,11 @@ async fn vqueues_view_matches_v1_stage_reads() {
              AND deployment = 'dp_1' ORDER BY sequence_number LIMIT 2 OFFSET 1",
             queues[1]
         ),
+        format!(
+            "SELECT entry_id FROM sys_vqueues WHERE id = '{}' AND num_attempts > 0 \
+             AND affinity_deployment = 'dp_1' ORDER BY sequence_number",
+            queues[0]
+        ),
     ] {
         assert_eq!(
             rows(new.as_ref(), &sql).await,
