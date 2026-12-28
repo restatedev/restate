@@ -351,15 +351,17 @@ async fn rebalance_memory(
         report_memory_usage(&collected, total_budget);
     }
 
+    // The initial budget may already match the number of open partitions.
+    gauge!(NUM_OPEN_PARTITIONS).set(collected.num_open_partitions as f64);
     if let Some(new_partition_budget) = total_budget.checked_div(collected.num_open_partitions) {
+        gauge!(PARTITION_MEMTABLE_BUDGET).set(new_partition_budget as f64);
+
         // budget has changed since last time we checked
         if new_partition_budget != current_per_partition_budget {
             if DEBUG_MEMORY_REPORTING {
                 report_memory_usage(&collected, total_budget);
             }
             memory_budget.set_per_partition_budget(new_partition_budget);
-            gauge!(PARTITION_MEMTABLE_BUDGET).set(new_partition_budget as f64);
-            gauge!(NUM_OPEN_PARTITIONS).set(collected.num_open_partitions as f64);
 
             info!(
                 "Rebalancing the memory budget over {} open partitions. Budget per partition changed from {} -> {}. \
