@@ -123,11 +123,18 @@ impl Fixture {
             core.metadata.clone(),
         );
         register_partition_scanners(manager.clone(), env.io_executor().clone(), &coordinator);
+        // A v1.8.2 coordinator asks for the table's name. It must find nothing, since it
+        // would add the affinity entries to the pinned ones.
+        assert!(
+            coordinator
+                .local_partition_scanner("sys_deployment_stats")
+                .is_none()
+        );
         let worker = RemoteScannerManager::local_only(core.metadata.clone());
         worker.register_partition_scanner::<SysServiceStatsTable>(Arc::new(
             SysServiceStatsTable::create_local_scanner(manager.clone(), env.io_executor().clone()),
         ));
-        worker.register_partition_scanner::<SysDeploymentStatsTable>(Arc::new(
+        worker.register_partition_scanner::<DeploymentStatsSource>(Arc::new(
             SysDeploymentStatsTable::create_local_scanner(
                 manager.clone(),
                 env.io_executor().clone(),

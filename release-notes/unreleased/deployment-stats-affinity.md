@@ -30,6 +30,8 @@ This only affects you if you set `experimental-enable-indexes`, which `sys_deplo
 - After the upgrade, each partition builds the new counts in the background. Until they are complete,
   queries on `sys_deployment_stats` fail, and the `query_engine.stats_tables` field of the admin API's
   `/version` response can read `false`.
+- During a rolling upgrade, queries on `sys_deployment_stats` can also fail until every node is
+  upgraded, because nodes of different versions don't mix their counts.
 - Queries that sum `num_entries` per deployment now include invocations with an affinity.
 
 ### Migration Guidance

@@ -93,6 +93,19 @@ table_identity!(SysDeploymentStatsTable, DeploymentStats);
 table_identity!(SysVirtualObjectStatsTable, VirtualObjectStats);
 table_identity!(SysScopeStatsTable, ScopeStats);
 
+/// What nodes ask each other for when they read `sys_deployment_stats`.
+#[derive(Debug, Clone)]
+pub(crate) struct DeploymentStatsSource;
+
+impl QueryEngineTable for DeploymentStatsSource {
+    fn identity() -> ReString {
+        // Not the table's name since `deployment_stats/2` added `assignment`: a v1.8.2
+        // coordinator doesn't know the column and would add affinity entries to the
+        // pinned ones. Now its read of a newer worker fails instead.
+        ReString::from_static("sys_deployment_stats/2")
+    }
+}
+
 type StatSchema<T> = <<T as StatTable>::Binding as SchemaBinding>::Schema;
 type StatStorage<T> = <<T as StatTable>::Binding as SchemaBinding>::Table;
 
@@ -100,6 +113,10 @@ type StatStorage<T> = <<T as StatTable>::Binding as SchemaBinding>::Table;
 pub(crate) trait StatTable: QueryEngineTable {
     /// Reads the stored statistic and builds the table's rows from it.
     type Binding: SchemaBinding<Schema: LogicalSchema<RowBuilder: Sync>>;
+
+    /// The source nodes read from each other. It differs from the table once nodes
+    /// of an older version would misread its rows.
+    type Source: QueryEngineTable;
 
     /// Whether queries see the partitions' rows summed; see the module
     /// documentation.
@@ -123,7 +140,7 @@ pub(crate) trait StatTable: QueryEngineTable {
             partition_selector,
             legacy_schema::<StatSchema<Self>>(),
             Vec::new(),
-            manager.create_distributed_scanner::<Self>(),
+            manager.create_distributed_scanner::<Self::Source>(),
             FirstMatchingPartitionKeyExtractor::default(),
         ));
         if Self::SUM_PARTITIONS {
@@ -148,6 +165,7 @@ pub(crate) trait StatTable: QueryEngineTable {
 
 impl StatTable for SysServiceStatsTable {
     type Binding = ServiceStatsBinding;
+    type Source = Self;
     const SUM_PARTITIONS: bool = true;
 
     fn selection(
@@ -160,6 +178,7 @@ impl StatTable for SysServiceStatsTable {
 
 impl StatTable for SysDeploymentStatsTable {
     type Binding = DeploymentStatsBinding;
+    type Source = DeploymentStatsSource;
     const SUM_PARTITIONS: bool = true;
 
     fn selection(
@@ -172,6 +191,7 @@ impl StatTable for SysDeploymentStatsTable {
 
 impl StatTable for SysScopeStatsTable {
     type Binding = ScopeStatsBinding;
+    type Source = Self;
     const SUM_PARTITIONS: bool = true;
 
     fn selection(
@@ -184,6 +204,7 @@ impl StatTable for SysScopeStatsTable {
 
 impl StatTable for SysVirtualObjectStatsTable {
     type Binding = VirtualObjectStatsBinding;
+    type Source = Self;
     const SUM_PARTITIONS: bool = false;
 
     fn selection(
