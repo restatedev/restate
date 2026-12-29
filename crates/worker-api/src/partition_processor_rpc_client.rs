@@ -159,9 +159,11 @@ impl RpcErrorKind {
             ) => STATUS_UNAVAILABLE_ERROR,
             RpcErrorKind::Encode(_)
             | RpcErrorKind::UnexpectedResponse
-            | RpcErrorKind::Reply(RpcReplyError::Unknown(_) | RpcReplyError::MessageUnrecognized) => {
-                STATUS_PROTOCOL_ERROR
-            }
+            | RpcErrorKind::Reply(
+                RpcReplyError::Unknown(_)
+                | RpcReplyError::InvalidReply(_)
+                | RpcReplyError::MessageUnrecognized,
+            ) => STATUS_PROTOCOL_ERROR,
             RpcErrorKind::Processor(PartitionProcessorRpcError::Internal(_)) => {
                 STATUS_INTERNAL_ERROR
             }

@@ -337,7 +337,7 @@ async fn setup_with<S>(
                                 continue;
                             };
                             let (reply, GetNodeState {}) =
-                                message.into_typed::<GetNodeState>().split();
+                                message.into_typed::<GetNodeState>().split().unwrap();
                             reply.send(NodeStateResponse {
                                 partition_processor_state: None,
                                 uptime: Duration::from_secs(7),

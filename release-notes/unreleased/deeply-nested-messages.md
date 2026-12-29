@@ -5,6 +5,7 @@
 ### What Changed
 
 - **Crash fix:** A small, specially crafted request with deeply nested content could crash `restate-server`. This affected the ingestion API on the ingress port, which is enabled by default since v1.8.0, and the node-to-node port in all supported versions. Such requests are now rejected.
+- **Crash fix:** A node no longer shuts down when it fails to decode a message received on the node-to-node port. It rejects the message and logs a warning.
 - **Lower nesting limit for awaited futures:** The default of `worker.invoker.max-awaited-future-depth` is now `100` instead of `1000`. Values higher than `1000` are now treated as `1000`.
 
 ### Impact on Users

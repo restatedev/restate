@@ -9,6 +9,7 @@
 // by the Apache License, Version 2.0.
 
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{oneshot, watch};
@@ -17,8 +18,9 @@ use tokio::time::Instant;
 use restate_platform::memory::EstimatedMemorySize;
 
 pub use restate_memory::MemoryLease;
+use restate_tracing::warn_ratelimited;
 use restate_types::GenerationalNodeId;
-use restate_types::net::codec::{WireDecode, WireEncode};
+use restate_types::net::codec::{WireDecode, WireEncode, decode_from_peer};
 use restate_types::net::{ProtocolVersion, Service, UnaryMessage, WatchResponse};
 use restate_types::net::{RpcRequest, RpcResponse, WatchRequest};
 
@@ -70,6 +72,27 @@ impl<M> Incoming<M> {
     /// The sender's node-id if known
     pub fn peer(&self) -> GenerationalNodeId {
         self.peer
+    }
+}
+
+/// Decodes the payload of a message sent by `peer`. Logs and returns `None` if it's invalid.
+fn decode_payload<M: WireDecode>(
+    payload: Bytes,
+    protocol_version: ProtocolVersion,
+    msg_type: &str,
+    peer: GenerationalNodeId,
+) -> Option<M> {
+    match decode_from_peer(payload, protocol_version) {
+        Ok(body) => Some(body),
+        Err(err) => {
+            warn_ratelimited!(
+                10,
+                Duration::from_mins(1),
+                %peer,
+                "Rejecting {msg_type} message that can't be decoded: {err:#}"
+            );
+            None
+        }
     }
 }
 
@@ -640,9 +663,9 @@ impl<M: RpcRequest + WireDecode> Incoming<Rpc<M>> {
     /// Note that this will immediately close the reply port. You'll not be able to reply to this
     /// rpc request if you use this method.
     ///
-    /// **Panics** if message decoding failed
-    pub fn into_body(self) -> M {
-        M::decode(self.inner.payload, self.protocol_version)
+    /// Returns `None` if the message can't be decoded, see [`Self::split()`].
+    pub fn into_body(self) -> Option<M> {
+        self.split().map(|(_, body)| body)
     }
 
     /// Consumes the message and returns a tuple of a reciprocal (reply port) and the decoded body
@@ -651,42 +674,39 @@ impl<M: RpcRequest + WireDecode> Incoming<Rpc<M>> {
     /// Note: This method drops any attached memory reservation. If you need to preserve the
     /// reservation, use [`Self::split_with_reservation()`] instead.
     ///
-    /// **Panics** if message decoding failed
-    pub fn split(self) -> (Reciprocal<Oneshot<M::Response>>, M) {
-        let body = M::decode(self.inner.payload, self.protocol_version);
-        (
-            Reciprocal {
-                protocol_version: self.protocol_version,
-                reply_port: Oneshot {
-                    inner: self.inner.reply_port,
-                    _phantom: PhantomData,
-                },
-                _phantom: PhantomData,
-            },
-            body,
-        )
+    /// Returns `None` if the message can't be decoded. In this case, the request has already been
+    /// failed with [`Verdict::MessageUnrecognized`] and there is nothing left to do.
+    pub fn split(self) -> Option<(Reciprocal<Oneshot<M::Response>>, M)> {
+        self.split_with_reservation()
+            .map(|(reciprocal, body, _)| (reciprocal, body))
     }
 
     /// Like [`Self::split()`], but also returns the memory reservation.
     ///
     /// Use this when you need to hold the memory reservation until processing is complete
     /// (e.g., until data has been persisted to storage).
-    ///
-    /// **Panics** if message decoding failed
-    pub fn split_with_reservation(self) -> (Reciprocal<Oneshot<M::Response>>, M, MemoryLease) {
-        let body = M::decode(self.inner.payload, self.protocol_version);
-        (
-            Reciprocal {
-                protocol_version: self.protocol_version,
-                reply_port: Oneshot {
-                    inner: self.inner.reply_port,
-                    _phantom: PhantomData,
-                },
+    #[allow(clippy::type_complexity)]
+    pub fn split_with_reservation(
+        self,
+    ) -> Option<(Reciprocal<Oneshot<M::Response>>, M, MemoryLease)> {
+        let reciprocal = Reciprocal {
+            protocol_version: self.protocol_version,
+            reply_port: Oneshot {
+                inner: self.inner.reply_port,
                 _phantom: PhantomData,
             },
-            body,
-            self.inner.reservation,
-        )
+            _phantom: PhantomData,
+        };
+        let Some(body) = decode_payload(
+            self.inner.payload,
+            self.protocol_version,
+            M::TYPE,
+            self.peer,
+        ) else {
+            reciprocal.fail(Verdict::MessageUnrecognized);
+            return None;
+        };
+        Some((reciprocal, body, self.inner.reservation))
     }
 
     /// Consumes the message and returns a tuple of a reciprocal (reply port) and drops the body
@@ -706,7 +726,7 @@ impl<M: RpcRequest + WireDecode> Incoming<Rpc<M>> {
     }
 }
 
-impl<M: WireDecode> Incoming<Unary<M>> {
+impl<M: UnaryMessage> Incoming<Unary<M>> {
     /// The sort-code is applicable if the sender specifies a target mailbox for this message.
     ///
     /// The original sender specifies the sort-code to guide the receiver to route the message
@@ -717,16 +737,17 @@ impl<M: WireDecode> Incoming<Unary<M>> {
     pub fn sort_code(&self) -> Option<u64> {
         self.inner.sort_code
     }
-    /// Decodes the message based on the message type
-    pub fn try_into_body(self) -> Result<M, <M as WireDecode>::Error> {
-        M::try_decode(self.inner.payload, self.protocol_version)
-    }
 
     /// Decodes the message based on the message type
     ///
-    /// **Panics** if message decoding failed
-    pub fn into_body(self) -> M {
-        M::decode(self.inner.payload, self.protocol_version)
+    /// Returns `None` if the message can't be decoded.
+    pub fn into_body(self) -> Option<M> {
+        decode_payload(
+            self.inner.payload,
+            self.protocol_version,
+            M::TYPE,
+            self.peer,
+        )
     }
 }
 
@@ -748,20 +769,33 @@ impl<M: WatchRequest + WireDecode> Incoming<Watch<M>> {
     /// Consumes the message and returns a tuple of a reciprocal (reply port) and the decoded body
     /// of the message.
     ///
-    /// **Panics** if message decoding failed
-    pub fn split(self) -> (Reciprocal<Updates<M::Response>>, M) {
-        let body = M::decode(self.inner.payload, self.protocol_version);
-        (
+    /// Returns `None` if the message can't be decoded. In this case, the request has already been
+    /// failed with [`Verdict::MessageUnrecognized`] and there is nothing left to do.
+    pub fn split(self) -> Option<(Reciprocal<Updates<M::Response>>, M)> {
+        let updates_port = self.inner.updates_port;
+        let Some(body) = decode_payload(
+            self.inner.payload,
+            self.protocol_version,
+            M::TYPE,
+            self.peer,
+        ) else {
+            let status = watch_update::Start::from(Verdict::MessageUnrecognized);
+            let _ = updates_port.0.send(WatchUpdateEnvelope {
+                body: watch_update::Body::Start(status.into()),
+            });
+            return None;
+        };
+        Some((
             Reciprocal {
                 protocol_version: self.protocol_version,
                 reply_port: Updates {
-                    inner: self.inner.updates_port,
+                    inner: updates_port,
                     _phantom: PhantomData,
                 },
                 _phantom: PhantomData,
             },
             body,
-        )
+        ))
     }
 }
 
@@ -890,7 +924,7 @@ pub mod test_util {
             let rpc_reply::Body::Payload(buf) = reply.body else {
                 panic!("expected an RPC reply payload");
             };
-            O::decode(buf, self.2)
+            O::try_decode(buf, self.2).expect("valid RPC reply")
         }
 
         pub fn assert_not_received(mut self) {

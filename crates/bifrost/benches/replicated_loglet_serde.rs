@@ -223,7 +223,7 @@ fn deserialize_append_message(serialized_message: Bytes) -> anyhow::Result<Appen
         bail!("expecting a Datagram(RpcCall)");
     };
 
-    Ok(Append::decode(rpc_call.payload, CURRENT_PROTOCOL_VERSION))
+    Append::try_decode(rpc_call.payload, CURRENT_PROTOCOL_VERSION)
 }
 
 fn replicated_loglet_append_invoke_cmd_serde(c: &mut Criterion) {

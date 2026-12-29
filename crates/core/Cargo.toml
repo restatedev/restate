@@ -36,6 +36,7 @@ restate-metadata-store = { workspace = true }
 restate-platform = { workspace = true }
 restate-util-lifecycle = { workspace = true }
 restate-util-time = { workspace = true }
+restate-tracing = { workspace = true }
 restate-types = { workspace = true }
 restate-util-string = { workspace = true, features = ["metrics"] }
 

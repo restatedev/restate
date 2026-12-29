@@ -640,6 +640,7 @@ impl ConnectionTracking for ConnectionManager {
 mod tests {
     use super::*;
 
+    use bytes::Bytes;
     use futures::stream;
     use googletest::prelude::*;
     use test_log::test;
@@ -652,12 +653,14 @@ mod tests {
     use restate_types::Version;
     use restate_types::config::NetworkingOptions;
     use restate_types::net::address::AdvertisedAddress;
+    use restate_types::net::codec::{EncodeError, WireDecode, WireEncode};
     use restate_types::net::metadata::GetMetadataRequest;
     use restate_types::net::metadata::MetadataKind;
     use restate_types::net::metadata::MetadataManagerService;
+    use restate_types::net::metadata::MetadataUpdate;
     use restate_types::net::node::GetNodeState;
     use restate_types::net::{
-        CURRENT_PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion,
+        CURRENT_PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION, ProtocolVersion, RpcRequest,
     };
     use restate_types::nodes_config::{NodeConfig, NodesConfiguration, Role};
 
@@ -668,6 +671,8 @@ mod tests {
     use crate::network::ServiceMessage;
     use crate::network::Swimlane;
     use crate::network::protobuf::network::{Header, Hello};
+    use crate::network::{RawRpcReply, ReplyRx, RpcReplyError};
+    use crate::test_env::create_mock_nodes_config;
     use crate::{self as restate_core, TestCoreEnv, TestCoreEnvBuilder};
 
     // Test handshake with a client
@@ -904,6 +909,81 @@ mod tests {
         Ok(())
     }
 
+    #[test(restate_core::test)]
+    async fn undecodable_messages_are_rejected() -> Result<()> {
+        const INVALID_PAYLOAD: Bytes = Bytes::from_static(b"\x01\x02\x03");
+
+        struct InvalidGetMetadataRequest;
+        impl WireEncode for InvalidGetMetadataRequest {
+            fn encode_to_bytes(
+                &self,
+                _: ProtocolVersion,
+            ) -> std::result::Result<Bytes, EncodeError> {
+                Ok(INVALID_PAYLOAD)
+            }
+        }
+        impl WireDecode for InvalidGetMetadataRequest {
+            type Error = anyhow::Error;
+
+            fn try_decode(_: impl bytes::Buf, _: ProtocolVersion) -> anyhow::Result<Self> {
+                unreachable!("the test only sends this request")
+            }
+        }
+        impl RpcRequest for InvalidGetMetadataRequest {
+            const TYPE: &'static str = GetMetadataRequest::TYPE;
+            type Service = MetadataManagerService;
+            type Response = MetadataUpdate;
+        }
+
+        let node_id = GenerationalNodeId::new(42, 42);
+        let test_env = TestCoreEnvBuilder::with_incoming_only_connector()
+            .set_nodes_config(create_mock_nodes_config(42, 42))
+            .build()
+            .await;
+        let connection = test_env
+            .networking
+            .connection_manager()
+            .accept_fake_server_connection(
+                node_id,
+                Swimlane::default(),
+                ConnectionDirection::Forward,
+                None,
+            )
+            .await?;
+
+        let permit = connection.conn.reserve().await.unwrap();
+        let reply_rx = permit.send_rpc(InvalidGetMetadataRequest, None).unwrap();
+        assert!(matches!(
+            reply_rx.await,
+            Err(RpcReplyError::MessageUnrecognized)
+        ));
+
+        // the metadata manager keeps serving valid requests
+        let request = GetMetadataRequest {
+            metadata_kind: MetadataKind::NodesConfiguration,
+            min_version: None,
+        };
+        let permit = connection.conn.reserve().await.unwrap();
+        let reply = permit.send_rpc(request, None).unwrap().await?;
+        assert_eq!(
+            reply.container.version(),
+            test_env.metadata.nodes_config_version()
+        );
+
+        // an invalid reply is reported to the caller
+        let (reply_tx, reply_rx) = ReplyRx::<MetadataUpdate>::new();
+        let _ = reply_tx.send(RawRpcReply::Success((
+            CURRENT_PROTOCOL_VERSION,
+            INVALID_PAYLOAD,
+        )));
+        assert!(matches!(
+            reply_rx.await,
+            Err(RpcReplyError::InvalidReply(_))
+        ));
+
+        Ok(())
+    }
+
     fn assert_get_metadata_request(
         message: ServiceMessage<MetadataManagerService>,
         metadata_kind: MetadataKind,
@@ -913,7 +993,10 @@ mod tests {
             panic!("Expected a RPC message");
         };
 
-        let message = message.into_typed::<GetMetadataRequest>().into_body();
+        let message = message
+            .into_typed::<GetMetadataRequest>()
+            .into_body()
+            .unwrap();
 
         assert_that!(
             message,

@@ -11,7 +11,7 @@
 use std::any::type_name;
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use bilrost::OwnedMessage;
 use bytes::Buf;
 use bytes::Bytes;
@@ -38,13 +38,6 @@ pub trait WireEncode {
 
 pub trait WireDecode {
     type Error: std::fmt::Debug + Into<anyhow::Error>;
-    /// Panics if decode failed
-    fn decode(buf: impl Buf, protocol_version: ProtocolVersion) -> Self
-    where
-        Self: Sized,
-    {
-        Self::try_decode(buf, protocol_version).expect("decode WireDecode message failed")
-    }
 
     fn try_decode(buf: impl Buf, protocol_version: ProtocolVersion) -> Result<Self, Self::Error>
     where
@@ -85,6 +78,20 @@ where
     {
         Ok(Arc::new(T::try_decode(buf, protocol_version)?))
     }
+}
+
+/// Decodes a message received from a peer.
+///
+/// A peer can send anything, so this also returns an error if decoding panics. The flexbuffers
+/// reader, for example, panics on some invalid input, see
+/// <https://github.com/google/flatbuffers/issues/8923>.
+pub fn decode_from_peer<T: WireDecode>(
+    buf: Bytes,
+    protocol_version: ProtocolVersion,
+) -> Result<T, anyhow::Error> {
+    std::panic::catch_unwind(|| T::try_decode(buf, protocol_version))
+        .map_err(|_| anyhow!("panicked while decoding"))?
+        .map_err(Into::into)
 }
 
 /// Utility method to raw-encode a [`Serialize`] type as flexbuffers using serde without adding
@@ -144,6 +151,7 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+    use crate::net::metadata::GetMetadataRequest;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Message {
@@ -177,5 +185,13 @@ mod tests {
             .chain(encoded.slice(third..2 * third))
             .chain(encoded.slice(2 * third..));
         assert_eq!(decode(three), message);
+    }
+
+    #[test]
+    fn panic_while_decoding_is_an_error() {
+        // The input of https://github.com/google/flatbuffers/issues/8923
+        let invalid = Bytes::from_static(&[0x5d, 0x79, 0x6b, 0x02]);
+        decode_from_peer::<GetMetadataRequest>(invalid, MIN_SUPPORTED_PROTOCOL_VERSION)
+            .unwrap_err();
     }
 }

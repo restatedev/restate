@@ -374,7 +374,9 @@ impl<S: LogStore> LogletWorker<S> {
         match msg {
             // RELEASE
             ServiceMessage::Unary(msg) if msg.msg_type() == Release::TYPE => {
-                let release = msg.into_typed::<Release>().into_body();
+                let Some(release) = msg.into_typed::<Release>().into_body() else {
+                    return;
+                };
                 self.update_global_tail(release.header.known_global_tail);
             }
             // GET_DIGEST
@@ -385,7 +387,9 @@ impl<S: LogStore> LogletWorker<S> {
             ServiceMessage::Rpc(msg) if msg.msg_type() == GetLogletInfo::TYPE => {
                 let msg = msg.into_typed::<GetLogletInfo>();
                 let peer = msg.peer();
-                let (reciprocal, msg) = msg.split();
+                let Some((reciprocal, msg)) = msg.split() else {
+                    return;
+                };
                 let known_global_tail = self.update_global_tail(msg.header.known_global_tail);
                 let local = self.loglet_state.local_progress();
                 reciprocal.send(LogletInfo::new(
@@ -416,7 +420,9 @@ impl<S: LogStore> LogletWorker<S> {
         let local_tail = local.tail();
 
         let peer = msg.peer();
-        let (reciprocal, body, memory) = msg.split_with_reservation();
+        let Some((reciprocal, body, memory)) = msg.split_with_reservation() else {
+            return;
+        };
         let mut task = StoreStorageTask::new(self.loglet_id, memory, reciprocal);
         let known_global_tail = self.update_global_tail(body.header.known_global_tail);
         let is_repair = body.flags.contains(StoreFlags::IgnoreSeal);
@@ -581,7 +587,9 @@ impl<S: LogStore> LogletWorker<S> {
     }
 
     fn process_wait_for_tail(&mut self, msg: Incoming<Rpc<WaitForTail>>) {
-        let (reciprocal, msg) = msg.split();
+        let Some((reciprocal, msg)) = msg.split() else {
+            return;
+        };
         self.update_global_tail(msg.header.known_global_tail);
 
         let mut notify = NotifyTailUpdate {
@@ -633,7 +641,9 @@ impl<S: LogStore> LogletWorker<S> {
     }
 
     fn process_get_records(&mut self, msg: Incoming<Rpc<GetRecords>>) {
-        let (reciprocal, msg) = msg.split();
+        let Some((reciprocal, msg)) = msg.split() else {
+            return;
+        };
         self.update_global_tail(msg.header.known_global_tail);
 
         let log_store = self.log_store.clone();
@@ -676,7 +686,9 @@ impl<S: LogStore> LogletWorker<S> {
     }
 
     fn process_get_digest(&mut self, msg: Incoming<Rpc<GetDigest>>) {
-        let (reciprocal, msg) = msg.split();
+        let Some((reciprocal, msg)) = msg.split() else {
+            return;
+        };
         self.update_global_tail(msg.header.known_global_tail);
 
         let log_store = self.log_store.clone();
@@ -714,7 +726,9 @@ impl<S: LogStore> LogletWorker<S> {
     }
 
     fn process_trim(&mut self, msg: Incoming<Rpc<Trim>>) {
-        let (reciprocal, msg) = msg.split();
+        let Some((reciprocal, msg)) = msg.split() else {
+            return;
+        };
         let known_global_tail = self.update_global_tail(msg.header.known_global_tail);
 
         let new_trim_point = msg.trim_point;
@@ -755,7 +769,9 @@ impl<S: LogStore> LogletWorker<S> {
     /// on the local-progress watch after durable commit. Callers (seal-waiters) are
     /// held in `pending_seals` and drained when `is_sealed()` becomes true.
     fn process_seal(&mut self, msg: Incoming<Rpc<Seal>>) {
-        let (reciprocal, msg) = msg.split();
+        let Some((reciprocal, msg)) = msg.split() else {
+            return;
+        };
         let known_global_tail = self.update_global_tail(msg.header.known_global_tail);
 
         let mut task = SealStorageTask::new(self.loglet_id, reciprocal);
