@@ -97,7 +97,9 @@ pub struct InvocationOptions {
     /// # Max configurable value for retry policy max attempts
     ///
     /// Maximum max attempts configurable in an invocation retry policy.
-    /// When discovering a service deployment with configured retry policies, or when modifying the invocation retry policy using the Admin API, the given value will be clamped.
+    /// Applied to all effective invocation retry policies (including `default-retry-policy` and
+    /// service/handler policies discovered from deployments): values higher than this limit, as
+    /// well as `unlimited`, are clamped down to it.
     ///
     /// `None` means no limit, that is infinite retries is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
