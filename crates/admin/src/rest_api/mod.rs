@@ -200,10 +200,10 @@ where
 ///
 /// Error details of the response
 #[derive(Debug, Serialize, utoipa::ToSchema)]
-struct ErrorDescriptionResponse {
-    message: String,
+pub(crate) struct ErrorDescriptionResponse {
+    pub(crate) message: String,
     /// # Restate code
     ///
     /// Restate error code describing this error
-    restate_code: Option<&'static str>,
+    pub(crate) restate_code: Option<&'static str>,
 }

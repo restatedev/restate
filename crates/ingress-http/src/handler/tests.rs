@@ -21,7 +21,7 @@ use http::{HeaderValue, Method, Request, Response};
 use http_body::Frame;
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use tower::{ServiceBuilder, ServiceExt};
-use tower_http::limit::{RequestBodyLimitLayer, ResponseBody as LimitResponseBody};
+use tower_http::cors::CorsLayer;
 use tracing_test::traced_test;
 
 use super::ConnectInfo;
@@ -31,8 +31,10 @@ use super::lookup::LookupResponse;
 use super::mocks::*;
 use super::service_handler::*;
 use crate::MockRequestDispatcher;
-use crate::handler::error::X_RESTATE_ERROR_SOURCE;
+use crate::handler::error::{HandlerError, X_RESTATE_ERROR_SOURCE};
 use crate::handler::responses::X_RESTATE_ID;
+use crate::layers::load_shed::LoadShedLayer;
+use crate::layers::request_body_limit::RequestBodyLimitLayer;
 use restate_core::TestCoreEnv;
 use restate_test_util::{assert, assert_eq};
 use restate_types::errors::InvocationError;
@@ -1120,14 +1122,16 @@ const SIZE_LIMIT_BYTES: usize = 1024;
 #[traced_test]
 async fn request_with_content_length_exceeding_limit_rejected_early() {
     // Content-Length declares the body is larger than the configured limit.
-    // tower-http's RequestBodyLimit rejects with 413 before the handler runs,
-    // so the dispatcher must never be touched (the strict mock would panic
-    // on any unexpected call).
+    // RequestBodyLimit rejects with 413 before the handler runs, so the
+    // dispatcher must never be touched (the strict mock would panic on any
+    // unexpected call), using the same ingress error envelope as streamed 413s
+    // while preserving CORS headers.
     let big_body = Bytes::from(vec![b'a'; SIZE_LIMIT_BYTES * 2]);
     let req = hyper::Request::builder()
         .uri("http://localhost/greeter.Greeter/greet")
         .method(Method::POST)
         .header("content-type", "application/json")
+        .header(http::header::ORIGIN, "https://example.com")
         .header(http::header::CONTENT_LENGTH, big_body.len().to_string())
         .body(Full::new(big_body))
         .unwrap();
@@ -1136,6 +1140,29 @@ async fn request_with_content_length_exceeding_limit_rejected_early() {
         handle_with_size_limit(req, SIZE_LIMIT_BYTES, MockRequestDispatcher::default()).await;
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response.headers().get(X_RESTATE_ERROR_SOURCE),
+        Some(&HeaderValue::from_static("ingress"))
+    );
+    assert_eq!(
+        response.headers().get(http::header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://example.com"))
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({
+            "code": 413,
+            "message": "request payload exceeds size limit",
+            "source": "ingress",
+        })
+    );
 }
 
 #[restate_core::test]
@@ -1143,8 +1170,8 @@ async fn request_with_content_length_exceeding_limit_rejected_early() {
 async fn streaming_request_exceeding_limit_returns_413() {
     // Body has no Content-Length and streams in 64-byte chunks past the limit.
     // The handler starts reading; once cumulative bytes exceed the limit, the
-    // body emits a LengthLimitError, which the handler's error mapping turns
-    // into 413.
+    // body emits a LengthLimitError, which maps to the same 413 envelope as
+    // declared Content-Length rejections.
     let chunk = Bytes::from(vec![b'a'; 64]);
     let chunks = (SIZE_LIMIT_BYTES / chunk.len()) + 2;
     let frames: Vec<Result<Frame<Bytes>, Infallible>> = (0..chunks)
@@ -1156,6 +1183,7 @@ async fn streaming_request_exceeding_limit_returns_413() {
         .uri("http://localhost/greeter.Greeter/greet")
         .method(Method::POST)
         .header("content-type", "application/json")
+        .header(http::header::ORIGIN, "https://example.com")
         .body(body)
         .unwrap();
 
@@ -1163,6 +1191,83 @@ async fn streaming_request_exceeding_limit_returns_413() {
         handle_with_size_limit(req, SIZE_LIMIT_BYTES, MockRequestDispatcher::default()).await;
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response.headers().get(X_RESTATE_ERROR_SOURCE),
+        Some(&HeaderValue::from_static("ingress"))
+    );
+    assert_eq!(
+        response.headers().get(http::header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://example.com"))
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({
+            "code": 413,
+            "message": "request payload exceeds size limit",
+            "source": "ingress",
+        })
+    );
+}
+
+#[tokio::test]
+async fn load_shed_returns_429_with_retry_after_and_ingress_envelope() {
+    let svc = ServiceBuilder::new()
+        .layer(LoadShedLayer::new(0))
+        .service_fn(|_req: Request<Empty<Bytes>>| async {
+            Ok::<_, Infallible>(Response::new(tonic::body::Body::empty()))
+        });
+
+    let req = hyper::Request::builder()
+        .uri("http://localhost/restate/health")
+        .method(Method::GET)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+
+    let response = svc.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response.headers().get(X_RESTATE_ERROR_SOURCE),
+        Some(&HeaderValue::from_static("ingress"))
+    );
+    assert_eq!(
+        response.headers().get(http::header::RETRY_AFTER),
+        Some(&HeaderValue::from_static("1"))
+    );
+    assert_eq!(
+        response.headers().get(http::header::CONTENT_TYPE),
+        Some(&HeaderValue::from_static("application/json"))
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({
+            "code": 429,
+            "message": "too many requests, the ingress is overloaded. Retry later.",
+            "source": "ingress",
+        })
+    );
+
+    // User-controlled invocation 429 must not gain an ingress Retry-After header.
+    let invocation_429: Response<Full<Bytes>> =
+        HandlerError::Invocation(InvocationError::new(429u16, "user rate limit")).into_response();
+    assert_eq!(invocation_429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        invocation_429.headers().get(X_RESTATE_ERROR_SOURCE),
+        Some(&HeaderValue::from_static("invocation"))
+    );
+    assert!(
+        invocation_429
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .is_none()
+    );
 }
 
 #[restate_core::test]
@@ -1555,7 +1660,7 @@ async fn handle_with_size_limit<B>(
     mut req: Request<B>,
     size_limit: usize,
     dispatcher: MockRequestDispatcher,
-) -> Response<LimitResponseBody<Full<Bytes>>>
+) -> Response<Full<Bytes>>
 where
     B: http_body::Body + Send + 'static,
     <B as http_body::Body>::Data: Send + Sync + 'static,
@@ -1568,6 +1673,7 @@ where
     req.extensions_mut().insert(opentelemetry::Context::new());
 
     let svc = ServiceBuilder::new()
+        .layer(CorsLayer::very_permissive())
         .layer(RequestBodyLimitLayer::new(size_limit))
         .service(Handler::new(
             Live::from_value(mock_schemas()),
