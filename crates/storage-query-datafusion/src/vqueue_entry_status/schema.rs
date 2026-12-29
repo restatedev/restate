@@ -96,6 +96,11 @@ define_table!(
     /// If set, the entry's pinned deployment identifier.
     deployment: DataType::LargeUtf8,
 
+    /// If set, the deployment the entry has an affinity to: its invocation asked to
+    /// run there and isn't pinned to a deployment yet. NULL once pinned, when
+    /// `deployment` is set instead. Since v1.8.3.
+    affinity_deployment: DataType::LargeUtf8,
+
     /// If set, the amount of memory in bytes the invocation seems to require on the invoker side.
     needed_memory: DataType::UInt64,
 

@@ -389,8 +389,13 @@ async fn vqueues_view_matches_v1_stage_reads() {
             );
             let mut stats = EntryStatistics::new(created_at, entry_key.run_at());
             stats.num_attempts = index as u32;
+            let deployment = "dp_1".to_restring();
             let metadata = EntryMetadata {
-                deployment: Some(EntryDeployment::Pinned("dp_1".to_restring())),
+                deployment: Some(if queue == 0 {
+                    EntryDeployment::Affinity(deployment)
+                } else {
+                    EntryDeployment::Pinned(deployment)
+                }),
                 ..Default::default()
             };
             let value = EntryValue {
@@ -469,12 +474,31 @@ async fn vqueues_view_matches_v1_stage_reads() {
              AND deployment = 'dp_1' ORDER BY sequence_number LIMIT 2 OFFSET 1",
             queues[1]
         ),
+        format!(
+            "SELECT entry_id FROM sys_vqueues WHERE id = '{}' AND num_attempts > 0 \
+             AND affinity_deployment = 'dp_1' ORDER BY sequence_number",
+            queues[0]
+        ),
     ] {
         assert_eq!(
             rows(new.as_ref(), &sql).await,
             rows(old.as_ref(), &sql).await,
             "{sql}"
         );
+    }
+    // An entry shows its deployment in one column: pinned, or an affinity.
+    for table in ["sys_vqueues", "sys_vqueue_entry_status"] {
+        let sql = format!(
+            "SELECT deployment, affinity_deployment, COUNT(*) FROM {table} \
+             GROUP BY deployment, affinity_deployment ORDER BY deployment NULLS LAST"
+        );
+        for session in [&old, &new] {
+            assert_eq!(
+                rows(session.as_ref(), &sql).await,
+                [["dp_1", "", "5"], ["", "dp_1", "5"]],
+                "{sql}"
+            );
+        }
     }
     assert_eq!(
         rows(
@@ -1939,7 +1963,14 @@ async fn the_stage_index_covers_both_tables() {
         stats.num_attempts = n as u32;
         stats.num_errors = (n % 2) as u32;
         let metadata = EntryMetadata {
-            deployment: deployment.map(|id| EntryDeployment::Pinned(id.to_restring())),
+            deployment: match deployment {
+                Some(id) => Some(EntryDeployment::Pinned(id.to_restring())),
+                // The entry pinned below, after its stage write.
+                None if stage == Stage::Running => {
+                    Some(EntryDeployment::Affinity("dp_affinity".to_restring()))
+                }
+                None => None,
+            },
             ..Default::default()
         };
         tx.create_vqueue_entry_status(
@@ -2103,17 +2134,19 @@ async fn the_stage_index_covers_both_tables() {
         );
     }
 
-    // With the deployment: each record's status, its current deployment.
+    // With the deployment: each record's status, its current deployment, and no
+    // longer the affinity its stage record still has.
     for (sql, expected) in [
         (
             format!(
-                "SELECT entry_id, deployment FROM sys_vqueues WHERE id = '{a}' AND entry_id = '{pinned}'"
+                "SELECT entry_id, deployment, affinity_deployment FROM sys_vqueues \
+                 WHERE id = '{a}' AND entry_id = '{pinned}'"
             ),
             "dp_new",
         ),
         (
             format!(
-                "SELECT entry_id, deployment FROM sys_vqueue_entry_status \
+                "SELECT entry_id, deployment, affinity_deployment FROM sys_vqueue_entry_status \
                  WHERE vqueue_id = '{a}' AND stage = 'running'"
             ),
             "dp_new",
@@ -2121,7 +2154,7 @@ async fn the_stage_index_covers_both_tables() {
     ] {
         assert_eq!(
             rows(&sql).await,
-            [[pinned.clone(), expected.to_owned()]],
+            [[pinned.clone(), expected.to_owned(), String::new()]],
             "{sql}"
         );
     }

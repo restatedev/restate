@@ -41,6 +41,7 @@ pub(crate) fn append_vqueues_row<'a>(
         &canonical_id,
         &entry.stats,
         entry.metadata.pinned_deployment(),
+        entry.metadata.affinity_deployment(),
     );
 }
 
@@ -65,6 +66,7 @@ pub(crate) fn append_vqueues_status_row(
         id,
         &header.stats,
         header.metadata.pinned_deployment(),
+        header.metadata.affinity_deployment(),
     );
 }
 
@@ -115,6 +117,7 @@ fn append_vqueues_row_inner(
     id: &CanonicalEntryId,
     stats: &EntryStatistics,
     deployment: Option<&str>,
+    affinity_deployment: Option<&str>,
 ) {
     row.partition_key(id.partition_key());
     if row.is_id_defined() {
@@ -203,5 +206,11 @@ fn append_vqueues_row_inner(
         && let Some(deployment) = deployment
     {
         row.fmt_deployment(deployment);
+    }
+
+    if row.is_affinity_deployment_defined()
+        && let Some(deployment) = affinity_deployment
+    {
+        row.fmt_affinity_deployment(deployment);
     }
 }

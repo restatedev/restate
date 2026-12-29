@@ -71,6 +71,7 @@ pub(crate) fn covered_row(
         latest_attempt_at: stats.latest_attempt_at.map(|at| at.to_unix_millis()),
         first_runnable_at: stats.first_runnable_at,
         deployment: None,
+        affinity_deployment: None,
         needed_memory: None,
         retry_attempts: 0,
         retry_count_since_last_stored_command: 0,
@@ -341,6 +342,12 @@ pub(crate) fn append_entry_row(
         && let Some(deployment) = metadata.pinned_deployment()
     {
         row.fmt_deployment(deployment);
+    }
+
+    if row.is_affinity_deployment_defined()
+        && let Some(deployment) = metadata.affinity_deployment()
+    {
+        row.fmt_affinity_deployment(deployment);
     }
 
     if row.is_needed_memory_defined()

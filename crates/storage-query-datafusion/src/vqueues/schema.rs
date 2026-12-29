@@ -98,6 +98,15 @@ define_table!(
     /// `id` in `sys_deployment` for dynamic filter pushdown.
     deployment: DataType::LargeUtf8,
 
+    /// If set, the deployment the entry has an affinity to: its invocation asked to
+    /// run there and isn't pinned to a deployment yet. NULL once pinned, when
+    /// `deployment` is set instead. Since v1.8.3.
+    ///
+    /// An entry pinned since it entered its stage can still show its affinity here, and
+    /// no `deployment`, until its next stage transition; `sys_vqueue_entry_status`
+    /// always shows the current one.
+    affinity_deployment: DataType::LargeUtf8,
+
     /// Canonical identifier of the entry: its resource ID followed by `_` and
     /// its sequence number.
     canonical_id: DataType::LargeUtf8,

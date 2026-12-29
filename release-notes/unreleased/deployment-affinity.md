@@ -44,6 +44,10 @@ deployment the caller runs on.
   `experimental-enable-protocol-next`.
 - `sys_invocation` and `sys_invocation_status` have two new columns, `affinity_deployment_id` and
   `affinity_policy`, showing the deployment an invocation tries to run on and its policy.
+- `sys_vqueues` and `sys_vqueue_entry_status` have a new column, `affinity_deployment`, showing the
+  deployment that an invocation not pinned to one yet asked to run on. Once it is pinned, only
+  `deployment` is set. During a rolling upgrade, queries that read the new column, including
+  `SELECT *`, can fail until all nodes are upgraded.
 
 ### Migration Guidance
 
