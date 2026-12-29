@@ -60,7 +60,8 @@ impl From<RouterError> for rpc_reply::Status {
 /// The rest of the errors are emitted by the message routing infrastructure.
 #[derive(Debug, derive_more::Display)]
 pub enum Verdict {
-    /// The target service is known but the message type is not recognized by the handler
+    /// The target service is known but the message type is not recognized by the handler or the
+    /// message can't be decoded
     MessageUnrecognized,
     /// The sort code does not translate into a valid service target
     SortCodeNotFound,

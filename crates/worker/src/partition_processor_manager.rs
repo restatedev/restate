@@ -478,7 +478,9 @@ where
             ServiceMessage::Unary(msg) if msg.msg_type() == ControlProcessors::TYPE => {
                 let msg = msg.into_typed::<ControlProcessors>();
                 let peer = msg.peer();
-                let control_processors = msg.into_body();
+                let Some(control_processors) = msg.into_body() else {
+                    return;
+                };
 
                 info_span!("on_control_processors", from_cluster_controller = %peer).in_scope(
                     || {
@@ -1727,7 +1729,9 @@ where
         request: Incoming<Rpc<DropPartitionStoreRequest>>,
     ) {
         let (sender, rx) = oneshot::channel();
-        let (reciprocal, body) = request.split();
+        let Some((reciprocal, body)) = request.split() else {
+            return;
+        };
         self.on_drop_partition_store(
             body.partition_id,
             DropRequest {
@@ -1750,7 +1754,9 @@ where
 
     fn handle_create_snapshot_request(&mut self, request: Incoming<Rpc<CreateSnapshotRequest>>) {
         let (sender, rx) = oneshot::channel();
-        let (reciprocal, body) = request.split();
+        let Some((reciprocal, body)) = request.split() else {
+            return;
+        };
         self.on_create_snapshot(body.partition_id, body.min_target_lsn, sender);
         tokio::spawn(async move {
             let Ok(result) = rx.await else {

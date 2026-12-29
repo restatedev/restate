@@ -919,7 +919,9 @@ where
         let received_at = msg.received_at();
         let dequeued_at = MillisSinceEpoch::now();
         // note: split_with_reservation() decodes the payload
-        let (response_tx, body, lease) = msg.split_with_reservation();
+        let Some((response_tx, body, lease)) = msg.split_with_reservation() else {
+            return;
+        };
         let header = body.header();
         if let Some(sent_at) = header.sent_at
             && dequeued_at.duration_since(sent_at) > HIGH_RPC_QUEUE_LATENCY_THRESHOLD
@@ -1152,7 +1154,9 @@ where
         partition_store: &mut PartitionStore,
         msg: Incoming<Rpc<DedupSequenceNrQueryRequest>>,
     ) {
-        let (tx, body) = msg.split();
+        let Some((tx, body)) = msg.split() else {
+            return;
+        };
         let producer_id = match body.producer_id {
             ingest::ProducerId::Unknown => {
                 tx.send(DedupSequenceNrQueryResponse {
@@ -1202,7 +1206,9 @@ where
         rpc_proposal_sender: RpcProposalSender,
     ) {
         let received_at = msg.received_at();
-        let (reciprocal, request, lease) = msg.split_with_reservation();
+        let Some((reciprocal, request, lease)) = msg.split_with_reservation() else {
+            return;
+        };
         let on_commit =
             CommitCallback::from(move |result: Result<(), PartitionProcessorRpcError>| {
                 let status = match result {

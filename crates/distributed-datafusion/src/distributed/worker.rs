@@ -277,7 +277,10 @@ impl DistributedQueryServer {
                         continue;
                     }
                     let peer = message.peer();
-                    let (reply, request) = message.into_typed::<QueryTaskRequest>().split();
+                    let Some((reply, request)) = message.into_typed::<QueryTaskRequest>().split()
+                    else {
+                        continue;
+                    };
                     // The receiver starts before node identity is published.
                     // Resolve the origin only when a query request arrives.
                     let origin = self.scanners.node_id();

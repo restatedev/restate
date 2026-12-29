@@ -429,7 +429,7 @@ mod test {
             .unwrap();
 
         let msg = must_next(&mut incoming).await;
-        let (rx, body) = msg.split();
+        let (rx, body) = msg.split().unwrap();
         assert_that!(
             body.records,
             all!(
@@ -456,14 +456,14 @@ mod test {
             .unwrap();
 
         let msg = must_next(&mut incoming).await;
-        let (rx, _) = msg.split();
+        let (rx, _) = msg.split().unwrap();
         rx.send(ResponseStatus::NotLeader { of: 0.into() }.into());
 
         assert!((&mut commit).now_or_never().is_none());
 
         // ingestion will retry automatically so we must receive another message
         let msg = must_next(&mut incoming).await;
-        let (rx, body) = msg.split();
+        let (rx, body) = msg.split().unwrap();
         assert_that!(
             body.records,
             all!(
@@ -494,7 +494,7 @@ mod test {
 
         // First attempt reaches the (stale) leader and is rejected.
         let msg = must_next(&mut incoming).await;
-        let (rx, _) = msg.split();
+        let (rx, _) = msg.split().unwrap();
         rx.send(ResponseStatus::NotLeader { of: 0.into() }.into());
         assert!((&mut commit).now_or_never().is_none());
 
@@ -507,7 +507,7 @@ mod test {
             "expected a backoff before replay, but the resend was immediate"
         );
 
-        let (rx, _) = msg.split();
+        let (rx, _) = msg.split().unwrap();
         rx.send(ResponseStatus::Ack.into());
         commit.await.expect("to resolve");
     }
@@ -587,7 +587,7 @@ mod test {
 
         // Only the head batch B1=[r0] reaches the wire; r1 is held back by the chunker.
         let head = must_next(&mut incoming).await;
-        let (head_rx, head_body) = head.split();
+        let (head_rx, head_body) = head.split().unwrap();
         assert_that!(
             head_body.records,
             all!(
@@ -609,7 +609,7 @@ mod test {
         c0.await.expect("r0 commits");
 
         let tail = must_next(&mut incoming).await;
-        let (tail_rx, tail_body) = tail.split();
+        let (tail_rx, tail_body) = tail.split().unwrap();
         assert_that!(
             tail_body.records,
             all!(
@@ -644,7 +644,7 @@ mod test {
 
         // Sequential mode: only the head batch B1=[r0] is on the wire; r1 is held by the chunker.
         let b1 = must_next(&mut incoming).await;
-        let (b1_rx, b1_body) = b1.split();
+        let (b1_rx, b1_body) = b1.split().unwrap();
         assert_that!(
             b1_body.records,
             all!(
@@ -674,7 +674,7 @@ mod test {
         // Replay re-sends B1=[r0] then B2=[r1] in produced order at the new epoch — and still one
         // at a time, so B2 only appears after B1 is acked.
         let b1 = must_next(&mut incoming).await;
-        let (b1_rx, b1_body) = b1.split();
+        let (b1_rx, b1_body) = b1.split().unwrap();
         assert_that!(
             b1_body.records,
             all!(
@@ -685,7 +685,7 @@ mod test {
         b1_rx.send(ResponseStatus::Ack.into());
 
         let b2 = must_next(&mut incoming).await;
-        let (b2_rx, b2_body) = b2.split();
+        let (b2_rx, b2_body) = b2.split().unwrap();
         assert_that!(
             b2_body.records,
             all!(

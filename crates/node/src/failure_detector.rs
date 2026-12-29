@@ -319,7 +319,9 @@ impl<T: NetworkSender> FailureDetector<T> {
         };
         let peer_nc_version = msg.metadata_version().get(MetadataKind::NodesConfiguration);
         let peer = msg.peer();
-        let msg = msg.into_body();
+        let Some(msg) = msg.into_body() else {
+            return;
+        };
 
         if !state.can_admit_message(opts, peer, peer_nc_version, &msg) {
             return;

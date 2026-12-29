@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 
 use restate_types::net::address::AdvertisedAddress;
 use restate_types::net::address::FabricPort;
+use restate_types::net::codec::decode_from_peer;
 use restate_types::net::metadata::MetadataKind;
 use restate_types::net::{ProtocolVersion, RpcResponse};
 use restate_types::{GenerationalNodeId, Version};
@@ -154,9 +155,9 @@ impl<O: RpcResponse + Unpin> Future for ReplyRx<O> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         match ready!(self.inner.poll_unpin(cx)) {
-            Ok(RawRpcReply::Success((protocol_version, payload))) => {
-                Poll::Ready(Ok(O::decode(payload, protocol_version)))
-            }
+            Ok(RawRpcReply::Success((protocol_version, payload))) => Poll::Ready(
+                decode_from_peer(payload, protocol_version).map_err(RpcReplyError::InvalidReply),
+            ),
             Ok(RawRpcReply::Error(err)) => Poll::Ready(Err(err)),
             // the send end has been dropped. This means that the connection was closed.
             Err(_) => Poll::Ready(Err(RpcReplyError::ConnectionClosed(ConnectionClosed))),
@@ -186,6 +187,9 @@ pub enum RpcReplyError {
     /// Receiver will not respond to this request, it might have already processed it.
     #[error("peer respond to this RPC request with unrecognised error reason (status={0})")]
     Unknown(i32),
+    /// The peer replied, so it has (probably) processed the request.
+    #[error("failed to decode the peer's reply: {0:#}")]
+    InvalidReply(anyhow::Error),
     /// The peer might have processed this request
     #[error("the peer dropped the reply port for this request")]
     Dropped,
@@ -215,7 +219,10 @@ impl RpcReplyError {
     #[must_use]
     pub const fn maybe_processed(&self) -> bool {
         match self {
-            Self::Unknown(_) | Self::Dropped | Self::ConnectionClosed(_) => true,
+            Self::Unknown(_)
+            | Self::InvalidReply(_)
+            | Self::Dropped
+            | Self::ConnectionClosed(_) => true,
             Self::ServiceNotFound
             | Self::LoadShedding
             | Self::ServiceStopped
