@@ -133,6 +133,20 @@ async fn deployments_and_indexes(store: &mut PartitionStore) {
             .unwrap(),
         None
     );
+
+    // If two deployments hold the same revision, the highest id wins
+    let schema = SchemaKey::try_new("same-revision").unwrap();
+    let mut txn = store.transaction();
+    for id in [id_1, id_3, id_2] {
+        let row = DeploymentRow::mock(id, "http://host:9080", None, &[("Greeter", 1)]);
+        txn.put_deployment(&schema, None, &row).unwrap();
+    }
+    assert_eq!(
+        txn.find_highest_service_revision(&schema, &greeter)
+            .await
+            .unwrap(),
+        Some((1, id_3))
+    );
 }
 
 async fn services(store: &mut PartitionStore) {

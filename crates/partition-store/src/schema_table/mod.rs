@@ -23,7 +23,7 @@
 //! | [`SchemaService`](KeyKind::SchemaService) | service name | [`ServiceRow`] |
 //! | [`SchemaVersionIdIndex`](KeyKind::SchemaVersionIdIndex) | version id | [`DeploymentRef`] |
 //! | [`SchemaEndpointIndex`](KeyKind::SchemaEndpointIndex) | endpoint, deployment id | empty |
-//! | [`SchemaServiceRevisionIndex`](KeyKind::SchemaServiceRevisionIndex) | service name, revision (highest first), deployment id | empty |
+//! | [`SchemaServiceRevisionIndex`](KeyKind::SchemaServiceRevisionIndex) | service name, revision and deployment id (both highest first) | empty |
 //!
 //! The three indexes are written together with the deployment they are derived from, in every
 //! version that writes deployments here, so they need no backfill.
@@ -101,8 +101,9 @@ define_table_key!(
     )
 );
 
-// The deployment id is part of the key because older versions could give the same revision of a
-// service to two deployments.
+// The latest deployment of a service comes first. The deployment id only breaks ties: Restate servers
+// before v1.8.2 could give two deployments the same revision of a service (#6065). `Schema` breaks
+// them the same way.
 define_table_key!(
     TableKind::Schema,
     KeyKind::SchemaServiceRevisionIndex,
@@ -111,7 +112,7 @@ define_table_key!(
         schema: SchemaKey,
         service_name: ServiceName,
         revision: Reverse<ServiceRevision>,
-        deployment_id: DeploymentId,
+        deployment_id: Reverse<DeploymentId>,
     )
 );
 
@@ -181,6 +182,24 @@ impl KeyDecode for Reverse<ServiceRevision> {
     }
 }
 
+/// All bits flipped, so that the highest id sorts first.
+impl KeyEncode for Reverse<DeploymentId> {
+    fn encode<B: BufMut>(&self, target: &mut B) {
+        self.0.to_bytes().map(|byte| !byte).encode(target);
+    }
+
+    fn serialized_length(&self) -> usize {
+        self.0.serialized_length()
+    }
+}
+
+impl KeyDecode for Reverse<DeploymentId> {
+    fn decode(source: &mut &[u8]) -> Result<Self> {
+        <[u8; 16]>::decode(source)
+            .map(|flipped| Self(DeploymentId::from_bytes(flipped.map(|byte| !byte))))
+    }
+}
+
 fn decode_deployment(value: &[u8]) -> Result<DeploymentRow> {
     let row = decode_row::<DeploymentRow>(value)?;
     row.verify()
@@ -216,31 +235,25 @@ fn scan_rows<S: StorageAccess, R>(
 }
 
 fn find_highest_service_revision<S: StorageAccess>(
-    storage: &S,
+    storage: &mut S,
     schema: &SchemaKey,
     service_name: &ServiceName,
 ) -> Result<Option<(ServiceRevision, DeploymentId)>> {
     let _x = RocksDbReadPerfGuard::new("find-highest-service-revision");
-    let mut highest: Option<(ServiceRevision, DeploymentId)> = None;
     let partition_key = schema.partition_key();
     let prefix = SchemaServiceRevisionIndexKeyRef::builder()
         .partition_key(&partition_key)
         .schema(schema)
         .service_name(service_name);
-    // Highest revision first. The highest deployment id breaks ties, like in `Schema`.
-    let errors = storage.for_each_key_value_in_place(TableScan::Prefix(prefix), |mut key, _| {
-        let key = match SchemaServiceRevisionIndexKey::deserialize_from(&mut key) {
-            Ok(key) => key,
-            Err(err) => return TableScanIterationDecision::BreakWith(Err::<(), _>(err)),
-        };
-        if highest.is_some_and(|(revision, _)| revision != key.revision.0) {
-            return TableScanIterationDecision::Break;
-        }
-        highest = Some((key.revision.0, key.deployment_id));
-        TableScanIterationDecision::Continue
-    })?;
-    errors.into_iter().collect::<Result<()>>()?;
-    Ok(highest)
+    // The latest deployment comes first
+    storage.get_first_blocking(TableScan::Prefix(prefix), |entry| {
+        entry
+            .map(|(mut key, _)| {
+                let key = SchemaServiceRevisionIndexKey::deserialize_from(&mut key)?;
+                Ok((key.revision.0, key.deployment_id.0))
+            })
+            .transpose()
+    })
 }
 
 macro_rules! impl_read_schema_table {
@@ -413,7 +426,7 @@ fn service_revision_keys(
             schema: schema.clone(),
             service_name: ServiceName::new(service_name),
             revision: Reverse(revision),
-            deployment_id: row.id(),
+            deployment_id: Reverse(row.id()),
         })
 }
 
