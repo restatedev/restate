@@ -472,6 +472,13 @@ fn key_kind_abbrev(kind: restate_partition_store::keys::KeyKind) -> &'static str
         KeyKind::LegacyStats => "LegacyStats",
         KeyKind::SecondaryIndex => "Index",
         KeyKind::Registry => "Registry",
+        KeyKind::SchemaHead => "SchHead",
+        KeyKind::SchemaDeployment => "SchDepl",
+        KeyKind::SchemaDeploymentJsonSchemas => "SchJson",
+        KeyKind::SchemaService => "SchSvc",
+        KeyKind::SchemaVersionIdIndex => "SchVerIx",
+        KeyKind::SchemaEndpointIndex => "SchEndIx",
+        KeyKind::SchemaServiceRevisionIndex => "SchRevIx",
     }
 }
 

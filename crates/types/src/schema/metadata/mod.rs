@@ -10,6 +10,7 @@
 
 mod lite;
 mod openapi;
+pub mod rows;
 mod serde_hacks;
 pub mod updater;
 

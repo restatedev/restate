@@ -105,6 +105,7 @@
 //! | [`ServiceStatus`](KeyKind::ServiceStatus) | Length-prefixed `service_name` and `service_key`. |
 //! | [`Deduplication`](KeyKind::Deduplication) | The `ProducerId::Other` variant contains a length-prefixed string. |
 //! | [`Lock`](KeyKind::Lock) | The optional scope uses legacy tags and a length-prefixed name; the raw lock name is suffix-only. |
+//! | The [`schema_table`](crate::schema_table) kinds | Length-prefixed schema key, service name, version id and endpoint. |
 //!
 //! Their exact-key lookups and table-specific scans still work. In particular,
 //! partition-key prefixes remain ordered, and inbox sequence numbers are ordered
@@ -301,6 +302,15 @@ pub enum KeyKind {
     /// The partition's registry records: the registry, its walks and its
     /// migration jobs, one key each (see `crate::registry::records`).
     Registry,
+
+    // # Schemas, see `crate::schema_table`
+    SchemaHead,
+    SchemaDeployment,
+    SchemaDeploymentJsonSchemas,
+    SchemaService,
+    SchemaVersionIdIndex,
+    SchemaEndpointIndex,
+    SchemaServiceRevisionIndex,
 }
 
 impl KeyKind {
@@ -375,6 +385,16 @@ impl KeyKind {
 
             // The registry, its walks and its migration jobs.
             KeyKind::Registry => b"rg",
+
+            // ** Schemas ** //
+            // Schemas own all keys that start with b"S".
+            KeyKind::SchemaHead => b"Sh",
+            KeyKind::SchemaDeployment => b"Sd",
+            KeyKind::SchemaDeploymentJsonSchemas => b"Sj",
+            KeyKind::SchemaService => b"Ss",
+            KeyKind::SchemaVersionIdIndex => b"Sv",
+            KeyKind::SchemaEndpointIndex => b"Se",
+            KeyKind::SchemaServiceRevisionIndex => b"Sr",
         }
     }
 
@@ -423,6 +443,14 @@ impl KeyKind {
             b"zR" => Some(KeyKind::Stats),
             b"zS" => Some(KeyKind::LegacyStats),
             b"rg" => Some(KeyKind::Registry),
+            // Schemas own all keys that start with b"S"
+            b"Sh" => Some(KeyKind::SchemaHead),
+            b"Sd" => Some(KeyKind::SchemaDeployment),
+            b"Sj" => Some(KeyKind::SchemaDeploymentJsonSchemas),
+            b"Ss" => Some(KeyKind::SchemaService),
+            b"Sv" => Some(KeyKind::SchemaVersionIdIndex),
+            b"Se" => Some(KeyKind::SchemaEndpointIndex),
+            b"Sr" => Some(KeyKind::SchemaServiceRevisionIndex),
             _ => None,
         }
     }

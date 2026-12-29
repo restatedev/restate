@@ -48,9 +48,7 @@ pub struct SchemaUnindexedLite {
 impl SchemaUnindexedLite {
     pub fn verify(&self) -> Result<(), UnknownDeploymentType> {
         for deployment in self.deployments.values() {
-            if deployment.ty.is_none() {
-                return Err(UnknownDeploymentType(deployment.id));
-            }
+            deployment.verify()?;
         }
 
         Ok(())
@@ -133,7 +131,7 @@ pub(super) struct DeploymentLite {
     pub(super) id: DeploymentId,
     // See `Deployment::ty`
     #[bilrost(oneof(2, 3))]
-    ty: Option<DeploymentType>,
+    pub(super) ty: Option<DeploymentType>,
     #[bilrost(tag = 4)]
     delivery_options: DeliveryOptions,
     #[bilrost(tag = 5)]
@@ -147,17 +145,25 @@ pub(super) struct DeploymentLite {
     metadata: HashMap<String, String>,
     #[serde_as(as = "restate_serde_util::MapAsVec")]
     #[bilrost(tag = 9, encoding(map<general_packed, Arced>))]
-    services: HashMap<String, Arc<ServiceRevisionLite>>,
+    pub(super) services: HashMap<String, Arc<ServiceRevisionLite>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 10)]
     limits: Option<DeploymentLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 11)]
-    version_id: Option<String>,
+    pub(super) version_id: Option<String>,
 }
 
 impl DeploymentLite {
-    fn clone_from(
+    pub(super) fn verify(&self) -> Result<(), UnknownDeploymentType> {
+        if self.ty.is_none() {
+            return Err(UnknownDeploymentType(self.id));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn clone_from(
         Deployment {
             id,
             ty,
@@ -229,9 +235,9 @@ impl From<DeploymentLite> for Deployment {
 
 #[serde_as]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, bilrost::Message)]
-struct ServiceRevisionLite {
+pub(super) struct ServiceRevisionLite {
     #[bilrost(tag(1))]
-    name: String,
+    pub(super) name: String,
     #[serde_as(as = "restate_serde_util::MapAsVec")]
     #[bilrost(tag(2))]
     handlers: HashMap<String, HandlerLite>,
@@ -244,7 +250,7 @@ struct ServiceRevisionLite {
     #[bilrost(tag(5))]
     metadata: HashMap<String, String>,
     #[bilrost(tag(6))]
-    revision: identifiers::ServiceRevision,
+    pub(super) revision: identifiers::ServiceRevision,
     #[bilrost(tag(7))]
     public: bool,
     #[serde(

@@ -194,6 +194,8 @@ pub enum TableKind {
     Stats,
     /// The registry, its walks and its migration jobs.
     Registry,
+    /// The schemas whose home is this partition.
+    Schema,
 }
 
 impl TableKind {
@@ -232,6 +234,15 @@ impl TableKind {
             Self::SecondaryIndex => &[KeyKind::SecondaryIndex],
             Self::Stats => &[KeyKind::Stats],
             Self::Registry => &[KeyKind::Registry],
+            Self::Schema => &[
+                KeyKind::SchemaHead,
+                KeyKind::SchemaDeployment,
+                KeyKind::SchemaDeploymentJsonSchemas,
+                KeyKind::SchemaService,
+                KeyKind::SchemaVersionIdIndex,
+                KeyKind::SchemaEndpointIndex,
+                KeyKind::SchemaServiceRevisionIndex,
+            ],
         }
     }
 

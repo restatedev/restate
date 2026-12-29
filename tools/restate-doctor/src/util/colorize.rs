@@ -441,6 +441,38 @@ fn build_segments(key: &[u8]) -> Vec<Segment> {
                 }
             }
         }
+        KeyKind::SchemaHead => {
+            parse_variable_fields(&key[10..], &mut segments, &["schema"]);
+        }
+        KeyKind::SchemaService => {
+            parse_variable_fields(&key[10..], &mut segments, &["schema", "service_name"]);
+        }
+        KeyKind::SchemaVersionIdIndex => {
+            parse_variable_fields(&key[10..], &mut segments, &["schema", "version_id"]);
+        }
+        KeyKind::SchemaDeployment
+        | KeyKind::SchemaDeploymentJsonSchemas
+        | KeyKind::SchemaEndpointIndex
+        | KeyKind::SchemaServiceRevisionIndex => {
+            // variable fields, then an optional revision (4 bytes) and the deployment id (16 bytes)
+            let (labels, revision_len): (&[&'static str], usize) = match key_kind {
+                KeyKind::SchemaEndpointIndex => (&["schema", "endpoint"], 0),
+                KeyKind::SchemaServiceRevisionIndex => (&["schema", "service_name"], 4),
+                _ => (&["schema"], 0),
+            };
+            let mut pos = 10 + parse_variable_fields(&key[10..], &mut segments, labels);
+            for (len, label) in [(revision_len, "revision"), (16, "deployment_id")] {
+                if len > 0 && key.len() >= pos + len {
+                    segments.push(Segment {
+                        kind: KeySegment::FixedField,
+                        start: pos,
+                        len,
+                        label,
+                    });
+                    pos += len;
+                }
+            }
+        }
         // Handled above, blob keys are not prefixed by the partition key
         KeyKind::Blob => {}
         KeyKind::JournalV2NotificationIdToNotificationIndex => {

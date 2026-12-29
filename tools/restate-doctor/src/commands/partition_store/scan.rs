@@ -30,6 +30,10 @@ use restate_partition_store::keys::{DecodeTableKey, KeyKind};
 use restate_partition_store::locks_table::LockKey;
 use restate_partition_store::outbox_table::OutboxKey;
 use restate_partition_store::promise_table::{PromiseKey, ScopedPromiseKey};
+use restate_partition_store::schema_table::{
+    SchemaDeploymentJsonSchemasKey, SchemaDeploymentKey, SchemaEndpointIndexKey, SchemaHeadKey,
+    SchemaServiceKey, SchemaServiceRevisionIndexKey, SchemaVersionIdIndexKey,
+};
 use restate_partition_store::service_status_table::ServiceStatusKey;
 use restate_partition_store::state_table::{ScopedStateKey, StateKey};
 use restate_partition_store::timer_table::TimersKey;
@@ -454,6 +458,31 @@ fn decode_key(key: &[u8]) -> (String, Option<String>, Option<KeyKind>) {
         KeyKind::LegacyStats => None,
         KeyKind::SecondaryIndex => decode_secondary_index_key(key),
         KeyKind::Registry => decode_registry_key(key),
+        KeyKind::SchemaHead => SchemaHeadKey::deserialize_from(&mut cursor)
+            .ok()
+            .map(|k| format!("{k:?}")),
+        KeyKind::SchemaDeployment => SchemaDeploymentKey::deserialize_from(&mut cursor)
+            .ok()
+            .map(|k| format!("{k:?}")),
+        KeyKind::SchemaDeploymentJsonSchemas => {
+            SchemaDeploymentJsonSchemasKey::deserialize_from(&mut cursor)
+                .ok()
+                .map(|k| format!("{k:?}"))
+        }
+        KeyKind::SchemaService => SchemaServiceKey::deserialize_from(&mut cursor)
+            .ok()
+            .map(|k| format!("{k:?}")),
+        KeyKind::SchemaVersionIdIndex => SchemaVersionIdIndexKey::deserialize_from(&mut cursor)
+            .ok()
+            .map(|k| format!("{k:?}")),
+        KeyKind::SchemaEndpointIndex => SchemaEndpointIndexKey::deserialize_from(&mut cursor)
+            .ok()
+            .map(|k| format!("{k:?}")),
+        KeyKind::SchemaServiceRevisionIndex => {
+            SchemaServiceRevisionIndexKey::deserialize_from(&mut cursor)
+                .ok()
+                .map(|k| format!("{k:?}"))
+        }
     };
 
     (kind_name, decoded, Some(key_kind))
