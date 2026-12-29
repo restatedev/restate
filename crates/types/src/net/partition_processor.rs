@@ -78,6 +78,9 @@ use crate::partition_processor::client::WireResponseError;
 use crate::time::MillisSinceEpoch;
 
 mod dto;
+mod schema;
+
+pub use schema::*;
 
 pub struct PartitionLeaderService;
 
@@ -1219,4 +1222,8 @@ define_partition_processor_rpcs! {
     RestartAsNewInvocationRpcRequest => RestartAsNewInvocationRpcResponse,
     ResumeInvocationRpcRequest => ResumeInvocationRpcResponse,
     PauseInvocationRpcRequest => PauseInvocationRpcResponse,
+    ChangeSchemaRpcRequest => ChangeSchemaRpcResponse,
+    GetSchemaRpcRequest => GetSchemaRpcResponse,
+    GetDeploymentRpcRequest => GetDeploymentRpcResponse,
+    ListDeploymentsRpcRequest => ListDeploymentsRpcResponse,
 }

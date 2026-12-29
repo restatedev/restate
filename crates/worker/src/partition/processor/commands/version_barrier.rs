@@ -269,6 +269,8 @@ impl<L: LeaderPromotion> ApplyPartitionCommand<VersionBarrierCommand>
                         );
                     }
                     PartitionFeatureChange::EnableInvocationStatusOutputBlob => {}
+                    // The table starts out empty.
+                    PartitionFeatureChange::EnableSchemaTable => {}
                 }
             }
         }

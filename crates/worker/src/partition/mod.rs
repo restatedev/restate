@@ -78,11 +78,12 @@ use restate_types::net::ingest::{
 };
 use restate_types::net::partition_processor::{
     AppendInvocationResponseRpcRequest, AppendInvocationRpcRequest, AppendSignalRpcRequest,
-    CancelInvocationRpcRequest, GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest,
-    KillInvocationRpcRequest, PartitionLeaderService, PartitionProcessorRpcError,
-    PartitionProcessorRpcRequest, PartitionProcessorWireRpc, PauseInvocationRpcRequest,
-    PurgeInvocationRpcRequest, PurgeJournalRpcRequest, RestartAsNewInvocationRpcRequest,
-    ResumeInvocationRpcRequest,
+    CancelInvocationRpcRequest, ChangeSchemaRpcRequest, GetDeploymentRpcRequest,
+    GetInvocationOutputRpcRequest, GetInvocationStatusRpcRequest, GetSchemaRpcRequest,
+    KillInvocationRpcRequest, ListDeploymentsRpcRequest, PartitionLeaderService,
+    PartitionProcessorRpcError, PartitionProcessorRpcRequest, PartitionProcessorWireRpc,
+    PauseInvocationRpcRequest, PurgeInvocationRpcRequest, PurgeJournalRpcRequest,
+    RestartAsNewInvocationRpcRequest, ResumeInvocationRpcRequest,
 };
 use restate_types::partitions::{PartitionFeatureChange, REQUIRED_PARTITION_FEATURES};
 use restate_types::protobuf::cluster::DetailedRunMode;
@@ -1107,6 +1108,30 @@ where
                         request: msg.into_typed(),
                     },
                 );
+            }
+            ServiceMessage::Rpc(msg) if msg.msg_type() == ChangeSchemaRpcRequest::TYPE => {
+                self.on_pp_rpc_request::<ChangeSchemaRpcRequest>(msg, schemas, rpc_proposal_sender)
+                    .await;
+            }
+            ServiceMessage::Rpc(msg) if msg.msg_type() == GetSchemaRpcRequest::TYPE => {
+                self.on_pp_rpc_request::<GetSchemaRpcRequest>(msg, schemas, rpc_proposal_sender)
+                    .await;
+            }
+            ServiceMessage::Rpc(msg) if msg.msg_type() == GetDeploymentRpcRequest::TYPE => {
+                self.on_pp_rpc_request::<GetDeploymentRpcRequest>(
+                    msg,
+                    schemas,
+                    rpc_proposal_sender,
+                )
+                .await;
+            }
+            ServiceMessage::Rpc(msg) if msg.msg_type() == ListDeploymentsRpcRequest::TYPE => {
+                self.on_pp_rpc_request::<ListDeploymentsRpcRequest>(
+                    msg,
+                    schemas,
+                    rpc_proposal_sender,
+                )
+                .await;
             }
             msg => {
                 msg.fail(Verdict::MessageUnrecognized);

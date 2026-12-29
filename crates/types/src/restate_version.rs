@@ -268,6 +268,10 @@ pub static RESTATE_VERSION_1_8_1: LazyLock<SemanticRestateVersion> =
 pub static RESTATE_VERSION_1_8_2: LazyLock<SemanticRestateVersion> =
     LazyLock::new(|| SemanticRestateVersion::parse("1.8.2-dev").expect("valid semver version"));
 
+/// Why isn't this value simply v1.8.3? See description of [`RESTATE_VERSION_1_6_0`].
+pub static RESTATE_VERSION_1_8_3: LazyLock<SemanticRestateVersion> =
+    LazyLock::new(|| SemanticRestateVersion::parse("1.8.3-dev").expect("valid semver version"));
+
 /// Why isn't this value simply v1.9.0? See description of [`RESTATE_VERSION_1_6_0`].
 pub static RESTATE_VERSION_1_9_0: LazyLock<SemanticRestateVersion> =
     LazyLock::new(|| SemanticRestateVersion::parse("1.9.0-dev").expect("valid semver version"));
