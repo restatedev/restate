@@ -134,7 +134,9 @@ impl DeploymentRow {
     pub fn replace_registration(&mut self, existing: &Self) {
         self.deployment.id = existing.deployment.id;
         if self.deployment.version_id.is_none() {
-            self.deployment.version_id = existing.deployment.version_id.clone();
+            self.deployment
+                .version_id
+                .clone_from(&existing.deployment.version_id);
         }
     }
 
@@ -156,8 +158,8 @@ impl DeploymentRow {
         } = &existing.deployment;
         self.deployment.id = *id;
         self.deployment.created_at = *created_at;
-        self.deployment.metadata = metadata.clone();
-        self.deployment.version_id = version_id.clone();
+        self.deployment.metadata.clone_from(metadata);
+        self.deployment.version_id.clone_from(version_id);
         self.deployment.limits = *limits;
     }
 
@@ -171,9 +173,9 @@ impl DeploymentRow {
         {
             return false;
         }
-        this.ty = other.ty.clone();
+        this.ty.clone_from(&other.ty);
         this.delivery_options = other.delivery_options.clone();
-        this.sdk_version = other.sdk_version.clone();
+        this.sdk_version.clone_from(&other.sdk_version);
         true
     }
 
