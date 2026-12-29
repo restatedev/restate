@@ -20,6 +20,8 @@
 
 use super::*;
 
+use super::change::SchemaChangeError;
+use super::updater::ModifyServiceRequest;
 use crate::schema::invocation_target::{
     InputContentType, InputValidationRule, OutputContentTypeRule,
 };
@@ -133,22 +135,22 @@ pub(super) struct DeploymentLite {
     #[bilrost(oneof(2, 3))]
     pub(super) ty: Option<DeploymentType>,
     #[bilrost(tag = 4)]
-    delivery_options: DeliveryOptions,
+    pub(super) delivery_options: DeliveryOptions,
     #[bilrost(tag = 5)]
-    supported_protocol_versions: RangeInclusive<i32>,
+    pub(super) supported_protocol_versions: RangeInclusive<i32>,
     #[bilrost(tag = 6)]
-    sdk_version: Option<String>,
+    pub(super) sdk_version: Option<String>,
     #[bilrost(tag = 7)]
-    created_at: MillisSinceEpoch,
+    pub(super) created_at: MillisSinceEpoch,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[bilrost(tag = 8)]
-    metadata: HashMap<String, String>,
+    pub(super) metadata: HashMap<String, String>,
     #[serde_as(as = "restate_serde_util::MapAsVec")]
     #[bilrost(tag = 9, encoding(map<general_packed, Arced>))]
     pub(super) services: HashMap<String, Arc<ServiceRevisionLite>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 10)]
-    limits: Option<DeploymentLimits>,
+    pub(super) limits: Option<DeploymentLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 11)]
     pub(super) version_id: Option<String>,
@@ -242,7 +244,7 @@ pub(super) struct ServiceRevisionLite {
     #[bilrost(tag(2))]
     handlers: HashMap<String, HandlerLite>,
     #[bilrost(tag(3))]
-    ty: ServiceType,
+    pub(super) ty: ServiceType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[bilrost(tag(4))]
     documentation: Option<String>,
@@ -331,6 +333,84 @@ impl MapAsVecItem for ServiceRevisionLite {
 }
 
 impl ServiceRevisionLite {
+    /// Same rules as `SchemaUpdater::modify_service`.
+    pub(super) fn modify(
+        &mut self,
+        ModifyServiceRequest {
+            public,
+            idempotency_retention,
+            journal_retention,
+            workflow_completion_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }: &ModifyServiceRequest,
+    ) -> Result<(), SchemaChangeError> {
+        if workflow_completion_retention.is_some() && self.ty != ServiceType::Workflow {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "modifying retention time for service type {} is unsupported",
+                self.ty
+            )));
+        }
+        self.public = public.unwrap_or(self.public);
+        self.idempotency_retention = idempotency_retention.or(self.idempotency_retention);
+        self.journal_retention = journal_retention.or(self.journal_retention);
+        self.workflow_completion_retention =
+            workflow_completion_retention.or(self.workflow_completion_retention);
+        self.inactivity_timeout = inactivity_timeout.or(self.inactivity_timeout);
+        self.abort_timeout = abort_timeout.or(self.abort_timeout);
+        Ok(())
+    }
+
+    /// Same rules as `SchemaUpdater::modify_handler`.
+    pub(super) fn modify_handler(
+        &mut self,
+        handler_name: &str,
+        ModifyServiceRequest {
+            public,
+            idempotency_retention,
+            journal_retention,
+            workflow_completion_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }: &ModifyServiceRequest,
+    ) -> Result<(), SchemaChangeError> {
+        let Some(handler) = self.handlers.get_mut(handler_name) else {
+            return Err(SchemaChangeError::HandlerNotFound {
+                service: self.name.clone(),
+                handler: handler_name.to_owned(),
+            });
+        };
+        let is_workflow_run_handler =
+            handler.target_ty == InvocationTargetType::Workflow(WorkflowHandlerType::Workflow);
+        if *public == Some(true) && !self.public {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "The service {} is private, but the {handler_name} is explicitly set as public. \
+                 This is not supported. Please make the service public, and hide the individual \
+                 handlers",
+                self.name
+            )));
+        }
+        if idempotency_retention.is_some() && is_workflow_run_handler {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "{handler_name} sets the idempotency_retention, but it's a workflow handler"
+            )));
+        }
+        if workflow_completion_retention.is_some() && !is_workflow_run_handler {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "{handler_name} sets the workflow_completion_retention, but it's not a workflow \
+                 handler"
+            )));
+        }
+        handler.public = public.or(handler.public);
+        handler.idempotency_retention = idempotency_retention.or(handler.idempotency_retention);
+        handler.journal_retention = journal_retention.or(handler.journal_retention);
+        handler.workflow_completion_retention =
+            workflow_completion_retention.or(handler.workflow_completion_retention);
+        handler.inactivity_timeout = inactivity_timeout.or(handler.inactivity_timeout);
+        handler.abort_timeout = abort_timeout.or(handler.abort_timeout);
+        Ok(())
+    }
+
     fn clone_from(
         ServiceRevision {
             name,

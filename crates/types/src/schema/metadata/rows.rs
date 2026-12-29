@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use super::change::{ModifyService, RoutingHeaders, SchemaChangeError};
 use super::lite::DeploymentLite;
 use super::*;
 
@@ -66,6 +67,128 @@ impl DeploymentRow {
             .services
             .values()
             .map(|service| (service.name.as_str(), service.revision))
+    }
+
+    /// The services this deployment serves, with their type.
+    pub fn service_types(&self) -> impl Iterator<Item = (&str, ServiceType)> + '_ {
+        self.deployment
+            .services
+            .values()
+            .map(|service| (service.name.as_str(), service.ty))
+    }
+
+    pub fn service_revision(&self, service_name: &str) -> Option<identifiers::ServiceRevision> {
+        self.deployment
+            .services
+            .get(service_name)
+            .map(|service| service.revision)
+    }
+
+    pub fn service_type(&self, service_name: &str) -> Option<ServiceType> {
+        self.deployment
+            .services
+            .get(service_name)
+            .map(|service| service.ty)
+    }
+
+    /// Does nothing if this deployment doesn't serve the service.
+    pub fn set_service_revision(
+        &mut self,
+        service_name: &str,
+        revision: identifiers::ServiceRevision,
+    ) {
+        if let Some(service) = self.deployment.services.get_mut(service_name) {
+            Arc::make_mut(service).revision = revision;
+        }
+    }
+
+    pub fn created_at(&self) -> MillisSinceEpoch {
+        self.deployment.created_at
+    }
+
+    /// Whether both have the same supported protocol versions.
+    pub fn same_protocol_versions(&self, other: &Self) -> bool {
+        self.deployment.supported_protocol_versions == other.deployment.supported_protocol_versions
+    }
+
+    /// Whether both are the same deployment to a user who registers it: they have the same
+    /// endpoint and, over HTTP, the same values of the routing headers.
+    pub fn same_registration(&self, other: &Self, routing_headers: &RoutingHeaders) -> bool {
+        self.endpoint() == other.endpoint()
+            && (matches!(self.deployment.ty, Some(DeploymentType::Lambda { .. }))
+                || routing_headers.iter().all(|name| {
+                    self.deployment
+                        .delivery_options
+                        .additional_headers
+                        .get(&name)
+                        == other
+                            .deployment
+                            .delivery_options
+                            .additional_headers
+                            .get(&name)
+                }))
+    }
+
+    /// Turns this new deployment into the replacement of `existing`, for a forced registration:
+    /// takes over its id, and its version id unless this one has its own.
+    pub fn replace_registration(&mut self, existing: &Self) {
+        self.deployment.id = existing.deployment.id;
+        if self.deployment.version_id.is_none() {
+            self.deployment.version_id = existing.deployment.version_id.clone();
+        }
+    }
+
+    /// Turns this rediscovered deployment into the updated version of `existing`: keeps everything
+    /// of `existing` that discovery doesn't tell.
+    pub fn update_registration(&mut self, existing: &Self) {
+        let DeploymentLite {
+            id,
+            created_at,
+            metadata,
+            version_id,
+            limits,
+            // discovered
+            ty: _,
+            delivery_options: _,
+            supported_protocol_versions: _,
+            sdk_version: _,
+            services: _,
+        } = &existing.deployment;
+        self.deployment.id = *id;
+        self.deployment.created_at = *created_at;
+        self.deployment.metadata = metadata.clone();
+        self.deployment.version_id = version_id.clone();
+        self.deployment.limits = *limits;
+    }
+
+    /// Changes how this deployment is reached, and its SDK version, to those of `other`. Returns
+    /// false if they already are the same.
+    pub fn update_connection(&mut self, other: &Self) -> bool {
+        let (this, other) = (&mut self.deployment, &other.deployment);
+        if this.ty == other.ty
+            && this.delivery_options.additional_headers == other.delivery_options.additional_headers
+            && this.sdk_version == other.sdk_version
+        {
+            return false;
+        }
+        this.ty = other.ty.clone();
+        this.delivery_options = other.delivery_options.clone();
+        this.sdk_version = other.sdk_version.clone();
+        true
+    }
+
+    /// Modifies a service of this deployment, or one of its handlers.
+    pub fn modify_service(&mut self, modify: &ModifyService) -> Result<(), SchemaChangeError> {
+        let Some(service) = self.deployment.services.get_mut(&modify.service_name) else {
+            return Err(SchemaChangeError::ServiceNotFound(
+                modify.service_name.clone(),
+            ));
+        };
+        let service = Arc::make_mut(service);
+        match &modify.handler_name {
+            Some(handler_name) => service.modify_handler(handler_name, &modify.modifications),
+            None => service.modify(&modify.modifications),
+        }
     }
 }
 
@@ -258,6 +381,15 @@ mod test_util {
                 schema_version: Version::MIN,
                 deployment,
             }
+        }
+
+        pub fn mock_service_type(&mut self, service_name: &str, ty: ServiceType) {
+            let service = self
+                .deployment
+                .services
+                .get_mut(service_name)
+                .expect("service exists");
+            Arc::make_mut(service).ty = ty;
         }
     }
 }

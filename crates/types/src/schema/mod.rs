@@ -34,7 +34,7 @@ pub mod service;
 pub mod subscriptions;
 
 pub use key::SchemaKey;
-pub use metadata::{Schema, SchemaUnindexed, SchemaUnindexedLite, rows};
+pub use metadata::{Schema, SchemaUnindexed, SchemaUnindexedLite, change, rows};
 
 #[derive(Clone, Copy)]
 pub enum Redaction {

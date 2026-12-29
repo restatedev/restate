@@ -23,6 +23,7 @@ pub mod node;
 mod processor;
 mod query_reads;
 mod rpc;
+mod schema_change;
 pub mod shuffle;
 #[cfg(feature = "expose-internals")]
 pub mod state_machine;

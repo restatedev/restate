@@ -10,6 +10,7 @@
 
 pub mod control;
 pub mod invocation;
+pub mod schema;
 pub mod timer;
 pub mod v1;
 pub mod v2;
