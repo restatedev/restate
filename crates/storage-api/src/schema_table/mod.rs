@@ -90,6 +90,8 @@ pub trait WriteSchemaTable {
 
     /// Writes a deployment and its index entries. `previous` is the stored row that this one
     /// replaces, read in the same transaction; `None` for a new deployment.
+    ///
+    /// The version id must be free: a deployment that held it must be changed or deleted first.
     fn put_deployment(
         &mut self,
         schema: &SchemaKey,
