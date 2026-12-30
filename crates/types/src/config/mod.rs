@@ -559,6 +559,11 @@ impl Configuration {
             .validate_upload_sizes()
             .map_err(InvalidConfigurationError::InvalidSnapshotUploadSizes)?;
 
+        self.worker
+            .invoker
+            .validate_timeouts()
+            .map_err(InvalidConfigurationError::InvalidInvokerTimeouts)?;
+
         self.validate_advertised_addresses()
     }
 
@@ -735,6 +740,8 @@ pub enum InvalidConfigurationError {
     },
     #[error("invalid [worker.snapshots] setting: {0}")]
     InvalidSnapshotUploadSizes(String),
+    #[error("invalid [worker.invoker] setting: {0}")]
+    InvalidInvokerTimeouts(String),
     #[error("invalid {key}: {reason}")]
     AdvertisedAddressList { key: &'static str, reason: String },
 }
@@ -1086,5 +1093,73 @@ mod tests {
             InvalidConfigurationError::RequiredNodeName(_) => {}
             _ => panic!("Shoule be RequiredNodeName error"),
         }
+    }
+
+    #[test]
+    fn validate_rejects_zero_invoker_timeouts() {
+        let config_with = |key: &str| {
+            let mut config = Configuration::default();
+            let invoker = &mut config.worker.invoker;
+            match key {
+                "inactivity-timeout" => {
+                    invoker.inactivity_timeout = restate_util_time::FriendlyDuration::ZERO
+                }
+                "abort-timeout" => {
+                    invoker.abort_timeout = restate_util_time::FriendlyDuration::ZERO
+                }
+                _ => unreachable!(),
+            }
+            config
+        };
+
+        // The defaults are strictly positive, so they pass.
+        assert!(Configuration::default().validate().is_ok());
+
+        for key in ["inactivity-timeout", "abort-timeout"] {
+            let err = config_with(key).validate().unwrap_err();
+            match err {
+                InvalidConfigurationError::InvalidInvokerTimeouts(message) => {
+                    assert!(
+                        message.contains(key),
+                        "error should name the offending key, got: {message}"
+                    );
+                }
+                other => panic!("expected InvalidInvokerTimeouts, got: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn config_load_rejects_zero_invoker_timeout() {
+        use crate::config_loader::{ConfigLoadError, ConfigLoaderBuilder};
+
+        let load = |toml: &str| {
+            let temp_dir = restate_test_util::tempdir().unwrap();
+            let path = temp_dir.path().join("config.toml");
+            fs::write(&path, toml).unwrap();
+            ConfigLoaderBuilder::default()
+                .path(Some(path))
+                .build()
+                .unwrap()
+                .load_once()
+        };
+
+        for key in ["inactivity-timeout", "abort-timeout"] {
+            let err = load(&format!("[worker.invoker]\n{key} = \"0s\"\n")).unwrap_err();
+            match err {
+                ConfigLoadError::InvalidConfiguration(
+                    InvalidConfigurationError::InvalidInvokerTimeouts(message),
+                ) => {
+                    assert!(
+                        message.contains(key),
+                        "error should name the offending key, got: {message}"
+                    );
+                }
+                other => panic!("expected InvalidInvokerTimeouts for {key}, got: {other}"),
+            }
+        }
+
+        // A positive value still loads.
+        assert!(load("[worker.invoker]\ninactivity-timeout = \"1s\"\n").is_ok());
     }
 }

@@ -458,6 +458,11 @@ pub struct InvokerOptions {
     ///
     /// The 'abort timeout' is used to abort the invocation, in case it doesn't react to
     /// the request to suspend.
+    ///
+    /// Must be greater than zero. Zero does not disable the timer: the invoker reads a zero
+    /// inactivity timeout as a request to use the request-response protocol, which removes the
+    /// periodic suspend and leaves the 'abort timeout' as the only watchdog. The server rejects
+    /// `0s` at startup.
     pub inactivity_timeout: FriendlyDuration,
 
     /// # Abort timeout
@@ -469,6 +474,10 @@ pub struct InvokerOptions {
     ///
     /// This timer potentially **interrupts** user code. If the user code needs longer to
     /// gracefully terminate, then this value needs to be set accordingly.
+    ///
+    /// Must be greater than zero. Zero does not disable the timer: every request-response
+    /// attempt is aborted as soon as it starts, so no invocation can ever answer. The server
+    /// rejects `0s` at startup.
     pub abort_timeout: FriendlyDuration,
 
     /// # Message size warning
@@ -655,6 +664,34 @@ pub struct InvokerOptions {
 impl InvokerOptions {
     pub fn concurrent_invocations_limit(&self) -> Option<NonZeroUsize> {
         self.concurrent_invocations_limit
+    }
+
+    /// Checks that both watchdog timeouts are strictly positive.
+    ///
+    /// Zero is not a way to disable either timer. The invoker reads a zero inactivity timeout as
+    /// "use the request-response protocol" (it skips the loop that arms the inactivity timer), and
+    /// a zero abort timeout expires on the first poll, so it aborts every attempt before the
+    /// deployment can answer. Both are silent behavior changes on a documented timeout setting,
+    /// hence a startup error instead.
+    pub fn validate_timeouts(&self) -> Result<(), String> {
+        if self.inactivity_timeout.is_zero() {
+            return Err(
+                "inactivity-timeout must be greater than zero; zero does not disable the timer, \
+                 it switches invocations to the request-response protocol and drops the periodic \
+                 suspend"
+                    .to_owned(),
+            );
+        }
+
+        if self.abort_timeout.is_zero() {
+            return Err(
+                "abort-timeout must be greater than zero; zero does not disable the timer, it \
+                 aborts every request-response attempt as soon as it starts"
+                    .to_owned(),
+            );
+        }
+
+        Ok(())
     }
 
     fn configured_message_size_limit(&self) -> NonZeroUsize {
