@@ -37,7 +37,7 @@ use restate_types::live::LiveLoad;
 use restate_types::net::address::AdminPort;
 use restate_types::net::listener::Listeners;
 use restate_types::partitions::state::PartitionReplicaSetStates;
-use restate_types::schema::registry::SchemaRegistry;
+use restate_types::schema::registry::{MetadataDeployments, SchemaRegistry};
 use restate_util_time::DurationExt;
 use restate_wal_protocol::v2::{Envelope, Raw};
 
@@ -83,11 +83,13 @@ where
         describe_metrics();
 
         let metadata_client = metadata_writer.raw_metadata_store_client().clone();
+        let metadata_service = MetadataService(metadata_writer);
         Self {
             listeners,
             ingestion_client,
             schema_registry: SchemaRegistry::new(
-                MetadataService(metadata_writer),
+                metadata_service.clone(),
+                Arc::new(MetadataDeployments(metadata_service)),
                 service_discovery,
                 TelemetryClient(telemetry_http_client),
             ),

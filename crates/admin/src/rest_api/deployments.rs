@@ -238,6 +238,7 @@ where
     let (deployment, services) = state
         .schema_registry
         .get_deployment_and_services(&deployment)
+        .await?
         .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
     Ok(to_detailed_deployment_response(deployment, services).into())
@@ -252,23 +253,25 @@ where
     operation_id = "list_deployments",
     tag = "deployment",
     responses(
-        (status = 200, description = "List of all registered deployments with their metadata", body = ListDeploymentsResponse)
+        (status = 200, description = "List of all registered deployments with their metadata", body = ListDeploymentsResponse),
+        MetaApiError
     )
 )]
 pub async fn list_deployments<Metadata, Discovery, Telemetry, Invocations, Transport>(
     State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-) -> Json<ListDeploymentsResponse>
+) -> Result<Json<ListDeploymentsResponse>, MetaApiError>
 where
     Metadata: MetadataService,
 {
     let deployments = state
         .schema_registry
         .list_deployments()
+        .await?
         .into_iter()
         .map(|(deployment, services)| to_deployment_response(deployment, services))
         .collect();
 
-    ListDeploymentsResponse { deployments }.into()
+    Ok(ListDeploymentsResponse { deployments }.into())
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -454,6 +457,7 @@ where
                 let (deployment, services) = state
                     .schema_registry
                     .get_deployment_and_services(&deployment)
+                    .await?
                     .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
                 return Ok(to_detailed_deployment_response(deployment, services).into());
@@ -473,6 +477,7 @@ where
             let existing_deployment = state
                 .schema_registry
                 .get_deployment(&deployment)
+                .await?
                 .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
             if let DeploymentType::Http {
                 address: existing_uri,
@@ -515,6 +520,7 @@ where
                 let (deployment, services) = state
                     .schema_registry
                     .get_deployment_and_services(&deployment)
+                    .await?
                     .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment.to_string()))?;
 
                 return Ok(to_detailed_deployment_response(deployment, services).into());

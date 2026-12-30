@@ -35,7 +35,8 @@ pub(crate) async fn decode<Metadata, Discovery, Telemetry, Invocations, Transpor
 where
     Metadata: MetadataService,
 {
-    let deployment = resolve_target_deployment(&state.schema_registry, &service, deployment)?;
+    let deployment =
+        resolve_target_deployment(&state.schema_registry, &service, deployment).await?;
 
     let response_body = state
         .serdes_client
@@ -62,7 +63,8 @@ pub(crate) async fn encode<Metadata, Discovery, Telemetry, Invocations, Transpor
 where
     Metadata: MetadataService,
 {
-    let deployment = resolve_target_deployment(&state.schema_registry, &service, deployment)?;
+    let deployment =
+        resolve_target_deployment(&state.schema_registry, &service, deployment).await?;
 
     let response_body = state
         .serdes_client
@@ -80,7 +82,7 @@ where
         .expect("builder should succeed"))
 }
 
-fn resolve_target_deployment<Metadata, Discovery, Telemetry>(
+async fn resolve_target_deployment<Metadata, Discovery, Telemetry>(
     schema_registry: &SchemaRegistry<Metadata, Discovery, Telemetry>,
     service_name: &str,
     deployment_id: Option<DeploymentId>,
@@ -91,9 +93,11 @@ where
     match deployment_id {
         Some(deployment_id) => schema_registry
             .get_deployment(&deployment_id.into())
+            .await?
             .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id.to_string())),
         None => schema_registry
             .resolve_latest_deployment_for_service(service_name)
+            .await?
             .ok_or_else(|| MetaApiError::ServiceNotFound(service_name.to_string())),
     }
 }
