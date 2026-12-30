@@ -11,14 +11,16 @@
 #![allow(clippy::large_futures)]
 
 use std::io::Write;
+use std::process::ExitCode;
 
 use cling::prelude::*;
 use crossterm::execute;
-use restatectl::CliApp;
 use rustls::crypto::aws_lc_rs;
 
+use restatectl::CliApp;
+
 #[tokio::main(flavor = "multi_thread")]
-async fn main() -> ClingFinished<CliApp> {
+async fn main() -> ExitCode {
     // Explicitly install a crypto provider in order to avoid that using tls panics because the
     // workspace-hack activates the aws-lc-rs as well as ring rustls feature. Activating both
     // features will cause panics because of https://github.com/rustls/rustls/issues/1877.
@@ -44,7 +46,7 @@ async fn main() -> ClingFinished<CliApp> {
     });
 
     match restatectl::preview::parse::<CliApp>() {
-        Ok(app) => Cling::new(app).run().await,
+        Ok(app) => restate_cli_util::exit::finish(Cling::new(app).run().await),
         Err(err) => err.exit(),
     }
 }

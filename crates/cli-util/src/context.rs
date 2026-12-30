@@ -68,6 +68,7 @@ pub struct CliContext {
     ui: UiOpts,
     pub network: NetworkOpts,
     colors_enabled: bool,
+    stderr_colors_enabled: bool,
     json_output: bool,
     non_interactive: bool,
     verbose: bool,
@@ -82,6 +83,11 @@ impl Default for CliContext {
             ui: Default::default(),
             network: Default::default(),
             colors_enabled: true,
+            stderr_colors_enabled: resolve_colors(
+                ColorMode::Auto,
+                &OsEnv::default(),
+                std::io::stderr().is_terminal(),
+            ),
             json_output: false,
             non_interactive: false,
             verbose: false,
@@ -132,48 +138,9 @@ impl CliContext {
 
     /// Core builder: color detection and UI setup without tracing.
     fn build(os_env: &OsEnv, opts: &CommonOpts) -> Self {
-        // color setup
-        // NO_COLOR=1 with any value other than "0" means user doesn't want colors.
-        // e.g.
-        //  NO_COLOR=1 (no colors)
-        //  NO_COLOR=true (no colors)
-        //  NO_COLOR=something (no colors)
-        //  NO_COLOR=0 or unset (yes *color* if term supports it)
-        let should_color = os_env
-            .get("NO_COLOR")
-            .map(|x| x == "0")
-            .unwrap_or_else(|| true);
-
-        // dumb terminal? no colors or fancy stuff
-        let smart_term = os_env
-            .get("TERM")
-            .map(|x| x != "dumb")
-            .unwrap_or_else(|| true);
-
-        // CLICOLOR_FORCE is set? enforce coloring..
-        // Se http://bixense.com/clicolors/ for details.
-        let force_colorful = os_env
-            .get("CLICOLOR_FORCE")
-            .map(|x| x != "0")
-            .unwrap_or_else(|| false);
-
-        // The --color flag takes precedence over environment-based detection; `auto`
-        // falls back to CLICOLOR_FORCE / NO_COLOR / TERM / TTY detection.
-        let colorful = match opts.output.color {
-            ColorMode::Never => false,
-            ColorMode::Always => true,
-            ColorMode::Auto => {
-                if force_colorful {
-                    // CLICOLOR_FORCE is set, we enforce coloring
-                    true
-                } else {
-                    // We colorize only if it's a smart terminal (not TERM=dumb, nor pipe)
-                    // and NO_COLOR is anything but "0"
-                    let is_terminal = std::io::stdout().is_terminal();
-                    is_terminal && smart_term && should_color
-                }
-            }
-        };
+        let colorful = resolve_colors(opts.output.color, os_env, std::io::stdout().is_terminal());
+        let stderr_colorful =
+            resolve_colors(opts.output.color, os_env, std::io::stderr().is_terminal());
 
         // Ensure we follows our colorful setting in our console utilities
         // without passing the environment around.
@@ -198,6 +165,7 @@ impl CliContext {
             ui: opts.ui.clone(),
             network: opts.network.clone(),
             colors_enabled: colorful,
+            stderr_colors_enabled: stderr_colorful,
             json_output: opts.output.json,
             non_interactive,
             verbose,
@@ -256,6 +224,11 @@ impl CliContext {
         self.colors_enabled
     }
 
+    /// Whether colors and styling should be used in stderr output (such as errors).
+    pub fn stderr_colors_enabled(&self) -> bool {
+        self.stderr_colors_enabled
+    }
+
     /// Whether command output should be rendered as JSON (`--json`) rather than
     /// human-readable tables.
     pub fn json_output(&self) -> bool {
@@ -300,6 +273,23 @@ impl CliContext {
     }
 }
 
+/// Resolve whether color output should be enabled for a stream (`--color` takes
+/// precedence over `CLICOLOR_FORCE` / `NO_COLOR` / `TERM` / TTY detection).
+fn resolve_colors(color: ColorMode, os_env: &OsEnv, is_terminal: bool) -> bool {
+    match color {
+        ColorMode::Never => false,
+        ColorMode::Always => true,
+        ColorMode::Auto => {
+            if os_env.get("CLICOLOR_FORCE").is_some_and(|x| x != "0") {
+                return true;
+            }
+            let should_color = os_env.get("NO_COLOR").is_none_or(|x| x == "0");
+            let smart_term = os_env.get("TERM").is_none_or(|x| x != "dumb");
+            is_terminal && smart_term && should_color
+        }
+    }
+}
+
 /// Whether an environment flag like `CI` is on. CI providers set it to `true` (e.g.
 /// GitHub Actions: "Always set to `true`"), so empty, `false` and `0` count as off.
 fn is_truthy(value: &str) -> bool {
@@ -307,4 +297,69 @@ fn is_truthy(value: &str) -> bool {
         value.trim().to_ascii_lowercase().as_str(),
         "" | "false" | "0"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with(pairs: &[(&'static str, &str)]) -> OsEnv<'static> {
+        let mut env = OsEnv::default();
+        for &(k, v) in pairs {
+            env.insert(k, v.to_string());
+        }
+        env
+    }
+
+    #[test]
+    fn resolve_colors_respects_mode_env_and_tty() {
+        let xterm = env_with(&[("TERM", "xterm-256color")]);
+        assert!(!resolve_colors(ColorMode::Auto, &xterm, false));
+        assert!(resolve_colors(ColorMode::Auto, &xterm, true));
+
+        // Explicit --color never overrides TTY and CLICOLOR_FORCE.
+        let forced = env_with(&[("TERM", "xterm-256color"), ("CLICOLOR_FORCE", "1")]);
+        assert!(!resolve_colors(ColorMode::Never, &forced, true));
+        assert!(!resolve_colors(ColorMode::Never, &xterm, false));
+
+        // Explicit --color always overrides NO_COLOR, TERM=dumb, and non-TTY.
+        let suppressed = env_with(&[("NO_COLOR", "1"), ("TERM", "dumb")]);
+        assert!(resolve_colors(ColorMode::Always, &suppressed, false));
+
+        // Auto honors NO_COLOR (non-"0" disables, "0" allows) and TERM=dumb.
+        assert!(!resolve_colors(
+            ColorMode::Auto,
+            &env_with(&[("NO_COLOR", "1")]),
+            true
+        ));
+        assert!(resolve_colors(
+            ColorMode::Auto,
+            &env_with(&[("NO_COLOR", "0")]),
+            true
+        ));
+        assert!(!resolve_colors(
+            ColorMode::Auto,
+            &env_with(&[("TERM", "dumb")]),
+            true
+        ));
+
+        // Auto honors CLICOLOR_FORCE (non-"0" forces even on non-TTY / TERM=dumb / NO_COLOR).
+        let force_dumb = env_with(&[("CLICOLOR_FORCE", "1"), ("TERM", "dumb"), ("NO_COLOR", "1")]);
+        assert!(resolve_colors(ColorMode::Auto, &force_dumb, false));
+        assert!(!resolve_colors(
+            ColorMode::Auto,
+            &env_with(&[("CLICOLOR_FORCE", "0")]),
+            false
+        ));
+
+        // Default context derives stderr_colors_enabled defensively from Auto + env + stderr TTY.
+        assert_eq!(
+            CliContext::default().stderr_colors_enabled(),
+            resolve_colors(
+                ColorMode::Auto,
+                &OsEnv::default(),
+                std::io::stderr().is_terminal(),
+            )
+        );
+    }
 }
