@@ -332,8 +332,19 @@ impl MapAsVecItem for ServiceRevisionLite {
     }
 }
 
+/// Returns whether `value` changed.
+fn replace_if_set<T: PartialEq>(value: &mut T, new: Option<T>) -> bool {
+    match new {
+        Some(new) if new != *value => {
+            *value = new;
+            true
+        }
+        _ => false,
+    }
+}
+
 impl ServiceRevisionLite {
-    /// Same rules as `SchemaUpdater::modify_service`.
+    /// Same rules as `SchemaUpdater::modify_service`. Returns whether this changed anything.
     pub(super) fn modify(
         &mut self,
         ModifyServiceRequest {
@@ -344,24 +355,28 @@ impl ServiceRevisionLite {
             inactivity_timeout,
             abort_timeout,
         }: &ModifyServiceRequest,
-    ) -> Result<(), SchemaChangeError> {
+    ) -> Result<bool, SchemaChangeError> {
         if workflow_completion_retention.is_some() && self.ty != ServiceType::Workflow {
             return Err(SchemaChangeError::UnsupportedModification(format!(
                 "modifying retention time for service type {} is unsupported",
                 self.ty
             )));
         }
-        self.public = public.unwrap_or(self.public);
-        self.idempotency_retention = idempotency_retention.or(self.idempotency_retention);
-        self.journal_retention = journal_retention.or(self.journal_retention);
-        self.workflow_completion_retention =
-            workflow_completion_retention.or(self.workflow_completion_retention);
-        self.inactivity_timeout = inactivity_timeout.or(self.inactivity_timeout);
-        self.abort_timeout = abort_timeout.or(self.abort_timeout);
-        Ok(())
+        Ok(replace_if_set(&mut self.public, *public)
+            | replace_if_set(
+                &mut self.idempotency_retention,
+                idempotency_retention.map(Some),
+            )
+            | replace_if_set(&mut self.journal_retention, journal_retention.map(Some))
+            | replace_if_set(
+                &mut self.workflow_completion_retention,
+                workflow_completion_retention.map(Some),
+            )
+            | replace_if_set(&mut self.inactivity_timeout, inactivity_timeout.map(Some))
+            | replace_if_set(&mut self.abort_timeout, abort_timeout.map(Some)))
     }
 
-    /// Same rules as `SchemaUpdater::modify_handler`.
+    /// Same rules as `SchemaUpdater::modify_handler`. Returns whether this changed anything.
     pub(super) fn modify_handler(
         &mut self,
         handler_name: &str,
@@ -373,7 +388,7 @@ impl ServiceRevisionLite {
             inactivity_timeout,
             abort_timeout,
         }: &ModifyServiceRequest,
-    ) -> Result<(), SchemaChangeError> {
+    ) -> Result<bool, SchemaChangeError> {
         let Some(handler) = self.handlers.get_mut(handler_name) else {
             return Err(SchemaChangeError::HandlerNotFound {
                 service: self.name.clone(),
@@ -401,14 +416,21 @@ impl ServiceRevisionLite {
                  handler"
             )));
         }
-        handler.public = public.or(handler.public);
-        handler.idempotency_retention = idempotency_retention.or(handler.idempotency_retention);
-        handler.journal_retention = journal_retention.or(handler.journal_retention);
-        handler.workflow_completion_retention =
-            workflow_completion_retention.or(handler.workflow_completion_retention);
-        handler.inactivity_timeout = inactivity_timeout.or(handler.inactivity_timeout);
-        handler.abort_timeout = abort_timeout.or(handler.abort_timeout);
-        Ok(())
+        Ok(replace_if_set(&mut handler.public, public.map(Some))
+            | replace_if_set(
+                &mut handler.idempotency_retention,
+                idempotency_retention.map(Some),
+            )
+            | replace_if_set(&mut handler.journal_retention, journal_retention.map(Some))
+            | replace_if_set(
+                &mut handler.workflow_completion_retention,
+                workflow_completion_retention.map(Some),
+            )
+            | replace_if_set(
+                &mut handler.inactivity_timeout,
+                inactivity_timeout.map(Some),
+            )
+            | replace_if_set(&mut handler.abort_timeout, abort_timeout.map(Some)))
     }
 
     fn clone_from(
