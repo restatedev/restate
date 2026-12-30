@@ -101,15 +101,28 @@ pub(super) async fn stored_deployment<S: ReadSchemaTable>(
     let Some(deployment) = storage.get_deployment(schema, id).await? else {
         return Ok(None);
     };
+    let stored = add_json_schemas(storage, schema, deployment, with_json_schemas).await?;
+    Ok(Some(stored))
+}
+
+/// Reads the JSON schemas of a deployment that was already read, if they are wanted.
+pub(super) async fn add_json_schemas<S: ReadSchemaTable>(
+    storage: &mut S,
+    schema: &SchemaKey,
+    deployment: DeploymentRow,
+    with_json_schemas: bool,
+) -> Result<StoredDeployment, StorageError> {
     let json_schemas = if with_json_schemas {
-        storage.get_deployment_json_schemas(schema, id).await?
+        storage
+            .get_deployment_json_schemas(schema, &deployment.id())
+            .await?
     } else {
         None
     };
-    Ok(Some(StoredDeployment {
+    Ok(StoredDeployment {
         deployment,
         json_schemas: json_schemas.unwrap_or_default(),
-    }))
+    })
 }
 
 /// The deployment that registering there again finds. There can be several, after updates or if

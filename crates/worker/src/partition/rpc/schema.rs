@@ -28,8 +28,8 @@ use restate_wal_protocol::schema::ChangeSchemaCommand;
 
 use super::*;
 use crate::partition::schema_change::{
-    ApplySchemaChangeError, apply_schema_change, fill_in_deployment, find_registered,
-    stored_deployment,
+    ApplySchemaChangeError, add_json_schemas, apply_schema_change, fill_in_deployment,
+    find_registered, stored_deployment,
 };
 
 type Result<T, E = PartitionProcessorRpcError> = std::result::Result<T, E>;
@@ -216,18 +216,23 @@ async fn get_deployment<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable>(
         None => return Err(internal("the request selects no deployment")),
     };
     let deployment = match id {
-        Some(id) => stored_deployment(storage, &schema, &id, with_json_schemas)
+        Some(id) => storage
+            .get_deployment(&schema, &id)
             .await
             .map_err(internal)?,
         None => None,
     };
-    Ok(match deployment {
-        None => GetDeploymentRpcResponse::NotFound,
-        Some(stored) if known_version == Some(stored.deployment.schema_version) => {
-            GetDeploymentRpcResponse::NotModified
-        }
-        Some(stored) => GetDeploymentRpcResponse::Deployment(stored),
-    })
+    let Some(deployment) = deployment else {
+        return Ok(GetDeploymentRpcResponse::NotFound);
+    };
+    // Before reading the JSON schemas, which can be large
+    if known_version == Some(deployment.schema_version) {
+        return Ok(GetDeploymentRpcResponse::NotModified);
+    }
+    add_json_schemas(storage, &schema, deployment, with_json_schemas)
+        .await
+        .map(GetDeploymentRpcResponse::Deployment)
+        .map_err(internal)
 }
 
 impl<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable> RpcHandler<ListDeploymentsRpcRequest>

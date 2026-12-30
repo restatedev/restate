@@ -64,7 +64,8 @@ pub struct GetSchemaRpcRequest {
     pub header: PartitionProcessorRpcRequestHeader,
     #[bilrost(tag(2))]
     pub schema: SchemaKey,
-    /// Version of the schema that the caller already has.
+    /// Version of the schema that the caller already has. Leave it out if that copy lacks the JSON
+    /// schemas and they are wanted now: the reply to a known version is only `NotModified`.
     #[bilrost(tag(3))]
     pub known_version: Option<Version>,
     /// Include the JSON schemas of the deployments, which can be large.
@@ -116,6 +117,8 @@ pub struct GetDeploymentRpcRequest {
     #[bilrost(tag(2))]
     pub schema: SchemaKey,
     /// [`DeploymentRow::schema_version`] of the deployment as the caller already has it.
+    /// Leave it out if that copy lacks the JSON schemas and they are wanted now: the reply to a
+    /// known version is only `NotModified`.
     #[bilrost(tag(3))]
     pub known_version: Option<Version>,
     #[bilrost(oneof(4-7))]
