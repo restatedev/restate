@@ -11,6 +11,8 @@
 //! `partitions migrations` and `partitions registry`: the partition stores' background jobs and
 //! what their registries hold.
 
+use std::sync::Mutex;
+
 use chrono::{DateTime, Utc};
 use cling::prelude::*;
 use ratatui::text::{Line, Span};
@@ -26,7 +28,9 @@ use restate_types::PlainNodeId;
 
 use crate::commands::status::Source;
 use crate::connection::ConnectionInfo;
-use crate::observe::migrations::{DefinitionGroup, JobGroup, JobState, MigrationsView};
+use crate::observe::migrations::{
+    Basis, DefinitionGroup, JobGroup, JobState, MigrationsView, Rates,
+};
 use crate::observe::sql::{self, MigrationJobRow, RegistryRow};
 use crate::observe::{ClusterView, short_duration};
 use crate::preview;
@@ -152,10 +156,15 @@ pub struct MigrationsOpts {
 const MIGRATIONS_HELP: &str = "\
 Each replica of a partition builds its indexes and statistics, and runs one-time migrations, in \
 background jobs of its own. A row per definition shows how many of its jobs completed, a bar of \
-the work done (green: completed jobs, blue: the others' share of their key range; amber when some \
-are held back, red when some fail), and when the last one should end. With --replicas, a row per \
-job. Progress is how far a job's current pass is through its replica's key range, an estimate: \
-only the job's status says it completed. A replica keeps a finished job for \
+the work done (green: completed jobs, blue: the others' share; amber when some are held back, red \
+when some fail), and when the last one should end. With --replicas, a row per job. Both copies of \
+a partition walk about the same rows: once one copy completed a job, another copy's progress is \
+the rows its pass walked out of that copy's, and its ETA the rows left at the rate it walks them \
+(RATE with --replicas: since its pass started, or over the last five minutes with -w; a walk \
+held back that long takes its ETA from the rate since its pass started). Without a completed \
+copy, past a job's first pass, or before its pass walked a row, both come from how far the pass \
+is through its replica's key range, marked ~: off by hours where rows crowd the keys of a few \
+objects. Either way only the job's status says it completed. A replica keeps a finished job for \
 worker.storage.finished-migration-jobs-retention; of an index dropped and registered again, only \
 the latest job counts. ROWS counts the rows its jobs changed in one copy of the data (the \
 replica furthest along in each partition), FAILURES the failed attempts on all replicas. The \
@@ -191,9 +200,10 @@ view.";
 async fn list_migrations(connection: &ConnectionInfo, opts: &MigrationsOpts) -> anyhow::Result<()> {
     preview::require("partitions migrations")?;
     let selection = &opts.selection;
+    let rates = Mutex::new(Rates::default());
     selection
         .run(connection, tui::dashboard::Tab::Migrations, || {
-            show_migrations(connection, selection)
+            show_migrations(connection, selection, &rates)
         })
         .await
 }
@@ -208,9 +218,19 @@ async fn list_registry(connection: &ConnectionInfo, opts: &RegistryOpts) -> anyh
         .await
 }
 
-async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> anyhow::Result<()> {
-    let (view, migrations, warnings) = selection.view(connection, "migration_jobs").await?;
+/// Shows the jobs; `rates` keeps the rows they walked across the refreshes of a watch.
+async fn show_migrations(
+    connection: &ConnectionInfo,
+    selection: &Selection,
+    rates: &Mutex<Rates>,
+) -> anyhow::Result<()> {
+    let (view, mut migrations, warnings) = selection.view(connection, "migration_jobs").await?;
     let now = view.captured_at;
+    {
+        let mut rates = rates.lock().expect("not poisoned");
+        rates.record(&migrations, now);
+        migrations.estimate(now, Some(&rates));
+    }
     let rows = migrations
         .jobs
         .as_ref()
@@ -237,6 +257,9 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
                 completed: usize,
                 percent: f64,
                 eta: Option<DateTime<Utc>>,
+                /// `keys` when some unfinished job's progress and ETA come from its walk's
+                /// position in the key space, else `rows`
+                basis: Basis,
                 finished_at: Option<DateTime<Utc>>,
                 /// from the first job's start to the last one's end, or until now
                 elapsed_seconds: Option<i64>,
@@ -253,6 +276,7 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
                 captured_at: DateTime<Utc>,
                 percent: f64,
                 eta: Option<DateTime<Utc>>,
+                basis: Basis,
                 /// partition replicas with jobs
                 replicas: usize,
                 /// source rows walked in one copy of the data, each walk once
@@ -270,6 +294,7 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
                 captured_at: now,
                 percent: all.percent(),
                 eta: all.last_eta().map(|(_, eta)| eta),
+                basis: basis(&all),
                 replicas: all.replicas(),
                 rows_walked: all.rows_walked(),
                 failures: all.failures(),
@@ -283,6 +308,7 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
                         completed: g.count(JobState::Completed),
                         percent: g.percent(),
                         eta: g.last_eta().map(|(_, eta)| eta),
+                        basis: basis(g),
                         finished_at: g.finished_at(),
                         elapsed_seconds: g.elapsed(now).map(|d| d.num_seconds()),
                         rows_changed: g.rows_changed(),
@@ -329,12 +355,16 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
                     cell(g.kind),
                     state_cell(g.state()),
                     cell(format!("{}/{}", g.count(JobState::Completed), g.jobs.len())),
-                    cell(mig::percent(g.percent())),
+                    cell(mig::approx_percent(g.percent(), g.is_approximate())),
                     cell(match g.finished_at() {
                         Some(at) => {
                             format!("done {} ago", short_duration((now - at).num_seconds()))
                         }
-                        None => mig::eta_text(g.last_eta().map(|(_, eta)| eta), now),
+                        None => mig::approx_eta(
+                            g.last_eta().map(|(_, eta)| eta),
+                            now,
+                            g.is_approximate(),
+                        ),
                     }),
                     cell(duration_text(g.elapsed(now), g.finished_at().is_some())),
                     cell(g.rows_changed()),
@@ -361,6 +391,7 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
                     "ETA",
                     "DURATION",
                     "PASSES",
+                    "RATE",
                     "ROWS",
                     "FAILURES",
                     "BLOCKED",
@@ -376,13 +407,11 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
                                 .map_or_else(|| "-".to_owned(), |walk| walk.to_string()),
                         ),
                         state_cell(j.state()),
-                        cell(
-                            j.progress_percent
-                                .map_or_else(|| "-".to_owned(), |p| format!("{p}%")),
-                        ),
-                        cell(mig::eta_text(j.eta, now)),
+                        cell(mig::job_percent(j)),
+                        cell(mig::approx_eta(j.eta_estimate(), now, j.is_approximate())),
                         cell(duration_text(j.elapsed(now), j.state().is_finished())),
                         cell(j.passes),
+                        cell(mig::rate_text(j)),
                         cell(j.rows_changed),
                         cell(j.failures),
                         cell(j.blocked_by.as_deref().unwrap_or("-")),
@@ -397,6 +426,15 @@ async fn show_migrations(connection: &ConnectionInfo, selection: &Selection) -> 
     Ok(())
 }
 
+/// What `group`'s progress and last ETA come from.
+fn basis(group: &JobGroup) -> Basis {
+    if group.is_approximate() {
+        Basis::Keys
+    } else {
+        Basis::Rows
+    }
+}
+
 /// Warns that what's shown misses the replicas of the nodes in `warnings`.
 fn warn_incomplete(warnings: &[String]) {
     if !warnings.is_empty() {
@@ -406,7 +444,7 @@ fn warn_incomplete(warnings: &[String]) {
 
 /// All jobs on one bar, with the ETA of the last.
 fn overall(all: &JobGroup, now: DateTime<Utc>, width: u16) -> Paragraph<'static> {
-    let pct = mig::percent(all.percent());
+    let pct = mig::approx_percent(all.percent(), all.is_approximate());
     let bar_width = width.saturating_sub(pct.len() as u16 + 4).min(100);
     let mut bar = Line::from(Span::raw(" "));
     bar.spans.extend(mig::group_bar(all, bar_width).spans);
@@ -416,7 +454,7 @@ fn overall(all: &JobGroup, now: DateTime<Utc>, width: u16) -> Paragraph<'static>
         (Some(at), _) => format!(" all done {} ago", short_duration((now - at).num_seconds())),
         (None, Some((job, at))) => format!(
             " ETA {} · last to finish: {} on partition {} {}",
-            mig::eta_text(Some(at), now),
+            mig::approx_eta(Some(at), now, all.is_approximate()),
             job.name,
             job.partition_id,
             job.plain_node_id

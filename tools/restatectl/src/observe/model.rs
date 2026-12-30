@@ -598,7 +598,10 @@ impl ClusterView {
         warnings.extend(sample_warnings);
         tables.extend(sampled);
         let sql = SqlData::parse(&tables, &mut warnings);
-        let migrations = MigrationsView::parse(&tables);
+        let mut migrations = MigrationsView::parse(&tables);
+        if let Some(migrations) = &mut migrations {
+            migrations.estimate(captured_at, None);
+        }
         let has_cluster_state = cluster_state.is_some();
 
         let liveness = |node: PlainNodeId| -> (Liveness, Option<&State>) {
