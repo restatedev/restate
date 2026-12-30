@@ -731,6 +731,17 @@ impl ServiceRevision {
 
         let mut info = vec![];
 
+        let (max_attempts, got_max_attempts_clamped) =
+            configuration.clamp_max_attempts(retry_policy.max_attempts);
+        retry_policy.max_attempts = max_attempts;
+        if got_max_attempts_clamped {
+            info.push(SchemaInfo::new_with_code(
+                &restate_errors::RT0022,
+                "The configured retry_policy_max_attempts is clamped to the maximum server limit."
+                    .to_string(),
+            ))
+        }
+
         if let Some(inactivity_timeout) = self.inactivity_timeout
             && served_using_protocol_type == Some(ProtocolType::RequestResponse)
         {
@@ -1000,6 +1011,16 @@ impl Handler {
             ))
         }
 
+        let (retry_policy_max_attempts, got_max_attempts_clamped) =
+            configuration.clamp_handler_max_attempts(self.retry_policy_max_attempts);
+        if got_max_attempts_clamped {
+            info.push(SchemaInfo::new_with_code(
+                &restate_errors::RT0022,
+                "The configured retry_policy_max_attempts is clamped to the maximum server limit."
+                    .to_string(),
+            ))
+        }
+
         service::HandlerMetadata {
             name: self.name.clone(),
             ty: self.target_ty.into(),
@@ -1025,7 +1046,7 @@ impl Handler {
             retry_policy: HandlerRetryPolicyMetadata {
                 initial_interval: self.retry_policy_initial_interval,
                 exponentiation_factor: self.retry_policy_exponentiation_factor,
-                max_attempts: self.retry_policy_max_attempts,
+                max_attempts: retry_policy_max_attempts,
                 max_interval: self.retry_policy_max_interval,
                 on_max_attempts: self.retry_policy_on_max_attempts,
             },
@@ -1331,7 +1352,7 @@ impl InvocationTargetResolver for Schema {
         let configuration = Configuration::pinned();
         let mut retry_policy = configuration.resolve_default_retry_policy();
 
-        let Some(service_revision) = (if let Some(deployment_id) = deployment_id {
+        let service_revision = if let Some(deployment_id) = deployment_id {
             self.deployments
                 .get(deployment_id)
                 .and_then(|dp| dp.services.get(service_name.as_ref()))
@@ -1339,25 +1360,19 @@ impl InvocationTargetResolver for Schema {
             self.active_service_revisions
                 .get(service_name.as_ref())
                 .map(|a| &a.service_revision)
-        }) else {
-            return (
-                retry_policy.as_retry_policy().into_iter(),
-                retry_policy.on_max_attempts,
-            );
         };
 
-        retry_policy.merge_with_service_revision_overrides(service_revision);
+        if let Some(service_revision) = service_revision {
+            retry_policy.merge_with_service_revision_overrides(service_revision);
 
-        let Some(handler) = service_revision.handlers.get(handler_name.as_ref()) else {
-            return (
-                retry_policy.as_retry_policy().into_iter(),
-                retry_policy.on_max_attempts,
-            );
-        };
+            if let Some(handler) = service_revision.handlers.get(handler_name.as_ref()) {
+                retry_policy.merge_with_handler_overrides(handler);
+            }
+        }
 
-        retry_policy.merge_with_handler_overrides(handler);
-
-        retry_policy.max_attempts = configuration.clamp_max_attempts(retry_policy.max_attempts);
+        retry_policy.max_attempts = configuration
+            .clamp_max_attempts(retry_policy.max_attempts)
+            .0;
 
         (
             retry_policy.as_retry_policy().into_iter(),
@@ -1646,8 +1661,30 @@ impl Configuration {
         )
     }
 
-    fn clamp_max_attempts(&self, requested: Option<NonZeroUsize>) -> Option<NonZeroUsize> {
-        clamp_max(requested, self.invocation.max_retry_policy_max_attempts).0
+    /// Clamps an effective retry policy `max_attempts` (`None` means unlimited) against
+    /// `invocation.max_retry_policy_max_attempts`.
+    fn clamp_max_attempts(
+        &self,
+        requested: Option<NonZeroUsize>,
+    ) -> (Option<NonZeroUsize>, /* got clamped */ bool) {
+        match (requested, self.invocation.max_retry_policy_max_attempts) {
+            (None, Some(global_limit)) => (Some(global_limit), true),
+            (None, None) => (None, false),
+            (Some(requested), None) => (Some(requested), false),
+            (Some(requested), Some(global_limit)) if requested > global_limit => {
+                (Some(global_limit), true)
+            }
+            (Some(requested), Some(_)) => (Some(requested), false),
+        }
+    }
+
+    /// Clamps an optional handler-level `max_attempts` override (`None` means inherit from
+    /// service/server defaults) against `invocation.max_retry_policy_max_attempts`.
+    fn clamp_handler_max_attempts(
+        &self,
+        requested: Option<NonZeroUsize>,
+    ) -> (Option<NonZeroUsize>, /* got clamped */ bool) {
+        clamp_max(requested, self.invocation.max_retry_policy_max_attempts)
     }
 }
 
@@ -1886,5 +1923,64 @@ mod tests {
             .resolve_default_retry_policy()
             .as_retry_policy();
         assert_that!(retry_policy.iter().collect::<Vec<_>>(), len(eq(2)));
+    }
+
+    #[test]
+    fn clamp_max_attempts_clamps_unlimited_and_exceeding_values() {
+        let two = NonZeroUsize::new(2).unwrap();
+        let fifty = NonZeroUsize::new(50).unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+
+        let capped = ConfigurationBuilder::default()
+            .invocation(
+                InvocationOptionsBuilder::default()
+                    .max_retry_policy_max_attempts(Some(two))
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+
+        assert_that!(capped.clamp_max_attempts(None), eq((Some(two), true)));
+        assert_that!(
+            capped.clamp_max_attempts(Some(fifty)),
+            eq((Some(two), true))
+        );
+        assert_that!(capped.clamp_max_attempts(Some(two)), eq((Some(two), false)));
+        assert_that!(capped.clamp_max_attempts(Some(one)), eq((Some(one), false)));
+
+        let uncapped = ConfigurationBuilder::default().build().unwrap();
+        assert_that!(uncapped.clamp_max_attempts(None), eq((None, false)));
+        assert_that!(
+            uncapped.clamp_max_attempts(Some(fifty)),
+            eq((Some(fifty), false))
+        );
+    }
+
+    #[test]
+    fn clamp_handler_max_attempts_preserves_inherited_none_and_clamps_overrides() {
+        let two = NonZeroUsize::new(2).unwrap();
+        let fifty = NonZeroUsize::new(50).unwrap();
+        let one = NonZeroUsize::new(1).unwrap();
+
+        let capped = ConfigurationBuilder::default()
+            .invocation(
+                InvocationOptionsBuilder::default()
+                    .max_retry_policy_max_attempts(Some(two))
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+
+        assert_that!(capped.clamp_handler_max_attempts(None), eq((None, false)));
+        assert_that!(
+            capped.clamp_handler_max_attempts(Some(fifty)),
+            eq((Some(two), true))
+        );
+        assert_that!(
+            capped.clamp_handler_max_attempts(Some(one)),
+            eq((Some(one), false))
+        );
     }
 }

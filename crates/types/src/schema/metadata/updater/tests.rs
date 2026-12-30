@@ -2228,6 +2228,204 @@ mod endpoint_manifest_options_propagation {
         );
     }
 
+    #[test]
+    fn max_retry_policy_max_attempts_clamps_unlimited_default_and_reports_metadata() {
+        let limit = NonZeroUsize::new(2).unwrap();
+        let mut config = Configuration::default();
+        config.invocation.default_retry_policy.max_attempts = crate::config::MaxAttempts::Unlimited;
+        config.invocation.max_retry_policy_max_attempts = Some(limit);
+        crate::config::set_current_config(config);
+
+        let ((_, deployment_id), schema) =
+            SchemaUpdater::update_and_return(Schema::default(), move |updater| {
+                updater.add_deployment(add_deployment_request(vec![greeter_service()]))
+            })
+            .unwrap();
+
+        // Effective runtime retry policy caps unlimited default to 2 total attempts (1 retry).
+        let (retries, _) = schema.resolve_invocation_retry_policy(
+            Some(&deployment_id),
+            GREETER_SERVICE_NAME,
+            GREET_HANDLER_NAME,
+        );
+        assert_that!(retries.take(10).collect::<Vec<_>>(), len(eq(1)));
+
+        // Unknown service and unknown handler fallbacks are also clamped.
+        let (unknown_svc_retries, _) =
+            schema.resolve_invocation_retry_policy(None, "unknown.Service", "handler");
+        assert_that!(unknown_svc_retries.take(10).collect::<Vec<_>>(), len(eq(1)));
+
+        let (unknown_handler_retries, _) = schema.resolve_invocation_retry_policy(
+            Some(&deployment_id),
+            GREETER_SERVICE_NAME,
+            "unknown_handler",
+        );
+        assert_that!(
+            unknown_handler_retries.take(10).collect::<Vec<_>>(),
+            len(eq(1))
+        );
+
+        // ServiceMetadata reports the clamped value with an RT0022 notice.
+        let service_metadata = schema.assert_service(GREETER_SERVICE_NAME);
+        assert_that!(service_metadata.retry_policy.max_attempts, eq(Some(limit)));
+        assert_that!(
+            service_metadata.info,
+            contains(eq(SchemaInfo::new_with_code(
+                &restate_errors::RT0022,
+                "The configured retry_policy_max_attempts is clamped to the maximum server limit.",
+            )))
+        );
+
+        // HandlerMetadata without an explicit override keeps max_attempts = None and no duplicate RT0022.
+        let handler_metadata = schema.assert_handler(GREETER_SERVICE_NAME, GREET_HANDLER_NAME);
+        assert_that!(handler_metadata.retry_policy.max_attempts, eq(None));
+        assert_that!(handler_metadata.info, empty());
+
+        // Limit of 1 disables retries completely even when default is unlimited.
+        let one = NonZeroUsize::new(1).unwrap();
+        let mut config = Configuration::default();
+        config.invocation.default_retry_policy.max_attempts = crate::config::MaxAttempts::Unlimited;
+        config.invocation.max_retry_policy_max_attempts = Some(one);
+        crate::config::set_current_config(config);
+
+        let (no_retries, _) = schema.resolve_invocation_retry_policy(
+            Some(&deployment_id),
+            GREETER_SERVICE_NAME,
+            GREET_HANDLER_NAME,
+        );
+        assert_that!(no_retries.take(10).collect::<Vec<_>>(), len(eq(0)));
+        assert_that!(
+            schema
+                .assert_service(GREETER_SERVICE_NAME)
+                .retry_policy
+                .max_attempts,
+            eq(Some(one))
+        );
+
+        crate::config::set_current_config(Configuration::default());
+    }
+
+    #[test]
+    fn max_retry_policy_max_attempts_clamps_service_and_handler_overrides() {
+        let limit = NonZeroUsize::new(2).unwrap();
+        let mut config = Configuration::default();
+        config.invocation.default_retry_policy.max_attempts = crate::config::MaxAttempts::Unlimited;
+        config.invocation.max_retry_policy_max_attempts = Some(limit);
+        crate::config::set_current_config(config);
+
+        let ((_, deployment_id), schema) =
+            SchemaUpdater::update_and_return(Schema::default(), move |updater| {
+                updater.add_deployment(add_deployment_request(vec![endpoint_manifest::Service {
+                    retry_policy_max_attempts: Some(50),
+                    handlers: vec![endpoint_manifest::Handler {
+                        retry_policy_max_attempts: Some(20),
+                        ..greeter_service_greet_handler()
+                    }],
+                    ..greeter_service()
+                }]))
+            })
+            .unwrap();
+
+        let (retries, _) = schema.resolve_invocation_retry_policy(
+            Some(&deployment_id),
+            GREETER_SERVICE_NAME,
+            GREET_HANDLER_NAME,
+        );
+        assert_that!(retries.take(10).collect::<Vec<_>>(), len(eq(1)));
+
+        let service_metadata = schema.assert_service(GREETER_SERVICE_NAME);
+        assert_that!(service_metadata.retry_policy.max_attempts, eq(Some(limit)));
+        assert_that!(
+            service_metadata.info,
+            contains(eq(SchemaInfo::new_with_code(
+                &restate_errors::RT0022,
+                "The configured retry_policy_max_attempts is clamped to the maximum server limit.",
+            )))
+        );
+
+        let handler_metadata = schema.assert_handler(GREETER_SERVICE_NAME, GREET_HANDLER_NAME);
+        assert_that!(handler_metadata.retry_policy.max_attempts, eq(Some(limit)));
+        assert_that!(
+            handler_metadata.info,
+            contains(eq(SchemaInfo::new_with_code(
+                &restate_errors::RT0022,
+                "The configured retry_policy_max_attempts is clamped to the maximum server limit.",
+            )))
+        );
+
+        // Removing the server cap exposes the configured service/handler values without RT0022.
+        let mut config = Configuration::default();
+        config.invocation.max_retry_policy_max_attempts = None;
+        crate::config::set_current_config(config);
+
+        let service_metadata = schema.assert_service(GREETER_SERVICE_NAME);
+        assert_that!(
+            service_metadata.retry_policy.max_attempts,
+            eq(NonZeroUsize::new(50))
+        );
+        assert_that!(service_metadata.info, empty());
+
+        let handler_metadata = schema.assert_handler(GREETER_SERVICE_NAME, GREET_HANDLER_NAME);
+        assert_that!(
+            handler_metadata.retry_policy.max_attempts,
+            eq(NonZeroUsize::new(20))
+        );
+        assert_that!(handler_metadata.info, empty());
+
+        let (uncapped_retries, _) = schema.resolve_invocation_retry_policy(
+            Some(&deployment_id),
+            GREETER_SERVICE_NAME,
+            GREET_HANDLER_NAME,
+        );
+        assert_that!(uncapped_retries.collect::<Vec<_>>(), len(eq(19)));
+
+        crate::config::set_current_config(Configuration::default());
+    }
+
+    #[test]
+    fn max_retry_policy_max_attempts_does_not_clamp_lower_explicit_values() {
+        let mut config = Configuration::default();
+        config.invocation.default_retry_policy.max_attempts = crate::config::MaxAttempts::Unlimited;
+        config.invocation.max_retry_policy_max_attempts = NonZeroUsize::new(5);
+        crate::config::set_current_config(config);
+
+        let ((_, deployment_id), schema) =
+            SchemaUpdater::update_and_return(Schema::default(), move |updater| {
+                updater.add_deployment(add_deployment_request(vec![endpoint_manifest::Service {
+                    retry_policy_max_attempts: Some(3),
+                    handlers: vec![endpoint_manifest::Handler {
+                        retry_policy_max_attempts: Some(2),
+                        ..greeter_service_greet_handler()
+                    }],
+                    ..greeter_service()
+                }]))
+            })
+            .unwrap();
+
+        let service_metadata = schema.assert_service(GREETER_SERVICE_NAME);
+        assert_that!(
+            service_metadata.retry_policy.max_attempts,
+            eq(NonZeroUsize::new(3))
+        );
+        assert_that!(service_metadata.info, empty());
+
+        let handler_metadata = schema.assert_handler(GREETER_SERVICE_NAME, GREET_HANDLER_NAME);
+        assert_that!(
+            handler_metadata.retry_policy.max_attempts,
+            eq(NonZeroUsize::new(2))
+        );
+        assert_that!(handler_metadata.info, empty());
+
+        let (retries, _) = schema.resolve_invocation_retry_policy(
+            Some(&deployment_id),
+            GREETER_SERVICE_NAME,
+            GREET_HANDLER_NAME,
+        );
+        assert_that!(retries.collect::<Vec<_>>(), len(eq(1)));
+
+        crate::config::set_current_config(Configuration::default());
+    }
+
     fn init_discover_and_resolve_timeouts(
         svc: endpoint_manifest::Service,
         service_name: &str,
