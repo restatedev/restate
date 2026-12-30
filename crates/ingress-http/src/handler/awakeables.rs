@@ -48,7 +48,7 @@ where
             .into_body()
             .collect()
             .await
-            .map_err(|e| HandlerError::Body(e.into()))?
+            .map_err(|e| HandlerError::from_body_error(e.into()))?
             .to_bytes();
         trace!(rpc.request = ?collected_request_bytes);
 

@@ -83,6 +83,8 @@ pub(crate) enum HandlerError {
     PrivateService,
     #[error("cannot read body: {0:?}")]
     Body(GenericError),
+    #[error("request payload exceeds size limit")]
+    PayloadTooLarge,
     #[error("invalid request body: {0}")]
     BadRequestBody(serde_json::Error),
     #[error("too many requests, the ingress is overloaded. Retry later.")]
@@ -177,6 +179,14 @@ enum ErrorResponseBody {
 }
 
 impl HandlerError {
+    pub(crate) fn from_body_error(err: GenericError) -> Self {
+        if err.downcast_ref::<LengthLimitError>().is_some() {
+            HandlerError::PayloadTooLarge
+        } else {
+            HandlerError::Body(err)
+        }
+    }
+
     pub(crate) fn status_code(&self) -> StatusCode {
         match self {
             // 4xx range
@@ -210,6 +220,7 @@ impl HandlerError {
             | HandlerError::BadPath(_) => StatusCode::BAD_REQUEST,
             HandlerError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             HandlerError::NotReady => StatusCode::from_u16(470).unwrap(),
+            HandlerError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             HandlerError::Body(inner) if inner.downcast_ref::<LengthLimitError>().is_some() => {
                 StatusCode::PAYLOAD_TOO_LARGE
             }
@@ -245,6 +256,7 @@ impl HandlerError {
     ) -> Response<B> {
         let status_code = self.status_code();
         let source = self.source();
+        let is_too_many_requests = matches!(self, HandlerError::TooManyRequests);
 
         let error_response = ErrorResponse {
             source,
@@ -257,13 +269,19 @@ impl HandlerError {
             },
         };
 
-        res_builder
+        let mut res_builder = res_builder
             .status(status_code)
             .header(
                 X_RESTATE_ERROR_SOURCE,
                 HeaderValue::from_static(source.into()),
             )
-            .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+            .header(http::header::CONTENT_TYPE, APPLICATION_JSON);
+        if is_too_many_requests {
+            res_builder =
+                res_builder.header(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+
+        res_builder
             .body(
                 Bytes::from(
                     serde_json::to_vec(&error_response)

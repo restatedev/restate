@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::error_handling::HandleErrorLayer;
-use http::{Request, Response, StatusCode};
+use axum::response::IntoResponse;
+use http::{HeaderValue, Request, Response, StatusCode};
 use tokio::sync::watch;
 use tower::ServiceBuilder;
 use tower_http::classify::ServerErrorsFailureClass;
@@ -43,7 +44,7 @@ use restate_wal_protocol::v2::{Envelope, Raw};
 
 use crate::index_catalog::IndexCatalog;
 use crate::metric_definitions::describe_metrics;
-use crate::rest_api::{MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
+use crate::rest_api::{ErrorDescriptionResponse, MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
 use crate::schema_registry_integration::{MetadataService, TelemetryClient};
 use crate::{rest_api, state};
 
@@ -251,7 +252,7 @@ where
             .layer(
                 ServiceBuilder::new()
                     .layer(HandleErrorLayer::new(|_| async {
-                        StatusCode::TOO_MANY_REQUESTS
+                        admin_overloaded_response()
                     }))
                     .layer(tower::load_shed::LoadShedLayer::new())
                     .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
@@ -275,6 +276,18 @@ where
     }
 }
 
+fn admin_overloaded_response() -> axum::response::Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(http::header::RETRY_AFTER, HeaderValue::from_static("1"))],
+        axum::Json(ErrorDescriptionResponse {
+            message: "Too many requests, the admin API is overloaded. Retry later.".to_owned(),
+            restate_code: None,
+        }),
+    )
+        .into_response()
+}
+
 fn unsupported_api_version(version: AdminApiVersion) -> axum::Router {
     axum::Router::new().fallback((
         StatusCode::BAD_REQUEST,
@@ -292,4 +305,85 @@ fn with_api_version_middleware(router: axum::Router, version: AdminApiVersion) -
             next.run(request)
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::routing::get;
+    use http_body_util::BodyExt;
+    use tokio::sync::Notify;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn admin_load_shed_returns_429_json_with_retry_after() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_clone = Arc::clone(&entered);
+        let release_clone = Arc::clone(&release);
+
+        let router = axum::Router::new()
+            .route(
+                "/hold",
+                get(move || {
+                    let entered = Arc::clone(&entered_clone);
+                    let release = Arc::clone(&release_clone);
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route("/health", get(|| async { StatusCode::OK }))
+            .layer(
+                ServiceBuilder::new()
+                    .layer(HandleErrorLayer::new(|_| async {
+                        admin_overloaded_response()
+                    }))
+                    .layer(tower::load_shed::LoadShedLayer::new())
+                    .layer(tower::limit::GlobalConcurrencyLimitLayer::new(1)),
+            );
+
+        let first_svc = router.clone();
+        let first_req = Request::builder().uri("/hold").body(Body::empty()).unwrap();
+        let first_handle = tokio::spawn(async move { first_svc.oneshot(first_req).await.unwrap() });
+        entered.notified().await;
+
+        let second_req = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let shed = router.clone().oneshot(second_req).await.unwrap();
+        assert_eq!(shed.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            shed.headers().get(http::header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("1"))
+        );
+        assert_eq!(
+            shed.headers().get(http::header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/json"))
+        );
+        let bytes = shed.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({
+                "message": "Too many requests, the admin API is overloaded. Retry later.",
+                "restate_code": null,
+            })
+        );
+
+        release.notify_one();
+        let first_res = first_handle.await.unwrap();
+        assert_eq!(first_res.status(), StatusCode::OK);
+
+        let third_req = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let after = router.oneshot(third_req).await.unwrap();
+        assert_eq!(after.status(), StatusCode::OK);
+    }
 }

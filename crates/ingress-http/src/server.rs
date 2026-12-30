@@ -26,7 +26,6 @@ use tokio_util::task::TaskTracker;
 use tower::{ServiceBuilder, ServiceExt};
 use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::cors::CorsLayer;
-use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::normalize_path::NormalizePathLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{Span, debug, info, info_span, instrument};
@@ -181,7 +180,9 @@ where
         // BodyLimit only applies to the REST handlers. The grpc (ingestion API)
         // doesn't have a request size limit since it's a continues stream.
         let ingress_service = ServiceBuilder::new()
-            .layer(RequestBodyLimitLayer::new(request_size_limit))
+            .layer(layers::request_body_limit::RequestBodyLimitLayer::new(
+                request_size_limit,
+            ))
             .service(Handler::new(
                 schemas.clone(),
                 dispatcher,

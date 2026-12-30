@@ -9,4 +9,5 @@
 // by the Apache License, Version 2.0.
 
 pub mod load_shed;
+pub mod request_body_limit;
 pub mod tracing_context_extractor;

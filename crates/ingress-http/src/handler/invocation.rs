@@ -200,7 +200,7 @@ where
             .into_body()
             .collect()
             .await
-            .map_err(|e| HandlerError::Body(e.into()))?
+            .map_err(|e| HandlerError::from_body_error(e.into()))?
             .to_bytes();
 
         let target_request: InvocationTargetRequest =
