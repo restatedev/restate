@@ -10,12 +10,14 @@
 
 mod deployment_store;
 mod discovery_client;
+mod home_partition;
 mod kafka_store;
 mod metadata_service;
 mod telemetry_client;
 
 pub use deployment_store::*;
 pub use discovery_client::*;
+pub use home_partition::*;
 pub use kafka_store::*;
 pub use metadata_service::*;
 pub use telemetry_client::*;
@@ -46,7 +48,7 @@ use crate::schema::subscriptions::{ListSubscriptionFilter, Subscription};
 
 pub use crate::schema::metadata::updater::{
     AddDeploymentResult, AllowBreakingChanges, AllowOrphanSubscriptions, DeleteDeploymentsResult,
-    ModifyServiceRequest, Overwrite,
+    ModifyServiceRequest, Overwrite, SinkHandler,
 };
 // -- Schema registry error and other types
 
@@ -87,7 +89,9 @@ impl SchemaRegistryError {
                 SchemaError::KafkaCluster(_) => StatusCode::BAD_REQUEST,
                 _ => StatusCode::BAD_REQUEST,
             },
-            SchemaRegistryErrorInner::UpdateDeployment { .. } => StatusCode::BAD_REQUEST,
+            SchemaRegistryErrorInner::UpdateDeployment { .. }
+            | SchemaRegistryErrorInner::UnsupportedModification(_) => StatusCode::BAD_REQUEST,
+            SchemaRegistryErrorInner::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             SchemaRegistryErrorInner::Discovery(_) | SchemaRegistryErrorInner::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -123,6 +127,12 @@ enum SchemaRegistryErrorInner {
         #[code]
         BoxedCodedError,
     ),
+    #[error("{0}")]
+    #[code(unknown)]
+    UnsupportedModification(String),
+    #[error("{0}")]
+    #[code(unknown)]
+    Unavailable(String),
     #[error("internal error: {0}")]
     #[code(unknown)]
     Internal(String),
@@ -715,8 +725,17 @@ impl<Discovery, Telemetry> SchemaRegistry<Discovery, Telemetry> {
         sink: Uri,
         options: Option<HashMap<String, String>>,
     ) -> Result<Subscription, SchemaRegistryError> {
+        let sink_handler = match sink.authority() {
+            Some(service_name) if sink.scheme_str() == Some("service") => {
+                self.deployments
+                    .find_sink_handler(service_name.as_str(), &sink.path()[1..])
+                    .await?
+            }
+            // Refused by the store
+            _ => SinkHandler::InThisSchema,
+        };
         self.kafka
-            .create_subscription(id, source, sink, options)
+            .create_subscription(id, source, sink, options, sink_handler)
             .await
     }
 

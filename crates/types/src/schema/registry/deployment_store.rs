@@ -22,7 +22,7 @@ use crate::schema::Schema;
 use crate::schema::deployment::{Deployment, DeploymentIdOrVersionId, DeploymentResolver};
 use crate::schema::metadata::updater::{
     AddDeploymentRequest, AddDeploymentResult, DeleteDeploymentsResult, ModifyServiceRequest,
-    SchemaError, SchemaUpdater, UpdateDeploymentRequest,
+    SchemaError, SchemaUpdater, SinkHandler, UpdateDeploymentRequest,
 };
 use crate::schema::registry::{ApplyMode, MetadataService, SchemaRegistryError};
 use crate::schema::service::{ServiceMetadata, ServiceMetadataResolver};
@@ -107,6 +107,13 @@ pub trait DeploymentStore: Send + Sync {
         handler_name: Option<&str>,
         request: ModifyServiceRequest,
     ) -> Result<ServiceMetadata>;
+
+    /// The handler that a new subscription invokes. Subscriptions are always in the metadata store.
+    async fn find_sink_handler(
+        &self,
+        service_name: &str,
+        handler_name: &str,
+    ) -> Result<SinkHandler>;
 }
 
 /// Keeps deployments in the metadata store, as part of the [`Schema`].
@@ -320,6 +327,10 @@ impl<M: MetadataService + Send + Sync> DeploymentStore for MetadataDeployments<M
         Ok(schema
             .resolve_latest_service(service_name)
             .expect("service was just modified"))
+    }
+
+    async fn find_sink_handler(&self, _: &str, _: &str) -> Result<SinkHandler> {
+        Ok(SinkHandler::InThisSchema)
     }
 }
 

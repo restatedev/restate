@@ -1269,8 +1269,14 @@ experimental! {
 
     /// # Store deployments and services in the partition store
     ///
-    /// Under development: nothing reads or registers deployments there yet, so enabling this has
-    /// no benefit. A partition turns it on when it next elects a leader with this option enabled.
+    /// Under development, **do not use this for anything but tests on a new cluster**. The Admin API
+    /// then registers and shows deployments and services only in the partition store, but services
+    /// registered this way can't be invoked yet, neither over HTTP nor by Kafka subscriptions. SQL
+    /// queries, and the CLI commands that use them, don't show them either. Deployments
+    /// registered before aren't moved: they keep running, but the Admin API doesn't show them.
+    ///
+    /// Set it to the same value on all nodes. A partition turns it on when it next elects a leader
+    /// with this option enabled, and until then the Admin API answers that it isn't available.
     ///
     /// Only enable once all nodes run v1.8.3 or newer. Once a partition has enabled it, it stays
     /// enabled even if this option is removed.
