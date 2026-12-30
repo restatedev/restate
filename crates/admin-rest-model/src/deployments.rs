@@ -862,7 +862,7 @@ impl DetailedDeploymentResponse {
 
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, from = "UpdateDeploymentRequestFields")]
 pub enum UpdateDeploymentRequest {
     /// Update HTTP deployment request
     #[cfg_attr(feature = "schema", schema(title = "UpdateHttpDeploymentRequest"))]
@@ -940,6 +940,56 @@ pub enum UpdateDeploymentRequest {
         #[serde(default = "restate_serde_util::default::bool::<false>")]
         dry_run: bool,
     },
+}
+
+/// The fields of all the [`UpdateDeploymentRequest`] variants. All of them are optional, so an
+/// untagged enum can't tell the variants apart when deserializing: the first one always matches.
+#[derive(Deserialize)]
+struct UpdateDeploymentRequestFields {
+    #[serde(default, with = "serde_with::As::<Option<serde_with::DisplayFromStr>>")]
+    uri: Option<Uri>,
+    use_http_11: Option<bool>,
+    arn: Option<String>,
+    assume_role_arn: Option<String>,
+    additional_headers: Option<SerdeableHeaderHashMap>,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+impl From<UpdateDeploymentRequestFields> for UpdateDeploymentRequest {
+    fn from(
+        UpdateDeploymentRequestFields {
+            uri,
+            use_http_11,
+            arn,
+            assume_role_arn,
+            additional_headers,
+            overwrite,
+            dry_run,
+        }: UpdateDeploymentRequestFields,
+    ) -> Self {
+        // With only common fields it's `Http`, which validates the headers for HTTP deployments and
+        // applies to Lambda deployments too.
+        if uri.is_none() && (arn.is_some() || assume_role_arn.is_some()) {
+            Self::Lambda {
+                arn,
+                assume_role_arn,
+                additional_headers,
+                overwrite,
+                dry_run,
+            }
+        } else {
+            Self::Http {
+                uri,
+                additional_headers,
+                use_http_11,
+                overwrite,
+                dry_run,
+            }
+        }
+    }
 }
 
 /// Promote deployment request. The body is optional: without it, the deployment is promoted.
@@ -1134,5 +1184,55 @@ mod tests {
             Unknown
         );
         assert_eq!(serde_json::to_value(NotFound).unwrap(), "not_found");
+    }
+
+    #[test]
+    fn update_deployment_request_type() {
+        use UpdateDeploymentRequest::*;
+        use serde_json::json;
+
+        let parse = |value| serde_json::from_value::<UpdateDeploymentRequest>(value);
+
+        // HTTP updates don't need the uri.
+        assert!(matches!(
+            parse(json!({ "use_http_11": true })),
+            Ok(Http {
+                uri: None,
+                use_http_11: Some(true),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(json!({ "use_http_11": false })),
+            Ok(Http {
+                uri: None,
+                use_http_11: Some(false),
+                ..
+            })
+        ));
+        parse(json!({ "uri": "not a uri" })).expect_err("an invalid uri must not be ignored");
+
+        // Either of the Lambda fields makes it a Lambda update.
+        assert!(matches!(
+            parse(json!({ "arn": "a" })),
+            Ok(Lambda { arn: Some(arn), assume_role_arn: None, .. }) if arn == "a"
+        ));
+        assert!(matches!(
+            parse(json!({ "assume_role_arn": "r", "additional_headers": { "a": "b" }, "overwrite": true })),
+            Ok(Lambda { arn: None, assume_role_arn: Some(role), additional_headers: Some(_), overwrite: true, .. })
+                if role == "r"
+        ));
+
+        // With only common fields there is no address change, which fits both deployment types.
+        assert!(matches!(
+            parse(json!({ "additional_headers": { "a": "b" }, "dry_run": true })),
+            Ok(Http {
+                uri: None,
+                use_http_11: None,
+                additional_headers: Some(_),
+                dry_run: true,
+                ..
+            })
+        ));
     }
 }
