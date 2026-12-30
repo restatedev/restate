@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use super::change::{ModifyService, RoutingHeaders, SchemaChangeError};
+use super::change::{ModifyService, RegisteredAt, RoutingHeaders, SchemaChangeError};
 use super::lite::DeploymentLite;
 use super::*;
 
@@ -111,21 +111,28 @@ impl DeploymentRow {
         self.deployment.supported_protocol_versions == other.deployment.supported_protocol_versions
     }
 
-    /// Whether both are the same deployment to a user who registers it: they have the same
-    /// endpoint and, over HTTP, the same values of the routing headers.
-    pub fn same_registration(&self, other: &Self, routing_headers: &RoutingHeaders) -> bool {
-        self.endpoint() == other.endpoint()
+    /// Where registering this deployment looks for an existing one. `None` if the deployment type
+    /// is unknown, see [`Self::verify`].
+    pub fn registered_at(&self, routing_headers: RoutingHeaders) -> Option<RegisteredAt> {
+        Some(RegisteredAt {
+            endpoint: self.endpoint()?.0,
+            delivery_options: self.deployment.delivery_options.clone(),
+            routing_headers,
+        })
+    }
+
+    /// Whether this is the deployment to a user who registers one there: it has the same endpoint
+    /// and, over HTTP, the same values of the routing headers.
+    pub fn is_registered_at(&self, at: &RegisteredAt) -> bool {
+        self.endpoint()
+            .is_some_and(|endpoint| endpoint.0 == at.endpoint)
             && (matches!(self.deployment.ty, Some(DeploymentType::Lambda { .. }))
-                || routing_headers.iter().all(|name| {
+                || at.routing_headers.iter().all(|name| {
                     self.deployment
                         .delivery_options
                         .additional_headers
                         .get(&name)
-                        == other
-                            .deployment
-                            .delivery_options
-                            .additional_headers
-                            .get(&name)
+                        == at.delivery_options.additional_headers.get(&name)
                 }))
     }
 
@@ -206,6 +213,39 @@ pub struct DeploymentJsonSchemasRow {
     services: BTreeMap<String, ServiceJsonSchemas>,
 }
 
+/// A deployment as its home partition hands it out.
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct StoredDeployment {
+    #[bilrost(tag(1))]
+    pub deployment: DeploymentRow,
+    /// Empty if they weren't asked for.
+    #[bilrost(tag(2))]
+    pub json_schemas: DeploymentJsonSchemasRow,
+}
+
+impl From<StoredDeployment> for Deployment {
+    fn from(
+        StoredDeployment {
+            deployment,
+            json_schemas,
+        }: StoredDeployment,
+    ) -> Self {
+        let mut deployment = Deployment::from(deployment.deployment);
+        for (service_name, ServiceJsonSchemas { handlers }) in json_schemas.services {
+            let Some(service) = deployment.services.get_mut(&service_name) else {
+                continue;
+            };
+            let service = Arc::make_mut(service);
+            for (handler_name, json_schemas) in handlers {
+                if let Some(handler) = service.handlers.get_mut(&handler_name) {
+                    json_schemas.put_back(handler);
+                }
+            }
+        }
+        deployment
+    }
+}
+
 impl DeploymentJsonSchemasRow {
     pub fn is_empty(&self) -> bool {
         self.services.is_empty()
@@ -226,6 +266,22 @@ struct HandlerJsonSchemas {
     input: BTreeMap<u32, Value>,
     #[bilrost(tag(2), encoding(RestateEncoding))]
     output: Option<Value>,
+}
+
+impl HandlerJsonSchemas {
+    /// Reverts `HandlerJsonSchemas::from`.
+    fn put_back(mut self, handler: &mut Handler) {
+        for (rule, position) in Arc::make_mut(&mut handler.input_rules)
+            .input_validation_rules
+            .iter_mut()
+            .zip(0..)
+        {
+            if let InputValidationRule::JsonValue { schema, .. } = rule {
+                *schema = self.input.remove(&position);
+            }
+        }
+        Arc::make_mut(&mut handler.output_rules).json_schema = self.output;
+    }
 }
 
 impl From<&Handler> for HandlerJsonSchemas {
@@ -307,6 +363,10 @@ impl DeploymentEndpoint {
         Self(format!("lambda:{arn}"))
     }
 
+    pub(super) fn from_stored(endpoint: String) -> Self {
+        Self(endpoint)
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -331,6 +391,28 @@ impl From<&DeploymentAddress> for DeploymentEndpoint {
 }
 
 impl Schema {
+    /// A schema of just these deployments, to look them up like in any schema.
+    ///
+    /// `latest` tells the latest deployment by service. For other services it's the one of these
+    /// with the highest revision.
+    pub fn from_stored(
+        version: Version,
+        deployments: impl IntoIterator<Item = StoredDeployment>,
+        latest: impl IntoIterator<Item = (String, DeploymentId)>,
+    ) -> Result<Self, UnknownDeploymentType> {
+        let unindexed = SchemaUnindexed {
+            version,
+            deployments: deployments
+                .into_iter()
+                .map(|deployment| (deployment.deployment.id(), deployment.into()))
+                .collect(),
+            override_active_service_revisions: latest.into_iter().collect(),
+            ..Default::default()
+        };
+        unindexed.verify()?;
+        Ok(unindexed.into())
+    }
+
     /// The rows that store the given deployment of this schema.
     pub fn deployment_rows(
         &self,

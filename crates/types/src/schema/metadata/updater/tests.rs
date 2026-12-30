@@ -3780,7 +3780,7 @@ mod lite {
     use restate_test_util::{assert, assert_eq};
 
     use crate::schema::SchemaUnindexedLite;
-    use crate::schema::rows::DeploymentJsonSchemasRow;
+    use crate::schema::rows::{DeploymentJsonSchemasRow, StoredDeployment};
     use crate::storage::StorageCodec;
 
     fn json_schemas(schema: &Schema) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
@@ -3834,6 +3834,24 @@ mod lite {
         let dump = format!("{json_schemas_row:?}");
         assert!(dump.contains("Greeting"));
         assert!(dump.contains(r#"String("string")"#));
+
+        // Together they are the deployment that was registered
+        let restored = |json_schemas| {
+            let stored = StoredDeployment {
+                deployment: row.clone(),
+                json_schemas,
+            };
+            let latest = [(GREETER_SERVICE_NAME.to_owned(), id)];
+            Schema::from_stored(full.version(), [stored], latest).unwrap()
+        };
+        assert_eq!(
+            serde_json::to_value(&restored(json_schemas_row).deployments).unwrap(),
+            serde_json::to_value(&full.deployments).unwrap()
+        );
+        assert_eq!(
+            json_schemas(&restored(DeploymentJsonSchemasRow::default())),
+            (None, None)
+        );
 
         let stripped = Schema::from(SchemaUnindexedLite::clone_from_schema(&full));
         assert_eq!(json_schemas(&stripped), (None, None));

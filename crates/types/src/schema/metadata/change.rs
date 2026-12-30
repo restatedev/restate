@@ -14,7 +14,7 @@
 //! A change carries everything that applying it needs, so that every replica ends up with the same
 //! rows: ids, timestamps and configuration values are chosen before it's proposed.
 
-use super::rows::{DeploymentJsonSchemasRow, DeploymentRow};
+use super::rows::{DeploymentEndpoint, DeploymentJsonSchemasRow, DeploymentRow, StoredDeployment};
 use super::updater::ModifyServiceRequest;
 use super::*;
 
@@ -109,6 +109,37 @@ impl<'a> FromIterator<&'a HeaderName> for RoutingHeaders {
     }
 }
 
+/// Where a user registers a deployment. Registering there again finds the same deployment.
+#[derive(Debug, Clone, bilrost::Message)]
+pub struct RegisteredAt {
+    /// See [`DeploymentEndpoint`].
+    #[bilrost(tag(1))]
+    pub(super) endpoint: String,
+    /// The headers sent to the deployment, of which `routing_headers` matter.
+    #[bilrost(tag(2))]
+    pub(super) delivery_options: DeliveryOptions,
+    #[bilrost(tag(3))]
+    pub(super) routing_headers: RoutingHeaders,
+}
+
+impl RegisteredAt {
+    pub fn new(
+        address: &DeploymentAddress,
+        additional_headers: Headers,
+        routing_headers: RoutingHeaders,
+    ) -> Self {
+        Self {
+            endpoint: DeploymentEndpoint::from(address).to_string(),
+            delivery_options: DeliveryOptions::new(additional_headers),
+            routing_headers,
+        }
+    }
+
+    pub fn endpoint(&self) -> DeploymentEndpoint {
+        DeploymentEndpoint::from_stored(self.endpoint.clone())
+    }
+}
+
 impl RoutingHeaders {
     pub(super) fn iter(&self) -> impl Iterator<Item = HeaderName> + '_ {
         self.names.iter().filter_map(|name| name.parse().ok())
@@ -116,25 +147,30 @@ impl RoutingHeaders {
 }
 
 /// What applying a [`SchemaChange`] did.
-#[derive(Debug, Clone, PartialEq, Eq, bilrost::Message)]
+#[derive(Debug, Clone, bilrost::Message)]
 pub struct SchemaChanged {
     /// Version of the schema afterwards.
     #[bilrost(tag(1))]
     pub schema_version: Version,
     #[bilrost(oneof(2-6))]
     pub outcome: SchemaChangeOutcome,
+    /// The deployment that `outcome` is about, as it is afterwards. Only filled in for whoever
+    /// requested the change.
+    #[bilrost(tag(7))]
+    pub deployment: Option<StoredDeployment>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, bilrost::Oneof)]
 pub enum SchemaChangeOutcome {
-    /// The schema already was as requested.
+    /// An outcome this version doesn't know.
     #[default]
-    Unchanged,
+    Unknown,
     #[bilrost(tag(2))]
     Registered(DeploymentId),
-    /// This deployment is already registered at the endpoint, and was kept.
+    /// This deployment already was as requested, or is already registered at the endpoint and was
+    /// kept.
     #[bilrost(tag(3))]
-    AlreadyRegistered(DeploymentId),
+    Unchanged(DeploymentId),
     #[bilrost(tag(4))]
     Overwritten(DeploymentId),
     /// This deployment was updated or promoted, or one of its services was modified.
@@ -143,6 +179,19 @@ pub enum SchemaChangeOutcome {
     /// The deployments that were deleted. The other requested ones don't exist.
     #[bilrost(tag(6))]
     Deleted(DeploymentIds),
+}
+
+impl SchemaChangeOutcome {
+    /// The deployment this is about. `None` for deletions.
+    pub fn deployment_id(&self) -> Option<DeploymentId> {
+        match self {
+            Self::Registered(id)
+            | Self::Unchanged(id)
+            | Self::Overwritten(id)
+            | Self::Changed(id) => Some(*id),
+            Self::Unknown | Self::Deleted(_) => None,
+        }
+    }
 }
 
 /// Why a [`SchemaChange`] was rejected. The schema is left as it was.

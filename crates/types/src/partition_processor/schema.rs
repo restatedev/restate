@@ -58,8 +58,10 @@ pub struct GetSchema {
     pub schema: SchemaKey,
     /// Version of the schema that the caller already has.
     pub known_version: Option<Version>,
+    /// Include the handlers' JSON schemas.
+    pub with_json_schemas: bool,
 }
-schema_request!(GetSchema { known_version } => GetSchemaRpcRequest => GetSchemaRpcResponse);
+schema_request!(GetSchema { known_version, with_json_schemas } => GetSchemaRpcRequest => GetSchemaRpcResponse);
 
 /// Gets one deployment of the schema.
 #[derive(Debug, Clone)]
@@ -68,8 +70,10 @@ pub struct GetDeployment {
     pub deployment: DeploymentSelector,
     /// Version of the deployment that the caller already has.
     pub known_version: Option<Version>,
+    /// Include the handlers' JSON schemas.
+    pub with_json_schemas: bool,
 }
-schema_request!(GetDeployment { deployment, known_version } => GetDeploymentRpcRequest => GetDeploymentRpcResponse);
+schema_request!(GetDeployment { deployment, known_version, with_json_schemas } => GetDeploymentRpcRequest => GetDeploymentRpcResponse);
 
 /// Lists all deployments of the schema.
 #[derive(Debug, Clone)]
