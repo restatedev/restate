@@ -2435,3 +2435,85 @@ fn quantized_actions_count_every_started_chunk() {
     let size_32k = NonZeroUsize::new(32 * 1024).unwrap();
     assert_eq!(quantized_actions(64 * 1024 + 1, size_32k), 3);
 }
+
+/// Captures the counters registered while it is the local recorder.
+#[derive(Default)]
+struct CounterCapture(std::sync::Mutex<Vec<(metrics::Key, Arc<std::sync::atomic::AtomicU64>)>>);
+
+impl metrics::Recorder for CounterCapture {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let value = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        self.0
+            .lock()
+            .unwrap()
+            .push((key.clone(), Arc::clone(&value)));
+        metrics::Counter::from_arc(value)
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+#[test]
+fn journal_usage_is_counted_per_partition_across_entry_types() {
+    let capture = CounterCapture::default();
+    let mut leader = metrics::with_local_recorder(&capture, || {
+        LeaderContext::new(PartitionId::from(7), None, None)
+    });
+    let target = InvocationTarget::mock_service();
+    leader.record_journal_entry_usage(0, &target, "Command/Input", 100);
+    leader.record_journal_entry_usage(0, &target, "Command/Run", 4096);
+
+    let counters: HashMap<_, _> = capture
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| {
+            let labels: Vec<_> = key.labels().map(|l| (l.key(), l.value())).collect();
+            assert_eq!(labels, [(PARTITION_LABEL, "7")]);
+            (
+                key.name().to_owned(),
+                value.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        })
+        .collect();
+    assert_eq!(
+        counters,
+        HashMap::from([
+            (USAGE_LEADER_PARTITION_JOURNAL_ENTRY_COUNT.to_owned(), 2),
+            (USAGE_LEADER_PARTITION_JOURNAL_ENTRY_BYTES.to_owned(), 4196),
+        ])
+    );
+}

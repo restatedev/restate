@@ -30,7 +30,7 @@ use assert2::assert;
 use bytes::{Bytes, BytesMut};
 use bytestring::ByteString;
 use futures::{StreamExt, TryStreamExt};
-use metrics::{counter, histogram};
+use metrics::{Counter, counter, histogram};
 use tracing::{Instrument, debug, error, info, trace, warn};
 
 // `pub` so external drivers (e.g. pp-bench) can build the records `apply` consumes.
@@ -135,8 +135,9 @@ use self::utils::SpanExt;
 use crate::ResolveResponseResult;
 use crate::metric_definitions::{
     LEADER_LABEL, LEADER_LABEL_FOLLOWER, LEADER_LABEL_LEADER, PARTITION_APPLY_COMMAND,
-    USAGE_LEADER_HOT_KEY_COUNT, USAGE_LEADER_JOURNAL_ENTRY_BYTES, USAGE_LEADER_JOURNAL_ENTRY_COUNT,
-    USAGE_LEADER_QUANTIZED_ACTION_COUNT,
+    PARTITION_LABEL, USAGE_LEADER_HOT_KEY_COUNT, USAGE_LEADER_JOURNAL_ENTRY_BYTES,
+    USAGE_LEADER_JOURNAL_ENTRY_COUNT, USAGE_LEADER_PARTITION_JOURNAL_ENTRY_BYTES,
+    USAGE_LEADER_PARTITION_JOURNAL_ENTRY_COUNT, USAGE_LEADER_QUANTIZED_ACTION_COUNT,
 };
 use crate::partition::processor::*;
 use crate::partition::state_machine::lifecycle::OnCancelCommand;
@@ -217,6 +218,8 @@ pub struct LeaderContext {
     /// Tracks the top partition keys, and counts the hot ones for the hot key metric if a
     /// threshold is set.
     hot_keys: Box<HotKeyTracker>,
+    partition_journal_entries: Counter,
+    partition_journal_bytes: Counter,
 }
 
 impl LeaderContext {
@@ -228,6 +231,14 @@ impl LeaderContext {
         Self {
             quantized_action_size,
             hot_keys: Box::new(HotKeyTracker::new(partition_id, hot_key_threshold)),
+            partition_journal_entries: counter!(
+                USAGE_LEADER_PARTITION_JOURNAL_ENTRY_COUNT,
+                PARTITION_LABEL => partition_id.to_string()
+            ),
+            partition_journal_bytes: counter!(
+                USAGE_LEADER_PARTITION_JOURNAL_ENTRY_BYTES,
+                PARTITION_LABEL => partition_id.to_string()
+            ),
         }
     }
 
@@ -240,6 +251,9 @@ impl LeaderContext {
     ) {
         counter!(USAGE_LEADER_JOURNAL_ENTRY_COUNT, "entry" => entry).increment(1);
         counter!(USAGE_LEADER_JOURNAL_ENTRY_BYTES, "entry" => entry)
+            .increment(serialized_length as u64);
+        self.partition_journal_entries.increment(1);
+        self.partition_journal_bytes
             .increment(serialized_length as u64);
         let quantized_actions = self
             .quantized_action_size
