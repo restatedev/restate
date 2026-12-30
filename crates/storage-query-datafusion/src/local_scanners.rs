@@ -27,6 +27,7 @@ use crate::most_active_targets::schema::SysMostActiveTargetsTable;
 use crate::promise::schema::SysPromiseTable;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::scheduler_status::schema::SysSchedulerTable;
+use crate::scope_counters::SysScopeCountersTable;
 use crate::state::schema::StateTable;
 use crate::stats::{
     StatTable, SysDeploymentStatsTable, SysScopeStatsTable, SysServiceStatsTable,
@@ -81,6 +82,7 @@ pub fn register_partition_scanners(
         SysDeploymentStatsTable,
         SysVirtualObjectStatsTable,
         SysScopeStatsTable,
+        SysScopeCountersTable,
     );
     remote_scanner_manager.register_partition_scanner::<StateTable>(Arc::new(
         StateTable::create_local_scanner(Arc::clone(&partition_store_manager), io_executor.clone()),

@@ -30,6 +30,7 @@ use restate_partition_store::keys::{DecodeTableKey, KeyKind};
 use restate_partition_store::locks_table::LockKey;
 use restate_partition_store::outbox_table::OutboxKey;
 use restate_partition_store::promise_table::{PromiseKey, ScopedPromiseKey};
+use restate_partition_store::scope_counters_table::ScopeCountersKey;
 use restate_partition_store::service_status_table::ServiceStatusKey;
 use restate_partition_store::state_table::{ScopedStateKey, StateKey};
 use restate_partition_store::timer_table::TimersKey;
@@ -454,6 +455,9 @@ fn decode_key(key: &[u8]) -> (String, Option<String>, Option<KeyKind>) {
         KeyKind::LegacyStats => None,
         KeyKind::SecondaryIndex => decode_secondary_index_key(key),
         KeyKind::Registry => decode_registry_key(key),
+        KeyKind::ScopeCounters => ScopeCountersKey::deserialize_from(&mut cursor)
+            .ok()
+            .map(|k| format!("{k:?}")),
     };
 
     (kind_name, decoded, Some(key_kind))

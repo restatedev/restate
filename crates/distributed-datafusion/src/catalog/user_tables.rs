@@ -22,6 +22,7 @@ use crate::tables::most_active_targets::SysMostActiveTargetsTable;
 use crate::tables::promise::SysPromiseTable;
 use crate::tables::rules::schema::SysRulesTable;
 use crate::tables::scheduler_status::schema::SysSchedulerTable;
+use crate::tables::scope_counters::SysScopeCountersTable;
 use crate::tables::service::schema::SysServiceTable;
 use crate::tables::state::StateTable;
 use crate::tables::stats::deployment_stats::schema::SysDeploymentStatsTable;
@@ -160,6 +161,11 @@ where
             "public",
             &SysLocksTable::identity(),
             SysLocksTable::create_provider(self.partition_selector.clone(), &self.sources),
+        )?;
+        inventory.add::<SysScopeCountersTable>(
+            "public",
+            &SysScopeCountersTable::identity(),
+            SysScopeCountersTable::create_provider(self.partition_selector.clone(), &self.sources),
         )?;
         inventory.add::<SysBlobTable>(
             "public",

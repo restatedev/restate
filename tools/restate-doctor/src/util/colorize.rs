@@ -549,6 +549,15 @@ fn build_segments(key: &[u8]) -> Vec<Segment> {
                 }
             }
         }
+        KeyKind::ScopeCounters => {
+            // Length-delimited scope, limit key, service and handler, then the entry kind.
+            segments.push(Segment {
+                kind: KeySegment::VariableField,
+                start: 10,
+                len: remaining,
+                label: "scope_target",
+            });
+        }
         #[allow(deprecated)]
         KeyKind::Stats | KeyKind::LegacyStats | KeyKind::SecondaryIndex | KeyKind::Registry => {
             unreachable!("handled before the standard partition header")

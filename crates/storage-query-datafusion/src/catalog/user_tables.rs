@@ -34,6 +34,7 @@ use crate::promise::schema::SysPromiseTable;
 use crate::remote_query_scanner_manager::RemoteScannerManager;
 use crate::rules::schema::SysRulesTable;
 use crate::scheduler_status::schema::SysSchedulerTable;
+use crate::scope_counters::SysScopeCountersTable;
 use crate::service::schema::SysServiceTable;
 use crate::state::schema::StateTable;
 use crate::stats::{
@@ -247,6 +248,7 @@ where
             SysDeploymentStatsTable,
             SysVirtualObjectStatsTable,
             SysScopeStatsTable,
+            SysScopeCountersTable,
         );
         inventory
             .add_view("sys_invocation", "public", SYS_INVOCATION_VIEW)

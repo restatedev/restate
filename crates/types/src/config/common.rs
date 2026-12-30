@@ -1248,6 +1248,24 @@ experimental! {
     /// Since v1.8.2
     vq_lifecycle_refined,
 
+    /// # Count arrivals and completions per scope
+    ///
+    /// When enabled, each partition counts, per scope, limit key, service, handler and kind, the
+    /// invocations and state mutations that enter it and those that end, by outcome. The counts
+    /// never decrease, so a poller can derive arrival and completion rates from
+    /// `sys_scope_counters`. Unscoped invocations are not counted. A partition starts counting
+    /// from zero when it next elects a leader with this option enabled. Leaders running v1.9.0
+    /// or newer turn it on regardless of this option once every worker node in the cluster runs
+    /// v1.9.0 or newer.
+    ///
+    /// Only enable once all nodes run v1.9.0 or newer. Once a partition has enabled it, it stays
+    /// enabled even if this option is removed.
+    ///
+    /// Once enabled, you **cannot** roll back to a Restate-server version older than v1.9.0.
+    ///
+    /// Since v1.9.0
+    scope_counters,
+
     /// # Retire journal v1
     ///
     /// When enabled, partitions remove all data stored in journal v1, the journal format of

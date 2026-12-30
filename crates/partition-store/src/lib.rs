@@ -48,6 +48,7 @@ pub mod query_read;
 mod read_snapshot;
 pub mod registry;
 pub mod scan;
+pub mod scope_counters_table;
 pub mod service_status_table;
 pub mod snapshots;
 pub mod state_table;

@@ -22,6 +22,7 @@ use restate_partition_store::PartitionSeal;
 use restate_partition_store::blob_table::{BlobHeader, BlobKey};
 use restate_partition_store::fsm_table::PartitionStateMachineKey;
 use restate_partition_store::keys::{DecodeTableKey, KeyKind};
+use restate_partition_store::scope_counters_table::decode_counts;
 use restate_partition_store::stats::aggregated::{StageCounts, StageStatusCounts};
 use restate_partition_store::stats::{AggregateKeyPrefix, StatKind, StatValueCodec};
 use restate_partition_store::vqueue_table::{EntryStatusKey, InputPayloadKey};
@@ -232,6 +233,10 @@ pub fn decode_value(key_kind: KeyKind, key: &[u8], value: &[u8]) -> DecodedValue
         KeyKind::Fsm => decode_fsm_value(key, value),
         // The registry, its walks and its jobs, by the record kind in the key.
         KeyKind::Registry => decode_registry_record(key, value),
+        KeyKind::ScopeCounters => match decode_counts(value) {
+            Ok(counts) => DecodedValue::decoded(None, value.len(), format!("{counts:?}")),
+            Err(err) => DecodedValue::error(None, value.len(), err.to_string()),
+        },
         KeyKind::Stats => unreachable!("handled before empty-value decoding"),
         #[allow(deprecated)]
         KeyKind::LegacyStats => DecodedValue::decoded(

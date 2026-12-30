@@ -194,6 +194,7 @@ pub enum TableKind {
     Stats,
     /// The registry, its walks and its migration jobs.
     Registry,
+    ScopeCounters,
 }
 
 impl TableKind {
@@ -232,6 +233,7 @@ impl TableKind {
             Self::SecondaryIndex => &[KeyKind::SecondaryIndex],
             Self::Stats => &[KeyKind::Stats],
             Self::Registry => &[KeyKind::Registry],
+            Self::ScopeCounters => &[KeyKind::ScopeCounters],
         }
     }
 
