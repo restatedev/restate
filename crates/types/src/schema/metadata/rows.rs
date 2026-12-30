@@ -179,8 +179,9 @@ impl DeploymentRow {
         true
     }
 
-    /// Modifies a service of this deployment, or one of its handlers.
-    pub fn modify_service(&mut self, modify: &ModifyService) -> Result<(), SchemaChangeError> {
+    /// Modifies a service of this deployment, or one of its handlers. Returns false if it already
+    /// has the requested settings.
+    pub fn modify_service(&mut self, modify: &ModifyService) -> Result<bool, SchemaChangeError> {
         let Some(service) = self.deployment.services.get_mut(&modify.service_name) else {
             return Err(SchemaChangeError::ServiceNotFound(
                 modify.service_name.clone(),

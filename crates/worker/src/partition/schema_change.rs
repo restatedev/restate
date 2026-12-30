@@ -308,8 +308,7 @@ impl<S: ReadSchemaTable + WriteSchemaTable> SchemaChanger<'_, S> {
             .ok_or_else(not_found)?;
         let existing = self.require_deployment(&id).await?;
         let mut modified = existing.clone();
-        modified.modify_service(&modify)?;
-        if modify.modifications.is_empty() {
+        if !modified.modify_service(&modify)? {
             return Ok(SchemaChangeOutcome::Unchanged);
         }
 
@@ -643,13 +642,16 @@ mod tests {
             })
         };
         assert_eq!(
-            apply(store, modify(COUNTER, Some(false))).await,
+            apply(store, modify(COUNTER, Some(true))).await,
             Ok((5, Changed(id(2))))
         );
-        assert_eq!(
-            apply(store, modify(COUNTER, None)).await,
-            Ok((5, Unchanged))
-        );
+        // Neither no setting nor the current one is a change
+        for public in [None, Some(true)] {
+            assert_eq!(
+                apply(store, modify(COUNTER, public)).await,
+                Ok((5, Unchanged))
+            );
+        }
         assert_eq!(
             apply(store, modify("Unknown", Some(false))).await,
             Err(SchemaChangeError::ServiceNotFound("Unknown".to_owned()))

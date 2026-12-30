@@ -111,6 +111,7 @@ use restate_types::journal_v2::{
 };
 use restate_types::logs::Lsn;
 use restate_types::message::MessageIndex;
+use restate_types::schema::change::SchemaChangeError;
 use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::state_mut::StateMutationVersion;
 use restate_types::state_mut::{ExternalStateMutation, StateMutationInput};
@@ -174,6 +175,8 @@ pub enum Error {
     EnvelopeDecoding(#[from] StorageDecodeError),
     #[error("Bifrost envelope has unknown command kind")]
     UnknownCommandKind,
+    #[error("change to a schema is unknown or invalid")]
+    InvalidSchemaChange,
     #[error("Failed to encode outbox message: {0}")]
     Outbox(StorageEncodeError),
 }
@@ -699,6 +702,10 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
 
                 let result = match apply_schema_change(self.storage, &schema, change).await {
                     Ok(changed) => Ok(changed),
+                    // Skipping a change that other replicas may know would make them diverge
+                    Err(ApplySchemaChangeError::Rejected(SchemaChangeError::Invalid)) => {
+                        return Err(Error::InvalidSchemaChange);
+                    }
                     Err(ApplySchemaChangeError::Rejected(err)) => Err(err),
                     Err(ApplySchemaChangeError::Storage(err)) => return Err(err.into()),
                 };
