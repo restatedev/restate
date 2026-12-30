@@ -711,7 +711,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 };
                 debug_if_leader!(
                     self.is_leader(),
-                    "Applied a change to schema '{schema}': {result:?}"
+                    "Processed a change to schema '{schema}': {result:?}"
                 );
                 if let Some(request_id) = request_id {
                     self.action_collector.push(Action::ReplyRpc {

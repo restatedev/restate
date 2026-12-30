@@ -24,7 +24,6 @@ use restate_types::net::partition_processor::{
     LatestSchema, LatestService, ListDeploymentsRpcRequest, ListDeploymentsRpcResponse,
 };
 use restate_types::schema::SchemaKey;
-
 use restate_wal_protocol::schema::ChangeSchemaCommand;
 
 use super::*;
