@@ -81,6 +81,7 @@ use crate::invocation_task::{
 use crate::metric_definitions::{
     INVOKER_CLIENT_REQUESTS, INVOKER_RECEIVED_BYTES, INVOKER_SENT_BYTES,
 };
+use crate::pending_work::Tracked;
 use crate::{Notification, shortcircuit};
 
 ///  Provides the value of the invocation id
@@ -639,16 +640,22 @@ where
             // Stop reading from the deployment while the invoker hasn't caught up.
             let has_capacity = self.invocation_task.invoker_tx.has_capacity();
             if was_full && has_capacity {
-                // Not reading while the output queue was full isn't deployment inactivity.
+                // Give the deployment a full inactivity window once we can read again.
                 inactivity_timeout
                     .as_mut()
                     .reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
             }
             was_full = !has_capacity;
+
             tokio::select! {
                 opt_completion = self.invocation_task.invoker_rx.recv() => {
-                    match opt_completion {
-                        Some(Notification::Entry(entry_index)) if entry_index < replayed_journal_length => {
+                    let Some(Tracked { value: notification, _guard }) = opt_completion else {
+                        // The invoker stopped forwarding notifications. Close the request stream.
+                        self.invocation_task.request_stream_end = RequestStreamEnd::ClosedByInvoker;
+                        return TerminalLoopState::Continue(());
+                    };
+                    match notification {
+                        Notification::Entry(entry_index) if entry_index < replayed_journal_length => {
                             // The entry was already part of the replayed journal prefix, sending it
                             // again would deliver the same notification twice to the SDK.
                             //
@@ -661,7 +668,7 @@ where
                                 "Ignoring notification for an entry that was already replayed"
                             );
                         }
-                        Some(Notification::Entry(entry_index)) => {
+                        Notification::Entry(entry_index) => {
                             trace!(restate.journal.index = entry_index, "Reading entry from storage");
                             let (journal_entry, lease) = shortcircuit!(
                                 invocation_reader
@@ -688,20 +695,13 @@ where
                             trace!("Sending the entry to the wire");
                             shortcircuit!(self.write_entry_with_lease(&mut http_stream_tx, raw_entry, Some(lease)));
                         }
-                        Some(Notification::CommandAck(entry_index)) => {
+                        Notification::CommandAck(entry_index) => {
                             trace!("Sending the ack to the wire");
                             shortcircuit!(self.write(&mut http_stream_tx, Message::new_command_ack(entry_index)));
                         },
-                        Some(Notification::ProposeRunCompletionAck(completion_id)) => {
+                        Notification::ProposeRunCompletionAck(completion_id) => {
                             trace!("Sending ProposeRunCompletionAck to the wire");
                             shortcircuit!(self.write(&mut http_stream_tx, Message::new_propose_run_completion_ack(completion_id)));
-                        },
-                        None => {
-                            // Completion channel is closed,
-                            // the invoker main loop won't send completions anymore.
-                            // Response stream might still be open though.
-                            self.invocation_task.request_stream_end = RequestStreamEnd::ClosedByInvoker;
-                            return TerminalLoopState::Continue(())
                         },
                     }
 
@@ -731,13 +731,18 @@ where
                 _ = release_interval.tick() => {
                     outbound_budget.release_excess();
                 },
+                // If this select started with a full queue, let the capacity branch
+                // return to the loop and reset the timer before checking expiry.
                 _ = &mut inactivity_timeout, if has_capacity => {
-                    debug!("Inactivity detected, going to suspend invocation");
-                    self.invocation_task.request_stream_end = RequestStreamEnd::InactivityTimeout;
-                    self.invocation_task.send_invoker_tx(InvocationTaskOutputInner::InactivityTimeoutFired);
-                    // Just return. This will drop the invoker_rx and http_stream_tx,
-                    // closing the request stream and the invoker input channel.
-                    return TerminalLoopState::Continue(())
+                    if self.invocation_task.pending_work.any() {
+                        trace!("Restate is behind the deployment, deferring the inactivity timeout");
+                        inactivity_timeout.as_mut().reset(tokio::time::Instant::now() + self.invocation_task.inactivity_timeout);
+                    } else {
+                        debug!("Inactivity detected, going to suspend invocation");
+                        self.invocation_task.request_stream_end = RequestStreamEnd::InactivityTimeout;
+                        // Dropping the request sender lets the deployment suspend.
+                        return TerminalLoopState::Continue(())
+                    }
                 },
             }
         }
@@ -1970,7 +1975,9 @@ mod tests {
 
     use super::*;
     use crate::fair_channel;
+    use crate::invocation_state_machine::tests::create_test_invocation_state_machine;
     use crate::invocation_task::InvocationTaskOutput;
+    use crate::pending_work::PendingWork;
     use crate::test_util::EmptyStorageReader;
     use crate::tests::MockSchemas;
 
@@ -2015,14 +2022,24 @@ mod tests {
         }
     }
 
-    fn invocation_task(
-        handler_timeout: Duration,
+    /// An invocation task, with its output receiver, its notification sender (closing it ends the
+    /// bidi stream loop) and its journal tracker.
+    fn silent_invocation_task(
+        inactivity_and_abort_timeout: Duration,
         replay_timeout: Duration,
-        invoker_output_rx: &fair_channel::Receiver<InvocationTaskOutput>,
-        invoker_rx: mpsc::UnboundedReceiver<Notification>,
-    ) -> InvocationTask<MockSchemas> {
+        output_capacity: NonZeroUsize,
+    ) -> (
+        InvocationTask<MockSchemas>,
+        fair_channel::Receiver<InvocationTaskOutput>,
+        mpsc::UnboundedSender<Tracked<Notification>>,
+        PendingWork,
+    ) {
         let invocation_target = InvocationTarget::mock_service();
-        InvocationTask::new(
+        let invoker_output_rx = fair_channel::Receiver::default();
+        let invoker_tx = invoker_output_rx.sender(output_capacity);
+        let (notification_tx, invoker_rx) = mpsc::unbounded_channel();
+        let pending_work = PendingWork::default();
+        let invocation_task = InvocationTask::new(
             ServiceClient::from_options(
                 &ServiceClientOptions::default(),
                 AssumeRoleCacheMode::None,
@@ -2031,21 +2048,28 @@ mod tests {
             InvocationId::mock_generate(&invocation_target),
             FencingToken::default(),
             invocation_target,
-            handler_timeout,
-            handler_timeout,
+            inactivity_and_abort_timeout,
+            inactivity_and_abort_timeout,
             replay_timeout,
             usize::MAX,
             NonZeroUsize::MAX,
             NonZeroUsize::MAX,
             0,
             Live::from_value(MockSchemas::default()),
-            invoker_output_rx.sender(NonZeroUsize::MAX),
+            invoker_tx,
             invoker_rx,
+            pending_work.clone(),
             None,
             LimitKey::None,
             None,
             1000,
             restate_types::service_protocol::ServiceProtocolVersion::V7,
+        );
+        (
+            invocation_task,
+            invoker_output_rx,
+            notification_tx,
+            pending_work,
         )
     }
 
@@ -2054,13 +2078,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn bidi_stream_loop_records_why_the_request_stream_closed() {
         let inactivity_timeout = Duration::from_secs(5);
-        let invoker_output_rx = fair_channel::Receiver::default();
-        let (notification_tx, invoker_rx) = mpsc::unbounded_channel();
-        let mut invocation_task = invocation_task(
+        let (mut invocation_task, _invoker_output_rx, notification_tx, _) = silent_invocation_task(
             inactivity_timeout,
             Duration::from_secs(60),
-            &invoker_output_rx,
-            invoker_rx,
+            NonZeroUsize::MAX,
         );
 
         // Nothing is exchanged with the deployment: the inactivity timeout closes the stream.
@@ -2072,10 +2093,6 @@ mod tests {
             invocation_task.request_stream_end,
             RequestStreamEnd::InactivityTimeout
         );
-        assert!(matches!(
-            invoker_output_rx.recv().await.inner,
-            InvocationTaskOutputInner::InactivityTimeoutFired
-        ));
 
         // The invoker closes the notification channel to pause or to suspend eagerly.
         drop(notification_tx);
@@ -2113,19 +2130,144 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn inactivity_timeout_waits_for_restate_to_catch_up() {
+        let inactivity_timeout = Duration::from_secs(10);
+        let (mut invocation_task, invoker_output_rx, notification_tx, pending_work) =
+            silent_invocation_task(inactivity_timeout, inactivity_timeout, NonZeroUsize::MAX);
+        let mut state_machine = create_test_invocation_state_machine();
+        state_machine.start(
+            tokio::spawn(async {}).abort_handle(),
+            notification_tx,
+            pending_work.clone(),
+        );
+        // An output the invoker hasn't received yet, as when its main loop lags behind.
+        invocation_task.send_invoker_tx(InvocationTaskOutputInner::Closed);
+        let mut runner = ServiceProtocolRunner::new(
+            &mut invocation_task,
+            ServiceProtocolVersion::V5,
+            &Deployment::mock(),
+            1000,
+        );
+        let (http_stream_tx, mut http_stream_rx) = mpsc::unbounded_channel();
+        let mut decoder_stream = futures::stream::pending();
+        let mut outbound_budget = LocalMemoryPool::unlimited();
+        let mut attempt_span = ServiceSpan::noop();
+        let mut storage_reader = EmptyStorageReader;
+        let mut bidi_stream_loop = std::pin::pin!(runner.bidi_stream_loop(
+            http_stream_tx,
+            &mut decoder_stream,
+            &mut storage_reader,
+            JournalKind::V2,
+            0,
+            &mut outbound_budget,
+            &mut attempt_span,
+        ));
+        // The invoker hasn't received everything the deployment sent.
+        let waiting = 3 * inactivity_timeout;
+        assert!(
+            tokio::time::timeout(waiting, &mut bidi_stream_loop)
+                .await
+                .is_err()
+        );
+
+        // The queue is empty, but the invoker has yet to handle the dequeued output.
+        let output = invoker_output_rx.recv().await;
+        assert!(
+            tokio::time::timeout(waiting, &mut bidi_stream_loop)
+                .await
+                .is_err()
+        );
+
+        // The partition processor hasn't stored everything the deployment sent.
+        state_machine.notify_new_command(1, true);
+        drop(output);
+        assert!(
+            tokio::time::timeout(waiting, &mut bidi_stream_loop)
+                .await
+                .is_err()
+        );
+
+        // Make the timer and the command ack ready before polling the runner again.
+        tokio::time::advance(2 * inactivity_timeout).await;
+        state_machine.notify_stored_ack(1);
+        assert!(
+            pending_work.any(),
+            "the queued ack must count as pending work"
+        );
+        assert!(futures::poll!(bidi_stream_loop.as_mut()).is_pending());
+        assert!(http_stream_rx.try_recv().unwrap().is_ok());
+        assert!(
+            !pending_work.any(),
+            "forwarding the ack must release its guard"
+        );
+
+        assert!(
+            tokio::time::timeout(inactivity_timeout / 2, &mut bidi_stream_loop)
+                .await
+                .is_err(),
+            "forwarding the ack must restart the inactivity timeout"
+        );
+        assert!(matches!(
+            tokio::time::timeout(inactivity_timeout, &mut bidi_stream_loop).await,
+            Ok(TerminalLoopState::Continue(()))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inactivity_timeout_restarts_after_output_backpressure() {
+        let inactivity_timeout = Duration::from_secs(10);
+        let (mut invocation_task, invoker_output_rx, _notification_tx, _) =
+            silent_invocation_task(inactivity_timeout, inactivity_timeout, NonZeroUsize::MIN);
+        invocation_task.send_invoker_tx(InvocationTaskOutputInner::Closed);
+        let mut runner = ServiceProtocolRunner::new(
+            &mut invocation_task,
+            ServiceProtocolVersion::V5,
+            &Deployment::mock(),
+            1000,
+        );
+        let (http_stream_tx, _http_stream_rx) = mpsc::unbounded_channel();
+        let mut decoder_stream = futures::stream::pending();
+        let mut outbound_budget = LocalMemoryPool::unlimited();
+        let mut attempt_span = ServiceSpan::noop();
+        let mut storage_reader = EmptyStorageReader;
+        let mut bidi_stream_loop = std::pin::pin!(runner.bidi_stream_loop(
+            http_stream_tx,
+            &mut decoder_stream,
+            &mut storage_reader,
+            JournalKind::V2,
+            0,
+            &mut outbound_budget,
+            &mut attempt_span,
+        ));
+
+        assert!(
+            tokio::time::timeout(inactivity_timeout / 2, &mut bidi_stream_loop)
+                .await
+                .is_err()
+        );
+        // Expire the original timer and free capacity before the runner next polls.
+        tokio::time::advance(inactivity_timeout).await;
+        invoker_output_rx.recv().await;
+        assert!(
+            tokio::time::timeout(3 * inactivity_timeout / 4, &mut bidi_stream_loop)
+                .await
+                .is_err(),
+            "the original deadline must not expire after reads resume"
+        );
+        assert!(matches!(
+            tokio::time::timeout(inactivity_timeout / 2, &mut bidi_stream_loop).await,
+            Ok(TerminalLoopState::Continue(()))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn stalled_replay_fails_after_replay_timeout() {
         let replay_timeout = Duration::from_secs(30);
         // Longer than the replay timeout, and it would let the handler override them.
         let handler_timeout = Duration::from_secs(3600);
 
-        let invoker_output_rx = fair_channel::Receiver::default();
-        let (_notification_tx, invoker_rx) = mpsc::unbounded_channel();
-        let mut invocation_task = invocation_task(
-            handler_timeout,
-            replay_timeout,
-            &invoker_output_rx,
-            invoker_rx,
-        );
+        let (mut invocation_task, _invoker_output_rx, _notification_tx, _) =
+            silent_invocation_task(handler_timeout, replay_timeout, NonZeroUsize::MAX);
         let mut runner = ServiceProtocolRunner::new(
             &mut invocation_task,
             ServiceProtocolVersion::V5,

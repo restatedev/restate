@@ -14,6 +14,7 @@ mod input_command;
 mod invocation_state_machine;
 mod invocation_task;
 mod metric_definitions;
+mod pending_work;
 mod state_machine_manager;
 mod status_store;
 
@@ -80,6 +81,7 @@ use crate::metric_definitions::{
     INVOKER_TASK_SUSPENSIONS, TASK_OP_COMPLETED, TASK_OP_FAILED, TASK_OP_STARTED,
     TASK_OP_SUSPENDED,
 };
+use crate::pending_work::{PendingWork, Tracked};
 use crate::status_store::InvocationStatusStore;
 
 use self::input_command::VQueueInvokeCommand;
@@ -158,7 +160,8 @@ trait InvocationTaskRunner<SR> {
         retry_count_since_last_stored_entry: u32,
         storage_reader: SR,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
-        invoker_rx: mpsc::UnboundedReceiver<Notification>,
+        invoker_rx: mpsc::UnboundedReceiver<Tracked<Notification>>,
+        pending_work: PendingWork,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle;
@@ -208,7 +211,8 @@ where
         retry_count_since_last_stored_entry: u32,
         storage_reader: IR,
         invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
-        invoker_rx: mpsc::UnboundedReceiver<Notification>,
+        invoker_rx: mpsc::UnboundedReceiver<Tracked<Notification>>,
+        pending_work: PendingWork,
         task_pool: &mut JoinSet<()>,
         budget: LocalMemoryPool,
     ) -> AbortHandle {
@@ -230,6 +234,7 @@ where
                 self.schemas.clone(),
                 invoker_tx,
                 invoker_rx,
+                pending_work,
                 self.action_token_bucket.clone(),
                 limit_key,
                 idempotency_key,
@@ -555,6 +560,7 @@ where
             fencing_token,
             inner,
             received_at,
+            _pending_work,
         } = output;
         // Fence stale task output: if the invocation was aborted and restarted, the
         // in-flight state machine has moved to a newer epoch. Output from the old task
@@ -591,12 +597,6 @@ where
                 suspendable,
                 ..
             } => self.handle_awaiting_on(options, invocation_id, unresolved_future, suspendable),
-            InvocationTaskOutputInner::InactivityTimeoutFired => {
-                self.invocation_state_machine_manager
-                    .handle_for_invocation(&invocation_id, |_, ism| {
-                        ism.notify_inactivity_timeout()
-                    });
-            }
             InvocationTaskOutputInner::Closed => {
                 self.handle_invocation_task_closed(invocation_id, received_at)
                     .await
@@ -1773,6 +1773,7 @@ where
 
         // Start the InvocationTask
         let (completions_tx, completions_rx) = mpsc::unbounded_channel();
+        let pending_work = PendingWork::default();
         let abort_handle = self.invocation_task_runner.start_invocation_task(
             options,
             invocation_id,
@@ -1785,13 +1786,14 @@ where
             self.task_outputs
                 .sender(options.per_invocation_initial_memory.as_non_zero_usize()),
             completions_rx,
+            pending_work.clone(),
             &mut self.invocation_tasks,
             budget,
         );
 
         // Transition the state machine, and store it
         self.status_store.on_start(invocation_id);
-        ism.start(abort_handle, completions_tx);
+        ism.start(abort_handle, completions_tx, pending_work);
         trace!(
             restate.invocation.target = %ism.invocation_target,
             "Invocation task started state. Invocation state: {:?}",
@@ -2010,7 +2012,7 @@ mod tests {
             InvocationTarget,
             IR,
             fair_channel::Sender<InvocationTaskOutput>,
-            mpsc::UnboundedReceiver<Notification>,
+            mpsc::UnboundedReceiver<Tracked<Notification>>,
         ) -> Fut,
         IR: InvocationReader + Clone + Send + Sync + 'static,
         Fut: Future<Output = ()> + 'static,
@@ -2026,7 +2028,8 @@ mod tests {
             _retry_count_since_last_stored_entry: u32,
             storage_reader: IR,
             invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
-            invoker_rx: mpsc::UnboundedReceiver<Notification>,
+            invoker_rx: mpsc::UnboundedReceiver<Tracked<Notification>>,
+            _pending_work: PendingWork,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2060,7 +2063,8 @@ mod tests {
             _retry_count_since_last_stored_entry: u32,
             _storage_reader: SR,
             _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
-            _invoker_rx: mpsc::UnboundedReceiver<Notification>,
+            _invoker_rx: mpsc::UnboundedReceiver<Tracked<Notification>>,
+            _pending_work: PendingWork,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2083,7 +2087,8 @@ mod tests {
             _retry_count_since_last_stored_entry: u32,
             _storage_reader: SR,
             _invoker_tx: fair_channel::Sender<InvocationTaskOutput>,
-            _invoker_rx: mpsc::UnboundedReceiver<Notification>,
+            _invoker_rx: mpsc::UnboundedReceiver<Tracked<Notification>>,
+            _pending_work: PendingWork,
             task_pool: &mut JoinSet<()>,
             _budget: LocalMemoryPool,
         ) -> AbortHandle {
@@ -2322,7 +2327,11 @@ mod tests {
             OnMaxAttempts::Kill,
         );
         let (tx, _rx) = mpsc::unbounded_channel();
-        ism.start(tokio::spawn(async {}).abort_handle(), tx);
+        ism.start(
+            tokio::spawn(async {}).abort_handle(),
+            tx,
+            Default::default(),
+        );
 
         // Add a notification proposal
         ism.notify_new_notification_proposal(
@@ -3267,7 +3276,7 @@ mod tests {
                   _: InvocationTarget,
                   _: EmptyStorageReader,
                   _: fair_channel::Sender<InvocationTaskOutput>,
-                  mut notifications: mpsc::UnboundedReceiver<Notification>| {
+                  mut notifications: mpsc::UnboundedReceiver<Tracked<Notification>>| {
                 let closed_tx = closed_tx.clone();
                 async move {
                     while notifications.recv().await.is_some() {}
@@ -3448,7 +3457,7 @@ mod tests {
              _: InvocationTarget,
              _: EmptyStorageReader,
              _: fair_channel::Sender<InvocationTaskOutput>,
-             mut notifications: mpsc::UnboundedReceiver<Notification>| async move {
+             mut notifications: mpsc::UnboundedReceiver<Tracked<Notification>>| async move {
                 while notifications.recv().await.is_some() {}
             };
         let (_input_tx, _status_tx, _effects_rx, mut service_inner) =
