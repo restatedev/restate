@@ -131,9 +131,11 @@ impl Deployment {
     ) -> bool {
         let deployment_routing_headers = &Configuration::pinned().admin.deployment_routing_headers;
 
-        this_address.authority().expect("Must have authority")
-            == other_address.authority().expect("Must have authority")
+        this_address.scheme() == other_address.scheme()
+            && this_address.authority().expect("Must have authority")
+                == other_address.authority().expect("Must have authority")
             && this_address.path() == other_address.path()
+            && this_address.query() == other_address.query()
             && deployment_routing_headers.iter().all(|routing_header_key| {
                 this_additional_headers.get(routing_header_key)
                     == other_additional_headers.get(routing_header_key)
@@ -890,5 +892,103 @@ pub mod test_util {
         fn resolve_deployment_id(&self, _: &DeploymentIdOrVersionId) -> Option<DeploymentId> {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod semantic_eq_http_tests {
+    use super::*;
+    use crate::config::{Configuration, set_current_config};
+    use http::Uri;
+    use std::collections::HashMap;
+
+    fn reset_routing_headers() {
+        let mut config = Configuration::default();
+        config.admin.deployment_routing_headers = vec![];
+        set_current_config(config);
+    }
+
+    fn empty_headers() -> HashMap<HeaderName, HeaderValue> {
+        HashMap::new()
+    }
+
+    #[test]
+    fn scheme_difference_is_not_equal() {
+        reset_routing_headers();
+        assert!(!Deployment::semantic_eq_http(
+            &Uri::from_static("http://127.0.0.1:9080/"),
+            &Uri::from_static("https://127.0.0.1:9080/"),
+            &empty_headers(),
+            &empty_headers(),
+        ));
+    }
+
+    #[test]
+    fn query_difference_is_not_equal() {
+        reset_routing_headers();
+        // different query values
+        assert!(!Deployment::semantic_eq_http(
+            &Uri::from_static("http://host.example/?token=one"),
+            &Uri::from_static("http://host.example/?token=two"),
+            &empty_headers(),
+            &empty_headers(),
+        ));
+        // query present vs absent
+        assert!(!Deployment::semantic_eq_http(
+            &Uri::from_static("http://host.example/?token=one"),
+            &Uri::from_static("http://host.example/"),
+            &empty_headers(),
+            &empty_headers(),
+        ));
+    }
+
+    #[test]
+    fn case_variant_scheme_and_matching_rest_is_equal() {
+        reset_routing_headers();
+        // http::Uri normalises scheme to lowercase, so HTTP == http
+        assert!(Deployment::semantic_eq_http(
+            &Uri::from_static("HTTP://host.example/svc"),
+            &Uri::from_static("http://host.example/svc"),
+            &empty_headers(),
+            &empty_headers(),
+        ));
+        // identical URI with identical query is still equal
+        assert!(Deployment::semantic_eq_http(
+            &Uri::from_static("http://host.example/svc?v=1"),
+            &Uri::from_static("http://host.example/svc?v=1"),
+            &empty_headers(),
+            &empty_headers(),
+        ));
+    }
+
+    #[test]
+    fn routing_header_invariants_preserved() {
+        // When a routing header is configured, differing routing-header values still break equality
+        let mut config = Configuration::default();
+        config.admin.deployment_routing_headers = vec![HeaderName::from_static("x-routing")];
+        set_current_config(config);
+        let h1: HashMap<HeaderName, HeaderValue> = [(
+            HeaderName::from_static("x-routing"),
+            HeaderValue::from_static("a"),
+        )]
+        .into();
+        let h2: HashMap<HeaderName, HeaderValue> = [(
+            HeaderName::from_static("x-routing"),
+            HeaderValue::from_static("b"),
+        )]
+        .into();
+        assert!(!Deployment::semantic_eq_http(
+            &Uri::from_static("http://host.example/svc"),
+            &Uri::from_static("http://host.example/svc"),
+            &h1,
+            &h2,
+        ));
+        // same routing header, same scheme/authority/path/query -> equal
+        assert!(Deployment::semantic_eq_http(
+            &Uri::from_static("http://host.example/svc"),
+            &Uri::from_static("http://host.example/svc"),
+            &h1,
+            &h1,
+        ));
     }
 }
