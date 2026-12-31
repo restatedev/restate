@@ -429,11 +429,10 @@ pub fn print_invocation_results<T>(
             ]
         })
         .collect();
-    f.table(
-        "results",
+    f.batch_results(
+        succeeded.len(),
         &["invocation_id", "target", "outcome", "error"],
         &rows,
-        IfEmpty::Nothing,
     );
 }
 
@@ -445,7 +444,7 @@ fn failure_reason(err: &anyhow::Error) -> String {
 
 /// Finish a batch invocation command, failing when any invocation could not be
 /// changed. The failures are shown as a table for humans; under `--json` they are
-/// carried by the error document (stdout holds a single document).
+/// carried by the results document (stdout holds a single document).
 pub fn finish_invocation_results(
     f: Formatter,
     verb: &str,
@@ -462,7 +461,7 @@ pub fn finish_invocation_results(
     );
     if CliContext::get().json_output() {
         // The `results` section already carries each failure; keep stdout a single
-        // document and signal the partial failure through the exit code only.
+        // document and signal failure through the exit code only.
         f.finish()?;
         c_eprintln!("{summary}");
         return Err(exit::AlreadyReported {
