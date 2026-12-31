@@ -23,7 +23,6 @@ use restate_ingestion_client::Ingestion;
 use restate_types::config::Configuration;
 use restate_types::identifiers::{ServiceId, WithPartitionKey};
 use restate_types::logs::{BodyWithKeys, Keys};
-use restate_types::schema::registry::MetadataService;
 use restate_types::schema::service::ServiceMetadata;
 use restate_types::state_mut::ExternalStateMutation;
 use restate_types::{Scope, schema};
@@ -46,13 +45,10 @@ use crate::state::AdminServiceState;
         MetaApiError
     )
 )]
-pub async fn list_services<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-) -> Result<Json<ListServicesResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
-    let services = state.schema_registry.list_services();
+pub async fn list_services<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
+) -> Result<Json<ListServicesResponse>, MetaApiError> {
+    let services = state.schema_registry.list_services().await?;
 
     Ok(ListServicesResponse { services }.into())
 }
@@ -73,16 +69,14 @@ where
         MetaApiError
     )
 )]
-pub async fn get_service<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn get_service<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
-) -> Result<Json<ServiceMetadata>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<ServiceMetadata>, MetaApiError> {
     state
         .schema_registry
         .get_service(&service_name)
+        .await?
         .map(Into::into)
         .ok_or_else(|| MetaApiError::ServiceNotFound(service_name))
 }
@@ -103,13 +97,10 @@ where
         MetaApiError
     )
 )]
-pub async fn get_service_openapi<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn get_service_openapi<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
-) -> Result<Json<serde_json::Value>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<serde_json::Value>, MetaApiError> {
     // TODO return correct vnd type
     // TODO accept content negotiation for yaml
     let ingress_address = TaskCenter::with_current(|tc| {
@@ -120,6 +111,7 @@ where
     state
         .schema_registry
         .get_service_openapi(&service_name, ingress_address)
+        .await?
         .map(Into::into)
         .ok_or_else(|| MetaApiError::ServiceNotFound(service_name))
 }
@@ -141,14 +133,11 @@ where
         MetaApiError
     )
 )]
-pub async fn modify_service<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn modify_service<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
     Json(ModifyServiceRequest(patch)): Json<ModifyServiceRequest>,
-) -> Result<Json<ServiceMetadata>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<ServiceMetadata>, MetaApiError> {
     let modify_request = schema::registry::ModifyServiceRequest::from(patch);
     if modify_request.is_empty() {
         // No need to do anything
@@ -180,10 +169,8 @@ where
         MetaApiError
     )
 )]
-pub async fn modify_service_state<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(mut state): State<
-        AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
-    >,
+pub async fn modify_service_state<Discovery, Telemetry, Invocations, Transport>(
+    State(mut state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
     Json(ModifyServiceStateRequest {
         version,
@@ -193,10 +180,9 @@ pub async fn modify_service_state<Metadata, Discovery, Telemetry, Invocations, T
     }): Json<ModifyServiceStateRequest>,
 ) -> Result<StatusCode, MetaApiError>
 where
-    Metadata: MetadataService,
     Transport: TransportConnect,
 {
-    if let Some(svc) = state.schema_registry.get_service(&service_name) {
+    if let Some(svc) = state.schema_registry.get_service(&service_name).await? {
         if !svc.ty.has_state() {
             return Err(MetaApiError::UnsupportedOperation("modify state", svc.ty));
         }

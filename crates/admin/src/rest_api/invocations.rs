@@ -78,10 +78,8 @@ pub struct DeleteInvocationParams {
     )
 )]
 #[deprecated]
-pub async fn delete_invocation<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(mut state): State<
-        AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
-    >,
+pub async fn delete_invocation<Discovery, Telemetry, Invocations, Transport>(
+    State(mut state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
     Query(DeleteInvocationParams { mode }): Query<DeleteInvocationParams>,
 ) -> Result<StatusCode, MetaApiError>
@@ -167,8 +165,8 @@ generate_meta_api_error!(KillInvocationError: [InvocationNotFoundError, Invocati
         KillInvocationError
     )
 )]
-pub async fn kill_invocation<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn kill_invocation<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
 ) -> Result<(), KillInvocationError>
 where
@@ -216,8 +214,8 @@ generate_meta_api_error!(CancelInvocationError: [InvocationNotFoundError, Invoca
         CancelInvocationError
     )
 )]
-pub async fn cancel_invocation<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn cancel_invocation<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
 ) -> Result<StatusCode, CancelInvocationError>
 where
@@ -264,8 +262,8 @@ generate_meta_api_error!(PurgeInvocationError: [InvocationNotFoundError, Invocat
         PurgeInvocationError
     )
 )]
-pub async fn purge_invocation<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn purge_invocation<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
 ) -> Result<(), PurgeInvocationError>
 where
@@ -312,8 +310,8 @@ generate_meta_api_error!(PurgeJournalError: [InvocationNotFoundError, Invocation
         PurgeJournalError
     )
 )]
-pub async fn purge_journal<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn purge_journal<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
 ) -> Result<(), PurgeJournalError>
 where
@@ -392,8 +390,8 @@ generate_meta_api_error!(RestartInvocationError: [
         RestartInvocationError
     )
 )]
-pub async fn restart_as_new_invocation<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn restart_as_new_invocation<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
     Query(RestartAsNewInvocationQueryParams { from, deployment }): Query<
         RestartAsNewInvocationQueryParams,
@@ -504,8 +502,8 @@ generate_meta_api_error!(ResumeInvocationError: [
         ResumeInvocationError
     )
 )]
-pub async fn resume_invocation<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn resume_invocation<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
     Query(ResumeInvocationQueryParams { deployment }): Query<ResumeInvocationQueryParams>,
 ) -> Result<(), ResumeInvocationError>
@@ -582,8 +580,8 @@ generate_meta_api_error!(PauseInvocationError: [
         PauseInvocationError,
     )
 )]
-pub async fn pause_invocation<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn pause_invocation<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(invocation_id): Path<String>,
 ) -> Result<StatusCode, PauseInvocationError>
 where
@@ -642,8 +640,8 @@ generate_meta_api_error!(SendInvocationSignalError: [InvocationClientError, Inva
         SendInvocationSignalError,
     )
 )]
-pub async fn send_invocation_signal<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn send_invocation_signal<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path((invocation_id, signal_name)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
@@ -708,8 +706,8 @@ fn is_signal_failure_content_type(headers: &HeaderMap) -> bool {
 generate_meta_api_error!(BatchKillInvocationsError: [BatchTooLargeError, InvocationClientError]);
 
 /// Kill multiple invocations in batch (internal endpoint, not in OpenAPI)
-pub async fn batch_kill_invocations<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn batch_kill_invocations<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(request): Json<BatchInvocationRequest>,
 ) -> Result<Json<BatchOperationResult>, BatchKillInvocationsError>
 where
@@ -766,8 +764,8 @@ where
 generate_meta_api_error!(BatchCancelInvocationsError: [BatchTooLargeError, InvocationClientError]);
 
 /// Cancel multiple invocations in batch (internal endpoint, not in OpenAPI)
-pub async fn batch_cancel_invocations<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn batch_cancel_invocations<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(request): Json<BatchInvocationRequest>,
 ) -> Result<Json<BatchOperationResult>, BatchCancelInvocationsError>
 where
@@ -826,8 +824,8 @@ where
 generate_meta_api_error!(BatchPurgeInvocationsError: [BatchTooLargeError, InvocationClientError]);
 
 /// Purge multiple invocations in batch (internal endpoint, not in OpenAPI)
-pub async fn batch_purge_invocations<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn batch_purge_invocations<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(request): Json<BatchInvocationRequest>,
 ) -> Result<Json<BatchOperationResult>, BatchPurgeInvocationsError>
 where
@@ -884,8 +882,8 @@ where
 generate_meta_api_error!(BatchPurgeJournalError: [BatchTooLargeError, InvocationClientError]);
 
 /// Purge journals for multiple invocations in batch (internal endpoint, not in OpenAPI)
-pub async fn batch_purge_journal<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn batch_purge_journal<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(request): Json<BatchInvocationRequest>,
 ) -> Result<Json<BatchOperationResult>, BatchPurgeJournalError>
 where
@@ -942,14 +940,8 @@ where
 generate_meta_api_error!(BatchRestartAsNewError: [BatchTooLargeError, InvocationClientError, InvalidFieldError]);
 
 /// Restart multiple invocations as new in batch (internal endpoint, not in OpenAPI)
-pub async fn batch_restart_as_new_invocations<
-    Metadata,
-    Discovery,
-    Telemetry,
-    Invocations,
-    Transport,
->(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn batch_restart_as_new_invocations<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(request): Json<BatchRestartAsNewRequest>,
 ) -> Result<Json<BatchRestartAsNewResult>, BatchRestartAsNewError>
 where
@@ -1097,8 +1089,8 @@ where
 generate_meta_api_error!(BatchResumeInvocationsError: [BatchTooLargeError, InvocationClientError, InvalidFieldError]);
 
 /// Resume multiple invocations in batch (internal endpoint, not in OpenAPI)
-pub async fn batch_resume_invocations<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn batch_resume_invocations<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(request): Json<BatchResumeRequest>,
 ) -> Result<Json<BatchOperationResult>, BatchResumeInvocationsError>
 where
@@ -1210,8 +1202,8 @@ where
 generate_meta_api_error!(BatchPauseInvocationsError: [BatchTooLargeError, InvocationClientError]);
 
 /// Pause multiple invocations in batch (internal endpoint, not in OpenAPI)
-pub async fn batch_pause_invocations<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn batch_pause_invocations<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(request): Json<BatchInvocationRequest>,
 ) -> Result<Json<BatchOperationResult>, BatchPauseInvocationsError>
 where

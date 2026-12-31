@@ -14,7 +14,6 @@ use axum::extract::{Path, State};
 use restate_admin_rest_model::handlers::*;
 use restate_errors::warn_it;
 use restate_types::schema;
-use restate_types::schema::registry::MetadataService;
 use restate_types::schema::service::HandlerMetadata;
 
 use super::error::*;
@@ -36,14 +35,15 @@ use crate::state::AdminServiceState;
         MetaApiError
     )
 )]
-pub async fn list_service_handlers<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn list_service_handlers<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(service_name): Path<String>,
-) -> Result<Json<ListServiceHandlersResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
-    match state.schema_registry.list_service_handlers(&service_name) {
+) -> Result<Json<ListServiceHandlersResponse>, MetaApiError> {
+    match state
+        .schema_registry
+        .list_service_handlers(&service_name)
+        .await?
+    {
         Some(handlers) => Ok(ListServiceHandlersResponse { handlers }.into()),
         None => Err(MetaApiError::ServiceNotFound(service_name)),
     }
@@ -66,16 +66,14 @@ where
         MetaApiError
     )
 )]
-pub async fn get_service_handler<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn get_service_handler<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path((service_name, handler_name)): Path<(String, String)>,
-) -> Result<Json<HandlerMetadata>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<HandlerMetadata>, MetaApiError> {
     match state
         .schema_registry
         .get_service_handler(&service_name, &handler_name)
+        .await?
     {
         Some(metadata) => Ok(metadata.into()),
         _ => Err(MetaApiError::HandlerNotFound {
@@ -104,14 +102,11 @@ where
         MetaApiError
     )
 )]
-pub async fn modify_service_handler<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn modify_service_handler<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path((service_name, handler_name)): Path<(String, String)>,
     Json(ModifyHandlerRequest(patch)): Json<ModifyHandlerRequest>,
-) -> Result<Json<HandlerMetadata>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<HandlerMetadata>, MetaApiError> {
     let modify_request = schema::registry::ModifyServiceRequest::from(patch);
     if modify_request.is_empty() {
         // No need to do anything

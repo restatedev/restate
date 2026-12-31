@@ -13,7 +13,7 @@ use axum::response::Response;
 use restate_service_protocol_v4::serdes::SerdesRequest;
 use restate_types::identifiers::DeploymentId;
 use restate_types::schema::deployment::Deployment;
-use restate_types::schema::registry::{MetadataService, SchemaRegistry};
+use restate_types::schema::registry::SchemaRegistry;
 use serde::Deserialize;
 use tonic::service::AxumBody;
 
@@ -26,16 +26,14 @@ pub(crate) struct SerdesQueryParameters {
     deployment: Option<DeploymentId>,
 }
 
-pub(crate) async fn decode<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub(crate) async fn decode<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path((service, serde_name)): Path<(String, String)>,
     Query(SerdesQueryParameters { deployment }): Query<SerdesQueryParameters>,
     body: AxumBody,
-) -> Result<Response, MetaApiError>
-where
-    Metadata: MetadataService,
-{
-    let deployment = resolve_target_deployment(&state.schema_registry, &service, deployment)?;
+) -> Result<Response, MetaApiError> {
+    let deployment =
+        resolve_target_deployment(&state.schema_registry, &service, deployment).await?;
 
     let response_body = state
         .serdes_client
@@ -53,16 +51,14 @@ where
         .expect("builder should succeed"))
 }
 
-pub(crate) async fn encode<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub(crate) async fn encode<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path((service, serde_name)): Path<(String, String)>,
     Query(SerdesQueryParameters { deployment }): Query<SerdesQueryParameters>,
     body: AxumBody,
-) -> Result<Response, MetaApiError>
-where
-    Metadata: MetadataService,
-{
-    let deployment = resolve_target_deployment(&state.schema_registry, &service, deployment)?;
+) -> Result<Response, MetaApiError> {
+    let deployment =
+        resolve_target_deployment(&state.schema_registry, &service, deployment).await?;
 
     let response_body = state
         .serdes_client
@@ -80,20 +76,19 @@ where
         .expect("builder should succeed"))
 }
 
-fn resolve_target_deployment<Metadata, Discovery, Telemetry>(
-    schema_registry: &SchemaRegistry<Metadata, Discovery, Telemetry>,
+async fn resolve_target_deployment<Discovery, Telemetry>(
+    schema_registry: &SchemaRegistry<Discovery, Telemetry>,
     service_name: &str,
     deployment_id: Option<DeploymentId>,
-) -> Result<Deployment, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Deployment, MetaApiError> {
     match deployment_id {
         Some(deployment_id) => schema_registry
             .get_deployment(&deployment_id.into())
+            .await?
             .ok_or_else(|| MetaApiError::DeploymentNotFound(deployment_id.to_string())),
         None => schema_registry
             .resolve_latest_deployment_for_service(service_name)
+            .await?
             .ok_or_else(|| MetaApiError::ServiceNotFound(service_name.to_string())),
     }
 }

@@ -38,7 +38,7 @@ use restate_storage_query_api::{
 };
 use restate_storage_query_datafusion::config::ConfigTable;
 use restate_types::invocation::client::InvocationClient;
-use restate_types::schema::registry::{DiscoveryClient, MetadataService, TelemetryClient};
+use restate_types::schema::registry::{DiscoveryClient, TelemetryClient};
 
 use crate::query_context::{
     QUERY_ENGINE_HEADER, collect_query_headers, engine_version_from_headers,
@@ -158,13 +158,12 @@ impl IntoResponse for QueryError {
         (status = 503, description = "Query service not available", body = QueryErrorBody),
     )
 )]
-pub(crate) async fn query<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub(crate) async fn query<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     headers: HeaderMap,
     Json(payload): Json<QueryRequest>,
 ) -> Result<Response, QueryError>
 where
-    Metadata: MetadataService + Send + Sync + Clone + 'static,
     Discovery: DiscoveryClient + Send + Sync + Clone + 'static,
     Telemetry: TelemetryClient + Send + Sync + Clone + 'static,
     Invocations: InvocationClient + Send + Sync + Clone + 'static,

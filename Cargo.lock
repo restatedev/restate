@@ -9154,6 +9154,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "arrow-buffer",
+ "async-trait",
  "base62",
  "base64 0.23.1",
  "bilrost",

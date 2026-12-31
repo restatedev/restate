@@ -12,7 +12,9 @@ use super::*;
 
 use crate::Versioned;
 use crate::endpoint_manifest;
+use crate::schema::deployment::DeploymentResolver;
 use crate::schema::registry::mocks::mock_arc_schema;
+use crate::schema::service::ServiceMetadataResolver;
 use restate_test_util::assert_eq;
 use test_log::test;
 
@@ -71,7 +73,8 @@ fn greeter_service() -> endpoint_manifest::Service {
 pub async fn register_deployment_lambda() {
     let schema_metadata = mock_arc_schema();
     let schema_registry = SchemaRegistry::new(
-        schema_metadata.clone(),
+        Arc::new(MetadataKafka(schema_metadata.clone())),
+        Arc::new(MetadataDeployments(schema_metadata.clone())),
         DiscoveryResponse {
             deployment_type_parameters: DeploymentConnectionParameters::Lambda {
                 compression: None,
@@ -176,7 +179,8 @@ pub async fn register_deployment_lambda() {
 pub async fn delete_deployments() {
     let schema_metadata = mock_arc_schema();
     let schema_registry = SchemaRegistry::new(
-        schema_metadata.clone(),
+        Arc::new(MetadataKafka(schema_metadata.clone())),
+        Arc::new(MetadataDeployments(schema_metadata.clone())),
         DiscoveryResponse {
             deployment_type_parameters: DeploymentConnectionParameters::Lambda {
                 compression: None,
@@ -420,7 +424,8 @@ pub async fn register_http_with_gcp_auth_persists_audience_verbatim() {
 
     let schema_metadata = mock_arc_schema();
     let schema_registry = SchemaRegistry::new(
-        schema_metadata.clone(),
+        Arc::new(MetadataKafka(schema_metadata.clone())),
+        Arc::new(MetadataDeployments(schema_metadata.clone())),
         DiscoveryResponse::mock(vec![greeter_service()]),
         (),
     );

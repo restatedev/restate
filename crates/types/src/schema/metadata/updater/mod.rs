@@ -288,7 +288,7 @@ impl ServiceLevelSettingsBehavior {
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::schema) struct AddDeploymentRequest {
+pub struct AddDeploymentRequest {
     pub(in crate::schema) deployment_address: DeploymentAddress,
     pub(in crate::schema) additional_headers: Headers,
     pub(in crate::schema) metadata: deployment::Metadata,

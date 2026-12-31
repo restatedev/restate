@@ -30,7 +30,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use restate_core::network::TransportConnect;
 use restate_types::invocation::client::InvocationClient;
-use restate_types::schema::registry::{DiscoveryClient, MetadataService, TelemetryClient};
+use restate_types::schema::registry::{DiscoveryClient, TelemetryClient};
 
 use crate::state::AdminServiceState;
 
@@ -72,11 +72,10 @@ pub use version::{MAX_ADMIN_API_VERSION, MIN_ADMIN_API_VERSION};
 )]
 struct AdminApiDoc;
 
-pub fn create_router<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    state: AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+pub fn create_router<Discovery, Telemetry, Invocations, Transport>(
+    state: AdminServiceState<Discovery, Telemetry, Invocations, Transport>,
 ) -> axum::Router<()>
 where
-    Metadata: MetadataService + Send + Sync + Clone + 'static,
     Discovery: DiscoveryClient + Send + Sync + Clone + 'static,
     Telemetry: TelemetryClient + Send + Sync + Clone + 'static,
     Invocations: InvocationClient + Send + Sync + Clone + 'static,

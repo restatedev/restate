@@ -24,8 +24,8 @@ use restate_wal_protocol::v2::{Envelope, Raw};
 use crate::index_catalog::IndexCatalog;
 
 #[derive(Clone, derive_builder::Builder)]
-pub struct AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport> {
-    pub schema_registry: SchemaRegistry<Metadata, Discovery, Telemetry>,
+pub struct AdminServiceState<Discovery, Telemetry, Invocations, Transport> {
+    pub schema_registry: SchemaRegistry<Discovery, Telemetry>,
     pub serdes_client: SerdesClient,
     pub invocation_client: Invocations,
     pub ingestion_client: IngestionClient<Transport, Envelope<Raw>>,
@@ -40,13 +40,13 @@ pub struct AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transp
     pub rule_book_observer: Option<Arc<dyn RuleBookObserver>>,
 }
 
-impl<Metadata, Discovery, Telemetry, Invocations, Transport>
-    AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>
+impl<Discovery, Telemetry, Invocations, Transport>
+    AdminServiceState<Discovery, Telemetry, Invocations, Transport>
 where
     Transport: TransportConnect,
 {
     pub fn new(
-        schema_registry: SchemaRegistry<Metadata, Discovery, Telemetry>,
+        schema_registry: SchemaRegistry<Discovery, Telemetry>,
         serdes_client: SerdesClient,
         invocation_client: Invocations,
         ingestion_client: IngestionClient<Transport, Envelope<Raw>>,

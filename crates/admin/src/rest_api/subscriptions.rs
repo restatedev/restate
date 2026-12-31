@@ -20,7 +20,6 @@ use axum::http::StatusCode;
 use axum::{Json, http};
 use restate_errors::warn_it;
 use restate_types::identifiers::SubscriptionId;
-use restate_types::schema::registry::MetadataService;
 
 /// Create subscription
 ///
@@ -39,13 +38,10 @@ use restate_types::schema::registry::MetadataService;
         MetaApiError
     )
 )]
-pub async fn create_subscription<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn create_subscription<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(payload): Json<CreateSubscriptionRequest>,
-) -> Result<impl axum::response::IntoResponse, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<impl axum::response::IntoResponse, MetaApiError> {
     let subscription = state
         .schema_registry
         .create_subscription(payload.id, payload.source, payload.sink, payload.options)
@@ -78,13 +74,10 @@ where
         MetaApiError
     )
 )]
-pub async fn get_subscription<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn get_subscription<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(subscription_id): Path<SubscriptionId>,
-) -> Result<Json<SubscriptionResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<SubscriptionResponse>, MetaApiError> {
     let subscription = state
         .schema_registry
         .get_subscription(subscription_id)
@@ -106,13 +99,10 @@ where
         (status = 200, description = "List of subscriptions matching the filter criteria", body = ListSubscriptionsResponse)
     )
 )]
-pub async fn list_subscriptions<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn list_subscriptions<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Query(ListSubscriptionsParams { sink, source }): Query<ListSubscriptionsParams>,
-) -> Json<ListSubscriptionsResponse>
-where
-    Metadata: MetadataService,
-{
+) -> Json<ListSubscriptionsResponse> {
     let filters = match (sink, source) {
         (Some(sink_filter), Some(source_filter)) => vec![
             ListSubscriptionFilter::ExactMatchSink(sink_filter),
@@ -152,13 +142,10 @@ where
         MetaApiError
     )
 )]
-pub async fn delete_subscription<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn delete_subscription<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(subscription_id): Path<SubscriptionId>,
-) -> Result<StatusCode, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<StatusCode, MetaApiError> {
     state
         .schema_registry
         .delete_subscription(subscription_id)
