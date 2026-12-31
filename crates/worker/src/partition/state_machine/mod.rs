@@ -58,6 +58,7 @@ use restate_storage_api::outbox_table::{OpaqueMessage, OutboxMessage, WriteOutbo
 use restate_storage_api::promise_table::{
     Promise, PromiseState, ReadPromiseTable, WritePromiseTable,
 };
+use restate_storage_api::schema_table::{ReadSchemaTable, WriteSchemaTable};
 use restate_storage_api::service_status_table::{
     ReadVirtualObjectStatusTable, VirtualObjectStatus, WriteVirtualObjectStatusTable,
 };
@@ -110,6 +111,7 @@ use restate_types::journal_v2::{
 };
 use restate_types::logs::Lsn;
 use restate_types::message::MessageIndex;
+use restate_types::schema::change::SchemaChangeError;
 use restate_types::service_protocol::ServiceProtocolVersion;
 use restate_types::state_mut::StateMutationVersion;
 use restate_types::state_mut::{ExternalStateMutation, StateMutationInput};
@@ -139,6 +141,7 @@ use crate::metric_definitions::{
     USAGE_LEADER_QUANTIZED_ACTION_COUNT,
 };
 use crate::partition::processor::*;
+use crate::partition::schema_change::{ApplySchemaChangeError, apply_schema_change};
 use crate::partition::state_machine::lifecycle::OnCancelCommand;
 use crate::partition::types::InvokerEffectKind;
 
@@ -172,6 +175,8 @@ pub enum Error {
     EnvelopeDecoding(#[from] StorageDecodeError),
     #[error("Bifrost envelope has unknown command kind")]
     UnknownCommandKind,
+    #[error("change to a schema is unknown or invalid")]
+    InvalidSchemaChange,
     #[error("Failed to encode outbox message: {0}")]
     Outbox(StorageEncodeError),
 }
@@ -498,7 +503,9 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             + journal_table_v2::ReadJournalTable
             + WriteJournalEventsTable
             + WriteBlobTable
-            + ReadBlobTable,
+            + ReadBlobTable
+            + ReadSchemaTable
+            + WriteSchemaTable,
     {
         match envelope.kind() {
             CommandKind::Unknown => Err(Error::UnknownCommandKind),
@@ -682,6 +689,33 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                 }
                 .apply(self)
                 .await?;
+                Ok(())
+            }
+            CommandKind::ChangeSchema => {
+                let commands::ChangeSchemaCommand {
+                    schema,
+                    // todo: reply once the RPC exists
+                    request_id: _,
+                    change,
+                } = envelope
+                    .into_typed::<commands::ChangeSchemaCommand>()
+                    .into_inner()?;
+
+                match apply_schema_change(self.storage, &schema, change).await {
+                    Ok(changed) => debug_if_leader!(
+                        self.is_leader(),
+                        "Applied a change to schema '{schema}': {changed:?}"
+                    ),
+                    // Skipping a change that other replicas may know would make them diverge
+                    Err(ApplySchemaChangeError::Rejected(SchemaChangeError::Invalid)) => {
+                        return Err(Error::InvalidSchemaChange);
+                    }
+                    Err(ApplySchemaChangeError::Rejected(err)) => debug_if_leader!(
+                        self.is_leader(),
+                        "Rejected a change to schema '{schema}': {err}"
+                    ),
+                    Err(ApplySchemaChangeError::Storage(err)) => return Err(err.into()),
+                }
                 Ok(())
             }
             CommandKind::RestartAsNewInvocation => {

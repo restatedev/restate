@@ -256,7 +256,7 @@ pub(in crate::schema) enum DeploymentError {
     },
 }
 
-fn describe_version_id(version_id: &Option<String>) -> String {
+pub(super) fn describe_version_id(version_id: &Option<String>) -> String {
     match version_id {
         Some(version_id) => format!("version id '{version_id}'"),
         None => "no version id".to_owned(),
@@ -325,13 +325,19 @@ pub struct UpdateDeploymentRequest {
     pub(in crate::schema) overwrite: Overwrite,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, bilrost::Message)]
 pub struct ModifyServiceRequest {
+    #[bilrost(tag(1))]
     pub public: Option<bool>,
+    #[bilrost(tag(2))]
     pub idempotency_retention: Option<Duration>,
+    #[bilrost(tag(3))]
     pub journal_retention: Option<Duration>,
+    #[bilrost(tag(4))]
     pub workflow_completion_retention: Option<Duration>,
+    #[bilrost(tag(5))]
     pub inactivity_timeout: Option<Duration>,
+    #[bilrost(tag(6))]
     pub abort_timeout: Option<Duration>,
 }
 

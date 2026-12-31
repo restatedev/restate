@@ -26,6 +26,7 @@ pub use crate::control::UpsertRuleBookCommand;
 use crate::{timer, v2::OutboxMessage};
 // Re-epxort vqueues commands
 pub use crate::invocation::PauseInvocationCommand;
+pub use crate::schema::ChangeSchemaCommand;
 pub use crate::vqueues::{VQueuesPauseCommand, VQueuesResumeCommand};
 
 pub use crate::control::{
@@ -519,6 +520,11 @@ command! {
 command! {
     @kind=CommandKind::UpsertSchema,
     @command=UpsertSchemaCommand
+}
+
+command! {
+    @kind=CommandKind::ChangeSchema,
+    @command=ChangeSchemaCommand
 }
 
 command! {

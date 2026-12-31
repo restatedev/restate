@@ -84,6 +84,7 @@ impl Header {
             | CommandKind::AttachInvocation
             | CommandKind::ResumeInvocation
             | CommandKind::PauseInvocation
+            | CommandKind::ChangeSchema
             | CommandKind::RestartAsNewInvocation
             | CommandKind::InvokerEffect
             | CommandKind::Timer
@@ -405,6 +406,10 @@ pub enum CommandKind {
     // * This command was _never_ produced by production code.
     //
     // __RESERVED__ PurgeVQueueMeta = 26,
+    /// Change a schema stored in the partition store.
+    /// payload is bilrost encoded [`schema::ChangeSchemaCommand`]
+    /// *Since v1.8.3
+    ChangeSchema = 27,
 }
 
 impl From<CommandKind> for u16 {
@@ -443,6 +448,7 @@ impl TryFrom<u16> for CommandKind {
             23 => Self::VQueuesPause,
             24 => Self::VQueuesResume,
             25 => Self::PauseInvocation,
+            27 => Self::ChangeSchema,
             other => {
                 return Err(ConversionError::unexpected_enum_variant(
                     "CommandKind",

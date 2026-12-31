@@ -20,6 +20,8 @@
 
 use super::*;
 
+use super::change::SchemaChangeError;
+use super::updater::ModifyServiceRequest;
 use crate::schema::invocation_target::{
     InputContentType, InputValidationRule, OutputContentTypeRule,
 };
@@ -133,22 +135,22 @@ pub(super) struct DeploymentLite {
     #[bilrost(oneof(2, 3))]
     pub(super) ty: Option<DeploymentType>,
     #[bilrost(tag = 4)]
-    delivery_options: DeliveryOptions,
+    pub(super) delivery_options: DeliveryOptions,
     #[bilrost(tag = 5)]
-    supported_protocol_versions: RangeInclusive<i32>,
+    pub(super) supported_protocol_versions: RangeInclusive<i32>,
     #[bilrost(tag = 6)]
-    sdk_version: Option<String>,
+    pub(super) sdk_version: Option<String>,
     #[bilrost(tag = 7)]
-    created_at: MillisSinceEpoch,
+    pub(super) created_at: MillisSinceEpoch,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[bilrost(tag = 8)]
-    metadata: HashMap<String, String>,
+    pub(super) metadata: HashMap<String, String>,
     #[serde_as(as = "restate_serde_util::MapAsVec")]
     #[bilrost(tag = 9, encoding(map<general_packed, Arced>))]
     pub(super) services: HashMap<String, Arc<ServiceRevisionLite>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 10)]
-    limits: Option<DeploymentLimits>,
+    pub(super) limits: Option<DeploymentLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[bilrost(tag = 11)]
     pub(super) version_id: Option<String>,
@@ -242,7 +244,7 @@ pub(super) struct ServiceRevisionLite {
     #[bilrost(tag(2))]
     handlers: HashMap<String, HandlerLite>,
     #[bilrost(tag(3))]
-    ty: ServiceType,
+    pub(super) ty: ServiceType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[bilrost(tag(4))]
     documentation: Option<String>,
@@ -330,7 +332,107 @@ impl MapAsVecItem for ServiceRevisionLite {
     }
 }
 
+/// Returns whether `value` changed.
+fn replace_if_set<T: PartialEq>(value: &mut T, new: Option<T>) -> bool {
+    match new {
+        Some(new) if new != *value => {
+            *value = new;
+            true
+        }
+        _ => false,
+    }
+}
+
 impl ServiceRevisionLite {
+    /// Same rules as `SchemaUpdater::modify_service`. Returns whether this changed anything.
+    pub(super) fn modify(
+        &mut self,
+        ModifyServiceRequest {
+            public,
+            idempotency_retention,
+            journal_retention,
+            workflow_completion_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }: &ModifyServiceRequest,
+    ) -> Result<bool, SchemaChangeError> {
+        if workflow_completion_retention.is_some() && self.ty != ServiceType::Workflow {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "modifying retention time for service type {} is unsupported",
+                self.ty
+            )));
+        }
+        Ok(replace_if_set(&mut self.public, *public)
+            | replace_if_set(
+                &mut self.idempotency_retention,
+                idempotency_retention.map(Some),
+            )
+            | replace_if_set(&mut self.journal_retention, journal_retention.map(Some))
+            | replace_if_set(
+                &mut self.workflow_completion_retention,
+                workflow_completion_retention.map(Some),
+            )
+            | replace_if_set(&mut self.inactivity_timeout, inactivity_timeout.map(Some))
+            | replace_if_set(&mut self.abort_timeout, abort_timeout.map(Some)))
+    }
+
+    /// Same rules as `SchemaUpdater::modify_handler`. Returns whether this changed anything.
+    pub(super) fn modify_handler(
+        &mut self,
+        handler_name: &str,
+        ModifyServiceRequest {
+            public,
+            idempotency_retention,
+            journal_retention,
+            workflow_completion_retention,
+            inactivity_timeout,
+            abort_timeout,
+        }: &ModifyServiceRequest,
+    ) -> Result<bool, SchemaChangeError> {
+        let Some(handler) = self.handlers.get_mut(handler_name) else {
+            return Err(SchemaChangeError::HandlerNotFound {
+                service: self.name.clone(),
+                handler: handler_name.to_owned(),
+            });
+        };
+        let is_workflow_run_handler =
+            handler.target_ty == InvocationTargetType::Workflow(WorkflowHandlerType::Workflow);
+        if *public == Some(true) && !self.public {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "The service {} is private, but the {handler_name} is explicitly set as public. \
+                 This is not supported. Please make the service public, and hide the individual \
+                 handlers",
+                self.name
+            )));
+        }
+        if idempotency_retention.is_some() && is_workflow_run_handler {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "{handler_name} sets the idempotency_retention, but it's a workflow handler"
+            )));
+        }
+        if workflow_completion_retention.is_some() && !is_workflow_run_handler {
+            return Err(SchemaChangeError::UnsupportedModification(format!(
+                "{handler_name} sets the workflow_completion_retention, but it's not a workflow \
+                 handler"
+            )));
+        }
+        Ok(replace_if_set(&mut handler.public, public.map(Some))
+            | replace_if_set(
+                &mut handler.idempotency_retention,
+                idempotency_retention.map(Some),
+            )
+            | replace_if_set(&mut handler.journal_retention, journal_retention.map(Some))
+            | replace_if_set(
+                &mut handler.workflow_completion_retention,
+                workflow_completion_retention.map(Some),
+            )
+            | replace_if_set(
+                &mut handler.inactivity_timeout,
+                inactivity_timeout.map(Some),
+            )
+            | replace_if_set(&mut handler.abort_timeout, abort_timeout.map(Some)))
+    }
+
     fn clone_from(
         ServiceRevision {
             name,
