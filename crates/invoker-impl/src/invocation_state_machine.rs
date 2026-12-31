@@ -92,7 +92,7 @@ struct JournalTracker {
     last_acked_command_from_partition_processor: Option<CommandIndex>,
     last_command_sent_to_partition_processor: Option<CommandIndex>,
     last_acked_notifications_from_partition_processor: HashSet<NotificationId>,
-    last_notifications_proposed_to_partition_processor: HashSet<NotificationId>,
+    unacked_notification_proposals: HashSet<NotificationId>,
 }
 
 impl JournalTracker {
@@ -107,6 +107,7 @@ impl JournalTracker {
     }
 
     fn notify_acked_notification_from_partition_processor(&mut self, id: NotificationId) {
+        self.unacked_notification_proposals.remove(&id);
         self.last_acked_notifications_from_partition_processor
             .insert(id);
     }
@@ -132,8 +133,17 @@ impl JournalTracker {
     }
 
     fn notify_notification_proposed_to_partition_processor(&mut self, id: NotificationId) {
-        self.last_notifications_proposed_to_partition_processor
-            .insert(id);
+        if !self
+            .last_acked_notifications_from_partition_processor
+            .contains(&id)
+        {
+            self.unacked_notification_proposals.insert(id);
+        }
+    }
+
+    #[inline]
+    fn has_unacked_notifications(&self) -> bool {
+        !self.unacked_notification_proposals.is_empty()
     }
 
     fn can_retry(&self) -> bool {
@@ -158,9 +168,7 @@ impl JournalTracker {
         }
 
         // If the notifications sent from PP to invoker contains all the ones sent from Invoker to PP, we're good to retry.
-        let notifications_condition = self
-            .last_notifications_proposed_to_partition_processor
-            .is_subset(&self.last_acked_notifications_from_partition_processor);
+        let notifications_condition = !self.has_unacked_notifications();
 
         commands_condition && notifications_condition
     }
@@ -737,8 +745,9 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     /// If already marked, the original mark is kept, so the age counts from the first report
     /// since the mark was last cleared. Returns the effective mark, or `None` if the attempt
     /// cannot be suspended eagerly: it's not in flight, its notification channel is closed
-    /// (pause or suspension in progress, request/response mode), a run completion it
-    /// proposed is still waiting for its ack, or the report is outdated.
+    /// (pause or suspension in progress, request/response mode), a run completion proposal
+    /// (regardless of `requested_ack`) or requested command ack is still waiting on the
+    /// partition processor, or the report is outdated.
     ///
     /// The invoker can forward a notification (or run completion ack) while the SDK's
     /// `AwaitingOn` is still queued. Such a report must not restore the mark cleared by
@@ -751,7 +760,7 @@ impl<K: TimerKey> InvocationStateMachine<K> {
     ) -> Option<SuspendableMark> {
         let AttemptState::InFlight {
             notifications_tx: Some(notifications_tx),
-            run_completion_proposals_to_ack,
+            command_acks_to_propagate,
             journal_tracker,
             suspendable_mark,
             ..
@@ -761,7 +770,8 @@ impl<K: TimerKey> InvocationStateMachine<K> {
         };
         // The task closes its end of the channel when it stops reading notifications.
         if notifications_tx.is_closed()
-            || !run_completion_proposals_to_ack.is_empty()
+            || !command_acks_to_propagate.is_empty()
+            || journal_tracker.has_unacked_notifications()
             || journal_tracker.acked_any_notification_in(awaiting_on)
         {
             return None;
