@@ -1146,6 +1146,12 @@ impl<K> KeySelectionCursor<K> {
         matches!(self.position.header, CursorHeader::Fixed(_))
     }
 
+    /// Whether the cursor visits a list of headers, seeking from one to the
+    /// next: its scan then spans the keys between them too.
+    pub(crate) fn lists_headers(&self) -> bool {
+        matches!(self.position.header, CursorHeader::Listed { .. })
+    }
+
     /// The static bounds the caller must enforce while iterating and seeking.
     pub(crate) fn scan(&self) -> &PhysicalScan<Bytes> {
         &self.position.scan

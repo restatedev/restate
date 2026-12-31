@@ -186,8 +186,8 @@ use restate_types::partition_table::Partition;
 use restate_types::sharding::KeyRange;
 use restate_types::{GenerationalNodeId, PlainNodeId};
 
-use crate::access::{Access, RuleBased, select_access_with};
-use crate::distributed::demand::Demands;
+use crate::access::{Access, RuleBased, Surroundings, select_access_with};
+use crate::distributed::demand::{Demands, RowBounds};
 use crate::node_fan_out::{NodeFanOutExecutionPlan, TargetNode};
 use crate::order_key::order_key;
 use crate::selection::Domain;
@@ -915,6 +915,10 @@ fn group_partitions(
     // rows, as it would be with the sort right above it. Only a sort's: a scan
     // beneath a limit keeps the access it has without one.
     let demands = Demands::of(plan);
+    // And whether a bound beneath the JOIN keeps some of a scan's rows. A LIMIT
+    // above an outer JOIN reaches its preserved scan as the scan's own limit,
+    // which DataFusion pushes down.
+    let bounds = RowBounds::of(plan);
     // Each scan's partitions where the JOIN can produce rows, by owner, with the
     // access that reads them.
     let mut owners = BTreeSet::new();
@@ -945,18 +949,24 @@ fn group_partitions(
                     .push((*partition, metadata.clone()));
                 owners.insert(owner);
             }
+            let limited = bounds.contains(scan) || scan.0.descriptor.limit.is_some();
             let demand = demands
                 .on(scan)
                 .filter(|demand| !demand.ordering.is_empty());
             for (owner, partitions) in groups {
-                // A JOIN's input: never a walk instead of its scan (G6).
+                // A JOIN's input: never a walk instead of its scan (G6), nor,
+                // where it merges, a read compared with a pinned key's (G0).
                 let access = select_access_with(
                     &RuleBased,
                     &planning.source,
                     scan.0.predicate.as_ref(),
                     demand,
                     &scan.0.schema,
-                    true,
+                    Surroundings {
+                        join_input: true,
+                        merges: merge.is_some(),
+                        limited,
+                    },
                 )
                 .map_err(external)?;
                 accesses

@@ -96,6 +96,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use restate_rocksdb::reads::{OwnedPinnedBatch, ReadSnapshot as RocksReadSnapshot};
 use restate_storage_api::StorageError;
@@ -129,9 +130,11 @@ use crate::vqueue_table::{
     EntryByStatusCreatedKey, EntryByStatusTransitioned, EntryByStatusTransitionedKey,
     EntryByStatusTransitionedValueRef, EntryStatusKey, EntryTargetValueRef,
 };
-use crate::{RangeEstimate, ReadSnapshot, Result, Share};
+use crate::{ApproximateBytes, RangeEstimate, ReadSnapshot, Result, Share};
 
-use super::read_cursor::{InvocationEntry, InvocationKeyRow, InvocationOrigin, decode_entry};
+use super::read_cursor::{
+    InvocationEntry, InvocationKeyRow, InvocationOrigin, InvocationStatusKeys, decode_entry,
+};
 use super::{
     INVOCATION_STATUS_MULTI_GET_BATCH_SIZE, InvocationStatusKey, create_invocation_status_key,
 };
@@ -221,6 +224,11 @@ pub enum ScanReason {
     /// The read spans more of the index than a read that fetches every status
     /// in it should, by RocksDB's estimate ([`EntryIndexRead::scan_wide_ranges`]).
     WideRange,
+    /// The runs the read found aren't sufficiently sparser in the index than
+    /// the one partition key the query pins is in the statuses, by RocksDB's
+    /// estimates, or the estimates can't tell: the key's statuses are read
+    /// alone ([`EntryIndexRead::scan_dense_key`]).
+    DenseKey,
 }
 
 /// What one execution of an entry-index read charges and reports. The read takes
@@ -236,6 +244,63 @@ pub(crate) struct Execution {
     /// Learns RocksDB's estimate of the index's keys the read spans, if it
     /// checked one ([`EntryIndexRead::scan_wide_ranges`]).
     pub(crate) estimated: Box<dyn FnOnce(RangeEstimate) + Send>,
+    /// Learns every estimate the read took, if it checked one.
+    pub(crate) estimates: Box<dyn FnOnce(EntryIndexEstimates) + Send>,
+}
+
+/// What a read that checks how much of the index it spans
+/// ([`EntryIndexRead::scan_wide_ranges`]) estimated before it returned
+/// anything. `None` where it didn't estimate, which isn't zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryIndexEstimates {
+    /// The index's keys the read spans, and all of them.
+    pub range: Option<RangeEstimate>,
+    /// For a read that compares them with a pinned key's statuses
+    /// ([`EntryIndexRead::scan_dense_key`]): the pinned key's statuses, and
+    /// all of them, and the index's keys of the runs the read found.
+    pub pinned: Option<RangeEstimate>,
+    pub runs: Option<ApproximateBytes>,
+    /// How long these estimates took, without finding the runs.
+    pub elapsed: Duration,
+}
+
+/// How many times sparser the index keys a read walks must be than the pinned
+/// key's statuses for it to read the index instead of scanning them
+/// ([`EntryIndexRead::scan_dense_key`]). A conservative margin, not a measured
+/// cost: each key the read examines and each status it fetches costs more
+/// than a status the scan reads in order, by how much depends on how many of
+/// the keys it rejects before fetching. On mk02, a key's 144K invocations of
+/// one hour took 297 ms through the index and 250 ms scanned, at a ratio of
+/// shares of 0.191; at 4, the read would have taken the index.
+pub const DENSE_KEY_MARGIN: u64 = 8;
+
+impl EntryIndexEstimates {
+    /// The index's, the statuses' and the pinned key's bytes, where they make
+    /// shares to compare: not without an estimate, and not where the index,
+    /// the statuses or the key estimate none, which is no share at all.
+    fn comparable(&self) -> Option<(u64, u64, u64)> {
+        let (range, pinned) = (self.range?, self.pinned?);
+        let bytes = (
+            range.whole.total(),
+            pinned.whole.total(),
+            pinned.range.total(),
+        );
+        (bytes.0 > 0 && bytes.1 > 0 && bytes.2 > 0).then_some(bytes)
+    }
+
+    /// Whether the runs take less of the index than a [`DENSE_KEY_MARGIN`]th
+    /// of the pinned key's share of the statuses ([`Self::comparable`]). A
+    /// zero for the runs isn't proof that they're empty.
+    fn index_is_sparser(&self) -> bool {
+        let (Some((index, statuses, key)), Some(runs)) = (self.comparable(), self.runs) else {
+            return false;
+        };
+        // runs / index * margin < key / statuses: each product of two `u64`s
+        // fits, and a saturated one isn't less.
+        (u128::from(runs.total()) * u128::from(statuses))
+            .saturating_mul(u128::from(DENSE_KEY_MARGIN))
+            < u128::from(key) * u128::from(index)
+    }
 }
 
 impl EntryIndexExecution {
@@ -256,7 +321,20 @@ impl EntryIndexExecution {
             fetched: Box::new(fetched),
             skipped: Box::new(|_| {}),
             estimated: Box::new(|_| {}),
+            estimates: Box::new(|_| {}),
         })))
+    }
+
+    /// Also tells `estimates` every estimate the read took before it opened,
+    /// for a read that checks them ([`EntryIndexEstimates`]).
+    pub fn with_estimates(
+        self,
+        estimates: impl FnOnce(EntryIndexEstimates) + Send + 'static,
+    ) -> Self {
+        if let Some(execution) = self.0.lock().expect("not poisoned").as_mut() {
+            execution.estimates = Box::new(estimates);
+        }
+        self
     }
 
     /// Also tells `estimated` RocksDB's estimate of the index's keys the read
@@ -343,6 +421,10 @@ enum IndexRead {
     Created {
         selection: Arc<KeySelection<EntryByCreatedKey>>,
         scan_wide: Option<Share>,
+        /// The statuses of the one partition key the query pins, which the
+        /// read scans instead where they're denser
+        /// ([`EntryIndexRead::scan_dense_key`]).
+        pinned: Option<Arc<KeySelection<InvocationStatusKey>>>,
         /// How many admitted keys to collect and sort by their statuses' keys
         /// before fetching them ([`EntryIndexRead::fetch_sorted`]).
         sorted: Option<NonZeroUsize>,
@@ -360,6 +442,7 @@ impl EntryIndexRead {
             index: IndexRead::Created {
                 selection: Arc::new(EntryByCreatedKey::prepare_candidates(selection)?),
                 scan_wide: None,
+                pinned: None,
                 sorted: None,
             },
             conditions: Arc::new(EntryConditions::created(selection)),
@@ -452,6 +535,40 @@ impl EntryIndexRead {
     pub fn scan_wide_ranges(mut self, max: Share) -> Self {
         if let IndexRead::Created { scan_wide, .. } = &mut self.index {
             *scan_wide = Some(max);
+        }
+        self
+    }
+
+    /// Makes a read of `entry_by_created/1` that scans wide ranges
+    /// ([`Self::scan_wide_ranges`]) read `pinned`, the statuses of the one
+    /// partition key the query pins, instead, before it returns anything,
+    /// where they're denser than the index keys the read would walk. A read
+    /// of another index, or one that doesn't scan wide ranges, ignores this.
+    ///
+    /// Once it has found the runs of its first hour, the read compares two
+    /// shares, by RocksDB's estimates: the index's keys of those runs, each
+    /// from its first match to the end of what the query may match in it, and
+    /// of its later hours ([`OrderedRuns::approximate_runs`]), of all of the
+    /// index; and `pinned`'s statuses of all statuses. The index holds a key
+    /// per invocation, so both are about shares of the partition's
+    /// invocations: the keys the read examines, and the statuses a scan reads.
+    /// It reads the index only where the first is less than a
+    /// [`DENSE_KEY_MARGIN`]th of the second, as each key it examines and each
+    /// status it fetches cost more than a status the scan reads in order.
+    ///
+    /// A key's invocations of the last 250 ms take about none of the index,
+    /// and the read fetches 11 of 371K statuses. The same key's invocations of
+    /// the whole hour take the hour's runs, and the read would fetch 144K of
+    /// them, one at a time, slower than the scan reads all 371K. A key of 5
+    /// invocations takes about none of the statuses, so the read scans them.
+    /// Without an estimate, or with none of the index, the statuses or the
+    /// key's, it scans before finding the runs.
+    pub fn scan_dense_key(mut self, pinned: Arc<KeySelection<InvocationStatusKey>>) -> Self {
+        if let IndexRead::Created {
+            pinned: compared, ..
+        } = &mut self.index
+        {
+            *compared = Some(pinned);
         }
         self
     }
@@ -1062,22 +1179,24 @@ impl EntryIndexCursor {
             chosen,
             fetched,
             estimated,
+            estimates: report,
             ..
         } = execution.take()?;
         let memory = SharedMemory(Arc::new(Mutex::new(memory)));
         // Discovery's work counts even if it fails: the error stays the read's.
         let mut discovered = 0;
-        let mut estimate = None;
+        let mut estimates = EntryIndexEstimates::default();
         let opened = Self::try_open(
             snapshot,
             read,
             memory,
             hands,
             &mut discovered,
-            &mut estimate,
+            &mut estimates,
         );
-        if let Some(estimate) = estimate {
+        if let Some(estimate) = estimates.range {
             estimated(estimate);
+            report(estimates);
         }
         let opened = match opened {
             Ok(opened) => opened,
@@ -1121,20 +1240,37 @@ impl EntryIndexCursor {
         memory: SharedMemory,
         hands: Hands,
         discovered: &mut u64,
-        estimate: &mut Option<RangeEstimate>,
+        estimates: &mut EntryIndexEstimates,
     ) -> Result<Opened> {
         if let Some(reason) = read.unusable(snapshot)? {
             return Ok(Opened::Scan(reason, 0));
         }
+        // A read that compares the pinned key's statuses with the runs it
+        // finds, where it reads the index at all.
+        let mut dense_key = false;
         if let IndexRead::Created {
             selection,
             scan_wide: Some(max),
+            pinned,
             ..
         } = &read.index
         {
-            *estimate = snapshot.approximate_range::<EntryByCreated>(selection)?;
-            if estimate.is_some_and(|estimate| estimate.exceeds(*max)) {
+            let started = Instant::now();
+            estimates.range = snapshot.approximate_range::<EntryByCreated>(selection)?;
+            let wide = estimates
+                .range
+                .is_some_and(|estimate| estimate.exceeds(*max));
+            if let Some(pinned) = pinned.as_ref().filter(|_| !wide) {
+                estimates.pinned = snapshot.approximate_range::<InvocationStatusKeys>(pinned)?;
+                dense_key = true;
+            }
+            estimates.elapsed += started.elapsed();
+            if wide {
                 return Ok(Opened::Scan(ScanReason::WideRange, 0));
+            }
+            // Without shares to compare, it scans before finding the runs.
+            if dense_key && estimates.comparable().is_none() {
+                return Ok(Opened::Scan(ScanReason::DenseKey, 0));
             }
         }
         // The caller's selections, their handler conditions included, and the
@@ -1167,7 +1303,18 @@ impl EntryIndexCursor {
                     discovered,
                 )?;
                 return Ok(match discovery {
-                    OrderedRunsDiscovery::Ready(runs) => Opened::Index(Source::Created(runs), held),
+                    OrderedRunsDiscovery::Ready(mut runs) => {
+                        if dense_key {
+                            let started = Instant::now();
+                            estimates.runs = runs.approximate_runs(snapshot)?;
+                            estimates.elapsed += started.elapsed();
+                            if !estimates.index_is_sparser() {
+                                // What discovery examined is work done too.
+                                return Ok(Opened::Scan(ScanReason::DenseKey, runs.examined()));
+                            }
+                        }
+                        Opened::Index(Source::Created(runs), held)
+                    }
                     OrderedRunsDiscovery::TooManyRuns { examined } => {
                         Opened::Scan(ScanReason::TooManyRuns, examined)
                     }
@@ -2961,5 +3108,263 @@ mod tests {
         assert_eq!(returned, 100);
         assert!(memory.peak() < 100_000, "{}", memory.peak());
         assert_eq!(memory.now(), 0);
+    }
+
+    /// A read of a pinned key's invocations since a time reads the index where
+    /// the runs it finds take less of it than the key's statuses take of
+    /// theirs, by the margin, and the key's statuses otherwise, before it
+    /// returns anything; a read wider than the default share scans first.
+    #[restate_core::test]
+    async fn pinned_reads_scan_dense_keys() {
+        use std::ops::Bound::{self, Excluded, Included, Unbounded};
+
+        use restate_storage_query_api::scan::ReadCursor;
+        use restate_storage_query_api::selection::domain::Domain;
+        use restate_types::config::QueryEngineOptions;
+        use restate_types::identifiers::PartitionKey;
+
+        use crate::invocation_status_table::{InvocationStatusKeys, InvocationStatusScan};
+
+        RocksDbManager::init();
+        let manager = PartitionStoreManager::create(true).await.unwrap();
+        let mut store = manager
+            .open(&Partition::new(PartitionId::MIN, KeyRange::FULL), None)
+            .await
+            .unwrap();
+        let mut config = Configuration::default();
+        config.common.experimental.set_indexes(true);
+        store.mark_fully_migrated_to_vqueues().await;
+        store
+            .verify_and_run_migrations(CancellationToken::new(), &config)
+            .await
+            .unwrap();
+
+        // 21 hours of 1,500 invocations each, of four services, flushed: an
+        // hour takes about a 21st of the index, under the default share a read
+        // may span, two hours too. HOT holds 1,000 of the newest hour's and
+        // 100 of each older one's, 3,000 in all, about a tenth of the
+        // statuses; TINY 3 of the newest hour's. Each hour's invocations are
+        // spread over it, HOT's among the others.
+        const HOUR: u64 = 3_600_000;
+        const FIRST: u64 = 1_744_009_200_000;
+        const HOURS: u64 = 21;
+        const NEWEST: u64 = FIRST + (HOURS - 1) * HOUR;
+        const HOT: PartitionKey = 42;
+        const TINY: PartitionKey = 77;
+        let services = ["A", "B", "C", "D"];
+        let mut created_at = Vec::new();
+        let mut tx = store.transaction();
+        let mut n = 0u64;
+        for hour in 0..HOURS {
+            let (hot, tiny) = if hour == HOURS - 1 {
+                (1_000, 3)
+            } else {
+                (100, 0)
+            };
+            for i in 0..1_500 {
+                n += 1;
+                let key = if i < hot {
+                    HOT
+                } else if i < hot + tiny {
+                    TINY
+                } else {
+                    n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 1
+                };
+                let created = FIRST + hour * HOUR + (i * 7919 % 1_500) * (HOUR / 1_500);
+                created_at.push((key, created));
+                let id = InvocationId::from_parts(key, InvocationUuid::from_u128(n.into()));
+                let target = InvocationTarget::service(services[(n % 4) as usize], "h");
+                let created = MillisSinceEpoch::new(created);
+                let mut completed = CompletedInvocation::mock_neo();
+                completed.invocation_target = target.clone();
+                completed.timestamps = StatusTimestamps::init(created);
+                completed.creation_seq = Some(Seq::new(n));
+                let status = InvocationStatus::Completed(completed);
+                tx.put_invocation_status(&id, &status).unwrap();
+                let created = UniqueTimestamp::from_unix_millis_unchecked(created);
+                let key = EntryKey::new(false, created.to_unix_millis(), n, EntryId::from(id));
+                tx.create_vqueue_entry_status(
+                    &EntryContext {
+                        qid: &VQueueId::custom(id.partition_key(), "q"),
+                        target: &target.entry_target_ref(),
+                        origin: status.entry_origin(),
+                    },
+                    EntryStateRef {
+                        stage: Stage::Finished,
+                        status: Status::Succeeded,
+                        entry_key: &key,
+                        metadata: &EntryMetadata::default(),
+                        stats: &EntryStatistics::new(created, key.run_at()),
+                    },
+                );
+            }
+        }
+        tx.put_state_machine_features(&PersistedFeatures {
+            vqueues: true,
+            ..Default::default()
+        })
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(tx);
+        store.partition_db().flush_memtables(true).await.unwrap();
+        let (snapshot, _completed) = store.query_read(CancellationToken::new()).unwrap();
+
+        // A read of `key`'s invocations created within `lower` and `upper`, at
+        // the default share, comparing `key`'s statuses if `dense`.
+        let max = Share::of(QueryEngineOptions::default().max_index_read_share);
+        let read = |key: PartitionKey, (lower, upper): (Bound<u64>, Bound<u64>), dense: bool| {
+            let read = EntryIndexRead::prepare(
+                &Selection::All.and(EntryIndexClause::CreatedAt(ValuePredicate::Range {
+                    lower: lower.map(MillisSinceEpoch::new),
+                    upper: upper.map(MillisSinceEpoch::new),
+                })),
+                ReadDirection::Forward,
+            )
+            .unwrap()
+            .scan_wide_ranges(max)
+            .with_partition_keys(PartitionKeyFilter::new([KeyRange::new(key, key)]));
+            let statuses = InvocationStatusKeys::prepare(&Selection::All, &Domain::values([key]));
+            let statuses = Arc::new(statuses.unwrap());
+            (
+                if dense {
+                    read.scan_dense_key(Arc::clone(&statuses))
+                } else {
+                    read
+                },
+                statuses,
+            )
+        };
+        // The path it takes, its estimates, the statuses it returns, those it
+        // fetched through the index, and the index keys it examined.
+        let run = |(read, statuses): (EntryIndexRead, Arc<KeySelection<_>>)| {
+            let path = Arc::new(Mutex::new(None));
+            let estimates = Arc::new(Mutex::new(None));
+            let work = Arc::new(Mutex::new((0, 0)));
+            let execution = EntryIndexExecution::new(
+                Box::new(()),
+                {
+                    let path = Arc::clone(&path);
+                    move |chosen| *path.lock().unwrap() = Some(chosen)
+                },
+                {
+                    let work = Arc::clone(&work);
+                    move |statuses, keys| {
+                        let mut work = work.lock().unwrap();
+                        work.0 += statuses;
+                        work.1 += keys;
+                    }
+                },
+            )
+            .with_estimates({
+                let estimates = Arc::clone(&estimates);
+                move |found| *estimates.lock().unwrap() = Some(found)
+            });
+            let mut cursor = snapshot
+                .invocation_status_cursor(InvocationStatusScan::EntryIndex {
+                    index: Arc::new(read),
+                    fallback: statuses,
+                    execution: Arc::new(execution),
+                    transitions: false,
+                })
+                .unwrap();
+            let mut returned = 0;
+            loop {
+                match cursor.advance().unwrap() {
+                    CursorStep::Record => returned += 1,
+                    CursorStep::Skipped => {}
+                    CursorStep::Done => break,
+                }
+            }
+            drop(cursor);
+            let path = path.lock().unwrap().take().unwrap();
+            let estimates = estimates.lock().unwrap().take();
+            let (fetched, examined) = *work.lock().unwrap();
+            (path, estimates, returned, fetched, examined)
+        };
+        let created = |key: PartitionKey, range: (Bound<u64>, Bound<u64>)| {
+            created_at
+                .iter()
+                .filter(|(of, created)| *of == key && range.contains(created))
+                .count()
+        };
+        let share = |part: ApproximateBytes, whole: ApproximateBytes| {
+            part.total() as f64 / whole.total() as f64
+        };
+
+        // HOT's invocations of the last minute: the runs take about none of
+        // the index, so the read walks them, and fetches HOT's alone.
+        let minute = (Excluded(NEWEST + HOUR - 60_000), Unbounded);
+        let (path, estimates, returned, fetched, _) = run(read(HOT, minute, true));
+        assert_eq!(path, EntryIndexPath::Index { runs: 4 });
+        assert!(returned > 0, "a short window isn't empty");
+        assert_eq!(
+            (returned, fetched),
+            (created(HOT, minute), created(HOT, minute))
+        );
+        let estimates = estimates.unwrap();
+        let (range, pinned) = (estimates.range.unwrap(), estimates.pinned.unwrap());
+        assert!(share(range.range, range.whole) > 0.03, "{estimates:?}");
+        assert!(
+            share(estimates.runs.unwrap(), range.whole) < 0.005,
+            "{estimates:?}"
+        );
+        assert!(share(pinned.range, pinned.whole) > 0.05, "{estimates:?}");
+
+        // The whole newest hour: the runs take all of it, about a 21st of the
+        // index, more than an eighth of HOT's tenth of the statuses. The read
+        // found the runs, then scanned HOT's statuses, all 3,000 of them,
+        // fetching none; forced through the index, it fetches 1,000.
+        let hour = (Included(NEWEST), Excluded(NEWEST + HOUR));
+        let (path, estimates, returned, fetched, examined) = run(read(HOT, hour, true));
+        assert_eq!(path, EntryIndexPath::Scan(ScanReason::DenseKey));
+        assert_eq!((returned, fetched), (3_000, 0));
+        assert!((1..=8).contains(&examined), "discovery's keys: {examined}");
+        let estimates = estimates.unwrap();
+        let runs = share(estimates.runs.unwrap(), estimates.range.unwrap().whole);
+        assert!(runs > 0.03, "{estimates:?}");
+        let (path, _, returned, fetched, examined) = run(read(HOT, hour, false));
+        assert_eq!(path, EntryIndexPath::Index { runs: 4 });
+        assert_eq!((returned, fetched), (1_000, 1_000));
+        assert!(examined >= 1_500, "{examined}");
+        // Open-ended since the hour's start, the same.
+        let (path, ..) = run(read(HOT, (Included(NEWEST), Unbounded), true));
+        assert_eq!(path, EntryIndexPath::Scan(ScanReason::DenseKey));
+
+        // Across two hours: the newest hour's runs from its start, and the
+        // older hour from its first key, of which the read's later runs would
+        // read only the end. The estimate takes all of that, to about a data
+        // block of 64 KiB, here about half an hour's keys, and the read scans;
+        // forced, it walks both hours' runs.
+        let across = (Included(NEWEST - 600_000), Excluded(NEWEST + 300_000));
+        let (path, estimates, ..) = run(read(HOT, across, true));
+        assert_eq!(path, EntryIndexPath::Scan(ScanReason::DenseKey));
+        let estimates = estimates.unwrap();
+        assert!(estimates.runs.unwrap().files > 0, "{estimates:?}");
+        let (path, _, returned, fetched, _) = run(read(HOT, across, false));
+        assert_eq!(path, EntryIndexPath::Index { runs: 4 });
+        assert_eq!(
+            (returned, fetched),
+            (created(HOT, across), created(HOT, across))
+        );
+
+        // TINY's 3 statuses take none of them, within a data block: it scans
+        // them before finding any run.
+        let (path, estimates, returned, fetched, examined) = run(read(TINY, hour, true));
+        assert_eq!(path, EntryIndexPath::Scan(ScanReason::DenseKey));
+        assert_eq!((returned, fetched, examined), (3, 0, 0));
+        let estimates = estimates.unwrap();
+        assert_eq!(estimates.pinned.unwrap().range.total(), 0, "{estimates:?}");
+        assert_eq!(estimates.runs, None);
+
+        // Four hours span more than the default share: the read scans before
+        // finding any run or estimating HOT's statuses, as without comparing.
+        let wide = (Included(NEWEST - 3 * HOUR), Unbounded);
+        for dense in [true, false] {
+            let (path, estimates, returned, fetched, examined) = run(read(HOT, wide, dense));
+            assert_eq!(path, EntryIndexPath::Scan(ScanReason::WideRange));
+            assert_eq!((returned, fetched, examined), (3_000, 0, 0));
+            let estimates = estimates.unwrap();
+            assert_eq!((estimates.pinned, estimates.runs), (None, None));
+        }
     }
 }

@@ -67,7 +67,7 @@ use restate_util_string::ReString;
 
 use crate::access::{
     Access, IndexCandidate, IndexRead, PrimaryKeys, PrimaryRead, RuleBased, SortedColumn,
-    select_access_with,
+    Surroundings, select_access_with,
 };
 use crate::order_key::order_key;
 use crate::placement::PartitionPlacement;
@@ -83,7 +83,7 @@ use crate::table_providers::{
 };
 use crate::{decode_schema, encode_schema};
 
-use super::demand::{Demands, JoinInputs};
+use super::demand::{Demands, JoinInputs, RowBounds};
 use super::emission;
 use super::scalar_lookups::{ScalarLookup, ScalarLookupExec};
 use super::scalars::{ScalarScopes, ScalarSlotExec, ScalarSlotProto};
@@ -414,9 +414,11 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
         // While the planner's bounded sorts still sit above their sources.
         let demands = Demands::of(&plan);
         let join_inputs = JoinInputs::of(&plan);
+        let bounds = RowBounds::of(&plan);
         plan.transform_up(|plan| {
             let demand = demands.on(plan.as_ref());
             let join_input = join_inputs.contains(plan.as_ref());
+            let bounded = bounds.contains(plan.as_ref());
             let Some(scan) = plan.downcast_ref::<TableScanExec>() else {
                 return Ok(Transformed::no(plan));
             };
@@ -432,7 +434,11 @@ impl PhysicalOptimizerRule for PrimaryAccessRule {
                 scan.0.predicate.as_ref(),
                 demand,
                 &scan.0.schema,
-                join_input,
+                Surroundings {
+                    join_input,
+                    merges: false,
+                    limited: bounded || scan.0.descriptor.limit.is_some(),
+                },
             )
             .map_err(external)?;
             Ok(Transformed::yes(plan_partition_access(
@@ -750,7 +756,8 @@ impl SourcePlan {
                         candidate.ordering.as_slice().into(),
                     )
                     .with_max_share(candidate.max_share)
-                    .with_sorted_fetch(candidate.sorted_fetch),
+                    .with_sorted_fetch(candidate.sorted_fetch)
+                    .with_scan_dense_key(candidate.scan_dense_key),
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -904,19 +911,40 @@ impl SourcePlan {
     /// with a limit keeps its read, and checks the filter on every row: the limit
     /// takes the first rows of the scan, where a read by key would take the first
     /// of the rows that match.
+    ///
+    /// An index read compared with the rows of the one partition key its query
+    /// pins, in no order and without a bound ([`IndexUse::Compared`]), is
+    /// replaced the same way, by its scan narrowed to a short list, but only to
+    /// one that names the source's primary keys: invocations by ID, which the
+    /// scan finds within the pinned key one by one. A list of service names, say,
+    /// narrows nothing there, and the index read may well read fewer rows.
+    ///
+    /// [`IndexUse::Compared`]: crate::access::IndexUse::Compared
     fn dynamic_lookup(&self, manager: &SourceRegistry) -> Option<DynamicLookup> {
-        if self.dynamic.is_empty()
-            || self.descriptor.limit.is_some()
-            || !matches!(self.descriptor.work, SourceWork::TableScan(_))
-        {
+        if self.dynamic.is_empty() || self.descriptor.limit.is_some() {
             return None;
         }
+        let names_keys = match &self.descriptor.work {
+            SourceWork::TableScan(_) => None,
+            SourceWork::IndexScan(IndexWork {
+                bound: None,
+                candidates,
+                ..
+            }) if candidates
+                .first()
+                .is_some_and(|read| read.scan_dense_key && read.ordering.is_empty()) =>
+            {
+                Some(manager.primary_access(&self.descriptor.table)?)
+            }
+            _ => return None,
+        };
         Some(DynamicLookup {
             filters: self.dynamic.clone(),
-            select: match self.predicate {
-                None => manager.primary_access(&self.descriptor.table),
-                Some(_) => None,
+            select: match (&self.predicate, names_keys) {
+                (None, None) => manager.primary_access(&self.descriptor.table),
+                _ => None,
             },
+            names_keys,
             predicate: self.predicate.clone(),
             reader: manager.local_partition_scanner(&self.descriptor.table)?,
             schema: Arc::clone(&self.schema),
@@ -1172,6 +1200,10 @@ struct DynamicLookup {
     filters: Vec<Arc<dyn PhysicalExpr>>,
     /// The source's primary access, for a scan without conditions of its own.
     select: Option<crate::access::SelectPrimary>,
+    /// For a read that isn't a scan, the source's primary access, which must
+    /// find complete keys in a filter for the scan narrowed to it to replace
+    /// the read.
+    names_keys: Option<crate::access::SelectPrimary>,
     /// The scan's own conditions, which a narrowed scan keeps.
     predicate: Option<Arc<dyn PhysicalExpr>>,
     reader: Arc<dyn ScanPartition>,
@@ -1210,7 +1242,9 @@ impl DynamicLookup {
     /// small build side's keys, `id IN (…)`. Its conditions may already read
     /// few rows, such as one partition key's, which reading a long list's
     /// values one by one would read more slowly. It keeps its read for a filter
-    /// with only bounds, or a large build side's hash table lookup.
+    /// with only bounds, or a large build side's hash table lookup. A read that
+    /// isn't a scan also keeps it for a list that names no complete keys
+    /// ([`SourceDescriptor::dynamic_lookup`]).
     fn keyed(&self, range: KeyRange) -> Result<Keyed> {
         let mut conditions = Vec::new();
         for filter in &self.filters {
@@ -1222,6 +1256,13 @@ impl DynamicLookup {
             }
             let current = dynamic.current()?;
             if self.predicate.is_some() && !lists_few_values(&current) {
+                continue;
+            }
+            if let Some(names_keys) = self.names_keys
+                && names_keys(std::slice::from_ref(&current))
+                    .map_err(external)?
+                    .is_none()
+            {
                 continue;
             }
             let selection = match self.select {
@@ -1800,6 +1841,11 @@ macro_rules! impl_access_exec {
                         if let Some(keys) = candidates.first().and_then(|first| first.sorted_fetch)
                         {
                             write!(f, ", sorted_fetch={keys}")?;
+                        }
+                        // Each partition compares the read with the rows of
+                        // the one partition key the query pins.
+                        if candidates.first().is_some_and(|first| first.scan_dense_key) {
+                            write!(f, ", scan_dense_key=true")?;
                         }
                         work.fmt_summary(f, |read| read.partition)?;
                         Some(work.placement)

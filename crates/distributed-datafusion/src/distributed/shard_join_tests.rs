@@ -2487,6 +2487,150 @@ async fn join_filters_narrow_journal_reads_to_their_invocations() {
         config.admin.query_engine.disable_dynamic_filters = false;
         Configuration::set(config);
     }
+    // One key's invocations since a time, by a column only their statuses
+    // hold, as an object's page joins them with their journals: with indexes
+    // on, the statuses are an index read that each partition compares with the
+    // key's statuses (G0), which scans here, unmigrated. The plan around it is
+    // the scan's: the join builds from the statuses, collected on one side,
+    // and relays their IDs to the journal, which reads only theirs; with
+    // dynamic filters off, every entry under the key. The rows are the scan's.
+    let page = format!(
+        "WITH inv AS (SELECT id, journal_size FROM sys_invocation_status \
+         WHERE partition_key = {key} AND created_at >= to_timestamp_millis(1744010000000)), \
+         j AS (SELECT id, count(*) AS entries FROM sys_journal \
+         WHERE partition_key = {key} GROUP BY id) \
+         SELECT inv.journal_size, count(*) AS invocations, sum(j.entries) AS entries \
+         FROM inv LEFT JOIN j ON j.id = inv.id GROUP BY inv.journal_size"
+    );
+    let scanned = rows_and_warnings(session.as_ref(), &page).await.0;
+    assert_eq!(scanned, ["0|1|3"]);
+    let mut config = Configuration::pinned().as_ref().clone();
+    config.common.experimental.set_indexes(true);
+    Configuration::set(config.clone());
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {page}"))
+        .await
+        .0
+        .join("\n");
+    let statuses = analyzed
+        .lines()
+        .find(|line| line.contains("table=sys_invocation_status"))
+        .unwrap();
+    assert!(
+        statuses.contains("IndexScanExec")
+            && statuses.contains("index=entry_by_created/1")
+            && statuses.contains("scan_dense_key=true"),
+        "{analyzed}"
+    );
+    assert!(
+        analyzed.contains("mode=CollectLeft") && analyzed.contains("RelayFiltersExec"),
+        "{analyzed}"
+    );
+    assert_eq!(metric(&analyzed, "sys_journal.v", "read_rows"), 3);
+    assert_eq!(metric(&analyzed, "sys_journal.v", "dynamic_lookups"), 2);
+    assert_eq!(rows_and_warnings(session.as_ref(), &page).await.0, scanned);
+    config.admin.query_engine.disable_dynamic_filters = true;
+    Configuration::set(config.clone());
+    let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {page}"))
+        .await
+        .0
+        .join("\n");
+    assert!(
+        analyzed.contains("scan_dense_key=true") && analyzed.contains("mode=CollectLeft"),
+        "{analyzed}"
+    );
+    assert_eq!(metric(&analyzed, "sys_journal.v", "read_rows"), 8);
+    assert_eq!(rows_and_warnings(session.as_ref(), &page).await.0, scanned);
+    config.admin.query_engine.disable_dynamic_filters = false;
+    Configuration::set(config.clone());
+    // A join that probes such a read with its build side's keys: invocation
+    // IDs narrow it to the key's statuses of those IDs, which replaces the
+    // read; service names, which the statuses are read by no faster than the
+    // read finds them, leave the read as it is.
+    let service = rows_and_warnings(
+        session.as_ref(),
+        &format!("SELECT target_service_name FROM sys_invocation_status WHERE id = '{matched}'"),
+    )
+    .await
+    .0;
+    for (on, value, lookups) in [
+        ("s.id = v.x", matched.to_string(), 1),
+        ("s.target_service_name = v.x", service[0].clone(), 0),
+    ] {
+        let probe = format!(
+            "SELECT s.id, s.journal_size FROM (VALUES ('{value}')) AS v(x) \
+             JOIN sys_invocation_status s ON {on} WHERE s.partition_key = {key} \
+             AND s.created_at >= to_timestamp_millis(1744010000000)"
+        );
+        let analyzed = rows_of_execution(session.as_ref(), &format!("EXPLAIN ANALYZE {probe}"))
+            .await
+            .0
+            .join("\n");
+        assert!(analyzed.contains("scan_dense_key=true"), "{analyzed}");
+        assert_eq!(
+            (
+                metric(&analyzed, "sys_invocation_status", "dynamic_lookups"),
+                metric(&analyzed, "sys_invocation_status", "entry_index_scans")
+            ),
+            (lookups, 1 - lookups),
+            "{analyzed}"
+        );
+        assert_eq!(
+            rows_and_warnings(session.as_ref(), &probe).await.0,
+            [format!("{matched}|0")]
+        );
+    }
+    // Nor where the plan relies on the scan's rows: a join that merges with the
+    // journal on their key order, shard-local, or a LIMIT that takes the first
+    // of them, which a JOIN's input isn't shown as its demand, whether its
+    // shards run the JOIN, by hashing, or not. (query, its JOIN, shard-local)
+    for (sql, join, shard_local) in [
+        (
+            format!(
+                "SELECT s.id, s.journal_size, j.index FROM sys_invocation_status s \
+                 JOIN sys_journal j ON j.id = s.id WHERE s.partition_key = {key} \
+                 AND j.partition_key = {key} AND s.created_at >= to_timestamp_millis(1744010000000)"
+            ),
+            "SortMergeJoinExec",
+            true,
+        ),
+        (
+            format!(
+                "SELECT s.id, j.index FROM (SELECT id FROM sys_invocation_status \
+                 WHERE partition_key = {key} AND journal_size >= 0 \
+                 AND created_at >= to_timestamp_millis(1744010000000) LIMIT 3) s \
+                 JOIN sys_journal j ON j.id = s.id"
+            ),
+            "HashJoinExec",
+            false,
+        ),
+        (
+            format!(
+                "SELECT s.id, s.journal_size, l.id FROM (SELECT id, journal_size, partition_key \
+                 FROM sys_invocation_status WHERE partition_key = {key} \
+                 AND created_at >= to_timestamp_millis(1744010000000) LIMIT 5) s \
+                 LEFT JOIN sys_invocation_state l ON l.partition_key = s.partition_key LIMIT 3"
+            ),
+            "HashJoinExec",
+            true,
+        ),
+    ] {
+        let plan = rows_of_execution(session.as_ref(), &format!("EXPLAIN {sql}"))
+            .await
+            .0
+            .join("\n");
+        let statuses = plan
+            .lines()
+            .find(|line| line.contains("table=sys_invocation_status"))
+            .unwrap();
+        assert!(
+            statuses.contains("TableScanExec")
+                && plan.contains(join)
+                && joins_in_partition_reads(&plan) == shard_local,
+            "{plan}"
+        );
+    }
+    config.common.experimental.set_indexes(false);
+    Configuration::set(config);
     // A semi-join also restricts the scan to its statuses' keys, which it reads
     // within its own.
     let semi = format!(
