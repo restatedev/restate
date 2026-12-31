@@ -244,7 +244,7 @@ node warnings.
 - `state` - User state key-value pairs
 - `sys_journal` - Journal entries
 - `sys_journal_events` - Decoded journal events
-- `sys_inbox` - Pending invocations in inbox
+- `sys_inbox` - Deprecated legacy inbox, empty since v1.8.0 (queued invocations are in `sys_vqueues`)
 - `sys_promise` - Workflow promises
 - `sys_vqueue_meta` - VQueue metadata (active/paused flags, service, scope, statistics)
 - `sys_vqueue_entry_status` - Per-entry VQueue stage and processing status
