@@ -51,7 +51,9 @@ static PROTECTED_KEYS: LazyLock<HashSet<ByteString>> = LazyLock::new(|| {
 });
 
 fn is_protected(key: &ByteString) -> bool {
-    PROTECTED_KEYS.contains(key) || key.starts_with(keys::PARTITION_PROCESSOR_EPOCH_PREFIX)
+    PROTECTED_KEYS.contains(key)
+        || key.starts_with(keys::PARTITION_PROCESSOR_EPOCH_PREFIX)
+        || key.starts_with(keys::SNAPSHOT_LEASE_PREFIX)
 }
 
 #[derive(Clone, derive_more::Deref)]
@@ -290,5 +292,24 @@ impl FromStr for ETagHeader {
 impl From<ETagHeader> for Version {
     fn from(value: ETagHeader) -> Self {
         value.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use restate_types::identifiers::PartitionId;
+
+    use super::*;
+
+    #[test]
+    fn protects_internal_keys() {
+        for key in [
+            keys::PARTITION_TABLE_KEY.clone(),
+            keys::partition_processor_epoch_key(PartitionId::MIN),
+            keys::snapshot_lease_key(PartitionId::MIN),
+        ] {
+            assert!(is_protected(&key), "{key} must be protected");
+        }
+        assert!(!is_protected(&ByteString::from_static("application_key")));
     }
 }
