@@ -154,3 +154,105 @@ async fn target_claim_matches_the_request_the_deployment_receives() {
         assert_eq!(claims.aud, path, "aud stays relative to the deployment");
     }
 }
+
+#[tokio::test]
+async fn server_headers_override_colliding_additional_headers() {
+    let mut pem = tempfile::NamedTempFile::new().unwrap();
+    pem.write_all(PRIVATE_KEY).unwrap();
+    let mut options = ServiceClientOptions::default();
+    options.request_identity_private_key_pem_file = Some(pem.path().to_path_buf());
+    options.additional_request_headers = Some(
+        std::collections::HashMap::from([
+            (
+                http::HeaderName::from_static("x-restate-cluster-name"),
+                http::HeaderValue::from_static("real-cluster"),
+            ),
+            (
+                http::HeaderName::from_static("x-tenant"),
+                http::HeaderValue::from_static("real-tenant"),
+            ),
+        ])
+        .into(),
+    );
+    let client = ServiceClient::from_options(&options, AssumeRoleCacheMode::Unbounded).unwrap();
+
+    let captured: Arc<Mutex<Option<http::HeaderMap>>> = Arc::default();
+    let captured_for_task = Arc::clone(&captured);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let svc = service_fn(move |req: Request<Incoming>| {
+                *captured_for_task.lock().unwrap() = Some(req.headers().clone());
+                async {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        }
+    });
+
+    let mut headers = hyper::HeaderMap::new();
+    for (k, v) in [
+        ("x-restate-signature-scheme", "forged"),
+        ("x-restate-jwt-v1", "forged"),
+        ("x-restate-cluster-name", "forged-cluster"),
+        ("x-tenant", "forged-tenant"),
+        ("x-custom", "kept"),
+    ] {
+        headers.insert(k, v.parse().unwrap());
+    }
+
+    let uri: hyper::Uri = format!("http://{addr}/").parse().unwrap();
+    let parts = Parts::new(
+        Method::Post,
+        Endpoint::Http(uri, Some(http::Version::HTTP_11), None),
+        hyper::http::uri::PathAndQuery::from_static("/invoke/Greeter/greet"),
+        headers,
+    );
+    let response = client
+        .call(restate_service_client::Request::new(
+            parts,
+            Full::new(Bytes::new()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let received = captured.lock().unwrap().take().unwrap();
+    assert_eq!(
+        received
+            .get_all("x-restate-signature-scheme")
+            .iter()
+            .collect::<Vec<_>>(),
+        [&http::HeaderValue::from_static("v1")]
+    );
+    let jwts = received
+        .get_all("x-restate-jwt-v1")
+        .iter()
+        .collect::<Vec<_>>();
+    assert_eq!(jwts.len(), 1);
+    assert_ne!(jwts[0], "forged");
+    assert_eq!(
+        received
+            .get_all("x-restate-cluster-name")
+            .iter()
+            .collect::<Vec<_>>(),
+        [&http::HeaderValue::from_static("real-cluster")]
+    );
+    assert_eq!(
+        received.get_all("x-tenant").iter().collect::<Vec<_>>(),
+        [&http::HeaderValue::from_static("real-tenant")]
+    );
+    assert_eq!(
+        received.get("x-custom"),
+        Some(&http::HeaderValue::from_static("kept"))
+    );
+}

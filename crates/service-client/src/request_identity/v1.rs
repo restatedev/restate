@@ -172,14 +172,12 @@ impl super::SignRequest for Signer<'_, '_> {
             &self.signing_key.key,
         )?;
 
-        headers.extend([
-            (super::SCHEME_HEADER, Self::SCHEME),
-            (
-                JWT_HEADER,
-                jwt.try_into()
-                    .expect("jsonwebtokens must never have non-ascii characters"),
-            ),
-        ]);
+        headers.insert(super::SCHEME_HEADER, Self::SCHEME);
+        headers.insert(
+            JWT_HEADER,
+            jwt.try_into()
+                .expect("jsonwebtokens must never have non-ascii characters"),
+        );
 
         Ok(headers)
     }
@@ -374,5 +372,35 @@ MCowBQYDK2VwAyEAj5BTvH+WJo0QGHm2hdLOuk6P7szKgTQxmpnnmZe/DcU=
                 path_and_query: "/base/invoke/foo?tenant=a".into(),
             })
         );
+    }
+
+    #[test]
+    fn insert_identity_overwrites_colliding_headers() {
+        let mut pemfile = tempfile::NamedTempFile::new().unwrap();
+        pemfile.write_all(PRIVATE_KEY).unwrap();
+
+        let key = SigningKey::from_pem_file(pemfile.path().to_path_buf(), Duration::from_secs(60))
+            .unwrap();
+        let mut existing = HeaderMap::new();
+        existing.insert("x-restate-signature-scheme", "forged".parse().unwrap());
+        existing.insert("x-restate-jwt-v1", "forged".parse().unwrap());
+
+        let headers = Signer::new("/invoke/foo", None, None, &key)
+            .insert_identity(existing)
+            .unwrap();
+
+        assert_eq!(
+            headers
+                .get_all("x-restate-signature-scheme")
+                .iter()
+                .collect::<Vec<_>>(),
+            [&Signer::SCHEME]
+        );
+        let jwts = headers
+            .get_all("x-restate-jwt-v1")
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(jwts.len(), 1);
+        assert_ne!(jwts[0], "forged");
     }
 }

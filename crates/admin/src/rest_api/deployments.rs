@@ -16,13 +16,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
-use http::{Method, Uri};
+use http::{HeaderName, HeaderValue, Method, Uri};
 use serde::Deserialize;
 
 use restate_admin_rest_model::deployments::*;
 use restate_admin_rest_model::invocations::BATCH_OPERATION_MAX_SIZE;
 use restate_admin_rest_model::version::AdminApiVersion;
 use restate_errors::warn_it;
+use restate_serde_util::SerdeableHeaderHashMap;
 use restate_types::config::Configuration;
 use restate_types::deployment::{HttpDeploymentAddress, LambdaDeploymentAddress};
 use restate_types::identifiers::{DeploymentId, InvalidLambdaARN, ServiceRevision};
@@ -112,6 +113,9 @@ where
             ..
         } => {
             validate_uri(&uri)?;
+            let additional_headers: HashMap<HeaderName, HeaderValue> =
+                additional_headers.unwrap_or_default().into();
+            validate_additional_headers(&additional_headers)?;
             let persisted_auth = if let Some(wire_auth) = auth {
                 validate_gcp_federation_admission(
                     version,
@@ -121,12 +125,10 @@ where
                         .is_gcp_workload_identity_federation_enabled(),
                     &wire_auth,
                 )?;
-                let headers_for_validation: Option<HashMap<http::HeaderName, http::HeaderValue>> =
-                    additional_headers.clone().map(Into::into);
                 let HttpAuth::GoogleIdToken(google_auth) = &wire_auth;
                 validate_http_auth(
                     &uri,
-                    headers_for_validation.as_ref(),
+                    Some(&additional_headers),
                     google_auth.allow_insecure_transport,
                 )?;
                 let persisted = wire_auth
@@ -141,7 +143,7 @@ where
                 deployment_address: HttpDeploymentAddress::new(uri)
                     .with_auth(persisted_auth)
                     .into(),
-                additional_headers: additional_headers.unwrap_or_default().into(),
+                additional_headers,
                 metadata,
                 use_http_11,
                 allow_breaking,
@@ -157,23 +159,28 @@ where
             additional_headers,
             metadata,
             ..
-        } => schema::registry::RegisterDeploymentRequest {
-            deployment_address: LambdaDeploymentAddress::new(
-                arn.parse().map_err(|e: InvalidLambdaARN| {
-                    MetaApiError::InvalidField("arn", e.to_string())
-                })?,
-                assume_role_arn,
-            )
-            .into(),
-            additional_headers: additional_headers.unwrap_or_default().into(),
-            metadata,
-            use_http_11: false,
-            allow_breaking,
-            overwrite,
-            apply_mode,
-            version_id,
-            latest,
-        },
+        } => {
+            let additional_headers: HashMap<HeaderName, HeaderValue> =
+                additional_headers.unwrap_or_default().into();
+            validate_additional_headers(&additional_headers)?;
+            schema::registry::RegisterDeploymentRequest {
+                deployment_address: LambdaDeploymentAddress::new(
+                    arn.parse().map_err(|e: InvalidLambdaARN| {
+                        MetaApiError::InvalidField("arn", e.to_string())
+                    })?,
+                    assume_role_arn,
+                )
+                .into(),
+                additional_headers,
+                metadata,
+                use_http_11: false,
+                allow_breaking,
+                overwrite,
+                apply_mode,
+                version_id,
+                latest,
+            }
+        }
     };
 
     // -- Perform the registration with the schema registry
@@ -463,6 +470,12 @@ where
                 validate_uri(uri)?;
             }
 
+            let additional_headers: Option<HashMap<HeaderName, HeaderValue>> =
+                additional_headers.map(Into::into);
+            if let Some(headers) = &additional_headers {
+                validate_additional_headers(headers)?;
+            }
+
             // Validate the (uri, additional_headers) auth invariant against the post-merge
             // values. PATCH preserves the persisted `auth` unchanged (see
             // schema::registry::update_deployment) -- and `GoogleIdTokenAuth::new` guarantees any
@@ -480,11 +493,9 @@ where
                 ..
             } = &existing_deployment.ty
             {
-                let patch_headers: Option<HashMap<http::HeaderName, http::HeaderValue>> =
-                    additional_headers.clone().map(Into::into);
                 let (effective_uri, effective_headers) = effective_http_patch_inputs(
                     uri.as_ref(),
-                    patch_headers.as_ref(),
+                    additional_headers.as_ref(),
                     existing_uri,
                     &existing_deployment.additional_headers,
                 );
@@ -520,6 +531,12 @@ where
                 return Ok(to_detailed_deployment_response(deployment, services).into());
             }
 
+            let additional_headers: Option<HashMap<HeaderName, HeaderValue>> =
+                additional_headers.map(Into::into);
+            if let Some(headers) = &additional_headers {
+                validate_additional_headers(headers)?;
+            }
+
             (
                 if arn.is_none() && assume_role_arn.is_none() {
                     None
@@ -546,7 +563,7 @@ where
             &deployment,
             schema::registry::UpdateDeploymentRequest {
                 update_deployment_address,
-                additional_headers: additional_headers.map(Into::into),
+                additional_headers,
                 overwrite,
                 apply_mode,
             },
@@ -748,6 +765,66 @@ fn to_detailed_deployment_response(
     }
 }
 
+#[allow(clippy::declare_interior_mutable_const)]
+const RESERVED_ADDITIONAL_HEADERS: [HeaderName; 12] = [
+    header::CONTENT_TYPE,
+    header::ACCEPT,
+    header::ACCEPT_ENCODING,
+    header::CONTENT_ENCODING,
+    HeaderName::from_static("traceparent"),
+    HeaderName::from_static("tracestate"),
+    HeaderName::from_static("x-restate-invocation-id"),
+    HeaderName::from_static("x-restate-service-key"),
+    HeaderName::from_static("x-restate-serdes-protocol"),
+    HeaderName::from_static("x-restate-signature-scheme"),
+    HeaderName::from_static("x-restate-jwt-v1"),
+    HeaderName::from_static("x-restate-cluster-name"),
+];
+
+#[allow(clippy::result_large_err)]
+fn validate_additional_headers(
+    headers: &HashMap<HeaderName, HeaderValue>,
+) -> Result<(), MetaApiError> {
+    if headers.is_empty() {
+        return Ok(());
+    }
+    let config = Configuration::pinned();
+    validate_additional_headers_with_config(
+        headers,
+        config
+            .worker
+            .invoker
+            .service_client
+            .additional_request_headers
+            .as_ref(),
+        &config.admin.deployment_routing_headers,
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_additional_headers_with_config(
+    headers: &HashMap<HeaderName, HeaderValue>,
+    additional_request_headers: Option<&SerdeableHeaderHashMap>,
+    deployment_routing_headers: &[HeaderName],
+) -> Result<(), MetaApiError> {
+    for name in headers.keys() {
+        let reserved = RESERVED_ADDITIONAL_HEADERS.contains(name)
+            || additional_request_headers.is_some_and(|h| h.contains_key(name))
+            || (name.as_str().starts_with("x-restate-")
+                && !deployment_routing_headers.contains(name));
+        if reserved {
+            return Err(MetaApiError::InvalidField(
+                "additional_headers",
+                format!(
+                    "header '{name}' is reserved for Restate server-managed headers and cannot \
+                     be set in additional_headers"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 #[allow(clippy::result_large_err)]
 fn validate_uri(uri: &Uri) -> Result<(), MetaApiError> {
@@ -868,5 +945,67 @@ mod tests {
             validate(BATCH_OPERATION_MAX_SIZE + 1, true),
             Err(BulkDeleteDeploymentsError::BatchTooLargeError(_))
         ));
+    }
+
+    #[test]
+    fn additional_headers_validation_rejects_reserved_headers() {
+        let node_headers = SerdeableHeaderHashMap::from(HashMap::from([(
+            HeaderName::from_static("x-tenant"),
+            HeaderValue::from_static("acme"),
+        )]));
+        let routing_headers = [
+            HeaderName::from_static("x-restate-routing"),
+            HeaderName::from_static("x-restate-cluster-name"),
+        ];
+
+        for name in [
+            "content-type",
+            "accept",
+            "accept-encoding",
+            "content-encoding",
+            "traceparent",
+            "tracestate",
+            "x-restate-invocation-id",
+            "x-restate-service-key",
+            "x-restate-serdes-protocol",
+            "x-restate-signature-scheme",
+            "x-restate-jwt-v1",
+            "x-restate-cluster-name",
+            "x-restate-future-header",
+            "x-tenant",
+        ] {
+            let headers = HashMap::from([(
+                HeaderName::from_static(name),
+                HeaderValue::from_static("forged"),
+            )]);
+            assert!(
+                matches!(
+                    validate_additional_headers_with_config(
+                        &headers,
+                        Some(&node_headers),
+                        &routing_headers,
+                    ),
+                    Err(MetaApiError::InvalidField("additional_headers", _))
+                ),
+                "expected {name} to be rejected"
+            );
+        }
+
+        let allowed = HashMap::from([
+            (
+                HeaderName::from_static("x-restate-routing"),
+                HeaderValue::from_static("canary"),
+            ),
+            (
+                HeaderName::from_static("authorization"),
+                HeaderValue::from_static("Bearer token"),
+            ),
+            (
+                HeaderName::from_static("x-custom"),
+                HeaderValue::from_static("value"),
+            ),
+        ]);
+        validate_additional_headers_with_config(&allowed, Some(&node_headers), &routing_headers)
+            .expect("custom headers and configured routing headers should be allowed");
     }
 }

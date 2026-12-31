@@ -71,6 +71,22 @@ static SUPPORTED_SERVICE_DISCOVERY_PROTOCOL_VERSIONS: LazyLock<HeaderValue> = La
 
 const DISCOVER_PATH: &str = "/discover";
 
+fn build_discovery_headers(
+    additional_headers: &std::collections::HashMap<HeaderName, HeaderValue>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::with_capacity(1 + additional_headers.len());
+    headers.insert(
+        ACCEPT,
+        SUPPORTED_SERVICE_DISCOVERY_PROTOCOL_VERSIONS
+            .deref()
+            .clone(),
+    );
+    for (k, v) in additional_headers {
+        headers.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    headers
+}
+
 fn service_discovery_protocol_to_content_type(
     version: ServiceDiscoveryProtocolVersion,
 ) -> &'static str {
@@ -232,13 +248,7 @@ impl DiscoveryClient for ServiceDiscovery {
 
         let cloned_endpoint = endpoint.clone();
         let build_request = || {
-            let mut headers = HeaderMap::from_iter([(
-                ACCEPT,
-                SUPPORTED_SERVICE_DISCOVERY_PROTOCOL_VERSIONS
-                    .deref()
-                    .clone(),
-            )]);
-            headers.extend(additional_headers.clone());
+            let headers = build_discovery_headers(&additional_headers);
             let path = PathAndQuery::from_static(DISCOVER_PATH);
             Request::new(
                 Parts::new(Method::Get, cloned_endpoint.clone(), path, headers),
@@ -660,6 +670,32 @@ mod tests {
         assert_eq!(
             parse_service_discovery_protocol_version_from_content_type("foobar"),
             None
+        );
+    }
+
+    #[test]
+    fn build_discovery_headers_preserves_accept_header() {
+        use super::{
+            ACCEPT, HeaderName, HeaderValue, SUPPORTED_SERVICE_DISCOVERY_PROTOCOL_VERSIONS,
+            build_discovery_headers,
+        };
+
+        let additional = std::collections::HashMap::from([
+            (ACCEPT, HeaderValue::from_static("application/json")),
+            (
+                HeaderName::from_static("x-custom"),
+                HeaderValue::from_static("value"),
+            ),
+        ]);
+        let headers = build_discovery_headers(&additional);
+
+        assert_eq!(
+            headers.get_all(ACCEPT).iter().collect::<Vec<_>>(),
+            [&*SUPPORTED_SERVICE_DISCOVERY_PROTOCOL_VERSIONS]
+        );
+        assert_eq!(
+            headers.get("x-custom"),
+            Some(&HeaderValue::from_static("value"))
         );
     }
 }
