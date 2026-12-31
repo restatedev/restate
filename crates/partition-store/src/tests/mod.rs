@@ -40,6 +40,7 @@ mod locks_table_test;
 mod outbox_table_test;
 mod promise_table_test;
 mod read_snapshot_test;
+mod schema_table_test;
 mod snapshots_test;
 mod state_table_test;
 mod timer_table_test;
@@ -100,6 +101,7 @@ async fn read_write(multi_db: bool) {
     timer_table_test::run_tests(store.clone()).await;
     vqueue_table_test::run_tests(store.clone()).await;
     locks_table_test::run_tests(store.clone()).await;
+    schema_table_test::run_tests(store.clone()).await;
 
     snapshots_test::run_tests(manager.clone(), store).await;
 }

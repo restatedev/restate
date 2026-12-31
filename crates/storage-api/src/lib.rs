@@ -78,6 +78,7 @@ pub mod outbox_table;
 pub mod promise_table;
 pub mod protobuf_types;
 pub mod scan;
+pub mod schema_table;
 pub mod service_status_table;
 pub mod state_table;
 mod table;
@@ -118,6 +119,8 @@ pub trait Transaction:
     + lock_table::WriteLockTable
     + blob_table::WriteBlobTable
     + blob_table::ReadBlobTable
+    + schema_table::ReadSchemaTable
+    + schema_table::WriteSchemaTable
     + Send
 {
     fn commit(&mut self) -> impl Future<Output = Result<()>> + Send;

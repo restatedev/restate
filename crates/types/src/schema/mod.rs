@@ -27,12 +27,14 @@ pub mod deployment;
 pub mod info;
 pub mod invocation_target;
 pub mod kafka;
+mod key;
 mod metadata;
 pub mod registry;
 pub mod service;
 pub mod subscriptions;
 
-pub use metadata::{Schema, SchemaUnindexed, SchemaUnindexedLite};
+pub use key::SchemaKey;
+pub use metadata::{Schema, SchemaUnindexed, SchemaUnindexedLite, rows};
 
 #[derive(Clone, Copy)]
 pub enum Redaction {

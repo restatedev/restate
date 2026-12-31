@@ -22,6 +22,7 @@ use restate_partition_store::PartitionSeal;
 use restate_partition_store::blob_table::{BlobHeader, BlobKey};
 use restate_partition_store::fsm_table::PartitionStateMachineKey;
 use restate_partition_store::keys::{DecodeTableKey, KeyKind};
+use restate_partition_store::schema_table::DeploymentRef;
 use restate_partition_store::stats::aggregated::{StageCounts, StageStatusCounts};
 use restate_partition_store::stats::{AggregateKeyPrefix, StatKind, StatValueCodec};
 use restate_partition_store::vqueue_table::{EntryStatusKey, InputPayloadKey};
@@ -44,6 +45,9 @@ use restate_storage_api::vqueue_table::metadata::VQueueMeta;
 use restate_storage_api::vqueue_table::{EntryValue, RawStatusHeader};
 use restate_types::SemanticRestateVersion;
 use restate_types::partitions::features::PersistedFeatures;
+use restate_types::schema::rows::{
+    DeploymentJsonSchemasRow, DeploymentRow, SchemaHeadRow, ServiceRow,
+};
 use restate_types::state_mut::StateMutationInput;
 use restate_types::storage::{StorageCodec, StorageCodecKind, StorageDecode};
 use restate_types::vqueues::EntryKind;
@@ -182,8 +186,10 @@ pub fn decode_value(key_kind: KeyKind, key: &[u8], value: &[u8]) -> DecodedValue
         // Preserve nonempty index values as raw data.
         KeyKind::SecondaryIndex => DecodedValue::raw_bytes(value.len()),
 
-        // Key-only tables (VQueue active have empty values)
-        KeyKind::VQueueActive => {
+        // Key-only tables
+        KeyKind::VQueueActive
+        | KeyKind::SchemaEndpointIndex
+        | KeyKind::SchemaServiceRevisionIndex => {
             if value.is_empty() {
                 DecodedValue::empty()
             } else {
@@ -201,6 +207,12 @@ pub fn decode_value(key_kind: KeyKind, key: &[u8], value: &[u8]) -> DecodedValue
         | KeyKind::VQueueSuspendedStage
         | KeyKind::VQueuePausedStage
         | KeyKind::VQueueFinishedStage => decode_bilrost::<EntryValue>(value),
+
+        KeyKind::SchemaHead => decode_bilrost::<SchemaHeadRow>(value),
+        KeyKind::SchemaDeployment => decode_bilrost::<DeploymentRow>(value),
+        KeyKind::SchemaDeploymentJsonSchemas => decode_bilrost::<DeploymentJsonSchemasRow>(value),
+        KeyKind::SchemaService => decode_bilrost::<ServiceRow>(value),
+        KeyKind::SchemaVersionIdIndex => decode_bilrost::<DeploymentRef>(value),
 
         // Protobuf-encoded with StorageCodec
         KeyKind::Deduplication => decode_protobuf::<DedupSequenceNumber>(value),

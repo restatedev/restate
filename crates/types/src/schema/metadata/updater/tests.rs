@@ -3780,6 +3780,7 @@ mod lite {
     use restate_test_util::{assert, assert_eq};
 
     use crate::schema::SchemaUnindexedLite;
+    use crate::schema::rows::DeploymentJsonSchemasRow;
     use crate::storage::StorageCodec;
 
     fn json_schemas(schema: &Schema) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
@@ -3815,6 +3816,24 @@ mod lite {
         .unwrap();
         assert!(json_schemas(&full).0.is_some());
         assert!(json_schemas(&full).1.is_some());
+
+        // The rows of the partition store keep the JSON schemas apart from the deployment.
+        let id = *full.deployments.keys().next().unwrap();
+        let (row, json_schemas_row) = full.deployment_rows(&id).unwrap();
+        assert_eq!(row.id(), id);
+        assert_eq!(
+            row.service_revisions().collect::<Vec<_>>(),
+            vec![(GREETER_SERVICE_NAME, 1)]
+        );
+        let dump = format!("{row:?}");
+        assert!(!dump.contains("Greeting"));
+        assert_eq!(json_schemas_row, {
+            let encoded = bilrost::Message::encode_to_vec(&json_schemas_row);
+            <DeploymentJsonSchemasRow as bilrost::OwnedMessage>::decode(&*encoded).unwrap()
+        });
+        let dump = format!("{json_schemas_row:?}");
+        assert!(dump.contains("Greeting"));
+        assert!(dump.contains(r#"String("string")"#));
 
         let stripped = Schema::from(SchemaUnindexedLite::clone_from_schema(&full));
         assert_eq!(json_schemas(&stripped), (None, None));
