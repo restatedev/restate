@@ -36,6 +36,10 @@ pub(crate) const SNAPSHOT_FAST_FORWARD_FAILED: &str =
     "restate.partition_store.snapshots.fast_forward.failed.total";
 pub(crate) const QUERY_SNAPSHOTS: &str = "restate.query.snapshots";
 pub(crate) const QUERY_SNAPSHOT_MAX_AGE: &str = "restate.query.snapshot_max_age.seconds";
+pub(crate) const SNAPSHOT_UPLOAD_BYTES_DEDUPLICATED: &str =
+    "restate.partition_store.snapshots.upload.bytes.deduplicated.total";
+pub(crate) const SNAPSHOT_FINGERPRINT_FALLBACK: &str =
+    "restate.partition_store.snapshots.fingerprint.fallback.total";
 
 pub(crate) fn describe_metrics() {
     describe_counter!(
@@ -50,6 +54,18 @@ pub(crate) fn describe_metrics() {
         "Number of failed partition snapshot uploads"
     );
 
+    describe_counter!(
+        SNAPSHOT_UPLOAD_BYTES_DEDUPLICATED,
+        Unit::Bytes,
+        "Total bytes deduplicated (not uploaded) for partition snapshots"
+    );
+
+    describe_counter!(
+        SNAPSHOT_FINGERPRINT_FALLBACK,
+        Unit::Count,
+        "SST fingerprints that fell back to hashing the whole file"
+    );
+
     describe_histogram!(
         SNAPSHOT_UPLOAD_DURATION,
         Unit::Seconds,
@@ -59,13 +75,13 @@ pub(crate) fn describe_metrics() {
     describe_histogram!(
         SNAPSHOT_DOWNLOAD_DURATION,
         Unit::Seconds,
-        "Duration of partition snapshot download operations"
+        "Duration of partition snapshot restores: download, import and checksum verification"
     );
 
     describe_counter!(
         SNAPSHOT_DOWNLOAD_FAILED,
         Unit::Count,
-        "Number of failed partition snapshot download operations"
+        "Number of failed partition snapshot restores, in download, import or verification"
     );
 
     describe_gauge!(
