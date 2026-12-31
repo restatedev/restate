@@ -90,6 +90,11 @@ pub enum TaskKind {
     /// An http2 stream handler created by the client-side of the connection.
     #[strum(props(OnError = "log", runtime = "default"))]
     H2ClientStream,
+    /// Connection setup, connection drivers and background tasks of the service client's h2
+    /// connection pool. Runs on the default runtime so pooled connections outlive the runtime
+    /// of the caller that opened them (e.g. a partition processor's).
+    #[strum(props(OnError = "log", runtime = "default"))]
+    H2ConnectionPool,
     HttpIngressRole,
     WorkerRole,
     RoleRunner,
