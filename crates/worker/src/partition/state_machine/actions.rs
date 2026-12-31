@@ -39,7 +39,7 @@ pub enum RpcReply {
     ResumeInvocation(ResumeInvocationResponse),
     PauseInvocation(PauseInvocationResponse),
     RestartAsNewInvocation(RestartAsNewInvocationResponse),
-    ChangeSchema(Result<SchemaChanged, SchemaChangeError>),
+    ChangeSchema(Box<Result<SchemaChanged, SchemaChangeError>>),
 }
 
 #[derive(derive_more::Debug, strum::IntoStaticStr)]

@@ -141,7 +141,9 @@ use crate::metric_definitions::{
     USAGE_LEADER_QUANTIZED_ACTION_COUNT,
 };
 use crate::partition::processor::*;
-use crate::partition::schema_change::{ApplySchemaChangeError, apply_schema_change};
+use crate::partition::schema_change::{
+    ApplySchemaChangeError, apply_schema_change, fill_in_deployment,
+};
 use crate::partition::state_machine::lifecycle::OnCancelCommand;
 use crate::partition::types::InvokerEffectKind;
 
@@ -700,7 +702,7 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     .into_typed::<commands::ChangeSchemaCommand>()
                     .into_inner()?;
 
-                let result = match apply_schema_change(self.storage, &schema, change).await {
+                let mut result = match apply_schema_change(self.storage, &schema, change).await {
                     Ok(changed) => Ok(changed),
                     // Skipping a change that other replicas may know would make them diverge
                     Err(ApplySchemaChangeError::Rejected(SchemaChangeError::Invalid)) => {
@@ -713,10 +715,15 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
                     self.is_leader(),
                     "Processed a change to schema '{schema}': {result:?}"
                 );
-                if let Some(request_id) = request_id {
+                if let Some(request_id) = request_id
+                    && self.is_leader()
+                {
+                    if let Ok(changed) = &mut result {
+                        fill_in_deployment(self.storage, &schema, changed).await?;
+                    }
                     self.action_collector.push(Action::ReplyRpc {
                         request_id,
-                        reply: RpcReply::ChangeSchema(result),
+                        reply: RpcReply::ChangeSchema(Box::new(result)),
                     });
                 }
                 Ok(())

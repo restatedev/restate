@@ -16,8 +16,8 @@ use super::*;
 
 use crate::Version;
 use crate::schema::SchemaKey;
-use crate::schema::change::{SchemaChange, SchemaChangeError, SchemaChanged};
-use crate::schema::rows::{DeploymentRow, ServiceRow};
+use crate::schema::change::{RegisteredAt, SchemaChange, SchemaChangeError, SchemaChanged};
+use crate::schema::rows::{DeploymentRow, ServiceRow, StoredDeployment};
 
 /// Changes a schema, answered once the change is applied.
 #[derive(Debug, Clone, bilrost::Message)]
@@ -34,7 +34,8 @@ pub struct ChangeSchemaRpcRequest {
 }
 bilrost_wire_codec!(ChangeSchemaRpcRequest);
 
-#[derive(Debug, Clone, PartialEq, Eq, bilrost::Oneof, bilrost::Message)]
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, bilrost::Oneof, bilrost::Message)]
 pub enum ChangeSchemaRpcResponse {
     #[bilrost(empty)]
     Unknown,
@@ -63,9 +64,13 @@ pub struct GetSchemaRpcRequest {
     pub header: PartitionProcessorRpcRequestHeader,
     #[bilrost(tag(2))]
     pub schema: SchemaKey,
-    /// Version of the schema that the caller already has.
+    /// Version of the schema that the caller already has. Leave it out if that copy lacks the JSON
+    /// schemas and they are wanted now: the reply to a known version is only `NotModified`.
     #[bilrost(tag(3))]
     pub known_version: Option<Version>,
+    /// Include the JSON schemas of the deployments, which can be large.
+    #[bilrost(tag(4))]
+    pub with_json_schemas: bool,
 }
 bilrost_wire_codec!(GetSchemaRpcRequest);
 
@@ -90,7 +95,7 @@ pub struct LatestSchema {
     pub version: Version,
     /// The deployments that are the latest of at least one service.
     #[bilrost(tag(2), encoding(unpacked))]
-    pub deployments: Vec<DeploymentRow>,
+    pub deployments: Vec<StoredDeployment>,
     /// The services that a deployment serves.
     #[bilrost(tag(3), encoding(unpacked))]
     pub services: Vec<LatestService>,
@@ -112,20 +117,31 @@ pub struct GetDeploymentRpcRequest {
     #[bilrost(tag(2))]
     pub schema: SchemaKey,
     /// [`DeploymentRow::schema_version`] of the deployment as the caller already has it.
+    /// Leave it out if that copy lacks the JSON schemas and they are wanted now: the reply to a
+    /// known version is only `NotModified`.
     #[bilrost(tag(3))]
     pub known_version: Option<Version>,
-    #[bilrost(oneof(4, 5))]
+    #[bilrost(oneof(4-7))]
     pub deployment: Option<DeploymentSelector>,
+    /// Include the JSON schemas of the deployment, which can be large.
+    #[bilrost(tag(8))]
+    pub with_json_schemas: bool,
 }
 bilrost_wire_codec!(GetDeploymentRpcRequest);
 
-#[derive(Debug, Clone, PartialEq, Eq, bilrost::Oneof)]
+#[derive(Debug, Clone, bilrost::Oneof)]
 pub enum DeploymentSelector {
     #[bilrost(tag(4))]
     Id(DeploymentId),
     /// The version id that the user gave the deployment.
     #[bilrost(tag(5))]
     VersionId(String),
+    /// The latest deployment of this service.
+    #[bilrost(tag(6))]
+    LatestOf(String),
+    /// The deployment that registering there again would find.
+    #[bilrost(tag(7))]
+    RegisteredAt(RegisteredAt),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -134,7 +150,7 @@ pub enum GetDeploymentRpcResponse {
     #[bilrost(empty)]
     Unknown,
     #[bilrost(tag(1))]
-    Deployment(DeploymentRow),
+    Deployment(StoredDeployment),
     /// The caller's version of the deployment is the current one.
     #[bilrost(tag(2), message)]
     NotModified,

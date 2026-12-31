@@ -22,10 +22,10 @@ use restate_types::identifiers::DeploymentId;
 use restate_types::invocation::ServiceType;
 use restate_types::schema::SchemaKey;
 use restate_types::schema::change::{
-    DeploymentIds, ModifyService, RegisterDeployment, RoutingHeaders, SchemaChange,
+    DeploymentIds, ModifyService, RegisterDeployment, RegisteredAt, SchemaChange,
     SchemaChangeError, SchemaChangeOutcome, SchemaChanged, UpdateDeployment,
 };
-use restate_types::schema::rows::{DeploymentRow, SchemaHeadRow, ServiceRow};
+use restate_types::schema::rows::{DeploymentRow, SchemaHeadRow, ServiceRow, StoredDeployment};
 use restate_types::{ServiceName, Version};
 
 #[derive(Debug, derive_more::From)]
@@ -61,8 +61,9 @@ pub(super) async fn apply_schema_change<S: ReadSchemaTable + WriteSchemaTable>(
         SchemaChange::ModifyService(modify) => changer.modify_service(modify).await?,
     };
 
-    let schema_version = match outcome {
-        SchemaChangeOutcome::Unchanged | SchemaChangeOutcome::AlreadyRegistered(_) => current,
+    let schema_version = match &outcome {
+        SchemaChangeOutcome::Unknown | SchemaChangeOutcome::Unchanged(_) => current,
+        SchemaChangeOutcome::Deleted(DeploymentIds { ids }) if ids.is_empty() => current,
         SchemaChangeOutcome::Registered(_)
         | SchemaChangeOutcome::Overwritten(_)
         | SchemaChangeOutcome::Changed(_)
@@ -75,7 +76,78 @@ pub(super) async fn apply_schema_change<S: ReadSchemaTable + WriteSchemaTable>(
     Ok(SchemaChanged {
         schema_version,
         outcome,
+        deployment: None,
     })
+}
+
+/// Fills in the deployment that was changed. Read in the same transaction as the change.
+pub(super) async fn fill_in_deployment<S: ReadSchemaTable>(
+    storage: &mut S,
+    schema: &SchemaKey,
+    changed: &mut SchemaChanged,
+) -> Result<(), StorageError> {
+    if let Some(id) = changed.outcome.deployment_id() {
+        changed.deployment = stored_deployment(storage, schema, &id, true).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn stored_deployment<S: ReadSchemaTable>(
+    storage: &mut S,
+    schema: &SchemaKey,
+    id: &DeploymentId,
+    with_json_schemas: bool,
+) -> Result<Option<StoredDeployment>, StorageError> {
+    let Some(deployment) = storage.get_deployment(schema, id).await? else {
+        return Ok(None);
+    };
+    let stored = add_json_schemas(storage, schema, deployment, with_json_schemas).await?;
+    Ok(Some(stored))
+}
+
+/// Reads the JSON schemas of a deployment that was already read, if they are wanted.
+pub(super) async fn add_json_schemas<S: ReadSchemaTable>(
+    storage: &mut S,
+    schema: &SchemaKey,
+    deployment: DeploymentRow,
+    with_json_schemas: bool,
+) -> Result<StoredDeployment, StorageError> {
+    let json_schemas = if with_json_schemas {
+        storage
+            .get_deployment_json_schemas(schema, &deployment.id())
+            .await?
+    } else {
+        None
+    };
+    Ok(StoredDeployment {
+        deployment,
+        json_schemas: json_schemas.unwrap_or_default(),
+    })
+}
+
+/// The deployment that registering there again finds. There can be several, after updates or if
+/// nodes were configured with different routing headers: the newest one, like in
+/// `Schema::deployment_at`.
+pub(super) async fn find_registered<S: ReadSchemaTable>(
+    storage: &mut S,
+    schema: &SchemaKey,
+    at: &RegisteredAt,
+) -> Result<Option<DeploymentRow>, StorageError> {
+    let mut newest: Option<DeploymentRow> = None;
+    for id in storage
+        .find_deployments_by_endpoint(schema, &at.endpoint())
+        .await?
+    {
+        if let Some(candidate) = storage.get_deployment(schema, &id).await?
+            && candidate.is_registered_at(at)
+            && newest.as_ref().is_none_or(|newest| {
+                (newest.created_at(), newest.id()) < (candidate.created_at(), candidate.id())
+            })
+        {
+            newest = Some(candidate);
+        }
+    }
+    Ok(newest)
 }
 
 struct SchemaChanger<'a, S> {
@@ -97,11 +169,11 @@ impl<S: ReadSchemaTable + WriteSchemaTable> SchemaChanger<'_, S> {
             routing_headers,
         }: RegisterDeployment,
     ) -> Result<SchemaChangeOutcome> {
-        deployment
-            .verify()
-            .map_err(|_| SchemaChangeError::Invalid)?;
+        let at = deployment
+            .registered_at(routing_headers)
+            .ok_or(SchemaChangeError::Invalid)?;
 
-        let existing = self.find_registered(&deployment, &routing_headers).await?;
+        let existing = find_registered(self.storage, self.schema, &at).await?;
         if let Some(existing) = &existing {
             if !overwrite {
                 return match deployment.version_id() {
@@ -113,7 +185,7 @@ impl<S: ReadSchemaTable + WriteSchemaTable> SchemaChanger<'_, S> {
                         }
                         .into())
                     }
-                    _ => Ok(SchemaChangeOutcome::AlreadyRegistered(existing.id())),
+                    _ => Ok(SchemaChangeOutcome::Unchanged(existing.id())),
                 };
             }
             deployment.replace_registration(existing);
@@ -201,7 +273,7 @@ impl<S: ReadSchemaTable + WriteSchemaTable> SchemaChanger<'_, S> {
         if !overwrite {
             let mut updated = existing.clone();
             if !updated.update_connection(&deployment) {
-                return Ok(SchemaChangeOutcome::Unchanged);
+                return Ok(SchemaChangeOutcome::Unchanged(id));
             }
             self.put_deployment(Some(&existing), updated)?;
             return Ok(SchemaChangeOutcome::Changed(id));
@@ -262,11 +334,7 @@ impl<S: ReadSchemaTable + WriteSchemaTable> SchemaChanger<'_, S> {
             deleted.push(id);
         }
 
-        Ok(if deleted.is_empty() {
-            SchemaChangeOutcome::Unchanged
-        } else {
-            SchemaChangeOutcome::Deleted(DeploymentIds { ids: deleted })
-        })
+        Ok(SchemaChangeOutcome::Deleted(DeploymentIds { ids: deleted }))
     }
 
     async fn promote(&mut self, id: DeploymentId) -> Result<SchemaChangeOutcome> {
@@ -290,7 +358,7 @@ impl<S: ReadSchemaTable + WriteSchemaTable> SchemaChanger<'_, S> {
         Ok(if changed {
             SchemaChangeOutcome::Changed(id)
         } else {
-            SchemaChangeOutcome::Unchanged
+            SchemaChangeOutcome::Unchanged(id)
         })
     }
 
@@ -309,38 +377,11 @@ impl<S: ReadSchemaTable + WriteSchemaTable> SchemaChanger<'_, S> {
         let existing = self.require_deployment(&id).await?;
         let mut modified = existing.clone();
         if !modified.modify_service(&modify)? {
-            return Ok(SchemaChangeOutcome::Unchanged);
+            return Ok(SchemaChangeOutcome::Unchanged(id));
         }
 
         self.put_deployment(Some(&existing), modified)?;
         Ok(SchemaChangeOutcome::Changed(id))
-    }
-
-    /// The deployment that `deployment` would register again. There can be several, after updates or
-    /// if nodes were configured with different routing headers: the newest one, like in
-    /// `Schema::deployment_at`.
-    async fn find_registered(
-        &mut self,
-        deployment: &DeploymentRow,
-        routing_headers: &RoutingHeaders,
-    ) -> Result<Option<DeploymentRow>> {
-        let endpoint = deployment.endpoint().ok_or(SchemaChangeError::Invalid)?;
-        let mut newest: Option<DeploymentRow> = None;
-        for id in self
-            .storage
-            .find_deployments_by_endpoint(self.schema, &endpoint)
-            .await?
-        {
-            let candidate = self.require_deployment(&id).await?;
-            if candidate.same_registration(deployment, routing_headers)
-                && newest.as_ref().is_none_or(|newest| {
-                    (newest.created_at(), newest.id()) < (candidate.created_at(), candidate.id())
-                })
-            {
-                newest = Some(candidate);
-            }
-        }
-        Ok(newest)
     }
 
     async fn get_deployment(&mut self, id: &DeploymentId) -> Result<Option<DeploymentRow>> {
@@ -437,6 +478,7 @@ mod tests {
     use restate_storage_api::Transaction;
     use restate_types::identifiers::{PartitionId, ServiceRevision};
     use restate_types::partitions::Partition;
+    use restate_types::schema::change::RoutingHeaders;
     use restate_types::schema::registry::ModifyServiceRequest;
     use restate_types::schema::rows::DeploymentJsonSchemasRow;
     use restate_types::sharding::KeyRange;
@@ -523,7 +565,7 @@ mod tests {
         again.deployment = DeploymentRow::mock(id(9), "https://LOCALHOST:9081", None, &[]);
         assert_eq!(
             apply(store, RegisterDeployment(again)).await,
-            Ok((1, AlreadyRegistered(id(1))))
+            Ok((1, Unchanged(id(1))))
         );
 
         // Not the latest until it's promoted
@@ -541,7 +583,7 @@ mod tests {
         assert_eq!(service(store, GREETER).await, (Some(id(2)), 2));
         assert_eq!(
             apply(store, PromoteDeployment(id(2))).await,
-            Ok((3, Unchanged))
+            Ok((3, Unchanged(id(2))))
         );
 
         // Overwriting gives the services a new revision and drops the ones no longer served
@@ -563,7 +605,10 @@ mod tests {
         assert_eq!(service(store, COUNTER).await, (Some(id(1)), 2));
         apply(store, delete(&[id(1)])).await.unwrap();
         assert_eq!(service(store, COUNTER).await, (None, 2));
-        assert_eq!(apply(store, delete(&[id(1)])).await, Ok((6, Unchanged)));
+        assert_eq!(
+            apply(store, delete(&[id(1)])).await,
+            Ok((6, Deleted(DeploymentIds::default())))
+        );
 
         // A service that comes back continues with its revisions
         let mut v4 = register(id(4), 9084, &[COUNTER]);
@@ -608,7 +653,7 @@ mod tests {
         // Without overwrite, only the connection changes
         assert_eq!(
             apply(store, update(id(1), 9081, &[COUNTER], false)).await,
-            Ok((2, Unchanged))
+            Ok((2, Unchanged(id(1))))
         );
         assert_eq!(
             apply(store, update(id(1), 9091, &[COUNTER], false)).await,
@@ -649,7 +694,7 @@ mod tests {
         for public in [None, Some(true)] {
             assert_eq!(
                 apply(store, modify(COUNTER, public)).await,
-                Ok((5, Unchanged))
+                Ok((5, Unchanged(id(2))))
             );
         }
         assert_eq!(

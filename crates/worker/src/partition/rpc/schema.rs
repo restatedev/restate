@@ -15,7 +15,6 @@ use std::collections::BTreeSet;
 use restate_storage_api::Storage;
 use restate_storage_api::fsm_table::ReadFsmTable;
 use restate_storage_api::schema_table::ReadSchemaTable;
-use restate_types::Version;
 use restate_types::identifiers::WithPartitionKey;
 use restate_types::logs::BodyWithKeys;
 use restate_types::net::partition_processor::{
@@ -24,10 +23,14 @@ use restate_types::net::partition_processor::{
     LatestSchema, LatestService, ListDeploymentsRpcRequest, ListDeploymentsRpcResponse,
 };
 use restate_types::schema::SchemaKey;
+use restate_types::{ServiceName, Version};
 use restate_wal_protocol::schema::ChangeSchemaCommand;
 
 use super::*;
-use crate::partition::schema_change::{ApplySchemaChangeError, apply_schema_change};
+use crate::partition::schema_change::{
+    ApplySchemaChangeError, add_json_schemas, apply_schema_change, fill_in_deployment,
+    find_registered, stored_deployment,
+};
 
 type Result<T, E = PartitionProcessorRpcError> = std::result::Result<T, E>;
 
@@ -83,7 +86,14 @@ impl<TSchemas, TStorage: Storage + ReadFsmTable + ReadSchemaTable>
         // Only applying it decides: changes ahead of it in the log aren't applied yet.
         let tried = {
             let mut txn = self.storage.transaction();
-            apply_schema_change(&mut txn, &schema, change.clone()).await
+            let mut tried = apply_schema_change(&mut txn, &schema, change.clone()).await;
+            if dry_run
+                && let Ok(changed) = &mut tried
+                && let Err(err) = fill_in_deployment(&mut txn, &schema, changed).await
+            {
+                tried = Err(err.into());
+            }
+            tried
         };
         match tried {
             Err(ApplySchemaChangeError::Storage(err)) => Decision::Reply(Err(internal(err))),
@@ -121,6 +131,7 @@ async fn get_schema<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable>(
         header: _,
         schema,
         known_version,
+        with_json_schemas,
     }: GetSchemaRpcRequest,
 ) -> Result<GetSchemaRpcResponse> {
     if !context.serves_schema(&schema).await? {
@@ -150,8 +161,7 @@ async fn get_schema<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable>(
     let mut deployments = Vec::with_capacity(latest.len());
     for id in latest {
         deployments.push(
-            storage
-                .get_deployment(&schema, &id)
+            stored_deployment(storage, &schema, &id, with_json_schemas)
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| internal(format!("latest deployment {id} is missing")))?,
@@ -179,6 +189,7 @@ async fn get_deployment<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable>(
         schema,
         known_version,
         deployment,
+        with_json_schemas,
     }: GetDeploymentRpcRequest,
 ) -> Result<GetDeploymentRpcResponse> {
     if !context.serves_schema(&schema).await? {
@@ -191,6 +202,17 @@ async fn get_deployment<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable>(
             .find_deployment_by_version_id(&schema, &version_id)
             .await
             .map_err(internal)?,
+        // No stored service has an empty name, and its key can't be built
+        Some(DeploymentSelector::LatestOf(service_name)) if service_name.is_empty() => None,
+        Some(DeploymentSelector::LatestOf(service_name)) => storage
+            .get_service(&schema, &ServiceName::new(&service_name))
+            .await
+            .map_err(internal)?
+            .and_then(|service| service.latest_deployment),
+        Some(DeploymentSelector::RegisteredAt(at)) => find_registered(storage, &schema, &at)
+            .await
+            .map_err(internal)?
+            .map(|deployment| deployment.id()),
         None => return Err(internal("the request selects no deployment")),
     };
     let deployment = match id {
@@ -200,13 +222,17 @@ async fn get_deployment<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable>(
             .map_err(internal)?,
         None => None,
     };
-    Ok(match deployment {
-        None => GetDeploymentRpcResponse::NotFound,
-        Some(deployment) if known_version == Some(deployment.schema_version) => {
-            GetDeploymentRpcResponse::NotModified
-        }
-        Some(deployment) => GetDeploymentRpcResponse::Deployment(deployment),
-    })
+    let Some(deployment) = deployment else {
+        return Ok(GetDeploymentRpcResponse::NotFound);
+    };
+    // Before reading the JSON schemas, which can be large
+    if known_version == Some(deployment.schema_version) {
+        return Ok(GetDeploymentRpcResponse::NotModified);
+    }
+    add_json_schemas(storage, &schema, deployment, with_json_schemas)
+        .await
+        .map(GetDeploymentRpcResponse::Deployment)
+        .map_err(internal)
 }
 
 impl<TSchemas, TStorage: ReadFsmTable + ReadSchemaTable> RpcHandler<ListDeploymentsRpcRequest>
@@ -248,7 +274,7 @@ mod tests {
     use restate_types::schema::change::{
         RegisterDeployment, RoutingHeaders, SchemaChange, SchemaChangeError, SchemaChangeOutcome,
     };
-    use restate_types::schema::rows::{DeploymentJsonSchemasRow, DeploymentRow};
+    use restate_types::schema::rows::{DeploymentJsonSchemasRow, DeploymentRow, StoredDeployment};
     use restate_types::sharding::KeyRange;
 
     use super::*;
@@ -309,6 +335,7 @@ mod tests {
             header: header(),
             schema: SchemaKey::default(),
             known_version,
+            with_json_schemas: false,
         };
         get_schema(RpcContext::new(true, PartitionId::MIN, &(), store), request)
             .await
@@ -317,14 +344,15 @@ mod tests {
 
     async fn deployment(
         store: &mut PartitionStore,
-        version_id: &str,
+        deployment: DeploymentSelector,
         known_version: Option<Version>,
     ) -> GetDeploymentRpcResponse {
         let request = GetDeploymentRpcRequest {
             header: header(),
             schema: SchemaKey::default(),
             known_version,
-            deployment: Some(DeploymentSelector::VersionId(version_id.to_owned())),
+            deployment: Some(deployment),
+            with_json_schemas: false,
         };
         get_deployment(RpcContext::new(true, PartitionId::MIN, &(), store), request)
             .await
@@ -371,6 +399,8 @@ mod tests {
             changed.outcome,
             SchemaChangeOutcome::Registered(DeploymentId::from_parts(1, 0))
         );
+        let planned = changed.deployment.unwrap().deployment;
+        assert_eq!(planned.service_revision("Greeter"), Some(1));
         assert!(matches!(
             schema(store, Some(Version::INVALID)).await,
             GetSchemaRpcResponse::NotModified
@@ -393,24 +423,50 @@ mod tests {
         assert_eq!(latest.services.len(), 1);
         assert_eq!(latest.services[0].service.highest_revision, 2);
         assert_eq!(latest.deployments.len(), 1);
-        assert_eq!(latest.deployments[0].version_id(), Some("v2"));
+        assert_eq!(latest.deployments[0].deployment.version_id(), Some("v2"));
         assert!(matches!(
             schema(store, Some(latest.version)).await,
             GetSchemaRpcResponse::NotModified
         ));
 
-        let GetDeploymentRpcResponse::Deployment(older) = deployment(store, "v1", None).await
-        else {
-            panic!("expected the deployment");
+        let version_id = |id: &str| DeploymentSelector::VersionId(id.to_owned());
+        let latest_of = |service: &str| DeploymentSelector::LatestOf(service.to_owned());
+        let registered_at = |at: DeploymentRow| {
+            DeploymentSelector::RegisteredAt(at.registered_at(RoutingHeaders::default()).unwrap())
         };
-        assert_eq!(older.id(), DeploymentId::from_parts(1, 0));
-        assert!(matches!(
-            deployment(store, "v1", Some(older.schema_version)).await,
-            GetDeploymentRpcResponse::NotModified
-        ));
-        assert!(matches!(
-            deployment(store, "v3", None).await,
-            GetDeploymentRpcResponse::NotFound
-        ));
+        for (selector, id) in [
+            (version_id("v1"), 1),
+            (registered_at(planned), 1),
+            (latest_of("Greeter"), 2),
+        ] {
+            let GetDeploymentRpcResponse::Deployment(StoredDeployment {
+                deployment: row, ..
+            }) = deployment(store, selector.clone(), None).await
+            else {
+                panic!("expected the deployment");
+            };
+            assert_eq!(row.id(), DeploymentId::from_parts(id, 0));
+            assert!(matches!(
+                deployment(store, selector, Some(row.schema_version)).await,
+                GetDeploymentRpcResponse::NotModified
+            ));
+        }
+        let elsewhere = DeploymentRow::mock(
+            DeploymentId::from_parts(3, 0),
+            "http://localhost:3",
+            None,
+            &[],
+        );
+        for selector in [
+            version_id("v3"),
+            latest_of("Counter"),
+            latest_of(""),
+            registered_at(elsewhere),
+        ] {
+            assert!(matches!(
+                deployment(store, selector, None).await,
+                GetDeploymentRpcResponse::NotFound
+            ));
+        }
     }
 }

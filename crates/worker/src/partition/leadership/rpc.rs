@@ -130,7 +130,7 @@ impl FromRpcReply for PauseInvocationRpcResponse {
 impl FromRpcReply for ChangeSchemaRpcResponse {
     fn from_rpc_reply(reply: RpcReply) -> Option<Self> {
         match reply {
-            RpcReply::ChangeSchema(result) => Some(result.into()),
+            RpcReply::ChangeSchema(result) => Some((*result).into()),
             _ => None,
         }
     }
