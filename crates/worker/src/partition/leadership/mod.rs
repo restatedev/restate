@@ -656,6 +656,12 @@ where
                 feature_changes.push(PartitionFeatureChange::RetireJournalV1);
             }
 
+            if config.common.experimental.is_schema_table_enabled()
+                && !processor.fsm().features().is_schema_table_enabled()
+            {
+                feature_changes.push(PartitionFeatureChange::EnableSchemaTable);
+            }
+
             // Piggyback on the existing or proposed minimum, including a local storage feature
             // such as the index registry. Even with no other changes queued, propose a barrier
             // so every replica enables the riding features at the same log position.
@@ -1547,6 +1553,7 @@ mod tests {
                 vq_lifecycle_refined: true,
                 invocation_status_output_blob: true,
                 journal_v1_retired: true,
+                schema_table: true,
             },
         );
         let (leader_query_tx, _leader_query_rx) = restate_worker_api::channel();

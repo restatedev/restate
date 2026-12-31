@@ -17,7 +17,9 @@ use restate_types::sharding::PartitionKey;
 
 /// Changes a schema stored in the partition store of its home partition.
 ///
-/// Nothing proposes it yet. Versions before v1.8.3 can't decode it.
+/// Only proposed once the partition enabled
+/// [`EnableSchemaTable`](restate_types::partitions::PartitionFeatureChange::EnableSchemaTable):
+/// versions before v1.8.3 can't decode it.
 ///
 /// Since v1.8.3
 #[derive(Debug, Clone, bilrost::Message)]

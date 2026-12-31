@@ -694,27 +694,30 @@ impl<S, P: ProcessorContext> StateMachineApplyContext<'_, S, P> {
             CommandKind::ChangeSchema => {
                 let commands::ChangeSchemaCommand {
                     schema,
-                    // todo: reply once the RPC exists
-                    request_id: _,
+                    request_id,
                     change,
                 } = envelope
                     .into_typed::<commands::ChangeSchemaCommand>()
                     .into_inner()?;
 
-                match apply_schema_change(self.storage, &schema, change).await {
-                    Ok(changed) => debug_if_leader!(
-                        self.is_leader(),
-                        "Applied a change to schema '{schema}': {changed:?}"
-                    ),
+                let result = match apply_schema_change(self.storage, &schema, change).await {
+                    Ok(changed) => Ok(changed),
                     // Skipping a change that other replicas may know would make them diverge
                     Err(ApplySchemaChangeError::Rejected(SchemaChangeError::Invalid)) => {
                         return Err(Error::InvalidSchemaChange);
                     }
-                    Err(ApplySchemaChangeError::Rejected(err)) => debug_if_leader!(
-                        self.is_leader(),
-                        "Rejected a change to schema '{schema}': {err}"
-                    ),
+                    Err(ApplySchemaChangeError::Rejected(err)) => Err(err),
                     Err(ApplySchemaChangeError::Storage(err)) => return Err(err.into()),
+                };
+                debug_if_leader!(
+                    self.is_leader(),
+                    "Processed a change to schema '{schema}': {result:?}"
+                );
+                if let Some(request_id) = request_id {
+                    self.action_collector.push(Action::ReplyRpc {
+                        request_id,
+                        reply: RpcReply::ChangeSchema(result),
+                    });
                 }
                 Ok(())
             }

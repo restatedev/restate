@@ -20,6 +20,7 @@ mod purge_invocation;
 mod purge_journal;
 mod restart_as_new_invocation;
 mod resume_invocation;
+mod schema;
 
 use std::sync::Arc;
 

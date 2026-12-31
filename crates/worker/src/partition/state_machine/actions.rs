@@ -21,6 +21,7 @@ use restate_types::invocation::client::{
 };
 use restate_types::journal_v2::{CommandIndex, NotificationId};
 use restate_types::message::MessageIndex;
+use restate_types::schema::change::{SchemaChangeError, SchemaChanged};
 use restate_util_string::ReString;
 use restate_vqueues::{VQueueEvent, VQueueHandle};
 use restate_wal_protocol::timer::TimerKeyValue;
@@ -38,6 +39,7 @@ pub enum RpcReply {
     ResumeInvocation(ResumeInvocationResponse),
     PauseInvocation(PauseInvocationResponse),
     RestartAsNewInvocation(RestartAsNewInvocationResponse),
+    ChangeSchema(Result<SchemaChanged, SchemaChangeError>),
 }
 
 #[derive(derive_more::Debug, strum::IntoStaticStr)]
@@ -107,6 +109,7 @@ impl RpcReply {
             RpcReply::ResumeInvocation(_) => "ForwardResumeInvocationResponse",
             RpcReply::PauseInvocation(_) => "ForwardPauseInvocationResponse",
             RpcReply::RestartAsNewInvocation(_) => "ForwardRestartAsNewInvocationResponse",
+            RpcReply::ChangeSchema(_) => "ForwardChangeSchemaResponse",
         }
     }
 }

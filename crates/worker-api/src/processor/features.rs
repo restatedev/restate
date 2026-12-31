@@ -93,6 +93,14 @@ pub trait PartitionFeatures {
         self.has_feature(PartitionFeatureChange::EnableVqLifecycleRefined)
     }
 
+    /// Whether the partition serves and changes the schemas whose home it is from its schema
+    /// table.
+    ///
+    /// *Since v1.8.3*
+    fn is_schema_table_enabled(&self) -> bool {
+        self.has_feature(PartitionFeatureChange::EnableSchemaTable)
+    }
+
     /// The newest Restate version the enabled changes require. Changes are enabled only by
     /// version barriers, so every replica of the partition is held to it, unlike the stored
     /// minimum version, which storage features raise on each replica on its own.

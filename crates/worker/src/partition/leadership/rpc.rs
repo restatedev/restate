@@ -12,10 +12,11 @@ use restate_core::network::{ErasedReciprocal, Oneshot, Reciprocal};
 use restate_types::identifiers::{InvocationId, PartitionProcessorRpcRequestId};
 use restate_types::net::partition_processor::{
     AppendInvocationResponseRpcResponse, AppendInvocationRpcResponse, AppendSignalRpcResponse,
-    CancelInvocationRpcResponse, GetInvocationOutputRpcResponse, GetInvocationStatusRpcResponse,
-    KillInvocationRpcResponse, PartitionProcessorRpcError, PartitionProcessorRpcResponse,
-    PartitionProcessorWireRpc, PauseInvocationRpcResponse, PurgeInvocationRpcResponse,
-    RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
+    CancelInvocationRpcResponse, ChangeSchemaRpcResponse, GetDeploymentRpcResponse,
+    GetInvocationOutputRpcResponse, GetInvocationStatusRpcResponse, GetSchemaRpcResponse,
+    KillInvocationRpcResponse, ListDeploymentsRpcResponse, PartitionProcessorRpcError,
+    PartitionProcessorRpcResponse, PartitionProcessorWireRpc, PauseInvocationRpcResponse,
+    PurgeInvocationRpcResponse, RestartAsNewInvocationRpcResponse, ResumeInvocationRpcResponse,
 };
 
 use crate::partition::rpc as partition_rpc;
@@ -45,6 +46,8 @@ impl FromRpcReply for PartitionProcessorRpcResponse {
             RpcReply::RestartAsNewInvocation(response) => {
                 Self::RestartAsNewInvocation(response.into())
             }
+            // Has no legacy request
+            RpcReply::ChangeSchema(_) => return None,
         })
     }
 }
@@ -124,10 +127,22 @@ impl FromRpcReply for PauseInvocationRpcResponse {
     }
 }
 
+impl FromRpcReply for ChangeSchemaRpcResponse {
+    fn from_rpc_reply(reply: RpcReply) -> Option<Self> {
+        match reply {
+            RpcReply::ChangeSchema(result) => Some(result.into()),
+            _ => None,
+        }
+    }
+}
+
 // Answered immediately or on commit, so they never receive a reply.
 impl FromRpcReply for GetInvocationStatusRpcResponse {}
 impl FromRpcReply for AppendInvocationResponseRpcResponse {}
 impl FromRpcReply for AppendSignalRpcResponse {}
+impl FromRpcReply for GetSchemaRpcResponse {}
+impl FromRpcReply for GetDeploymentRpcResponse {}
+impl FromRpcReply for ListDeploymentsRpcResponse {}
 
 /// Reply port of an rpc waiting for the state machine to apply its command.
 ///

@@ -19,7 +19,8 @@ use crate::storage::{
 };
 use crate::{
     RESTATE_VERSION_1_6_0, RESTATE_VERSION_1_7_0, RESTATE_VERSION_1_7_5, RESTATE_VERSION_1_7_8,
-    RESTATE_VERSION_1_8_0, RESTATE_VERSION_1_8_1, RESTATE_VERSION_1_8_2, SemanticRestateVersion,
+    RESTATE_VERSION_1_8_0, RESTATE_VERSION_1_8_1, RESTATE_VERSION_1_8_2, RESTATE_VERSION_1_8_3,
+    SemanticRestateVersion,
 };
 
 /// A change to the set of state-machine features enabled on a partition.
@@ -111,6 +112,12 @@ pub enum PartitionFeatureChange {
     ///
     /// *Since v1.8.2*
     RetireJournalV1 = 11,
+    /// Serve and change the schemas whose home is this partition from its schema table. Before,
+    /// no replica may be sent a `ChangeSchema` command.
+    /// Proposed by the leader when `experimental-enable-schema-table` is set.
+    ///
+    /// *Since v1.8.3*
+    EnableSchemaTable = 12,
 }
 
 /// The partition features this server requires. Each one retires logic this server no longer
@@ -147,6 +154,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => &RESTATE_VERSION_1_8_2,
             Self::EnableInvocationStatusOutputBlob => &RESTATE_VERSION_1_8_2,
             Self::RetireJournalV1 => &RESTATE_VERSION_1_8_2,
+            Self::EnableSchemaTable => &RESTATE_VERSION_1_8_3,
         }
     }
 
@@ -168,7 +176,8 @@ impl PartitionFeatureChange {
             | Self::EnableVqueuesSkipCompleted
             | Self::EnableInconsistentStateMutationCleanup
             | Self::EnableInvocationStatusOutputBlob
-            | Self::RetireJournalV1 => false,
+            | Self::RetireJournalV1
+            | Self::EnableSchemaTable => false,
         }
     }
 
@@ -192,6 +201,7 @@ impl PartitionFeatureChange {
             Self::EnableVqLifecycleRefined => "vq_lifecycle_refined",
             Self::EnableInvocationStatusOutputBlob => "invocation_status_output_blob",
             Self::RetireJournalV1 => "journal_v1_retired",
+            Self::EnableSchemaTable => "schema_table",
         }
     }
 
@@ -235,6 +245,7 @@ impl PartitionFeatureChange {
                 !std::mem::replace(&mut features.invocation_status_output_blob, true)
             }
             Self::RetireJournalV1 => !std::mem::replace(&mut features.journal_v1_retired, true),
+            Self::EnableSchemaTable => !std::mem::replace(&mut features.schema_table, true),
         }
     }
 }
@@ -331,6 +342,11 @@ pub struct PersistedFeatures {
     /// *Since v1.8.2*
     #[bilrost(tag(11))]
     pub journal_v1_retired: bool,
+    /// The partition serves and changes the schemas whose home it is from its schema table.
+    ///
+    /// *Since v1.8.3*
+    #[bilrost(tag(12))]
+    pub schema_table: bool,
 }
 
 impl PersistedFeatures {
@@ -357,6 +373,7 @@ impl PersistedFeatures {
                 self.invocation_status_output_blob
             }
             PartitionFeatureChange::RetireJournalV1 => self.journal_v1_retired,
+            PartitionFeatureChange::EnableSchemaTable => self.schema_table,
         }
     }
 

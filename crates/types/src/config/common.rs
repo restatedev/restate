@@ -1267,6 +1267,19 @@ experimental! {
     /// Since v1.8.2
     retire_journal_v1,
 
+    /// # Store deployments and services in the partition store
+    ///
+    /// Under development: nothing reads or registers deployments there yet, so enabling this has
+    /// no benefit. A partition turns it on when it next elects a leader with this option enabled.
+    ///
+    /// Only enable once all nodes run v1.8.3 or newer. Once a partition has enabled it, it stays
+    /// enabled even if this option is removed.
+    ///
+    /// Once enabled, you **cannot** roll back to a Restate-server version older than v1.8.3.
+    ///
+    /// Since v1.8.3
+    schema_table,
+
     /// # Evenly spaced partition-key buckets for unscoped services
     ///
     /// When enabled while the cluster is provisioned, idempotent invocations of unscoped
