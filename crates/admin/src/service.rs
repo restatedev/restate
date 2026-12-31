@@ -37,7 +37,10 @@ use restate_types::live::LiveLoad;
 use restate_types::net::address::AdminPort;
 use restate_types::net::listener::Listeners;
 use restate_types::partitions::state::PartitionReplicaSetStates;
-use restate_types::schema::registry::{MetadataDeployments, MetadataKafka, SchemaRegistry};
+use restate_types::schema::SchemaKey;
+use restate_types::schema::registry::{
+    DeploymentStore, HomePartitionDeployments, MetadataDeployments, MetadataKafka, SchemaRegistry,
+};
 use restate_util_time::DurationExt;
 use restate_wal_protocol::v2::{Envelope, Raw};
 
@@ -83,12 +86,24 @@ where
 
         let metadata_client = metadata_writer.raw_metadata_store_client().clone();
         let metadata_service = MetadataService(metadata_writer);
+        let deployments: Arc<dyn DeploymentStore> = if Configuration::pinned()
+            .common
+            .experimental
+            .is_schema_table_enabled()
+        {
+            Arc::new(HomePartitionDeployments::new(
+                invocation_client.clone(),
+                SchemaKey::default(),
+            ))
+        } else {
+            Arc::new(MetadataDeployments(metadata_service.clone()))
+        };
         Self {
             listeners,
             ingestion_client,
             schema_registry: SchemaRegistry::new(
-                Arc::new(MetadataKafka(metadata_service.clone())),
-                Arc::new(MetadataDeployments(metadata_service)),
+                Arc::new(MetadataKafka(metadata_service)),
+                deployments,
                 service_discovery,
                 TelemetryClient(telemetry_http_client),
             ),

@@ -16,7 +16,9 @@ use http::Uri;
 use crate::identifiers::SubscriptionId;
 use crate::schema::Redaction;
 use crate::schema::kafka::{KafkaCluster, KafkaClusterName, KafkaClusterResolver};
-use crate::schema::metadata::updater::{AllowOrphanSubscriptions, SchemaError, SchemaUpdater};
+use crate::schema::metadata::updater::{
+    AllowOrphanSubscriptions, SchemaError, SchemaUpdater, SinkHandler,
+};
 use crate::schema::registry::{MetadataService, SchemaRegistryError};
 use crate::schema::subscriptions::{ListSubscriptionFilter, Subscription, SubscriptionResolver};
 
@@ -27,12 +29,16 @@ type Result<T> = std::result::Result<T, SchemaRegistryError>;
 /// Secrets in what it returns are redacted.
 #[async_trait]
 pub trait KafkaStore: Send + Sync {
+    /// `sink_handler` is what [`DeploymentStore::find_sink_handler`] returns for the `sink`.
+    ///
+    /// [`DeploymentStore::find_sink_handler`]: crate::schema::registry::DeploymentStore::find_sink_handler
     async fn create_subscription(
         &self,
         id: Option<SubscriptionId>,
         source: Uri,
         sink: Uri,
         options: Option<HashMap<String, String>>,
+        sink_handler: SinkHandler,
     ) -> Result<Subscription>;
 
     async fn delete_subscription(&self, subscription_id: SubscriptionId) -> Result<()>;
@@ -81,12 +87,19 @@ impl<M: MetadataService + Send + Sync> KafkaStore for MetadataKafka<M> {
         source: Uri,
         sink: Uri,
         options: Option<HashMap<String, String>>,
+        sink_handler: SinkHandler,
     ) -> Result<Subscription> {
         let (subscription_id, schema) = self
             .0
             .update(|schema| {
                 SchemaUpdater::update_and_return(schema, |updater| {
-                    updater.add_subscription(id, source.clone(), sink.clone(), options.clone())
+                    updater.add_subscription(
+                        id,
+                        source.clone(),
+                        sink.clone(),
+                        options.clone(),
+                        sink_handler,
+                    )
                 })
                 .map_err(Into::into)
             })

@@ -38,7 +38,7 @@ pub struct DeploymentRow {
     #[bilrost(tag(1))]
     pub schema_version: Version,
     #[bilrost(tag(2))]
-    deployment: DeploymentLite,
+    pub(super) deployment: DeploymentLite,
 }
 
 impl DeploymentRow {

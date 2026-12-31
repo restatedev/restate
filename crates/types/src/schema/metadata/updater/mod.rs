@@ -229,6 +229,12 @@ pub(in crate::schema) enum DeploymentError {
     )]
     #[code(restate_errors::META0016)]
     DifferentSupportedProtocolVersions(RangeInclusive<i32>, RangeInclusive<i32>),
+    /// Like [`Self::DifferentSupportedProtocolVersions`], from the schema's home partition.
+    #[error(
+        "an update deployment operation must provide an endpoint with the same supported protocol versions as deployment {0}"
+    )]
+    #[code(restate_errors::META0016)]
+    DifferentProtocolVersionsThan(DeploymentId),
     #[error(
         "invalid deployment version id '{0}': it must be 1 to {max} ASCII letters, digits, '.', '_' or '-', with at least one letter or digit, and must not start with '{prefix}'",
         max = MAX_DEPLOYMENT_VERSION_ID_LEN,
@@ -298,6 +304,15 @@ pub struct AddDeploymentRequest {
     pub(in crate::schema) version_id: Option<String>,
     /// Whether the new deployment becomes the latest for the services it serves.
     pub(in crate::schema) latest: bool,
+}
+
+/// Where to find the handler that a new subscription invokes.
+#[derive(Debug, Clone, Copy)]
+pub enum SinkHandler {
+    /// Among the deployments of the schema that the subscription is added to.
+    InThisSchema,
+    /// The deployments are stored elsewhere, which has this handler or none.
+    Elsewhere(Option<InvocationTargetType>),
 }
 
 /// Outcome of removing deployments.
@@ -1088,6 +1103,7 @@ impl SchemaUpdater {
         source: Uri,
         sink: Uri,
         metadata: Option<HashMap<String, String>>,
+        sink_handler: SinkHandler,
     ) -> Result<SubscriptionId, SchemaError> {
         let id = id.unwrap_or_default();
 
@@ -1133,28 +1149,21 @@ impl SchemaUpdater {
                     .as_str();
                 let handler_name = &sink.path()[1..];
 
-                // Retrieve service and handler in the schema registry
-                let service_schemas = self
-                    .schema
-                    .active_service_revisions
-                    .get(service_name)
-                    .ok_or_else(|| {
-                        SchemaError::Subscription(SubscriptionError::SinkServiceNotFound(
-                            sink.clone(),
-                        ))
-                    })?;
-                let handler_schemas = service_schemas
-                    .service_revision
-                    .handlers
-                    .get(handler_name)
-                    .ok_or_else(|| {
-                        SchemaError::Subscription(SubscriptionError::SinkServiceNotFound(
-                            sink.clone(),
-                        ))
-                    })?;
+                let target_ty = match sink_handler {
+                    SinkHandler::InThisSchema => self
+                        .schema
+                        .active_service_revisions
+                        .get(service_name)
+                        .and_then(|service| service.service_revision.handlers.get(handler_name))
+                        .map(|handler| handler.target_ty),
+                    SinkHandler::Elsewhere(target_ty) => target_ty,
+                }
+                .ok_or_else(|| {
+                    SchemaError::Subscription(SubscriptionError::SinkServiceNotFound(sink.clone()))
+                })?;
 
                 Sink {
-                    event_invocation_target_template: match handler_schemas.target_ty {
+                    event_invocation_target_template: match target_ty {
                         InvocationTargetType::Service => EventInvocationTargetTemplate::Service {
                             name: service_name.to_owned(),
                             handler: handler_name.to_owned(),

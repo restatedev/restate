@@ -3098,6 +3098,7 @@ mod kafka_cluster {
                         .parse()
                         .unwrap(),
                     None,
+                    SinkHandler::InThisSchema,
                 )
                 .unwrap();
 
@@ -3137,6 +3138,7 @@ mod kafka_cluster {
                         .parse()
                         .unwrap(),
                     None,
+                    SinkHandler::InThisSchema,
                 )
                 .unwrap();
 
@@ -3358,6 +3360,7 @@ mod kafka_cluster {
                     .parse()
                     .unwrap(),
                 None,
+                SinkHandler::InThisSchema,
             )
         })
         .unwrap();
@@ -3391,6 +3394,7 @@ mod kafka_cluster {
                     .parse()
                     .unwrap(),
                 None,
+                SinkHandler::InThisSchema,
             )
         };
 
@@ -3432,6 +3436,7 @@ mod kafka_cluster {
                 .parse()
                 .unwrap(),
             None,
+            SinkHandler::InThisSchema,
         );
 
         assert_that!(
@@ -3465,6 +3470,7 @@ mod kafka_cluster {
                     .parse()
                     .unwrap(),
                 None,
+                SinkHandler::InThisSchema,
             )
         })
         .unwrap();
@@ -3510,6 +3516,7 @@ mod kafka_cluster {
                     .parse()
                     .unwrap(),
                 Some(metadata),
+                SinkHandler::InThisSchema,
             )
         })
         .unwrap();
@@ -3638,6 +3645,7 @@ mod kafka_cluster {
                     .parse()
                     .unwrap(),
                 None,
+                SinkHandler::InThisSchema,
             )
         })
         .unwrap();

@@ -15,7 +15,10 @@
 //! rows: ids, timestamps and configuration values are chosen before it's proposed.
 
 use super::rows::{DeploymentEndpoint, DeploymentJsonSchemasRow, DeploymentRow, StoredDeployment};
-use super::updater::ModifyServiceRequest;
+use super::updater::{
+    AddDeploymentRequest, AllowBreakingChanges, ModifyServiceRequest, Overwrite, SchemaError,
+    SchemaUpdater, UpdateDeploymentRequest,
+};
 use super::*;
 
 /// A change to one schema. Applied as a whole or not at all.
@@ -61,6 +64,39 @@ pub struct RegisterDeployment {
     pub routing_headers: RoutingHeaders,
 }
 
+impl RegisterDeployment {
+    /// Validates what doesn't depend on the deployments that are already registered.
+    pub(in crate::schema) fn new(
+        request: AddDeploymentRequest,
+        routing_headers: RoutingHeaders,
+    ) -> Result<Self, SchemaError> {
+        let overwrite = request.overwrite == Overwrite::Yes;
+        let allow_breaking_changes = request.allow_breaking_changes == AllowBreakingChanges::Yes;
+        let latest = request.latest;
+        let (deployment, json_schemas) = discovered_rows(request)?;
+        Ok(Self {
+            deployment,
+            json_schemas,
+            overwrite,
+            allow_breaking_changes,
+            latest,
+            routing_headers,
+        })
+    }
+}
+
+/// The rows of a newly discovered deployment, with a new id.
+fn discovered_rows(
+    request: AddDeploymentRequest,
+) -> Result<(DeploymentRow, DeploymentJsonSchemasRow), SchemaError> {
+    let ((_, id), schema) = SchemaUpdater::update_and_return(Schema::default(), |updater| {
+        updater.add_deployment(request)
+    })?;
+    Ok(schema
+        .deployment_rows(&id)
+        .expect("deployment was just added"))
+}
+
 #[derive(Debug, Clone, bilrost::Message)]
 pub struct UpdateDeployment {
     /// The rediscovered deployment, with the id of the one to update. Id, creation time, metadata
@@ -73,6 +109,41 @@ pub struct UpdateDeployment {
     /// change.
     #[bilrost(tag(3))]
     pub overwrite: bool,
+}
+
+impl UpdateDeployment {
+    /// Validates what doesn't depend on the deployment that is updated.
+    pub(in crate::schema) fn new(
+        UpdateDeploymentRequest {
+            deployment_id,
+            deployment_address,
+            additional_headers,
+            mut discovery_response,
+            overwrite,
+        }: UpdateDeploymentRequest,
+    ) -> Result<Self, SchemaError> {
+        let overwrite = overwrite == Overwrite::Yes;
+        if !overwrite {
+            // Not updated, so they don't need to be valid either
+            discovery_response.services.clear();
+        }
+        let (mut deployment, json_schemas) = discovered_rows(AddDeploymentRequest {
+            deployment_address,
+            additional_headers,
+            metadata: Default::default(),
+            discovery_response,
+            allow_breaking_changes: AllowBreakingChanges::Yes,
+            overwrite: Overwrite::No,
+            version_id: None,
+            latest: false,
+        })?;
+        deployment.deployment.id = deployment_id;
+        Ok(Self {
+            deployment,
+            json_schemas,
+            overwrite,
+        })
+    }
 }
 
 #[derive(Debug, Clone, bilrost::Message)]
