@@ -102,6 +102,11 @@ skip = [
     { name = "untrusted" },
 ]
 
+# Without the recursion limit, a small message with deeply nested groups overflows the stack.
+[[bans.features]]
+crate = "prost"
+deny = ["no-recursion-limit"]
+
 [sources]
 unknown-registry = "deny"
 # Lint level for what to happen when a crate from a git repository that is not

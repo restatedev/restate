@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod command;
 pub mod encoding;
+pub mod future_message;
 pub mod lite;
 pub mod notification;
 pub mod raw;
@@ -40,6 +41,7 @@ mod types;
 
 pub use command::*;
 pub use encoding::*;
+pub use future_message::*;
 pub use notification::*;
 pub use types::*;
 pub use unresolved_future::*;

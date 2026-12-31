@@ -22,6 +22,15 @@ fn main() -> std::io::Result<()> {
             ".dev.restate.service.protocol",
             "::restate_types::service_protocol",
         )
+        // Decoded iteratively, instead of recursively as the generated code would do
+        .extern_path(
+            ".dev.restate.storage.domain.v1.Future",
+            "::restate_types::journal_v2::FutureMessage",
+        )
+        .extern_path(
+            ".dev.restate.storage.domain.v1.CombinatorType",
+            "::restate_types::journal_v2::CombinatorType",
+        )
         .compile_protos(
             &["proto/dev/restate/storage/v1/domain.proto"],
             &["proto", "../../service-protocol"],

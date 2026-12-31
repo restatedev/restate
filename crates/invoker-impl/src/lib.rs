@@ -233,7 +233,7 @@ where
                 self.action_token_bucket.clone(),
                 limit_key,
                 idempotency_key,
-                opts.max_awaited_future_depth,
+                opts.max_awaited_future_depth(),
                 self.max_protocol_version,
             )
             .run(storage_reader, budget),

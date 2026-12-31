@@ -185,6 +185,8 @@ enum CombinatorType {
 //       }
 //     ]
 //   }
+//
+// The Rust type is hand-written, see restate_types::journal_v2::FutureMessage. Update it when changing this message.
 message Future {
   repeated uint32 waiting_completions = 1;
   repeated uint32 waiting_signals = 2;

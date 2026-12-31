@@ -225,9 +225,7 @@ jemalloc_pprof = { version = "0.9", default-features = false, features = ["flame
 libc = { version = "0.2", default-features = false, features = ["use_std"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 nix = { version = "0.31", features = ["fs", "ioctl", "poll", "signal", "term"] }
-num = { version = "0.4" }
 pprof_util = { version = "0.8", default-features = false, features = ["flamegraph"] }
-prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.7", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
@@ -238,7 +236,6 @@ tower = { version = "0.5", default-features = false, features = ["retry", "timeo
 cc = { version = "1", default-features = false, features = ["parallel"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", default-features = false, features = ["use_std"] }
-prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
 
 [target.aarch64-apple-darwin.dependencies]
@@ -250,9 +247,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc
 jemalloc_pprof = { version = "0.9", default-features = false, features = ["flamegraph", "symbolize"] }
 libc = { version = "0.2", default-features = false, features = ["use_std"] }
 nix = { version = "0.31", features = ["fs", "ioctl", "poll", "signal", "term"] }
-num = { version = "0.4" }
 pprof_util = { version = "0.8", default-features = false, features = ["flamegraph"] }
-prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
 security-framework-sys = { version = "2" }
 tikv-jemalloc-ctl = { version = "0.7", features = ["stats", "use_std"] }
@@ -265,7 +260,6 @@ cc = { version = "1", default-features = false, features = ["parallel"] }
 errno = { version = "0.3" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 libc = { version = "0.2", default-features = false, features = ["use_std"] }
-prost = { version = "0.14", default-features = false, features = ["no-recursion-limit"] }
 rustix = { version = "1", features = ["fs", "stdio", "termios"] }
 
 ### END HAKARI SECTION

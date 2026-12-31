@@ -106,9 +106,7 @@ pub mod v1 {
         };
         use restate_types::journal::enriched::AwakeableEnrichmentResult;
         use restate_types::journal_v2::raw::RawNotificationResultVariant;
-        use restate_types::journal_v2::{
-            CombinatorType, EntryMetadata, NotificationId, SignalId, UnresolvedFuture,
-        };
+        use restate_types::journal_v2::{CombinatorType, EntryMetadata, FutureMessage};
         use restate_types::logs::Lsn;
         use restate_types::service_protocol::ServiceProtocolVersion;
         use restate_types::time::MillisSinceEpoch;
@@ -157,8 +155,8 @@ pub mod v1 {
         };
         use crate::protobuf_types::v1::source::IngestionSource;
         use crate::protobuf_types::v1::{
-            Future, NotificationEntryIndex, NotificationResultVariant,
-            response_result::ResponseFailure, response_result::ResponseSuccess,
+            NotificationEntryIndex, NotificationResultVariant, response_result::ResponseFailure,
+            response_result::ResponseSuccess,
         };
 
         impl TryFrom<VirtualObjectStatus> for crate::service_status_table::VirtualObjectStatus {
@@ -624,7 +622,7 @@ pub mod v1 {
                         ))
                     }
                     invocation_status_v2::Status::Suspended => {
-                        let awaiting_on = Future {
+                        let awaiting_on = FutureMessage {
                             waiting_completions: waiting_for_completions,
                             waiting_signals: waiting_for_signal_indexes,
                             waiting_named_signals: waiting_for_signal_names,
@@ -818,7 +816,7 @@ pub mod v1 {
                         waiting_for_signal_indexes: vec![],
                         waiting_for_signal_names: vec![],
                         nested_futures: vec![],
-                        combinator_type: super::CombinatorType::Unknown.into(),
+                        combinator_type: CombinatorType::Unknown.into(),
                         output: None,
                         random_seed,
                         creation_seq: creation_seq.map(Seq::as_u64),
@@ -906,7 +904,7 @@ pub mod v1 {
                             waiting_for_signal_indexes: vec![],
                             waiting_for_signal_names: vec![],
                             nested_futures: vec![],
-                            combinator_type: super::CombinatorType::Unknown.into(),
+                            combinator_type: CombinatorType::Unknown.into(),
                             output: None,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
@@ -982,7 +980,7 @@ pub mod v1 {
                         waiting_for_signal_indexes: vec![],
                         waiting_for_signal_names: vec![],
                         nested_futures: vec![],
-                        combinator_type: super::CombinatorType::Unknown.into(),
+                        combinator_type: CombinatorType::Unknown.into(),
                         output: None,
                         random_seed,
                         creation_seq: creation_seq.map(Seq::as_u64),
@@ -1070,7 +1068,7 @@ pub mod v1 {
                             waiting_for_signal_indexes: vec![],
                             waiting_for_signal_names: vec![],
                             nested_futures: vec![],
-                            combinator_type: super::CombinatorType::Unknown.into(),
+                            combinator_type: CombinatorType::Unknown.into(),
                             output: None,
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
@@ -1151,7 +1149,7 @@ pub mod v1 {
                             waiting_for_signal_indexes: vec![],
                             waiting_for_signal_names: vec![],
                             nested_futures: vec![],
-                            combinator_type: super::CombinatorType::Unknown.into(),
+                            combinator_type: CombinatorType::Unknown.into(),
                             output: None,
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
@@ -1256,7 +1254,7 @@ pub mod v1 {
                             waiting_for_signal_indexes,
                             waiting_for_signal_names,
                             nested_futures: nested_futures.into_iter().map(Into::into).collect(),
-                            combinator_type: super::CombinatorType::from(combinator_type).into(),
+                            combinator_type: combinator_type.into(),
                             output: None,
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
@@ -1338,7 +1336,7 @@ pub mod v1 {
                             waiting_for_signal_indexes: vec![],
                             waiting_for_signal_names: vec![],
                             nested_futures: vec![],
-                            combinator_type: super::CombinatorType::Unknown.into(),
+                            combinator_type: CombinatorType::Unknown.into(),
                             output: None,
                             hotfix_apply_cancellation_after_deployment_is_pinned,
                             random_seed,
@@ -1417,7 +1415,7 @@ pub mod v1 {
                             waiting_for_signal_indexes: vec![],
                             waiting_for_signal_names: vec![],
                             nested_futures: vec![],
-                            combinator_type: super::CombinatorType::Unknown.into(),
+                            combinator_type: CombinatorType::Unknown.into(),
                             output: Some(response_result.into_output()),
                             random_seed,
                             creation_seq: creation_seq.map(Seq::as_u64),
@@ -4363,97 +4361,6 @@ pub mod v1 {
             }
         }
 
-        impl From<CombinatorType> for super::CombinatorType {
-            fn from(value: CombinatorType) -> Self {
-                match value {
-                    CombinatorType::Unknown => Self::Unknown,
-                    CombinatorType::FirstCompleted => Self::FirstCompleted,
-                    CombinatorType::AllCompleted => Self::AllCompleted,
-                    CombinatorType::FirstSucceededOrAllFailed => Self::FirstSucceededOrAllFailed,
-                    CombinatorType::AllSucceededOrFirstFailed => Self::AllSucceededOrFirstFailed,
-                }
-            }
-        }
-
-        impl From<super::CombinatorType> for CombinatorType {
-            fn from(value: super::CombinatorType) -> Self {
-                match value {
-                    super::CombinatorType::Unknown => Self::Unknown,
-                    super::CombinatorType::FirstCompleted => Self::FirstCompleted,
-                    super::CombinatorType::AllCompleted => Self::AllCompleted,
-                    super::CombinatorType::FirstSucceededOrAllFailed => {
-                        Self::FirstSucceededOrAllFailed
-                    }
-                    super::CombinatorType::AllSucceededOrFirstFailed => {
-                        Self::AllSucceededOrFirstFailed
-                    }
-                }
-            }
-        }
-
-        impl From<UnresolvedFuture> for super::Future {
-            fn from(value: UnresolvedFuture) -> Self {
-                let (combinator, notifications, nested) = value.split();
-
-                let mut f = Self {
-                    combinator_type: super::CombinatorType::from(combinator).into(),
-                    nested_futures: nested.into_iter().map(Into::into).collect(),
-                    ..Default::default()
-                };
-
-                for notif in notifications {
-                    match notif {
-                        NotificationId::CompletionId(v) => f.waiting_completions.push(v),
-                        NotificationId::SignalIndex(v) => f.waiting_signals.push(v),
-                        NotificationId::SignalName(v) => f.waiting_named_signals.push(v.into()),
-                    }
-                }
-
-                f
-            }
-        }
-
-        impl TryFrom<super::Future> for UnresolvedFuture {
-            type Error = ConversionError;
-            fn try_from(value: super::Future) -> Result<Self, Self::Error> {
-                let super::Future {
-                    combinator_type,
-                    nested_futures,
-                    waiting_completions,
-                    waiting_named_signals,
-                    waiting_signals,
-                } = value;
-
-                let combinator: CombinatorType = super::CombinatorType::try_from(combinator_type)
-                    .map_err(|v| ConversionError::unexpected_enum_variant("combinator_type", v.0))?
-                    .into();
-
-                let notifications = waiting_completions
-                    .into_iter()
-                    .map(NotificationId::for_completion)
-                    .chain(
-                        waiting_signals
-                            .into_iter()
-                            .map(SignalId::for_index)
-                            .map(NotificationId::for_signal),
-                    )
-                    .chain(
-                        waiting_named_signals
-                            .into_iter()
-                            .map(|s| SignalId::for_name(s.into()))
-                            .map(NotificationId::for_signal),
-                    );
-
-                let mut builder = UnresolvedFuture::builder(combinator).futures(notifications);
-
-                for fut in nested_futures {
-                    builder = builder.future(UnresolvedFuture::try_from(fut)?);
-                }
-
-                builder.build().map_err(ConversionError::invalid_data)
-            }
-        }
-
         fn restate_version_from_pb(restate_version: String) -> restate_types::RestateVersion {
             if restate_version.is_empty() {
                 restate_types::RestateVersion::unknown()
@@ -4468,7 +4375,7 @@ pub mod v1 {
 
         use bytes::Bytes;
         use prost::Message;
-        use restate_types::journal_v2::UnresolvedFuture;
+        use restate_types::journal_v2::{FutureMessage, UnresolvedFuture};
         use restate_types::vqueues::VQueueId;
         use restate_types::{
             errors::ConversionError,
@@ -4862,7 +4769,7 @@ pub mod v1 {
             }
 
             pub fn awaiting_on(&self) -> std::result::Result<UnresolvedFuture, ConversionError> {
-                super::Future {
+                FutureMessage {
                     waiting_completions: self.inner.waiting_for_completions.clone(),
                     waiting_signals: self.inner.waiting_for_signal_indexes.clone(),
                     waiting_named_signals: self.inner.waiting_for_signal_names.clone(),
@@ -5309,6 +5216,36 @@ pub mod v1 {
                     .span_context,
                 ServiceInvocationSpanContext::empty()
             );
+        }
+
+        /// Older versions allowed for deeper futures than what we accept today, and than what
+        /// prost decodes by default. Partitions can't start if they become unreadable.
+        #[test]
+        fn status_awaiting_on_deeply_nested_future_is_readable() {
+            let awaiting_on = (0..500).fold(
+                UnresolvedFuture::Single(NotificationId::for_completion(1)),
+                |nested, _| UnresolvedFuture::AllCompleted(vec![nested]),
+            );
+            let encoded = InvocationStatusV2::from(InvocationStatus::Suspended {
+                metadata: InFlightInvocationMetadata::mock(),
+                awaiting_on: awaiting_on.clone(),
+            })
+            .encode_to_vec();
+
+            let InvocationStatus::Suspended {
+                awaiting_on: read, ..
+            } = InvocationStatusV2::decode(encoded.as_slice())
+                .unwrap()
+                .try_into()
+                .unwrap()
+            else {
+                panic!("expected a suspended invocation");
+            };
+            assert_eq!(read, awaiting_on);
+
+            let mut lazy = InvocationStatusV2Lazy::default();
+            lazy.merge(&encoded).unwrap();
+            assert_eq!(lazy.awaiting_on().unwrap(), awaiting_on);
         }
 
         /// The lazy reader behind the query tables, on encoded statuses.

@@ -18,7 +18,9 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use bytes_utils::SegmentedBuf;
 use tracing::warn;
 
-use restate_types::{errors::GenericError, service_protocol::ServiceProtocolVersion};
+use restate_types::{
+    errors::GenericError, journal_v2::FutureMessage, service_protocol::ServiceProtocolVersion,
+};
 use restate_util_bytecount::ByteCount;
 
 #[derive(Debug, codederror::CodedError, thiserror::Error)]
@@ -44,13 +46,21 @@ pub enum MessageEncodingError {
         prost::EncodeError,
     ),
     #[error("cannot decode message {0}. This looks like a bug of the SDK.")]
-    Decoding(
-        #[source]
-        #[from]
-        prost::DecodeError,
-    ),
+    Decoding(#[source] prost::DecodeError),
+    #[error("cannot decode message, the awaited future is nested too deeply")]
+    FutureTooDeep,
     #[error(transparent)]
     Generic(GenericError),
+}
+
+impl From<prost::DecodeError> for MessageEncodingError {
+    fn from(error: prost::DecodeError) -> Self {
+        if FutureMessage::is_too_deep_error(&error) {
+            Self::FutureTooDeep
+        } else {
+            Self::Decoding(error)
+        }
+    }
 }
 
 pub trait ServiceWireEncoder {

@@ -25,6 +25,15 @@ fn main() -> std::io::Result<()> {
 
     prost_build::Config::new()
         .bytes(["."])
+        // Decoded iteratively, instead of recursively as the generated code would do
+        .extern_path(
+            ".dev.restate.service.protocol.Future",
+            "::restate_types::journal_v2::FutureMessage",
+        )
+        .extern_path(
+            ".dev.restate.service.protocol.CombinatorType",
+            "::restate_types::journal_v2::CombinatorType",
+        )
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_protos(
             &[

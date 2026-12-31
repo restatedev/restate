@@ -55,6 +55,8 @@ message SuspendedEvent {
 
 // Mirrors dev.restate.service.protocol.Future. Kept independent so this
 // package owns its own wire format.
+//
+// The Rust type is hand-written, see restate_types::journal_v2::FutureMessage. Update it when changing this message.
 message Future {
   enum CombinatorType {
     UNKNOWN = 0;

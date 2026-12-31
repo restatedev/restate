@@ -50,20 +50,23 @@ use crate::journal_v2::{NotificationId, SignalId, raw::RawNotificationResultVari
 /// If the SDK can fully resolve the future with the local information, it will unblock the user code and move on
 /// If the SDK cannot resolve the future, it will shave off the tree the Completed nodes, and propagate back the remaining part of the tree.
 ///      Propagation will happen depending on the situation, via AwaitingOnMessage or SuspensionMessage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The discriminants are the values of the `CombinatorType` protobuf enums, don't change them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, prost::Enumeration)]
+#[repr(i32)]
 pub enum CombinatorType {
     // Should be treated as FirstCompleted
     // Unknown combinator result can be flipped in the sdk
     // It also the default combinator for SuspendedV2 message.
-    Unknown,
+    Unknown = 0,
     /// Resolve as soon as any one child future completes with success, or with failure (same as JS Promise.race).
-    FirstCompleted,
+    FirstCompleted = 1,
     /// Wait for every child to complete, regardless of success or failure (same as JS Promise.allSettled).
-    AllCompleted,
+    AllCompleted = 2,
     /// Resolve on the first success; fail only if all children fail (same as JS Promise.any).
-    FirstSucceededOrAllFailed,
+    FirstSucceededOrAllFailed = 3,
     /// Resolve when all children succeed; short-circuit on the first failure (same as JS Promise.all).
-    AllSucceededOrFirstFailed,
+    AllSucceededOrFirstFailed = 4,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

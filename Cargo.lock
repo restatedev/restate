@@ -6620,15 +6620,15 @@ checksum = "196a7c80b9a7652aba7cc070827516c2abe4ccdf53d128e1944003cf5726cff1"
 
 [[package]]
 name = "pprof_util"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eea0cc524de808a6d98d192a3d99fe95617031ad4a52ec0a0f987ef4432e8fe1"
+checksum = "993a046bf1185ca9d883de83e61ae91576ffe3ffffe4cce7edc97b73246ead1d"
 dependencies = [
  "anyhow",
  "backtrace",
  "flate2",
  "inferno",
- "num",
+ "num-traits",
  "paste",
  "prost",
 ]
@@ -9609,7 +9609,6 @@ dependencies = [
  "moka",
  "nix",
  "nom 7.1.3",
- "num",
  "num-bigint 0.4.8",
  "num-bigint 0.5.1",
  "num-integer",
