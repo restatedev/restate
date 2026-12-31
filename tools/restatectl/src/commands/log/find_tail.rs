@@ -38,6 +38,8 @@ async fn find_tail(connection: &ConnectionInfo, opts: &FindTailOpts) -> anyhow::
 
     chain_table.set_styled_header(header_row);
 
+    let mut failures = Vec::new();
+
     for log_id in opts.log_id.clone().into_iter().flatten() {
         let find_tail_request = FindTailRequest { log_id };
 
@@ -59,6 +61,7 @@ async fn find_tail(connection: &ConnectionInfo, opts: &FindTailOpts) -> anyhow::
                     Cell::new("").fg(Color::DarkRed),
                     Cell::new(err).fg(Color::DarkRed),
                 ]);
+                failures.push(log_id);
 
                 continue;
             }
@@ -78,6 +81,18 @@ async fn find_tail(connection: &ConnectionInfo, opts: &FindTailOpts) -> anyhow::
     }
 
     c_println!("{}", chain_table);
+
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "Failed to find the tail of {} log(s): {}",
+            failures.len(),
+            failures
+                .iter()
+                .map(|log_id| log_id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
 
     Ok(())
 }

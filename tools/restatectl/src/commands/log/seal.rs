@@ -36,11 +36,25 @@ pub struct SealOpts {
 }
 
 async fn seal(connection: &ConnectionInfo, opts: &SealOpts) -> anyhow::Result<()> {
+    let mut failures = Vec::new();
     for log_id in opts.log_id.iter().flatten().map(LogId::from) {
         if let Err(err) = inner_seal(connection, opts, log_id).await {
             error!("Failed to seal log chain for log={log_id}: {err}");
+            failures.push(log_id);
         }
         c_println!("");
+    }
+
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "Failed to seal {} log chain(s): {}",
+            failures.len(),
+            failures
+                .iter()
+                .map(|log_id| log_id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     Ok(())

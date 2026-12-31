@@ -70,11 +70,25 @@ async fn create_snapshot(
             .collect()
     };
 
+    let mut failures = Vec::new();
     for partition_id in ids {
         // make sure partition_id fits in a u16
         if let Err(err) = inner_create_snapshot(connection, opts, partition_id).await {
             error!("Failed to create snapshot for partition {partition_id}: {err}");
+            failures.push(partition_id);
         }
+    }
+
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "Failed to create snapshot for {} partition(s): {}",
+            failures.len(),
+            failures
+                .iter()
+                .map(|partition_id| partition_id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     Ok(())

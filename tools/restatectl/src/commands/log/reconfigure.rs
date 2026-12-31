@@ -62,11 +62,25 @@ pub struct ReconfigureOpts {
 async fn reconfigure(connection: &ConnectionInfo, opts: &ReconfigureOpts) -> anyhow::Result<()> {
     let logs = connection.get_logs().await?;
 
+    let mut failures = Vec::new();
     for log_id in opts.log_id.iter().flatten().map(LogId::from) {
         if let Err(err) = inner_reconfigure(connection, opts, &logs, log_id).await {
             error!("Failed to reconfigure log {log_id}: {err}");
+            failures.push(log_id);
         }
         c_println!("");
+    }
+
+    if !failures.is_empty() {
+        bail!(
+            "Failed to reconfigure {} log(s): {}",
+            failures.len(),
+            failures
+                .iter()
+                .map(|log_id| log_id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
     Ok(())
