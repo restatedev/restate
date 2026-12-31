@@ -37,7 +37,7 @@ use restate_types::live::LiveLoad;
 use restate_types::net::address::AdminPort;
 use restate_types::net::listener::Listeners;
 use restate_types::partitions::state::PartitionReplicaSetStates;
-use restate_types::schema::registry::{MetadataDeployments, SchemaRegistry};
+use restate_types::schema::registry::{MetadataDeployments, MetadataKafka, SchemaRegistry};
 use restate_util_time::DurationExt;
 use restate_wal_protocol::v2::{Envelope, Raw};
 
@@ -51,10 +51,10 @@ use crate::{rest_api, state};
 #[error("could not create the service client: {0}")]
 pub struct BuildError(#[from] restate_service_client::BuildError);
 
-pub struct AdminService<Metadata, Discovery, Telemetry, Invocations, Transport> {
+pub struct AdminService<Discovery, Telemetry, Invocations, Transport> {
     listeners: Listeners<AdminPort>,
     ingestion_client: IngestionClient<Transport, Envelope<Raw>>,
-    schema_registry: SchemaRegistry<Metadata, Discovery, Telemetry>,
+    schema_registry: SchemaRegistry<Discovery, Telemetry>,
     serdes_client: SerdesClient,
     invocation_client: Invocations,
     query_engine: Arc<QueryEngine>,
@@ -63,8 +63,7 @@ pub struct AdminService<Metadata, Discovery, Telemetry, Invocations, Transport> 
     replica_sets: PartitionReplicaSetStates,
 }
 
-impl<Invocations, Transport>
-    AdminService<MetadataService, ServiceDiscovery, TelemetryClient, Invocations, Transport>
+impl<Invocations, Transport> AdminService<ServiceDiscovery, TelemetryClient, Invocations, Transport>
 where
     Invocations: InvocationClient + Send + Sync + Clone + 'static,
     Transport: TransportConnect,
@@ -88,7 +87,7 @@ where
             listeners,
             ingestion_client,
             schema_registry: SchemaRegistry::new(
-                metadata_service.clone(),
+                Arc::new(MetadataKafka(metadata_service.clone())),
                 Arc::new(MetadataDeployments(metadata_service)),
                 service_discovery,
                 TelemetryClient(telemetry_http_client),

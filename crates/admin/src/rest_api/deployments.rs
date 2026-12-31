@@ -30,7 +30,7 @@ use restate_types::schema;
 use restate_types::schema::deployment::{Deployment, DeploymentIdOrVersionId, DeploymentType};
 use restate_types::schema::registry::{
     AddDeploymentResult, AllowBreakingChanges, ApplyMode, DeleteDeploymentsResult, DiscoveryClient,
-    MetadataService, Overwrite, TelemetryClient, effective_http_patch_inputs, validate_http_auth,
+    Overwrite, TelemetryClient, effective_http_patch_inputs, validate_http_auth,
 };
 use restate_types::schema::service::ServiceMetadata;
 
@@ -58,13 +58,12 @@ use crate::state::AdminServiceState;
         MetaApiError
     )
 )]
-pub async fn create_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn create_deployment<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Extension(version): Extension<AdminApiVersion>,
     Json(payload): Json<RegisterDeploymentRequest>,
 ) -> Result<impl IntoResponse, MetaApiError>
 where
-    Metadata: MetadataService,
     Discovery: DiscoveryClient,
     Telemetry: TelemetryClient,
 {
@@ -228,13 +227,10 @@ where
         MetaApiError
     )
 )]
-pub async fn get_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn get_deployment<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(deployment): Path<DeploymentIdOrVersionId>,
-) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<DetailedDeploymentResponse>, MetaApiError> {
     let (deployment, services) = state
         .schema_registry
         .get_deployment_and_services(&deployment)
@@ -257,12 +253,9 @@ where
         MetaApiError
     )
 )]
-pub async fn list_deployments<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-) -> Result<Json<ListDeploymentsResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+pub async fn list_deployments<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
+) -> Result<Json<ListDeploymentsResponse>, MetaApiError> {
     let deployments = state
         .schema_registry
         .list_deployments()
@@ -298,14 +291,11 @@ pub struct DeleteDeploymentParams {
         DeleteDeploymentError
     )
 )]
-pub async fn delete_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn delete_deployment<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(deployment): Path<DeploymentIdOrVersionId>,
     Query(DeleteDeploymentParams { force }): Query<DeleteDeploymentParams>,
-) -> Result<StatusCode, DeleteDeploymentError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<StatusCode, DeleteDeploymentError> {
     if force != Some(true) {
         return Err(GracefulDeploymentDeletionNotSupportedError.into());
     }
@@ -346,13 +336,10 @@ generate_meta_api_error!(BulkDeleteDeploymentsError: [InvalidRequestBodyError, B
         (status = 500, response = meta_api_error::InternalServerError),
     )
 )]
-pub async fn bulk_delete_deployments<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn bulk_delete_deployments<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     payload: Result<Json<BulkDeleteDeploymentsRequest>, JsonRejection>,
-) -> Result<Json<BulkDeleteDeploymentsResponse>, BulkDeleteDeploymentsError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<BulkDeleteDeploymentsResponse>, BulkDeleteDeploymentsError> {
     let Json(request) = payload.map_err(InvalidRequestBodyError)?;
     let deployment_ids = validate_bulk_delete(request)?;
 
@@ -410,15 +397,14 @@ fn validate_bulk_delete(
         MetaApiError
     )
 )]
-pub async fn update_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn update_deployment<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Extension(version): Extension<AdminApiVersion>,
     method: Method,
     Path(deployment): Path<DeploymentIdOrVersionId>,
     Json(payload): Json<UpdateDeploymentRequest>,
 ) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
 where
-    Metadata: MetadataService,
     Discovery: DiscoveryClient,
 {
     if (version >= AdminApiVersion::V3 || version == AdminApiVersion::Unknown)
@@ -582,14 +568,11 @@ where
         MetaApiError
     )
 )]
-pub async fn promote_deployment<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn promote_deployment<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(deployment): Path<DeploymentIdOrVersionId>,
     payload: Option<Json<PromoteDeploymentRequest>>,
-) -> Result<Json<DetailedDeploymentResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<DetailedDeploymentResponse>, MetaApiError> {
     let apply_mode = if payload.is_some_and(|Json(request)| request.dry_run) {
         ApplyMode::DryRun
     } else {

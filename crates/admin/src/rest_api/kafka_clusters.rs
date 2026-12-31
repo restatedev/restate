@@ -20,7 +20,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Json, http};
 use restate_errors::warn_it;
-use restate_types::schema::registry::{AllowOrphanSubscriptions, MetadataService};
+use restate_types::schema::registry::AllowOrphanSubscriptions;
 use serde::Deserialize;
 
 /// Create Kafka cluster
@@ -40,13 +40,10 @@ use serde::Deserialize;
         MetaApiError
     )
 )]
-pub async fn create_kafka_cluster<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn create_kafka_cluster<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(payload): Json<CreateKafkaClusterRequest>,
-) -> Result<impl axum::response::IntoResponse, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<impl axum::response::IntoResponse, MetaApiError> {
     let cluster = state
         .schema_registry
         .create_kafka_cluster(payload.name, payload.properties)
@@ -88,16 +85,13 @@ pub struct GetKafkaClusterParams {
         MetaApiError
     )
 )]
-pub async fn get_kafka_cluster<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn get_kafka_cluster<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(cluster_name): Path<String>,
     Query(GetKafkaClusterParams {
         include_subscriptions,
     }): Query<GetKafkaClusterParams>,
-) -> Result<Json<KafkaClusterResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<KafkaClusterResponse>, MetaApiError> {
     Ok(Json(if include_subscriptions {
         let (cluster, subscriptions) = state
             .schema_registry
@@ -142,12 +136,9 @@ where
         (status = 200, description = "List of all Kafka clusters", body = ListKafkaClustersResponse)
     )
 )]
-pub async fn list_kafka_clusters<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
-) -> Json<ListKafkaClustersResponse>
-where
-    Metadata: MetadataService,
-{
+pub async fn list_kafka_clusters<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
+) -> Json<ListKafkaClustersResponse> {
     let clusters = state.schema_registry.get_kafka_clusters();
 
     ListKafkaClustersResponse {
@@ -177,14 +168,11 @@ where
         MetaApiError
     )
 )]
-pub async fn update_kafka_cluster<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn update_kafka_cluster<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(cluster_name): Path<String>,
     Json(payload): Json<UpdateKafkaClusterRequest>,
-) -> Result<Json<SimpleKafkaClusterResponse>, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<Json<SimpleKafkaClusterResponse>, MetaApiError> {
     let cluster_name = cluster_name
         .parse()
         .map_err(|e| MetaApiError::InvalidField("cluster_name", format!("{}", e)))?;
@@ -222,14 +210,11 @@ pub struct DeleteKafkaClusterParams {
         MetaApiError
     )
 )]
-pub async fn delete_kafka_cluster<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn delete_kafka_cluster<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(cluster_name): Path<String>,
     Query(DeleteKafkaClusterParams { force }): Query<DeleteKafkaClusterParams>,
-) -> Result<StatusCode, MetaApiError>
-where
-    Metadata: MetadataService,
-{
+) -> Result<StatusCode, MetaApiError> {
     let cluster_name = cluster_name
         .parse()
         .map_err(|e| MetaApiError::InvalidField("cluster_name", format!("{}", e)))?;

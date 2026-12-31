@@ -16,7 +16,7 @@ use codederror::CodedError;
 use restate_admin::StorageAccountingTask;
 use restate_admin::cluster_controller;
 use restate_admin::cluster_controller::cluster_state_refresher::ClusterStateRefresher;
-use restate_admin::schema_registry_integration::{MetadataService, TelemetryClient};
+use restate_admin::schema_registry_integration::TelemetryClient;
 use restate_admin::service::AdminService;
 use restate_bifrost::Bifrost;
 use restate_core::network::NetworkServerBuilder;
@@ -60,13 +60,7 @@ pub enum AdminRoleBuildError {
 pub struct AdminRole<T> {
     updateable_config: Live<Configuration>,
     controller: Option<cluster_controller::Service<T>>,
-    admin: AdminService<
-        MetadataService,
-        ServiceDiscovery,
-        TelemetryClient,
-        PartitionProcessorRpcClient<T>,
-        T,
-    >,
+    admin: AdminService<ServiceDiscovery, TelemetryClient, PartitionProcessorRpcClient<T>, T>,
     storage_accounting_task: Option<StorageAccountingTask>,
 }
 

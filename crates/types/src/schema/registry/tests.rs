@@ -73,7 +73,7 @@ fn greeter_service() -> endpoint_manifest::Service {
 pub async fn register_deployment_lambda() {
     let schema_metadata = mock_arc_schema();
     let schema_registry = SchemaRegistry::new(
-        schema_metadata.clone(),
+        Arc::new(MetadataKafka(schema_metadata.clone())),
         Arc::new(MetadataDeployments(schema_metadata.clone())),
         DiscoveryResponse {
             deployment_type_parameters: DeploymentConnectionParameters::Lambda {
@@ -179,7 +179,7 @@ pub async fn register_deployment_lambda() {
 pub async fn delete_deployments() {
     let schema_metadata = mock_arc_schema();
     let schema_registry = SchemaRegistry::new(
-        schema_metadata.clone(),
+        Arc::new(MetadataKafka(schema_metadata.clone())),
         Arc::new(MetadataDeployments(schema_metadata.clone())),
         DiscoveryResponse {
             deployment_type_parameters: DeploymentConnectionParameters::Lambda {
@@ -424,7 +424,7 @@ pub async fn register_http_with_gcp_auth_persists_audience_verbatim() {
 
     let schema_metadata = mock_arc_schema();
     let schema_registry = SchemaRegistry::new(
-        schema_metadata.clone(),
+        Arc::new(MetadataKafka(schema_metadata.clone())),
         Arc::new(MetadataDeployments(schema_metadata.clone())),
         DiscoveryResponse::mock(vec![greeter_service()]),
         (),

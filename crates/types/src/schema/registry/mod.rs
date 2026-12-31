@@ -10,11 +10,13 @@
 
 mod deployment_store;
 mod discovery_client;
+mod kafka_store;
 mod metadata_service;
 mod telemetry_client;
 
 pub use deployment_store::*;
 pub use discovery_client::*;
+pub use kafka_store::*;
 pub use metadata_service::*;
 pub use telemetry_client::*;
 
@@ -34,15 +36,14 @@ use crate::net::address::{AdvertisedAddress, HttpIngressPort};
 use crate::schema::deployment::{
     Deployment, DeploymentIdOrVersionId, DeploymentType, is_valid_deployment_version_id,
 };
-use crate::schema::kafka::{KafkaCluster, KafkaClusterName, KafkaClusterResolver};
+use crate::schema::kafka::{KafkaCluster, KafkaClusterName};
 use crate::schema::metadata::updater;
 use crate::schema::metadata::updater::{
-    DeploymentError, KafkaClusterError, SchemaError, SchemaUpdater, ServiceError, SubscriptionError,
+    DeploymentError, KafkaClusterError, SchemaError, ServiceError, SubscriptionError,
 };
 use crate::schema::service::{HandlerMetadata, ServiceMetadata};
-use crate::schema::subscriptions::{ListSubscriptionFilter, Subscription, SubscriptionResolver};
+use crate::schema::subscriptions::{ListSubscriptionFilter, Subscription};
 
-use crate::schema::Redaction;
 pub use crate::schema::metadata::updater::{
     AddDeploymentResult, AllowBreakingChanges, AllowOrphanSubscriptions, DeleteDeploymentsResult,
     ModifyServiceRequest, Overwrite,
@@ -297,23 +298,22 @@ pub enum UpdateDeploymentAddress {
 
 /// This is the business logic driving the Admin API schema related endpoints.
 #[derive(Clone)]
-pub struct SchemaRegistry<Metadata, Discovery, Telemetry> {
-    /// Keeps the subscriptions and Kafka clusters.
-    metadata_service: Metadata,
+pub struct SchemaRegistry<Discovery, Telemetry> {
+    kafka: Arc<dyn KafkaStore>,
     deployments: Arc<dyn DeploymentStore>,
     discovery_client: Discovery,
     telemetry_client: Telemetry,
 }
 
-impl<Metadata, Discovery, Telemetry> SchemaRegistry<Metadata, Discovery, Telemetry> {
+impl<Discovery, Telemetry> SchemaRegistry<Discovery, Telemetry> {
     pub fn new(
-        metadata_service: Metadata,
+        kafka: Arc<dyn KafkaStore>,
         deployments: Arc<dyn DeploymentStore>,
         discovery_client: Discovery,
         telemetry_client: Telemetry,
     ) -> Self {
         Self {
-            metadata_service,
+            kafka,
             deployments,
             discovery_client,
             telemetry_client,
@@ -321,9 +321,7 @@ impl<Metadata, Discovery, Telemetry> SchemaRegistry<Metadata, Discovery, Telemet
     }
 }
 
-impl<Metadata, Discovery: DiscoveryClient, Telemetry: TelemetryClient>
-    SchemaRegistry<Metadata, Discovery, Telemetry>
-{
+impl<Discovery: DiscoveryClient, Telemetry: TelemetryClient> SchemaRegistry<Discovery, Telemetry> {
     pub async fn register_deployment(
         &self,
         RegisterDeploymentRequest {
@@ -416,9 +414,7 @@ impl<Metadata, Discovery: DiscoveryClient, Telemetry: TelemetryClient>
         Ok(registered)
     }
 }
-impl<Metadata, Discovery: DiscoveryClient, Telemetry>
-    SchemaRegistry<Metadata, Discovery, Telemetry>
-{
+impl<Discovery: DiscoveryClient, Telemetry> SchemaRegistry<Discovery, Telemetry> {
     pub async fn update_deployment(
         &self,
         deployment: &DeploymentIdOrVersionId,
@@ -579,7 +575,7 @@ impl<Metadata, Discovery: DiscoveryClient, Telemetry>
             .await
     }
 }
-impl<Metadata, Discovery, Telemetry> SchemaRegistry<Metadata, Discovery, Telemetry> {
+impl<Discovery, Telemetry> SchemaRegistry<Discovery, Telemetry> {
     pub async fn delete_deployment(
         &self,
         deployment: &DeploymentIdOrVersionId,
@@ -711,67 +707,6 @@ impl<Metadata, Discovery, Telemetry> SchemaRegistry<Metadata, Discovery, Telemet
             .await?
             .and_then(|mut service| service.handlers.remove(handler_name)))
     }
-}
-
-impl<Metadata: MetadataService, Discovery, Telemetry>
-    SchemaRegistry<Metadata, Discovery, Telemetry>
-{
-    pub async fn delete_subscription(
-        &self,
-        subscription_id: SubscriptionId,
-    ) -> Result<(), SchemaRegistryError> {
-        self.metadata_service
-            .update(|schema| {
-                Ok((
-                    (),
-                    SchemaUpdater::update(schema, |updater| {
-                        if updater.remove_subscription(subscription_id) {
-                            Ok(())
-                        } else {
-                            Err(SchemaError::NotFound(format!(
-                                "subscription with id '{subscription_id}'"
-                            )))
-                        }
-                    })?,
-                ))
-            })
-            .await?;
-
-        Ok(())
-    }
-
-    pub fn get_subscription(&self, subscription_id: SubscriptionId) -> Option<Subscription> {
-        self.metadata_service
-            .get()
-            .get_subscription(subscription_id, Redaction::Yes)
-    }
-
-    pub fn list_subscriptions(&self, filters: &[ListSubscriptionFilter]) -> Vec<Subscription> {
-        self.metadata_service
-            .get()
-            .list_subscriptions(filters, Redaction::Yes)
-    }
-
-    pub fn get_kafka_cluster(&self, cluster_name: &str) -> Option<KafkaCluster> {
-        self.metadata_service
-            .get()
-            .get_kafka_cluster(cluster_name, Redaction::Yes)
-    }
-
-    pub fn get_kafka_cluster_and_subscriptions(
-        &self,
-        cluster_name: &str,
-    ) -> Option<(KafkaCluster, Vec<Subscription>)> {
-        self.metadata_service
-            .get()
-            .get_kafka_cluster_and_subscriptions(cluster_name, Redaction::Yes)
-    }
-
-    pub fn get_kafka_clusters(&self) -> Vec<KafkaCluster> {
-        self.metadata_service
-            .get()
-            .list_kafka_clusters(Redaction::Yes)
-    }
 
     pub async fn create_subscription(
         &self,
@@ -780,21 +715,24 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         sink: Uri,
         options: Option<HashMap<String, String>>,
     ) -> Result<Subscription, SchemaRegistryError> {
-        let (subscription_id, schema) = self
-            .metadata_service
-            .update(|schema| {
-                SchemaUpdater::update_and_return(schema, |updater| {
-                    updater.add_subscription(id, source.clone(), sink.clone(), options.clone())
-                })
-                .map_err(Into::into)
-            })
-            .await?;
+        self.kafka
+            .create_subscription(id, source, sink, options)
+            .await
+    }
 
-        let subscription = schema
-            .get_subscription(subscription_id, Redaction::Yes)
-            .expect("subscription was just added");
+    pub async fn delete_subscription(
+        &self,
+        subscription_id: SubscriptionId,
+    ) -> Result<(), SchemaRegistryError> {
+        self.kafka.delete_subscription(subscription_id).await
+    }
 
-        Ok(subscription)
+    pub fn get_subscription(&self, subscription_id: SubscriptionId) -> Option<Subscription> {
+        self.kafka.get_subscription(subscription_id)
+    }
+
+    pub fn list_subscriptions(&self, filters: &[ListSubscriptionFilter]) -> Vec<Subscription> {
+        self.kafka.list_subscriptions(filters)
     }
 
     pub async fn create_kafka_cluster(
@@ -802,21 +740,7 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         name: KafkaClusterName,
         properties: HashMap<String, String>,
     ) -> Result<KafkaCluster, SchemaRegistryError> {
-        let (kafka_cluster_name, schema) = self
-            .metadata_service
-            .update(|schema| {
-                SchemaUpdater::update_and_return(schema, |updater| {
-                    updater.add_kafka_cluster(name.clone(), properties.clone())
-                })
-                .map_err(Into::into)
-            })
-            .await?;
-
-        let kafka_cluster = schema
-            .get_kafka_cluster(kafka_cluster_name.as_str(), Redaction::Yes)
-            .expect("kafka cluster was just added");
-
-        Ok(kafka_cluster)
+        self.kafka.create_cluster(name, properties).await
     }
 
     pub async fn update_kafka_cluster(
@@ -824,21 +748,7 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         name: KafkaClusterName,
         properties: HashMap<String, String>,
     ) -> Result<KafkaCluster, SchemaRegistryError> {
-        let (_, schema) = self
-            .metadata_service
-            .update(|schema| {
-                Ok((
-                    (),
-                    SchemaUpdater::update(schema, |updater| {
-                        updater.update_kafka_cluster(name.as_str(), properties.clone())
-                    })?,
-                ))
-            })
-            .await?;
-
-        Ok(schema
-            .get_kafka_cluster(name.as_str(), Redaction::Yes)
-            .expect("kafka cluster was just added"))
+        self.kafka.update_cluster(name, properties).await
     }
 
     pub async fn delete_kafka_cluster(
@@ -846,26 +756,24 @@ impl<Metadata: MetadataService, Discovery, Telemetry>
         name: KafkaClusterName,
         allow_orphan_subscriptions: AllowOrphanSubscriptions,
     ) -> Result<(), SchemaRegistryError> {
-        self.metadata_service
-            .update(|schema| {
-                Ok((
-                    (),
-                    SchemaUpdater::update(schema, |updater| {
-                        if updater
-                            .remove_kafka_cluster(name.as_str(), allow_orphan_subscriptions)?
-                        {
-                            Ok(())
-                        } else {
-                            Err(SchemaError::NotFound(format!(
-                                "kafka cluster named '{name}'"
-                            )))
-                        }
-                    })?,
-                ))
-            })
-            .await?;
+        self.kafka
+            .delete_cluster(name, allow_orphan_subscriptions)
+            .await
+    }
 
-        Ok(())
+    pub fn get_kafka_cluster(&self, cluster_name: &str) -> Option<KafkaCluster> {
+        self.kafka.get_cluster(cluster_name)
+    }
+
+    pub fn get_kafka_cluster_and_subscriptions(
+        &self,
+        cluster_name: &str,
+    ) -> Option<(KafkaCluster, Vec<Subscription>)> {
+        self.kafka.get_cluster_and_subscriptions(cluster_name)
+    }
+
+    pub fn get_kafka_clusters(&self) -> Vec<KafkaCluster> {
+        self.kafka.list_clusters()
     }
 }
 

@@ -18,7 +18,7 @@ use restate_core::TaskCenter;
 use restate_core::network::TransportConnect;
 use restate_types::config::Configuration;
 use restate_types::invocation::client::InvocationClient;
-use restate_types::schema::registry::{DiscoveryClient, MetadataService, TelemetryClient};
+use restate_types::schema::registry::{DiscoveryClient, TelemetryClient};
 
 use crate::state::AdminServiceState;
 
@@ -39,11 +39,10 @@ pub const MAX_ADMIN_API_VERSION: AdminApiVersion = AdminApiVersion::V6;
         (status = 200, description = "Server version information including supported API versions and ingress endpoint.", body = VersionInformation)
     )
 )]
-pub async fn version<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn version<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
 ) -> Json<VersionInformation>
 where
-    Metadata: MetadataService + Send + Sync + Clone + 'static,
     Discovery: DiscoveryClient + Send + Sync + Clone + 'static,
     Telemetry: TelemetryClient + Send + Sync + Clone + 'static,
     Invocations: InvocationClient + Send + Sync + Clone + 'static,

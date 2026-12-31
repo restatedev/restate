@@ -116,8 +116,8 @@ impl From<ReadModifyWriteError<RulesApiError>> for RulesApiError {
         RulesApiError,
     )
 )]
-pub async fn upsert_rules<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn upsert_rules<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(payload): Json<Vec<UpsertRuleRequest>>,
 ) -> Result<Json<Vec<RuleResponse>>, RulesApiError> {
     let book = state
@@ -170,8 +170,8 @@ pub async fn upsert_rules<Metadata, Discovery, Telemetry, Invocations, Transport
         RulesApiError,
     )
 )]
-pub async fn delete_rules<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(state): State<AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>>,
+pub async fn delete_rules<Discovery, Telemetry, Invocations, Transport>(
+    State(state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Json(payload): Json<Vec<DeleteRuleRequest>>,
 ) -> Result<Json<Vec<String>>, RulesApiError> {
     let mut removed: Vec<RulePattern<ReString>> = Vec::with_capacity(payload.len());
@@ -212,8 +212,8 @@ pub async fn delete_rules<Metadata, Discovery, Telemetry, Invocations, Transport
     ))
 }
 
-fn notify_rule_book_observer<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    state: &AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+fn notify_rule_book_observer<Discovery, Telemetry, Invocations, Transport>(
+    state: &AdminServiceState<Discovery, Telemetry, Invocations, Transport>,
     book: RuleBook,
 ) {
     if let Some(observer) = &state.rule_book_observer {

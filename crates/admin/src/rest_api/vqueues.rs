@@ -37,10 +37,8 @@ use crate::state::AdminServiceState;
         MetaApiError
     )
 )]
-pub async fn pause_vqueue<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(mut state): State<
-        AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
-    >,
+pub async fn pause_vqueue<Discovery, Telemetry, Invocations, Transport>(
+    State(mut state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(vqueue_id): Path<String>,
 ) -> Result<StatusCode, MetaApiError>
 where
@@ -71,10 +69,8 @@ where
         MetaApiError
     )
 )]
-pub async fn resume_vqueue<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    State(mut state): State<
-        AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
-    >,
+pub async fn resume_vqueue<Discovery, Telemetry, Invocations, Transport>(
+    State(mut state): State<AdminServiceState<Discovery, Telemetry, Invocations, Transport>>,
     Path(vqueue_id): Path<String>,
 ) -> Result<StatusCode, MetaApiError>
 where
@@ -91,8 +87,8 @@ where
     ingest_vqueue_command(&mut state, partition_key, command).await
 }
 
-async fn ingest_vqueue_command<Metadata, Discovery, Telemetry, Invocations, Transport>(
-    state: &mut AdminServiceState<Metadata, Discovery, Telemetry, Invocations, Transport>,
+async fn ingest_vqueue_command<Discovery, Telemetry, Invocations, Transport>(
+    state: &mut AdminServiceState<Discovery, Telemetry, Invocations, Transport>,
     partition_key: PartitionKey,
     command: impl Command,
 ) -> Result<StatusCode, MetaApiError>
