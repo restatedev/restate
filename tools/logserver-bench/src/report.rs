@@ -259,6 +259,8 @@ impl BenchCounters {
 /// The benchmark pushes individual latency samples; the reporter drains them each interval.
 pub struct LatencyCollector {
     tx: tokio::sync::mpsc::UnboundedSender<u64>,
+    // The last collector wakes the reporter on drop, even between ticks.
+    _done: tokio::sync::oneshot::Sender<()>,
 }
 
 impl LatencyCollector {
@@ -273,6 +275,7 @@ pub struct IntervalReporter {
     db_name: String,
     counters: Arc<BenchCounters>,
     rx: tokio::sync::mpsc::UnboundedReceiver<u64>,
+    done: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl IntervalReporter {
@@ -283,18 +286,20 @@ impl IntervalReporter {
         counters: Arc<BenchCounters>,
     ) -> (Self, LatencyCollector) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done_tx, done) = tokio::sync::oneshot::channel();
         (
             Self {
                 interval,
                 db_name: db_name.to_owned(),
                 counters,
                 rx,
+                done,
             },
-            LatencyCollector { tx },
+            LatencyCollector { tx, _done: done_tx },
         )
     }
 
-    /// Run the periodic reporter until the returned histogram sender is dropped.
+    /// Run until the last collector is dropped, including the final partial interval.
     /// Returns the combined histogram of all samples seen.
     pub async fn run(mut self) -> Histogram<u64> {
         let mut combined = Histogram::<u64>::new(3).unwrap();
@@ -324,7 +329,11 @@ impl IntervalReporter {
         ticker.tick().await; // first tick is immediate
 
         loop {
-            ticker.tick().await;
+            // Keep sampling off the hot path: wake once per interval or on shutdown.
+            let finished = tokio::select! {
+                _ = ticker.tick() => false,
+                _ = &mut self.done => true,
+            };
             let wall = self.interval.as_secs_f64();
             let elapsed = start.elapsed();
 
@@ -333,6 +342,10 @@ impl IntervalReporter {
             while let Ok(nanos) = self.rx.try_recv() {
                 let _ = interval_hist.record(nanos);
                 let _ = combined.record(nanos);
+            }
+
+            if finished {
+                return combined;
             }
 
             // Read counters

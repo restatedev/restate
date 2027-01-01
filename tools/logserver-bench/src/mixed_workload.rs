@@ -315,13 +315,9 @@ pub async fn run<S: LogStore + Sync>(
     shared.stop.store(true, Ordering::Relaxed);
     info!("Duration elapsed, stopping tasks...");
 
-    // Stop reporter and collect combined histogram
+    // Wait for the last producer and drain its final samples.
     drop(latency_collector);
-    reporter_handle.abort();
-    let combined = match reporter_handle.await {
-        Ok(h) => h,
-        Err(_) => Histogram::<u64>::new(3)?,
-    };
+    let combined = reporter_handle.await?;
 
     let end_snapshot = SystemSnapshot::capture(DatabaseKind::LogServer.db_name());
 
