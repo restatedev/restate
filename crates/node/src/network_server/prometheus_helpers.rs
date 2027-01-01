@@ -8,14 +8,9 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
-use std::fmt::Write;
-
-use indexmap::IndexMap;
-use metrics::{Key, Unit};
+use metrics::Unit;
 use metrics_exporter_prometheus::{LabelSet, formatting};
 use rocksdb::statistics::{HistogramData, Ticker};
-
-use restate_rocksdb::RocksDb;
 
 static PREFIX: &str = "restate";
 
@@ -49,143 +44,104 @@ impl MetricUnit {
     }
 }
 
-pub fn format_rocksdb_stat_ticker_for_prometheus(
+// Each family has one TYPE declaration followed by all its samples.
+// An empty set of databases or column families contributes no output.
+pub(super) fn write_counters<'a>(
     out: &mut String,
-    db: &RocksDb,
-    labels: &IndexMap<String, String>,
     ticker: Ticker,
+    samples: impl Iterator<Item = (&'a LabelSet, u64)>,
 ) {
-    static DUMMY_KEY: Key = const { Key::from_static_name("non-existent") };
-    let sanitized_name = format!(
+    let mut samples = samples.peekable();
+    if samples.peek().is_none() {
+        return;
+    }
+    let name = format!(
         "{}_{}",
         PREFIX,
         formatting::sanitize_metric_name(ticker.name())
     );
-    formatting::write_type_line(out, &sanitized_name, None, Some("total"), "counter");
-    formatting::write_metric_line::<&str, u64>(
-        out,
-        &sanitized_name,
-        Some("total"),
-        &LabelSet::from_key_and_global(&DUMMY_KEY, labels),
-        None,
-        db.get_ticker_count(ticker),
-        None,
-    );
-    let _ = writeln!(out);
+    formatting::write_type_line(out, &name, None, Some("total"), "counter");
+    for (labels, value) in samples {
+        formatting::write_metric_line::<&str, _>(
+            out,
+            &name,
+            Some("total"),
+            labels,
+            None,
+            value,
+            None,
+        );
+    }
+    out.push('\n');
 }
 
-pub fn format_rocksdb_property_for_prometheus(
+pub(super) fn write_gauges<'a>(
     out: &mut String,
-    labels: &IndexMap<String, String>,
+    property: &str,
     unit: MetricUnit,
-    property_name: &str,
-    property_value: u64,
+    samples: impl IntoIterator<Item = (&'a LabelSet, u64)>,
 ) {
-    let sanitized_name = format!(
-        "{}_{}",
-        PREFIX,
-        formatting::sanitize_metric_name(property_name),
-    );
-
-    formatting::write_type_line(
-        out,
-        &sanitized_name,
-        Some(unit.normalized_unit()),
-        None,
-        "gauge",
-    );
-    formatting::write_metric_line::<&str, u64>(
-        out,
-        &sanitized_name,
-        None,
-        &LabelSet::from_key_and_global(&Key::from_static_name("non-existent"), labels),
-        None,
-        property_value,
-        Some(unit.normalized_unit()),
-    );
-    let _ = writeln!(out);
+    let mut samples = samples.into_iter().peekable();
+    if samples.peek().is_none() {
+        return;
+    }
+    let name = format!("{}_{}", PREFIX, formatting::sanitize_metric_name(property));
+    let unit = Some(unit.normalized_unit());
+    formatting::write_type_line(out, &name, unit, None, "gauge");
+    for (labels, value) in samples {
+        formatting::write_metric_line::<&str, _>(out, &name, None, labels, None, value, unit);
+    }
+    out.push('\n');
 }
 
-//
-// Follows prometheus exposition format like following:
-//    rpc_duration_seconds{quantile="0.01"} 3102
-//    rpc_duration_seconds{quantile="0.05"} 3272
-//    rpc_duration_seconds{quantile="0.5"} 4773
-//    rpc_duration_seconds{quantile="0.9"} 9001
-//    rpc_duration_seconds{quantile="0.99"} 76656
-//    rpc_duration_seconds_sum 1.7560473e+07
-//    rpc_duration_seconds_count 2693
-//
-pub fn format_rocksdb_histogram_for_prometheus(
+pub(super) fn write_summaries<'a>(
     out: &mut String,
     name: &str,
-    data: HistogramData,
     unit: MetricUnit,
-    labels: &IndexMap<String, String>,
+    samples: impl Iterator<Item = (&'a LabelSet, HistogramData)>,
 ) {
-    let base_sanitized_name = format!("{}_{}", PREFIX, formatting::sanitize_metric_name(name),);
-    formatting::write_type_line(
-        out,
-        &base_sanitized_name,
-        Some(unit.normalized_unit()),
-        None,
-        "summary",
-    );
-
-    let labels = LabelSet::from_key_and_global(&Key::from_static_name("non-existent"), labels);
-    formatting::write_metric_line::<&str, f64>(
-        out,
-        &base_sanitized_name,
-        None,
-        &labels,
-        Some(("quantile", "0.5")),
-        unit.normalize_value(data.median()),
-        Some(unit.normalized_unit()),
-    );
-    formatting::write_metric_line::<&str, f64>(
-        out,
-        &base_sanitized_name,
-        None,
-        &labels,
-        Some(("quantile", "0.95")),
-        unit.normalize_value(data.p95()),
-        Some(unit.normalized_unit()),
-    );
-    formatting::write_metric_line::<&str, f64>(
-        out,
-        &base_sanitized_name,
-        None,
-        &labels,
-        Some(("quantile", "0.99")),
-        unit.normalize_value(data.p99()),
-        Some(unit.normalized_unit()),
-    );
-    formatting::write_metric_line::<&str, f64>(
-        out,
-        &base_sanitized_name,
-        None,
-        &labels,
-        Some(("quantile", "1.0")),
-        unit.normalize_value(data.max()),
-        Some(unit.normalized_unit()),
-    );
-    formatting::write_metric_line::<&str, f64>(
-        out,
-        &base_sanitized_name,
-        Some("sum"),
-        &labels,
-        None,
-        unit.normalize_value(data.sum() as f64),
-        Some(unit.normalized_unit()),
-    );
-    formatting::write_metric_line::<&str, u64>(
-        out,
-        &base_sanitized_name,
-        Some("count"),
-        &labels,
-        None,
-        data.count(),
-        Some(unit.normalized_unit()),
-    );
-    let _ = writeln!(out);
+    let mut samples = samples.peekable();
+    if samples.peek().is_none() {
+        return;
+    }
+    let name = format!("{}_{}", PREFIX, formatting::sanitize_metric_name(name));
+    let normalized = Some(unit.normalized_unit());
+    formatting::write_type_line(out, &name, normalized, None, "summary");
+    for (labels, data) in samples {
+        for (quantile, value) in [
+            ("0.5", data.median()),
+            ("0.95", data.p95()),
+            ("0.99", data.p99()),
+            ("1.0", data.max()),
+        ] {
+            formatting::write_metric_line(
+                out,
+                &name,
+                None,
+                labels,
+                Some(("quantile", quantile)),
+                unit.normalize_value(value),
+                normalized,
+            );
+        }
+        formatting::write_metric_line::<&str, _>(
+            out,
+            &name,
+            Some("sum"),
+            labels,
+            None,
+            unit.normalize_value(data.sum() as f64),
+            normalized,
+        );
+        formatting::write_metric_line::<&str, _>(
+            out,
+            &name,
+            Some("count"),
+            labels,
+            None,
+            data.count(),
+            normalized,
+        );
+    }
+    out.push('\n');
 }
